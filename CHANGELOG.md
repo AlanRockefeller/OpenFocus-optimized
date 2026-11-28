@@ -42,6 +42,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   busy animation, used before by Auto background, stack loading, the render
   status bar, exports and other waits, drew a block that scrolled and wrapped
   around the bar and jumped about while a worker kept the window busy.
+- Auto background no longer flickers when the mouse moves over its dialog in
+  the first seconds of a run. **Replace background** shrank the dialog to the
+  progress card while the worker was starting and keeping the window busy; a
+  window manager that keeps a floating window's size (Hyprland) then showed
+  stale frames of both layouts until the window caught up. The dialog now keeps
+  its size, with the progress card at the top.
 - The Save dialog no longer keeps Layered TIFF as its default format after a
   layered save fails or is cancelled: Layered TIFF becomes the default only when
   a layered export succeeds, and plain TIFF is remembered otherwise.
