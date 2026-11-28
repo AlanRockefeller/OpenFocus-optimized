@@ -28,6 +28,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory it chose (`render.scratch`).
 
 ### Fixed
+- Auto background no longer blurs out-of-focus foreground in front of the
+  subject (moss or leaves between the lens and the subject). When the source
+  files' EXIF focus steps tell which end of the stack is near, that direction
+  replaces the one guessed from the pixels, which a large foreground could turn
+  around: the soft preset then took the far-focus frame and hazed the
+  foreground, and the sharp preset took the nearest frame. Regions in front of
+  the focus range now stay as stacked and, once they are a sizeable share of
+  the background, no longer count toward choosing the soft frame. Retouch
+  checkpoints record the direction used so a replay does not depend on the
+  source files. Without focus metadata nothing changes.
 - Show work whose size is not known yet as a still, empty progress bar. Qt's
   busy animation, used before by Auto background, stack loading, the render
   status bar, exports and other waits, drew a block that scrolled and wrapped
