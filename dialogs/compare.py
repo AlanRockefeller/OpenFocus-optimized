@@ -15,6 +15,7 @@ from core.compare_worker import AlignmentWorker, PreviewWorker, DisplayWorker
 from core.source_previews import DISPLAY_REGION_MAX_SIDE, SourcePreviewWorker, SourceRegionWorker
 from core.source_frames import PREVIEW_EDGE, ProcessedFrame, SourceFrame, display_image, preview_ready
 from locales import trans
+from ui.context_help import register_help_target
 from utils.frame_pixels import BoundedPreviewWorker
 from utils.image_utils import cv2_to_pixmap
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH
@@ -149,8 +150,13 @@ class CompareDialog(QDialog):
         self._ref_index = 0
         self._shared = self._collect_shared_settings()
         self._source_revision = int(getattr(window_main, "source_revision", 0))
+        self._source_content_revision = int(getattr(window_main, "source_content_revision", 0))
         self._workspace_outputs = [record for record in workspace_fusions(window_main)
-            if record.context.matches_stack(self._source_revision, self._source_indices)]
+            if record.context.matches_stack(
+                self._source_revision,
+                self._source_indices,
+                content_revision=self._source_content_revision,
+            )]
         manager = getattr(window_main, "label_manager", None)
         frame_ids = manager.frame_ids("input") if manager is not None else []
         self._frame_ids = [frame_ids[i] for i in self._source_indices] if frame_ids else None
@@ -185,7 +191,7 @@ class CompareDialog(QDialog):
                   if hasattr(window_main, 'current_fusion_method') else FUSION_DEFAULT)
         if method == 'none':
             method = self._first_available_method()
-        box = self._checks[method]
+        box = self._checks.get(method)
         self._reuse_workspace_outputs()
         self._show_frame(0)
         if self._selected_methods():
@@ -195,9 +201,9 @@ class CompareDialog(QDialog):
             self._update_adopt_actions()
             self._preview_timer.stop()
             self._set_idle()
-        elif box.isEnabled():
+        elif box is not None and box.isEnabled():
             box.setChecked(True)
-        else:
+        elif box is not None:
             self.param_scroll.setVisible(False)
             self.btn_run.setEnabled(False)
             self.status_label.setText(box.property('unavailableReason'))
@@ -302,8 +308,12 @@ class CompareDialog(QDialog):
         self._checks = {}
         # Same family order and captions as the main/batch/depth selectors, so
         # a method keeps its familiar neighbour and family.
-        from ui.algorithm_combo import fusion_method_groups
-        for label, members in fusion_method_groups():
+        from ui.algorithm_combo import fusion_method_groups, visible_fusion_algorithms
+        current_method = (self.window_main.current_fusion_method()
+                          if hasattr(self.window_main, 'current_fusion_method') else None)
+        for label, members in fusion_method_groups(
+            visible_fusion_algorithms(self.window_main, include_current=current_method)
+        ):
             header = QLabel(label)
             header.setObjectName("sectionLabel")
             methods_layout.addWidget(header)
@@ -535,6 +545,21 @@ class CompareDialog(QDialog):
         primary_actions.add(close_button)
         actions_row.addWidget(primary_actions)
         outer.addLayout(actions_row)
+        register_help_target(methods_host, "compare_methods")
+        register_help_target(self.btn_run, "compare_methods")
+        register_help_target(self.align_combo, "compare_methods")
+        register_help_target(self.registration_parameter_panel, "registration")
+        register_help_target(self.param_scroll, "compare_methods")
+        register_help_target(self.mode_combo, "compare_view")
+        register_help_target(self.view_combo, "compare_view")
+        register_help_target(self.ref_canvas, "compare_view")
+        register_help_target(self.preview_size_slider, "compare_view")
+        register_help_target(self.preview_size_spin, "compare_view")
+        register_help_target(self.result_scroll, "compare_view")
+        register_help_target(self.btn_verify, "compare_adopt")
+        register_help_target(self.btn_retry, "compare_adopt")
+        register_help_target(self.btn_adopt_params, "compare_adopt")
+        register_help_target(self.btn_adopt_output, "compare_adopt")
         self._layout_timer.start(0)
 
     def _initial_params(self, method):
@@ -683,7 +708,7 @@ class CompareDialog(QDialog):
         preserved = {}
         for method in selected:
             entry = self._results.get(method)
-            full_entry = self._full_results.get(method) or self._reused_full.get(method)
+            full_entry = self._full_result_entry(method)
             if roi:
                 source = entry if (entry is not None and entry.get('full')) else full_entry
                 if (source is not None and region is not None
@@ -1134,6 +1159,7 @@ class CompareDialog(QDialog):
                 'full': not roi, 'record': record,
                 'display': (previous.get('display') if previous and previous.get('record') is record
                             else None),
+                'fusion_details': getattr(record, 'fusion_details', None),
             }
             self._results[method] = entry
             if not roi:
@@ -1460,6 +1486,7 @@ class CompareDialog(QDialog):
                 pending.append(method)
         if not pending:
             self._refresh_panes()
+            self._update_adopt_actions()
             self._set_idle()
             return
         if self._aligned_frames is None:
@@ -1530,6 +1557,12 @@ class CompareDialog(QDialog):
             canvas.set_selected(name == method and bool(method))
         self._update_adopt_actions()
 
+    def _full_result_entry(self, method: str):
+        """Return the active full-frame result for method, including reused workspace outputs."""
+        if not method:
+            return None
+        return self._full_results.get(method) or self._reused_full.get(method)
+
     def _update_adopt_actions(self) -> None:
         method = self._selected_method
         available = bool(method) and self._worker is None and not self._closing
@@ -1553,7 +1586,7 @@ class CompareDialog(QDialog):
                     and self._worker is None and not self._closing
                     and not self._published and not self._publishing)
         self.btn_adopt_params.setEnabled(eligible and not direction_mismatch)
-        result = self._full_results.get(method) if method else None
+        result = self._full_result_entry(method)
         self.btn_adopt_output.setEnabled(eligible and bool(result)
                                         and result["key"] == self._result_key(method))
 
@@ -1630,7 +1663,7 @@ class CompareDialog(QDialog):
         method = self._selected_method
         if not method or self._published or self._publishing or self._worker is not None:
             return
-        entry = self._full_results.get(method)
+        entry = self._full_result_entry(method)
         if (not entry or entry["key"] != self._result_key(method)
                 or not self._result_is_current(method)):
             return
@@ -1648,7 +1681,9 @@ class CompareDialog(QDialog):
                 filenames=self._source_names, algorithm=method,
                 alignment_options=alignment_steps(alignment),
                 aligned=alignment != "none", source_indices=self._source_indices,
-                source_revision=self._source_revision, frame_ids=self._frame_ids,
+                source_revision=self._source_revision,
+                source_content_revision=self._source_content_revision,
+                frame_ids=self._frame_ids,
                 parameters={**{key: value for key, value in self._shared.items() if key != 'method_options'},
                     **self._shared['method_options'][method],
                     'fusion_parameters': self._method_params[method]},

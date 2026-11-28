@@ -65,3 +65,28 @@ When the task is complete, archive any results needed for recovery or review.
 Remove the task's remaining temporary files, preview profiles, and downloaded
 inference packs, and use `git worktree remove` to retire its temporary worktrees
 after preserving any local changes.
+
+## Desktop UI visual consistency
+
+Keep desktop UI controls, overlays, and status badges visually restrained and
+consistent with OpenFocus's primary blue accent and neutral surface, border,
+and text tokens across Light, Dark, and Neutral Gray themes.
+
+- Do not use high-saturation orange, amber, or yellow fills, borders, or pills
+  on normal buttons, toggles, canvas selection overlays, non-critical status
+  states (such as paused or cancelled), or chart indicators.
+- Keep adjacent controls in the same bar or panel visually uniform by reusing
+  standard shared widget styles (for example `panelToggle`, `secondaryButton`,
+  and theme palette tokens) instead of introducing ad-hoc per-button accent
+  colors.
+- Reserve `warning` and `danger` colors strictly for genuine destructive
+  actions, blocking errors, or explicit failure states.
+- Do not add static inline explanatory subtitles, helper paragraphs, or footnote
+  captions under checkboxes, inputs, or sections in desktop dialogs and panels
+  to explain what an option does. Place concise explanations in hover tooltips
+  (`setToolTip`) and register interactive illustrated context-help topics
+  (`register_help_target` in `ui/context_help.py` and bilingual entries in
+  `locales/context_help_i18n.py`) so users can inspect any setting via the `?`
+  beacon or by holding `H`. Keep inline muted labels strictly for live dynamic
+  state (such as resolved filename previews, active tiling/cache usage readouts,
+  or contextual warning/error states).

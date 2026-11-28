@@ -39,6 +39,7 @@ def _isolated_preview_size(qapp):
 def dialog(qapp):
     window = QWidget()
     window.experimental_features = True
+    window.legacy_features = True
     window.raw_images = make_two_focus_stack((160, 560))
     window.current_fusion_method = lambda: "openfocus_a"
     window.current_alignment_method = lambda: "none"
@@ -129,17 +130,13 @@ def test_parameter_cards_stack_headers_and_wrap(dialog, qapp):
         assert title.geometry().bottom() < panel.geometry().top()
         assert title.width() >= title.fontMetrics().horizontalAdvance(title.text())
         editors = list(panel.editors.values())
-        specs_by_key = {spec.key: spec for spec in panel._specs}
         numeric_count = sum(1 for spec in panel._specs if not spec.choices)
         for key, editor in panel.editors.items():
             label = panel._labels[key]
             assert label.text()
             assert editor.accessibleName().rstrip(':： ').strip() == label.text().rstrip(':： ').strip()
             assert label.width() >= label.fontMetrics().horizontalAdvance(label.text())
-            if numeric_count > 1 and not specs_by_key[key].choices:
-                assert label.geometry().bottom() < editor.geometry().top()
-            else:
-                assert label.geometry().right() < editor.geometry().left()
+            assert label.geometry().right() < editor.geometry().left()
         assert len({editor.geometry().left() for editor in editors}) <= (2 if numeric_count > 1 else 1)
 
     widths = [card.sizeHint().width() for card in cards]
@@ -639,7 +636,7 @@ def test_method_checkboxes_follow_the_shared_family_groups(dialog):
         groups.setdefault(checkbox.parentWidget(), []).append(method)
     assert list(groups.values()) == [
         ["openfocus_a", "openfocus_b", "openfocus_c"],
-        ["stackmffv3", "stackmffv2", "stackmff"],
+        ["stackmffv4", "stackmffv3", "stackmffv2", "stackmff"],
         ["guided_filter", "gfgfgf", "dct", "dtcwt"],
     ]
 
@@ -654,6 +651,7 @@ def test_unavailable_methods_stay_visible_with_a_reason(
     monkeypatch.setattr(algorithm_combo, '_package_available', lambda _name: False)
     window = QWidget()
     window.experimental_features = True
+    window.legacy_features = True
     window.raw_images = make_two_focus_stack((160, 560))
     window.current_fusion_method = lambda: "stackmffv3"
     window.current_alignment_method = lambda: "none"
@@ -663,7 +661,7 @@ def test_unavailable_methods_stay_visible_with_a_reason(
     instance = CompareDialog(window)
     try:
         instance._preview_timer.stop()
-        for method in ("stackmffv3", "stackmffv2", "stackmff"):
+        for method in ("stackmffv4", "stackmffv3", "stackmffv2", "stackmff"):
             box = instance._checks[method]
             assert not box.isHidden()
             assert not box.isEnabled()
@@ -929,6 +927,12 @@ def test_registered_parameters_cross_dialogs_and_adoption(qapp, extra_algorithms
     saved = {'dialog_extra': {'lift': 7, 'selection': 'last'}}
     openfocus = {'max_shift_ratio': .17, 'rotation': 2.5, 'magnification': 4.5,
                  'reference_frame': 2, 'failure_policy': 'fail'}
+    expected_openfocus = {
+        'max_shift_x_ratio': .17, 'max_shift_y_ratio': .17,
+        'rotation': 2.5, 'magnification': 4.5,
+        'auto_crop': True, 'interpolation': 'lanczos',
+        'reference_frame': 2, 'failure_policy': 'fail',
+    }
     registration = {'dialog_shift': {'shift': 3}, 'openfocus': openfocus}
     window.fusion_parameters_for = lambda method, depth=False: extra_algorithms.resolve_fusion_parameters(
         method, None if depth else saved.get(method), depth=depth)
@@ -974,9 +978,9 @@ def test_registered_parameters_cross_dialogs_and_adoption(qapp, extra_algorithms
         for dialog in (batch, compare, depth):
             dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('openfocus'))
             assert dialog.registration_parameter_panel.isHidden()
-            assert dialog.registration_parameter_panel.values() == openfocus
-        assert batch.get_processing_settings()['registration_parameters'] == openfocus
-        assert compare._shared['registration_parameters'] == openfocus
+            assert dialog.registration_parameter_panel.values() == expected_openfocus
+        assert batch.get_processing_settings()['registration_parameters'] == expected_openfocus
+        assert compare._shared['registration_parameters'] == expected_openfocus
         captured = []
         def capture_alignment(images, method, settings, should_cancel, *, reverse_registration=False):
             captured.append((method, dict(settings['registration_parameters'])))
@@ -988,7 +992,7 @@ def test_registered_parameters_cross_dialogs_and_adoption(qapp, extra_algorithms
             _until(qapp, lambda: _finished(compare) and compare._results)
             depth._compute()
             _until(qapp, lambda: depth._worker is None)
-        assert captured == [('openfocus', openfocus), ('openfocus', openfocus)]
+        assert captured == [('openfocus', expected_openfocus), ('openfocus', expected_openfocus)]
         for dialog in (batch, compare, depth):
             dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('dialog_shift'))
             assert not dialog.registration_parameter_panel.isHidden()
@@ -1048,11 +1052,11 @@ def test_registered_parameters_cross_dialogs_and_adoption(qapp, extra_algorithms
         compare._adopt_params()
         assert saved['dialog_extra'] == {'lift': 13, 'selection': 'last'}
         assert registration['dialog_shift'] == {'shift': 3}
-        assert registration['openfocus'] == openfocus
+        assert registration['openfocus'] == expected_openfocus
         assert undo[0]['fusion']['dialog_extra'] == {'lift': 7, 'selection': 'last'}
         assert len(persisted) == 1
         assert persisted[0]['fusion']['dialog_extra'] == saved['dialog_extra']
-        assert persisted[0]['registration']['openfocus'] == openfocus
+        assert persisted[0]['registration']['openfocus'] == expected_openfocus
     finally:
         batch.reject()
         if not sip.isdeleted(compare):
@@ -1556,6 +1560,105 @@ def test_workspace_reuse_computes_only_edited_or_added_method_and_aligns_lazily(
         assert dialog._results['openfocus_a']['image'] is edited_a
         assert dialog._results['openfocus_b']['image'] is saved_images['openfocus_b']
         assert dialog._results['openfocus_c']['image'] is saved_images['openfocus_c']
+    finally:
+        if not sip.isdeleted(dialog):
+            dialog.reject()
+        _until(qapp, lambda: not dialog._has_workers())
+        host.deleteLater()
+
+
+def test_reused_workspace_output_enables_adopt_output_in_full_mode_only(qapp, monkeypatch):
+    import numpy as np
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QKeyEvent
+
+    host = _make_workspace_host(qapp, alignment='none', fusion_method='dct')
+    expected = np.full((160, 560, 3), 210, dtype=np.uint8)
+    _add_workspace_fusion(
+        host, 'dct', 'Workspace dct', expected, alignment_options=(),
+    )
+    records = []
+    host.output_manager.publish_compare_output = records.append
+
+    dialog = CompareDialog(host)
+    try:
+        dialog.show()
+        dialog.view_combo.setCurrentIndex(dialog.view_combo.findData("full"))
+        dialog.run_comparison()
+        _until(qapp, lambda: _finished(dialog) and dialog._canvases['dct'].can_show_full())
+        canvas = dialog._canvases['dct']
+        dialog.eventFilter(canvas, QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+        assert dialog._selected_method == 'dct'
+        assert dialog.btn_adopt_output.isEnabled()
+
+        # Switching to ROI mode clears full-frame adopt eligibility until returning to Full.
+        dialog.ref_canvas.set_magnification(4)
+        dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData(True))
+        _until(qapp, lambda: _finished(dialog) and dialog._canvases['dct'].has_region())
+        assert not dialog.btn_adopt_output.isEnabled()
+
+        dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData(False))
+        assert dialog.btn_adopt_output.isEnabled()
+        dialog.view_combo.setCurrentIndex(dialog.view_combo.findData("full"))
+        _until(qapp, lambda: _finished(dialog) and dialog._canvases['dct'].can_show_full())
+        if dialog._selected_method != 'dct':
+            dialog._select_method('dct')
+        else:
+            dialog._update_adopt_actions()
+        assert dialog.btn_adopt_output.isEnabled()
+
+        dialog._adopt_output()
+        assert len(records) == 1
+        np.testing.assert_array_equal(records[0].image, expected)
+    finally:
+        if not sip.isdeleted(dialog):
+            dialog.reject()
+        _until(qapp, lambda: not dialog._has_workers())
+        host.deleteLater()
+
+
+def test_checkbox_toggle_back_preserves_workspace_reuse_and_combo_width(qapp, monkeypatch):
+    import numpy as np
+    from PyQt6.QtWidgets import QComboBox
+    from core.compare_worker import AlignmentWorker
+
+    host = _make_workspace_host(qapp, alignment='ecc', fusion_method='openfocus_b')
+    host.source_content_revision = 42
+    saved = np.full((160, 560, 3), (15, 190, 25), dtype=np.uint8)
+    # Emulate adding workspace result before a frame checkbox toggle bumped source_revision.
+    record = _add_workspace_fusion(
+        host, 'openfocus_b', 'Workspace B', saved, alignment_options=('ecc',), clear_frames=True,
+    )
+    record.context.source_content_revision = 42
+    # Toggling a checkbox off and back on bumps source_revision (5 -> 7) while keeping
+    # source_content_revision at 42 and restoring the same checked indices.
+    host.source_revision = 7
+
+    worker_starts = []
+    monkeypatch.setattr(AlignmentWorker, 'start', lambda self, *a, **kw: worker_starts.append('align'))
+    monkeypatch.setattr(PreviewWorker, 'start', lambda self, *a, **kw: worker_starts.append(('preview', self.methods)))
+
+    dialog = CompareDialog(host)
+    try:
+        dialog.show()
+        _until(qapp, lambda: _finished(dialog) and dialog._canvases['openfocus_b'].can_show_full())
+        assert worker_starts == []
+        assert dialog._results['openfocus_b']['record'] is record
+
+        # Combo boxes inside algorithm cards keep a usable horizontal width.
+        for widgets in dialog.param_widgets.values():
+            for widget in widgets.values():
+                if isinstance(widget, QComboBox):
+                    assert widget.minimumWidth() >= 90
+
+        # Stack resize / reload bumps source_content_revision and invalidates stale outputs.
+        host.source_content_revision = 43
+        assert not record.context.matches_stack(
+            host.source_revision,
+            list(range(len(host.raw_images))),
+            content_revision=host.source_content_revision,
+        )
     finally:
         if not sip.isdeleted(dialog):
             dialog.reject()

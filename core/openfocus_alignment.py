@@ -32,6 +32,14 @@ _PARALLEL_BATCH_LOCK = threading.Lock()
 _ALIGNMENT_POOL = None
 
 
+def _measure_deferred_alignment():
+    reg = sys.modules.get('core.registration')
+    if reg is None:
+        return nullcontext()
+    measure = getattr(reg, 'measure_deferred_alignment', None)
+    return measure() if measure is not None else nullcontext()
+
+
 def _is_bgr_rev(image):
     return (isinstance(image, np.ndarray) and image.flags.aligned and not image.flags.c_contiguous
             and image.ndim == 3 and image.shape[2] == 3
@@ -794,15 +802,16 @@ def apply_translation(image, transform, *, should_cancel=None, source=None):
     Q8.8 truncates interpolation; out-of-bounds is black. The final source row
     and column use the verified W/H-1.001f clamp, even for integer shifts.
     """
-    _check_cancel(should_cancel)
-    _geometry(image)
-    if not isinstance(transform, TranslationTransform):
-        raise TypeError('transform must be a TranslationTransform')
-    resource_policy.require_memory(translation_resolution_bytes(image))
-    transform.source.validate_pixels(image, should_cancel, source=source)
-    result = _warp(image, transform.dx, transform.dy, should_cancel)
-    _check_cancel(should_cancel)
-    return result
+    with _measure_deferred_alignment():
+        _check_cancel(should_cancel)
+        _geometry(image)
+        if not isinstance(transform, TranslationTransform):
+            raise TypeError('transform must be a TranslationTransform')
+        resource_policy.require_memory(translation_resolution_bytes(image))
+        transform.source.validate_pixels(image, should_cancel, source=source)
+        result = _warp(image, transform.dx, transform.dy, should_cancel)
+        _check_cancel(should_cancel)
+        return result
 
 
 _ORIGINAL_APPLY_TRANSLATION = apply_translation
@@ -852,7 +861,7 @@ def _validate_direct_rgb_source(fingerprint, source_frame, should_cancel):
 def apply_translation_region(source_or_image, transform, x, y, width, height, *,
                              channels=None, should_cancel=None):
     """Compute a single rectangular translation crop bit-identical to apply_translation."""
-    from core.source_frames import _read_direct_rgb_tiff_region, is_direct_rgb_tiff
+    from core.source_frames import is_direct_rgb_tiff
 
     _check_cancel(should_cancel)
     if not isinstance(transform, TranslationTransform):
@@ -862,13 +871,27 @@ def apply_translation_region(source_or_image, transform, x, y, width, height, *,
         raise ValueError('Requested region does not fit the frame')
 
     direct_tiff = is_direct_rgb_tiff(source_or_image)
+    image = None
+    if not direct_tiff:
+        image = (source_or_image if isinstance(source_or_image, np.ndarray)
+                 else resolve_frame(source_or_image, should_cancel=should_cancel))
+    with _measure_deferred_alignment():
+        return _apply_translation_region_resolved(
+            source_or_image, image, direct_tiff, transform, x, y, width, height,
+            channels=channels, should_cancel=should_cancel,
+        )
+
+
+def _apply_translation_region_resolved(source_or_image, image, direct_tiff, transform,
+                                       x, y, width, height, *, channels=None, should_cancel=None):
+    from core.source_frames import _read_direct_rgb_tiff_region
+
+    src_h, src_w = transform.source.shape[:2]
     if direct_tiff:
         _validate_direct_rgb_source(transform.source, source_or_image, should_cancel)
         src_shape = tuple(source_or_image.shape)
         src_dtype = np.dtype(source_or_image.dtype)
     else:
-        image = (source_or_image if isinstance(source_or_image, np.ndarray)
-                 else resolve_frame(source_or_image, should_cancel=should_cancel))
         _geometry(image)
         src_obj = None if isinstance(source_or_image, np.ndarray) else source_or_image
         transform.source.validate_pixels(image, should_cancel, source=src_obj)
@@ -1480,11 +1503,10 @@ def align_pair_wide(ref_u16, test_u16, h_pct=12.0, v_pct=12.0, rot_deg=6.0,
         if lvl == n - 1:
             shift_frac = [F32(h_pct) / F32(100.0), F32(v_pct) / F32(100.0)]
         else:
-            # FIX 2026-11-07: the old expression mis-parenthesised max()
-            # (max(<int>) -> TypeError) and passed 0.0 into F32();
-            # only shift_frac[0] is consumed below.
-            shift_frac = [F32(1.5 / max(float(A_pyr[0].shape[1]),
-                                        float(A_pyr[0].shape[0])))] * 2
+            fine_step = F32(1.5 / max(float(A_pyr[0].shape[1]),
+                                      float(A_pyr[0].shape[0])))
+            shift_frac = [F32(0.0) if h_pct == 0 else fine_step,
+                          F32(0.0) if v_pct == 0 else fine_step]
         # Rotation and magnification ranges scale with the level, remaining
         # tiny at coarse levels (no shift aliasing on
         # small textures), full user range at lvl0 where rotation is
@@ -1493,13 +1515,14 @@ def align_pair_wide(ref_u16, test_u16, h_pct=12.0, v_pct=12.0, rot_deg=6.0,
         mag_rng = F32(mag_pct) / F32(100.0) * s
         rot_rng = F32(rot_deg) * s
         rot_cov = float(np.sin(np.radians(float(rot_rng)))) * 0.5
-        sf = 0.0 if fixed_center else max(float(shift_frac[0]), rot_cov)
-        rng = [F32(sf), F32(sf), mag_rng, rot_rng]
+        sfx = 0.0 if fixed_center else max(float(shift_frac[0]), rot_cov)
+        sfy = 0.0 if fixed_center else max(float(shift_frac[1]), rot_cov)
+        rng = [F32(sfx), F32(sfy), mag_rng, rot_rng]
         level_grid = grid_half
         if rot_rng == 0 and mag_rng == 0:
             # With translation alone, a coarse step above one pixel can skip
             # the true basin entirely before quarter-pixel refinement starts.
-            radius = F32(F32(sf) * F32(max(A.shape) // 2) * F32(2))
+            radius = F32(F32(max(sfx, sfy)) * F32(max(A.shape) // 2) * F32(2))
             level_grid = max(grid_half, math.ceil(float(radius)))
         f8, _r, rounds = grid_level_4d(A, B, base_lvl, rng, coef=1.0,
                                        grid_half=level_grid, divisor=divisor,
@@ -1658,6 +1681,11 @@ class AlignmentPlan:
     failure_policy: str = 'fail'
     rotation: float = 0.
     magnification: float = 3.
+    max_shift_x_ratio: float | None = None
+    max_shift_y_ratio: float | None = None
+    auto_crop: bool = True
+    interpolation: str | None = None
+    alignment_roi: tuple | None = None
 
     def __post_init__(self):
         count = len(self.transforms)
@@ -1671,12 +1699,28 @@ class AlignmentPlan:
                 or self.failure_policy not in ('fail', 'continue')
                 or not math.isfinite(self.rotation) or not 0 <= self.rotation <= 180
                 or not math.isfinite(self.magnification) or not 0 <= self.magnification < 100
+                or (self.max_shift_x_ratio is not None and (not math.isfinite(self.max_shift_x_ratio) or not 0 <= self.max_shift_x_ratio <= 1))
+                or (self.max_shift_y_ratio is not None and (not math.isfinite(self.max_shift_y_ratio) or not 0 <= self.max_shift_y_ratio <= 1))
+                or not isinstance(self.auto_crop, bool)
+                or (self.interpolation is not None and self.interpolation not in ('lanczos', 'cubic', 'linear'))
+                or (self.alignment_roi is not None and (
+                    not isinstance(self.alignment_roi, tuple) or len(self.alignment_roi) != 4
+                    or any(type(v) is not int for v in self.alignment_roi)
+                    or self.alignment_roi[2] <= 0 or self.alignment_roi[3] <= 0))
                 or self.estimation_bytes < 0):
             raise ValueError('Invalid alignment plan')
 
     @property
     def reference(self):
         return self.transforms[self.reference_index].source
+
+    @property
+    def effective_max_shift_x_ratio(self) -> float:
+        return self.max_shift_ratio if self.max_shift_x_ratio is None else self.max_shift_x_ratio
+
+    @property
+    def effective_max_shift_y_ratio(self) -> float:
+        return self.max_shift_ratio if self.max_shift_y_ratio is None else self.max_shift_y_ratio
 
     def validate_sources(self, sources, *, should_cancel=None):
         _validate_plan_sources(sources, self.transforms, _alignment_geometry, should_cancel)
@@ -1704,9 +1748,20 @@ class AlignmentPlan:
             transforms.append(AlignmentTransform(int(item['source_index']), tuple(item['f8']),
                 tuple(item['pair_f8']), fingerprint, int(item['reference_index']),
                 int(item['rounds']), item['failure']))
-        return cls(tuple(transforms), int(data['reference_index']), tuple(data['processing_order']),
-                   float(data['max_shift_ratio']), int(data['estimation_bytes']), data['failure_policy'],
-                   float(data['rotation']), float(data['magnification']))
+        raw_roi = data.get('alignment_roi')
+        roi = tuple(int(v) for v in raw_roi) if raw_roi is not None else None
+        rx = data.get('max_shift_x_ratio')
+        ry = data.get('max_shift_y_ratio')
+        return cls(
+            tuple(transforms), int(data['reference_index']), tuple(data['processing_order']),
+            float(data['max_shift_ratio']), int(data['estimation_bytes']), data['failure_policy'],
+            float(data['rotation']), float(data['magnification']),
+            max_shift_x_ratio=None if rx is None else float(rx),
+            max_shift_y_ratio=None if ry is None else float(ry),
+            auto_crop=bool(data.get('auto_crop', True)),
+            interpolation=data.get('interpolation'),
+            alignment_roi=roi,
+        )
 
 
 def alignment_resolution_bytes(frame):
@@ -1804,32 +1859,105 @@ def _warp_alignment(image, f8, should_cancel, *, spillable: bool = False):
     return output
 
 
-def apply_alignment(image, transform, *, should_cancel=None):
+def _warp_cv_band(src, dst, m3, flags, start, stop):
+    import cv2
+
+    band_m = m3.copy()
+    if start:
+        band_m[0, 2] += m3[0, 1] * float(start)
+        band_m[1, 2] += m3[1, 1] * float(start)
+    cv2.warpPerspective(
+        src, band_m, (dst.shape[1], stop - start), dst=dst[start:stop],
+        flags=flags, borderMode=cv2.BORDER_CONSTANT,
+    )
+
+
+def _warp_alignment_cv_region(image, transform, x, y, width, height, interpolation,
+                              should_cancel, *, src_y0=0, bgr_rev=False):
+    import cv2
+    from core.registration import interpolation_flag
+
     _check_cancel(should_cancel)
-    _alignment_geometry(image)
-    _validate_internal_float(image, should_cancel)
-    if not isinstance(transform, AlignmentTransform):
-        raise TypeError('transform must be an AlignmentTransform')
-    transform.source.validate_pixels(image, should_cancel)
-    if not transform.is_identity:
-        resource_policy.require_memory(alignment_resolution_bytes(image))
-    return _warp_alignment(image, transform.f8, should_cancel)
+    if height <= 0 or width <= 0:
+        out_shape = (height, width) if image.ndim == 2 else (height, width, image.shape[2])
+        return np.empty(out_shape, dtype=image.dtype)
+    is_bgr_rev = bool(bgr_rev or _is_bgr_rev(image))
+    src = image[..., ::-1] if is_bgr_rev else image
+    singleton = src.ndim == 3 and src.shape[2] == 1
+    work_src = src[:, :, 0] if singleton else src
+
+    m3 = transform.inverse_matrix.astype(np.float64, copy=True)
+    if x or y:
+        m3[0, 2] += m3[0, 0] * float(x) + m3[0, 1] * float(y)
+        m3[1, 2] += m3[1, 0] * float(x) + m3[1, 1] * float(y)
+    if src_y0:
+        m3[1, 2] -= float(src_y0)
+
+    out_shape = (height, width) if work_src.ndim == 2 else (height, width, work_src.shape[2])
+    output = np.empty(out_shape, dtype=work_src.dtype)
+    flags = interpolation_flag(interpolation) | cv2.WARP_INVERSE_MAP
+    if should_cancel is None or height <= 512:
+        cv2.warpPerspective(
+            work_src, m3, (width, height), dst=output,
+            flags=flags, borderMode=cv2.BORDER_CONSTANT,
+        )
+    else:
+        _run_row_bands(
+            height, 512, should_cancel, _warp_cv_band, work_src, output, m3, flags,
+            parallel_pixels=0, workers=1,
+        )
+    warped = output[:, :, None] if singleton else output
+    if is_bgr_rev and warped.ndim == 3 and warped.shape[2] == 3:
+        if _native_kernels.available() and warped.dtype in (np.uint8, np.uint16):
+            swap_fn = (_native_kernels.swap_bgr_inplace_rows_u8 if warped.dtype == np.uint8
+                       else _native_kernels.swap_bgr_inplace_rows_u16)
+            _run_row_bands(
+                warped.shape[0], 128, should_cancel, swap_fn, warped,
+                parallel_pixels=warped.shape[0] * warped.shape[1],
+            )
+        else:
+            warped = np.ascontiguousarray(warped[..., ::-1])
+    _check_cancel(should_cancel)
+    return warped
+
+
+def _warp_alignment_cv(image, transform, interpolation, should_cancel):
+    h, w = image.shape[:2]
+    return _warp_alignment_cv_region(image, transform, 0, 0, w, h, interpolation, should_cancel)
+
+
+def apply_alignment(image, transform, *, should_cancel=None, interpolation=None):
+    with _measure_deferred_alignment():
+        _check_cancel(should_cancel)
+        _alignment_geometry(image)
+        _validate_internal_float(image, should_cancel)
+        if not isinstance(transform, AlignmentTransform):
+            raise TypeError('transform must be an AlignmentTransform')
+        transform.source.validate_pixels(image, should_cancel)
+        if not transform.is_identity:
+            resource_policy.require_memory(alignment_resolution_bytes(image))
+            if interpolation is not None:
+                return _warp_alignment_cv(image, transform, interpolation, should_cancel)
+        return _warp_alignment(image, transform.f8, should_cancel)
 
 
 _ORIGINAL_APPLY_ALIGNMENT = apply_alignment
 
 
-def _apply_alignment_for_source(source_frame, image, transform, should_cancel=None):
+def _apply_alignment_for_source(source_frame, image, transform, should_cancel=None, *, interpolation=None):
     """Apply full alignment using source_frame's render-scope digest if available."""
-    _check_cancel(should_cancel)
-    _alignment_geometry(image)
-    _validate_internal_float(image, should_cancel)
-    if not isinstance(transform, AlignmentTransform):
-        raise TypeError('transform must be an AlignmentTransform')
-    transform.source.validate_pixels(image, should_cancel, source=source_frame)
-    if not transform.is_identity:
-        resource_policy.require_memory(alignment_resolution_bytes(image))
-    return _warp_alignment(image, transform.f8, should_cancel)
+    with _measure_deferred_alignment():
+        _check_cancel(should_cancel)
+        _alignment_geometry(image)
+        _validate_internal_float(image, should_cancel)
+        if not isinstance(transform, AlignmentTransform):
+            raise TypeError('transform must be an AlignmentTransform')
+        transform.source.validate_pixels(image, should_cancel, source=source_frame)
+        if not transform.is_identity:
+            resource_policy.require_memory(alignment_resolution_bytes(image))
+            if interpolation is not None:
+                return _warp_alignment_cv(image, transform, interpolation, should_cancel)
+        return _warp_alignment(image, transform.f8, should_cancel)
 
 
 def _warp_alignment_region_np(band, x, y, width, height, src_h, src_w, src_y0, fields, should_cancel):
@@ -1868,9 +1996,9 @@ def _warp_alignment_region_np(band, x, y, width, height, src_h, src_w, src_y0, f
 
 
 def apply_alignment_region(source_or_image, transform, x, y, width, height, *,
-                           channels=None, should_cancel=None):
+                           channels=None, should_cancel=None, interpolation=None):
     """Compute a single rectangular similarity-warped crop bit-identical to apply_alignment."""
-    from core.source_frames import _read_direct_rgb_tiff_region, is_direct_rgb_tiff
+    from core.source_frames import is_direct_rgb_tiff
 
     _check_cancel(should_cancel)
     if not isinstance(transform, AlignmentTransform):
@@ -1880,13 +2008,28 @@ def apply_alignment_region(source_or_image, transform, x, y, width, height, *,
         raise ValueError('Requested region does not fit the frame')
 
     direct_tiff = is_direct_rgb_tiff(source_or_image)
+    image = None
+    if not direct_tiff:
+        image = (source_or_image if isinstance(source_or_image, np.ndarray)
+                 else resolve_frame(source_or_image, should_cancel=should_cancel))
+    with _measure_deferred_alignment():
+        return _apply_alignment_region_resolved(
+            source_or_image, image, direct_tiff, transform, x, y, width, height,
+            channels=channels, should_cancel=should_cancel, interpolation=interpolation,
+        )
+
+
+def _apply_alignment_region_resolved(source_or_image, image, direct_tiff, transform,
+                                     x, y, width, height, *, channels=None, should_cancel=None,
+                                     interpolation=None):
+    from core.source_frames import _read_direct_rgb_tiff_region
+
+    src_h, src_w = transform.source.shape[:2]
     if direct_tiff:
         _validate_direct_rgb_source(transform.source, source_or_image, should_cancel)
         src_shape = tuple(source_or_image.shape)
         src_dtype = np.dtype(source_or_image.dtype)
     else:
-        image = (source_or_image if isinstance(source_or_image, np.ndarray)
-                 else resolve_frame(source_or_image, should_cancel=should_cancel))
         _alignment_geometry(image)
         _validate_internal_float(image, should_cancel)
         src_obj = None if isinstance(source_or_image, np.ndarray) else source_or_image
@@ -1930,19 +2073,41 @@ def apply_alignment_region(source_or_image, transform, x, y, width, height, *,
     u_c, v_c = map_coords(fields, cx_corners, cy_corners)
     u_lo, u_hi = float(np.min(u_c)), float(np.max(u_c))
     v_lo, v_hi = float(np.min(v_c)), float(np.max(v_c))
-    if u_hi < 0.0 or u_lo >= src_w or v_hi < 0.0 or v_lo >= src_h:
+    pad = (5 if interpolation == 'lanczos' else 4 if interpolation == 'cubic' else 2)
+    if u_hi < -pad or u_lo >= src_w + pad or v_hi < -pad or v_lo >= src_h + pad:
         resource_policy.require_memory(math.prod(out_shape) * src_dtype.itemsize)
         return np.zeros(out_shape, dtype=src_dtype)
 
-    src_y0 = max(0, int(math.floor(v_lo)) - 2)
-    src_y1 = min(src_h, int(math.ceil(v_hi)) + 3)
+    src_y0 = max(0, int(math.floor(v_lo)) - pad)
+    src_y1 = min(src_h, int(math.ceil(v_hi)) + pad + 1)
     full_out_shape = (height, width) if len(src_shape) == 2 else (height, width, src_shape[2])
     out_bytes = math.prod(full_out_shape) * src_dtype.itemsize
     band_bytes = ((src_y1 - src_y0) * src_w * (src_shape[2] if len(src_shape) == 3 else 1) * src_dtype.itemsize
                   if direct_tiff else 0)
     resource_policy.require_memory(out_bytes + band_bytes)
 
-    if direct_tiff:
+    if interpolation is not None:
+        if direct_tiff:
+            with source_or_image._open_direct_tiff() as stream:
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    rgb_full = np.ndarray(
+                        src_shape, dtype=src_dtype,
+                        buffer=mm, offset=source_or_image._rgb_tiff_offset,
+                    )
+                    rgb_band = rgb_full[src_y0:src_y1]
+                    try:
+                        output = _warp_alignment_cv_region(
+                            rgb_band[..., ::-1], transform, x, y, width, height,
+                            interpolation, should_cancel, src_y0=src_y0, bgr_rev=True,
+                        )
+                    finally:
+                        del rgb_band, rgb_full
+        else:
+            output = _warp_alignment_cv_region(
+                image, transform, x, y, width, height,
+                interpolation, should_cancel,
+            )
+    elif direct_tiff:
         output = np.empty(full_out_shape, dtype=src_dtype)
         with source_or_image._open_direct_tiff() as stream:
             with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mm:
@@ -2033,7 +2198,10 @@ def _alignment_pixels_equal(first, second, should_cancel):
 
 def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
                             rotation=0., magnification=3., should_cancel=None,
-                            progress_callback=None, failure_policy='fail'):
+                            progress_callback=None, failure_policy='fail',
+                            max_shift_x_ratio=None, max_shift_y_ratio=None,
+                            max_rotation_deg=None, max_scale_change=None,
+                            alignment_roi=None, auto_crop=True, interpolation=None):
     """Sequential wide search; rotation in degrees, magnification in percent.
 
     Each estimate matches the current frame to the previous aligned reference
@@ -2044,6 +2212,16 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
     ratio = float(max_shift_ratio)
     if not math.isfinite(ratio) or not 0 <= ratio <= 1:
         raise ValueError('max_shift_ratio must be finite and in [0, 1]')
+    rx = ratio if max_shift_x_ratio is None else float(max_shift_x_ratio)
+    ry = ratio if max_shift_y_ratio is None else float(max_shift_y_ratio)
+    if not math.isfinite(rx) or not 0 <= rx <= 1:
+        raise ValueError('max_shift_x_ratio must be finite and in [0, 1]')
+    if not math.isfinite(ry) or not 0 <= ry <= 1:
+        raise ValueError('max_shift_y_ratio must be finite and in [0, 1]')
+    if max_rotation_deg is not None:
+        rotation = float(max_rotation_deg)
+    if max_scale_change is not None:
+        magnification = float(max_scale_change) * 100.0
     rotation, magnification = float(rotation), float(magnification)
     if not math.isfinite(rotation) or not 0 <= rotation <= 180:
         raise ValueError('rotation must be finite and in [0, 180] degrees')
@@ -2051,7 +2229,13 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
         raise ValueError('magnification must be finite and in [0, 100) percent')
     if failure_policy not in ('fail', 'continue'):
         raise ValueError('Invalid alignment failure policy')
+    if interpolation is not None and interpolation not in ('lanczos', 'cubic', 'linear'):
+        raise ValueError(f'Unsupported interpolation: {interpolation!r}')
     h, w = _alignment_stack_geometry(sources)
+    roi = None
+    if alignment_roi is not None:
+        from core.registration import normalize_alignment_roi
+        roi = normalize_alignment_roi(alignment_roi, (h, w))
     decode_peak = max(_decode_bytes(frame) for frame in sources)
     needed = _alignment_memory(h, w, decode_peak)
     if not isinstance(reference_frame, (int, np.integer)) or not 1 <= reference_frame <= len(sources):
@@ -2116,6 +2300,7 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
     previous = anchor = None
     prev_pyr = anchor_pyr = None
     previous_index = ref
+    active_search = bool(rx or ry or rotation or magnification)
 
     def prepare_source(source_index, cancelled):
         _check_cancel(cancelled)
@@ -2130,10 +2315,14 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
             if _has_transparency(image):
                 raise UnsupportedTransparency('Registration of transparent images is unsupported')
         identity = _build_source_fingerprint(frame, image, cancelled, include_context=True)
-        gray = _alignment_gray16(image, cancelled, spillable=low_ram_spill)
+        if roi is not None:
+            rx0, ry0, rw, rh = roi
+            gray = _alignment_gray16(image[ry0:ry0 + rh, rx0:rx0 + rw], cancelled, spillable=low_ram_spill)
+        else:
+            gray = _alignment_gray16(image, cancelled, spillable=low_ram_spill)
         del image
         pyr = (build_pyramid(gray, 64, cancelled, spillable=False)
-               if (prefetch_workers and (ratio or rotation or magnification) and min(gray.shape) >= 2)
+               if (prefetch_workers and active_search and min(gray.shape) >= 2)
                else None)
         return identity, gray, pyr
 
@@ -2177,6 +2366,16 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
                     fut.cancel()
                 pending.clear()
 
+    if roi is not None:
+        rx0, ry0, rw, rh = roi
+        roi_span = float(max(rw, rh))
+        h_pct = min(50.0, (w * rx / roi_span) * 100.0) if rx > 0 else 0.0
+        v_pct = min(50.0, (h * ry / roi_span) * 100.0) if ry > 0 else 0.0
+    else:
+        rx0 = ry0 = 0
+        h_pct = rx * 100.0
+        v_pct = ry * 100.0
+
     with search_threads, closing(iter_prepared()) as prepared_stream:
         for done, index in enumerate(order):
             _check_cancel(should_cancel)
@@ -2187,7 +2386,7 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
             identity, gray, curr_pyr = next(prepared_stream)
             pair = np.array(_IDENTITY_F8, np.float32)
             rounds, failure = 0, ''
-            if (index != ref and (ratio or rotation or magnification)
+            if (index != ref and active_search
                     and not _alignment_pixels_equal(previous, gray, should_cancel)):
                 if prev_pyr is None:
                     prev_pyr = build_pyramid(previous, 64, should_cancel, spillable=low_ram_spill)
@@ -2195,11 +2394,30 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
                     anchor_pyr = prev_pyr
                 if curr_pyr is None:
                     curr_pyr = build_pyramid(gray, 64, should_cancel, spillable=low_ram_spill)
+                init_f8 = transforms[previous_index].f8
+                if roi is not None:
+                    init_roi = (
+                        init_f8[0] - rx0, init_f8[1] - ry0,
+                        init_f8[2] - rx0, init_f8[3] - ry0,
+                        *init_f8[4:],
+                    )
+                else:
+                    init_roi = init_f8
                 try:
-                    pair, rounds = align_pair_wide(previous, gray, h_pct=ratio * 100,
-                        v_pct=ratio * 100, rot_deg=rotation, mag_pct=magnification,
-                        should_cancel=should_cancel, initial_f8=transforms[previous_index].f8,
-                        _a_pyr=prev_pyr, _b_pyr=curr_pyr)
+                    pair_roi, rounds = align_pair_wide(
+                        previous, gray, h_pct=h_pct, v_pct=v_pct,
+                        rot_deg=rotation, mag_pct=magnification,
+                        should_cancel=should_cancel, initial_f8=init_roi,
+                        _a_pyr=prev_pyr, _b_pyr=curr_pyr,
+                    )
+                    if roi is not None:
+                        pair = pair_roi.copy()
+                        pair[0] = F32(float(pair[0]) + rx0)
+                        pair[1] = F32(float(pair[1]) + ry0)
+                        pair[2] = F32(float(pair[2]) + rx0)
+                        pair[3] = F32(float(pair[3]) + ry0)
+                    else:
+                        pair = pair_roi
                 except AlignmentEstimationError as error:
                     if failure_policy == 'fail':
                         failure = RejectedAlignmentFrame('OpenFocus', index, str(error))
@@ -2214,7 +2432,15 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
             transform = AlignmentTransform(index, tuple(float(v) for v in total),
                 tuple(float(v) for v in pair), identity, previous_index, rounds, failure)
             transforms[index] = transform
-            previous = _warp_alignment(gray, total, should_cancel, spillable=low_ram_spill)
+            if roi is not None:
+                warp_f8 = (
+                    float(total[0]) - rx0, float(total[1]) - ry0,
+                    float(total[2]) - rx0, float(total[3]) - ry0,
+                    *(float(v) for v in total[4:]),
+                )
+            else:
+                warp_f8 = total
+            previous = _warp_alignment(gray, warp_f8, should_cancel, spillable=low_ram_spill)
             prev_pyr = curr_pyr if previous is gray else None
             if index == ref and has_right_chain:
                 anchor = previous
@@ -2224,5 +2450,12 @@ def estimate_alignment_plan(sources, *, max_shift_ratio=.05, reference_frame=1,
             if progress_callback is not None:
                 progress_callback(done + 1, len(sources))
     _check_cancel(should_cancel)
-    return AlignmentPlan(tuple(transforms), ref, order, ratio, needed, failure_policy,
-                         rotation, magnification)
+    return AlignmentPlan(
+        tuple(transforms), ref, order, ratio, needed, failure_policy,
+        rotation, magnification,
+        max_shift_x_ratio=None if max_shift_x_ratio is None else rx,
+        max_shift_y_ratio=None if max_shift_y_ratio is None else ry,
+        auto_crop=bool(auto_crop),
+        interpolation=interpolation,
+        alignment_roi=roi,
+    )
