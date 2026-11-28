@@ -99,6 +99,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   carry the first frame's metadata.
 - Keep the first frame's EXIF in CLI batch results (`--output-dir`), as
   single-stack output already does.
+- Keep a finished progress dialog from reappearing four seconds later during
+  an output drag, where it blocked all input and could not be closed.
+- Ignore results dragged from the output list and dropped back on the main
+  window instead of starting an import while the drag is still running.
 
 ## [2.1.0] - 2026-11-28
 
