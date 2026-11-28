@@ -11,6 +11,7 @@ from threading import Lock
 
 import numpy as np
 
+from core.frame_storage import async_upload_view
 from fusion_methods._openfocus_pixels import frame_codes
 from fusion_methods.openfocus_ab import _check_cancel
 from fusion_methods.openfocus_a import _hard_pyramid_shapes
@@ -31,26 +32,33 @@ _PROGRAM_CACHE = None
 
 def _get_or_build_program(cl, device):
     global _PROGRAM_CACHE
-    from fusion_methods._openfocus_gpu import _PREVIEW_KERNEL, _device_cache_key
+    from fusion_methods._openfocus_gpu import (
+        _PREVIEW_KERNEL, _build_cached_program, _device_cache_key,
+        _fp32_build_options, _get_shared_context,
+    )
 
     key = _device_cache_key(device)
     with _cache_lock:
-        if _PROGRAM_CACHE is not None and _PROGRAM_CACHE[0] == key:
+        ctx = _get_shared_context(cl, device)
+        if _PROGRAM_CACHE is not None and _PROGRAM_CACHE[0] == key and _PROGRAM_CACHE[1] is ctx:
             return _PROGRAM_CACHE[1:]
-        ctx = cl.Context(devices=[device])
         queue = cl.CommandQueue(ctx, device=device)
-        program = cl.Program(ctx, _A_K + _PREVIEW_KERNEL.format(type='int')).build(
-            options=['-cl-fp32-correctly-rounded-divide-sqrt'],
+        program = _build_cached_program(
+            cl, device, ctx, _A_K + _PREVIEW_KERNEL.format(type='int'),
+            options=_fp32_build_options(cl, device),
         )
         kernels = {name: cl.Kernel(program, name) for name in _KERNEL_NAMES}
         _PROGRAM_CACHE = (key, ctx, queue, kernels)
         return ctx, queue, kernels
 
 
-def _invalidate_program_cache():
+def _invalidate_program_cache(context=None):
     global _PROGRAM_CACHE
+    from fusion_methods._openfocus_gpu import _invalidate_shared_context
+
     with _cache_lock:
         _PROGRAM_CACHE = None
+        _invalidate_shared_context(context)
 
 _A_K = r'''
 #pragma OPENCL FP_CONTRACT OFF
@@ -322,7 +330,7 @@ __kernel void a_out_f32(__global const ushort* src, __global float* dst,
 
 
 def _source_staging_bytes(frame, shape, img_resize, native_upload):
-    from core.source_frames import frame_has_mapped_pixels, frame_resolution_bytes
+    from core.source_frames import SourceFrame, frame_has_mapped_pixels, frame_resolution_bytes
 
     # Resolution accounts for decode and deferred processors (including ECC).
     # Mapped input may also fault in pages while it is being read.
@@ -330,7 +338,9 @@ def _source_staging_bytes(frame, shape, img_resize, native_upload):
     if frame_has_mapped_pixels(frame):
         resolution = max(resolution, frame.nbytes)
     if native_upload:
-        packed = 0 if isinstance(frame, np.ndarray) and frame.flags.c_contiguous else frame.nbytes
+        is_packed = ((isinstance(frame, np.ndarray) and frame.flags.c_contiguous)
+                     or (type(frame) is SourceFrame and frame._rgb_tiff_offset is None))
+        packed = 0 if is_packed else frame.nbytes
         return resolution + packed + frame.nbytes  # packing and native upload staging
 
     source_strip = min(frame.shape[0], 128) * math.prod(frame.shape[1:])
@@ -351,7 +361,9 @@ class GpuA:
     """Device-resident OpenFocus A fusion with exact integer Burt responses."""
 
     def __init__(self):
-        from fusion_methods._openfocus_gpu import GpuError, _device, opencl_device_name
+        from fusion_methods._openfocus_gpu import (
+            GpuError, _device, _get_transfer_queue, opencl_device_name,
+        )
         try:
             import pyopencl as cl
             device = _device(cl)
@@ -362,21 +374,26 @@ class GpuA:
             self.device_name = opencl_device_name(device)
             self.mf = cl.mem_flags
             self.ctx, self.q, self.k = _get_or_build_program(cl, device)
+            self.tq = _get_transfer_queue(cl, device, self.ctx)
         except GpuError:
             raise
         except Exception as exc:
             raise GpuError('OpenCL GPU A initialization failed') from exc
 
-    def _run(self, kernel, gsize, *args):
-        kernel(self.q, gsize if isinstance(gsize, tuple) else (gsize,), None, *args)
+    def _run(self, kernel, gsize, *args, wait_for=None):
+        from fusion_methods._openfocus_gpu import _enqueue_kernel
+        return _enqueue_kernel(
+            kernel, self.q, gsize if isinstance(gsize, tuple) else (gsize,), None,
+            *args, wait_for=wait_for,
+        )
 
     def _drain_queue(self):
-        q = getattr(self, 'q', None)
-        if q is not None:
-            try:
-                q.finish()
-            except Exception:
-                _invalidate_program_cache()
+        for q in (getattr(self, 'tq', None), getattr(self, 'q', None)):
+            if q is not None:
+                try:
+                    q.finish()
+                except Exception:
+                    _invalidate_program_cache(getattr(self, 'ctx', None))
 
     def fuse(self, frames, img_resize, radius, should_cancel=None, progress_callback=None,
              *, live_preview=None):
@@ -403,7 +420,7 @@ class GpuA:
                 self._drain_queue()
                 raise exc.__cause__
             except (self.cl.Error, MemoryError) as exc:
-                _invalidate_program_cache()
+                _invalidate_program_cache(getattr(self, 'ctx', None))
                 self._drain_queue()
                 raise GpuError('OpenCL GPU A execution failed') from exc
             except BaseException:
@@ -411,6 +428,7 @@ class GpuA:
                 raise
         finally:
             self.k = None
+            self.tq = None
             self.q = None
             self.ctx = None
             _device_lock.release()
@@ -422,6 +440,7 @@ class GpuA:
         from core.source_frames import resolve_frame, without_source_cache_growth
         from fusion_methods._openfocus_gpu import (
             GpuError, _PreviewPlaneReader, _free_vram, _iter_prefetched, _prepare_gpu_upload,
+            _release_buffers,
         )
 
         shape = frames[0].shape
@@ -490,59 +509,101 @@ class GpuA:
         if need > limit or largest > single:
             raise GpuError('OpenFocus A GPU workspace exceeds the device budget')
 
-        gray_bufs = [self.cl.Buffer(self.ctx, self.mf.READ_WRITE, size) for size in gray_sizes]
-        lap_buf = (self.cl.Buffer(self.ctx, self.mf.READ_WRITE, lap_bytes)
-                   if lap_bytes else gray_bufs[0])
-        best_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * 4))
-        out_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * channels * 2))
-        acc_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * channels * 4))
-        wt_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * 4))
-        stat_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * 4))
-
-        src_buf = self.cl.Buffer(self.ctx, self.mf.READ_ONLY, src_bytes)
-        prefetch_budget = host_budget - need if unified_memory else host_budget
-        prefetch = staging + source_peak <= prefetch_budget
+        gray_bufs = lap_buf = best_buf = out_buf = acc_buf = wt_buf = stat_buf = dst_buf = None
+        src_bufs = ()
+        reader = prepared_iter = uploader = None
         in_flight = False
-        reader = None
-        if live_preview is not None:
-            reader = _PreviewPlaneReader(self.cl, self.ctx, self.q, self.k['sample_focus_plane'],
-                                         (height, width), np.int32)
-
-        def prepare_frame(_index, source, cancelled):
-            _check_cancel(cancelled)
-            with without_source_cache_growth():
-                raw = resolve_frame(source, should_cancel=cancelled)
-            if native_upload and source.dtype in (np.uint8, np.uint16):
-                _check_cancel(cancelled)
-                if tuple(raw.shape) != tuple(shape):
-                    raise ValueError('OpenFocus A requires frames with matching shapes')
-                host_src, bgr_rev = _prepare_gpu_upload(raw)
-                del raw
-                src_is_u8 = host_src.dtype == np.uint8
-                return host_src, src_is_u8, 0, bgr_rev
-            raw_code = frame_codes(raw, img_resize, cancelled)
-            del raw
-            if tuple(raw_code.shape) != tuple(shape):
-                raise ValueError('OpenFocus A requires frames with matching shapes')
-            host_src, bgr_rev = _prepare_gpu_upload(raw_code, np.uint16)
-            del raw_code
-            u8_gray = 1 if getattr(source, 'dtype', None) == np.uint8 else 0
-            return host_src, False, u8_gray, bgr_rev
-
-        prepared_iter = _iter_prefetched(
-            frames, prepare_frame, enabled=prefetch, should_cancel=should_cancel,
-        )
         try:
+            from fusion_methods._openfocus_gpu import (
+                _PinnedUploader, _event_wait_list, _prefetch_window, _wait_event,
+            )
+
+            gray_bufs = [self.cl.Buffer(self.ctx, self.mf.READ_WRITE, size) for size in gray_sizes]
+            lap_buf = (self.cl.Buffer(self.ctx, self.mf.READ_WRITE, lap_bytes)
+                       if lap_bytes else gray_bufs[0])
+            best_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * 4))
+            out_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * channels * 2))
+            acc_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * channels * 4))
+            wt_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * 4))
+            stat_buf = self.cl.Buffer(self.ctx, self.mf.READ_WRITE, max(1, n * 4))
+
+            prefetch_budget = host_budget - need if unified_memory else host_budget
+            prefetch_slots = _prefetch_window(
+                prefetch_budget, staging, source_peak, total,
+            )
+            ping_pong = (
+                total >= 2
+                and (need + src_bytes) <= limit
+                and (staging + prefetch_slots * source_peak + 2 * src_bytes
+                     + (src_bytes if unified_memory else 0)) <= prefetch_budget
+            )
+            src_bufs = tuple(
+                self.cl.Buffer(self.ctx, self.mf.READ_ONLY, src_bytes)
+                for _ in range(2 if ping_pong else 1)
+            )
+            if ping_pong:
+                uploader = _PinnedUploader(
+                    self.cl, self.ctx, self.q, getattr(self, 'tq', None),
+                    2, src_bytes,
+                )
+            if live_preview is not None:
+                reader = _PreviewPlaneReader(self.cl, self.ctx, self.q, self.k['sample_focus_plane'],
+                                             (height, width), np.int32)
+
+            def prepare_frame(_index, source, cancelled):
+                _check_cancel(cancelled)
+                with without_source_cache_growth():
+                    raw = resolve_frame(source, should_cancel=cancelled)
+                if native_upload and source.dtype in (np.uint8, np.uint16):
+                    _check_cancel(cancelled)
+                    if tuple(raw.shape) != tuple(shape):
+                        raise ValueError('OpenFocus A requires frames with matching shapes')
+                    host_src, bgr_rev = _prepare_gpu_upload(raw)
+                    del raw
+                    src_is_u8 = host_src.dtype == np.uint8
+                    return host_src, src_is_u8, 0, bgr_rev
+                raw_code = frame_codes(raw, img_resize, cancelled)
+                del raw
+                if tuple(raw_code.shape) != tuple(shape):
+                    raise ValueError('OpenFocus A requires frames with matching shapes')
+                host_src, bgr_rev = _prepare_gpu_upload(raw_code, np.uint16)
+                del raw_code
+                u8_gray = 1 if getattr(source, 'dtype', None) == np.uint8 else 0
+                return host_src, False, u8_gray, bgr_rev
+
+            prepared_iter = _iter_prefetched(
+                frames, prepare_frame, enabled=prefetch_slots > 0,
+                should_cancel=should_cancel, max_in_flight=max(1, prefetch_slots),
+            )
+            slot_events = [None, None]
+            slot_hosts = [None, None]
+            cancel_fn = lambda: _check_cancel(should_cancel)
             for index, (host_src, src_is_u8, u8_gray, bgr_rev) in prepared_iter:
+                slot = index & 1 if ping_pong else 0
+                prev_slot_ev = slot_events[slot]
+                if prev_slot_ev is not None and (uploader is None or not uploader.separate_queue):
+                    _wait_event(prev_slot_ev, cancel_fn)
+                    slot_events[slot] = None
+                    slot_hosts[slot] = None
+                    prev_slot_ev = None
                 _check_cancel(should_cancel)
+                src_buf = src_bufs[slot]
                 in_flight = True
-                self.cl.enqueue_copy(self.q, src_buf, host_src, is_blocking=False)
+                if uploader is not None:
+                    upload = uploader.upload(
+                        slot, src_buf, host_src,
+                        wait_for=_event_wait_list(prev_slot_ev), cancel=cancel_fn,
+                    )
+                    wait_upload = _event_wait_list(upload) if uploader.separate_queue else None
+                else:
+                    upload = self.cl.enqueue_copy(self.q, src_buf, async_upload_view(host_src), is_blocking=False)
+                    wait_upload = None
                 _check_cancel(should_cancel)
                 rh, rw = pyr_shapes[1]
                 down2 = self.k['a_down2_u8'] if src_is_u8 else self.k['a_down2_u16']
                 self._run(down2, (rw, rh), src_buf, gray_bufs[0], np.int32(height),
                           np.int32(width), np.int32(rh), np.int32(rw), np.int32(channels),
-                          np.int32(u8_gray))
+                          np.int32(u8_gray), wait_for=wait_upload)
 
                 offset = 0
                 gray_slot = 0
@@ -565,23 +626,54 @@ class GpuA:
                     kern_name = 'a_select_u8_bgr_rev' if bgr_rev else 'a_select_u8'
                 else:
                     kern_name = 'a_select_u16_bgr_rev' if bgr_rev else 'a_select_u16'
-                self._run(self.k[kern_name], (width, height), src_buf, gray_bufs[0], lap_buf,
-                          best_buf, out_buf, acc_buf, wt_buf, stat_buf, np.int32(height),
-                          np.int32(width), np.int32(channels), np.int32(levels_count),
-                          np.int32(index == 0), np.int32(u8_gray))
-                # Bound queued frame uploads to one source, even for very deep stacks.
-                self.q.finish()
-                in_flight = False
-                if reader is not None and live_preview.tracks():
-                    _check_cancel(should_cancel)
-                    sample = reader.read(best_buf, live_preview)
-                    if sample is not None:
-                        live_preview.update_best(sample, index, total, sampled=True)
-                del host_src
+                last_event = self._run(
+                    self.k[kern_name], (width, height), src_buf, gray_bufs[0], lap_buf,
+                    best_buf, out_buf, acc_buf, wt_buf, stat_buf, np.int32(height),
+                    np.int32(width), np.int32(channels), np.int32(levels_count),
+                    np.int32(index == 0), np.int32(u8_gray),
+                )
+                if ping_pong and last_event is not None and hasattr(last_event, 'wait'):
+                    if hasattr(self.q, 'flush'):
+                        self.q.flush()
+                    slot_events[slot] = last_event
+                    slot_hosts[slot] = (
+                        (upload,) if (uploader is not None and uploader.pinned) else (host_src, upload)
+                    )
+                    if reader is not None and live_preview.tracks():
+                        _wait_event(last_event, cancel_fn)
+                        slot_events[slot] = None
+                        slot_hosts[slot] = None
+                        sample = reader.read(best_buf, live_preview)
+                        if sample is not None:
+                            live_preview.update_best(sample, index, total, sampled=True)
+                else:
+                    self.q.finish()
+                    in_flight = False
+                    if reader is not None and live_preview.tracks():
+                        _check_cancel(should_cancel)
+                        sample = reader.read(best_buf, live_preview)
+                        if sample is not None:
+                            live_preview.update_best(sample, index, total, sampled=True)
+                    del host_src, upload
                 if progress_callback is not None:
                     progress_callback(index + 1, total)
 
-            del src_buf, gray_bufs, lap_buf
+            if ping_pong:
+                if uploader is not None:
+                    uploader.finish(cancel_fn)
+                for slot in (0, 1):
+                    if slot_events[slot] is not None:
+                        _wait_event(slot_events[slot], cancel_fn)
+                        slot_events[slot] = None
+                    slot_hosts[slot] = None
+                self.q.finish()
+                in_flight = False
+            if uploader is not None:
+                uploader.close()
+                uploader = None
+
+            _release_buffers(src_bufs, gray_bufs, lap_buf)
+            src_bufs = gray_bufs = lap_buf = None
             _check_cancel(should_cancel)
             in_flight = True
             self._run(self.k['a_blend_low'], n, out_buf, best_buf,
@@ -607,4 +699,10 @@ class GpuA:
                 self._drain_queue()
             raise
         finally:
-            prepared_iter.close()
+            if uploader is not None:
+                uploader.close()
+            if prepared_iter is not None:
+                prepared_iter.close()
+            if reader is not None:
+                reader.close()
+            _release_buffers(gray_bufs, lap_buf, best_buf, out_buf, acc_buf, wt_buf, stat_buf, src_bufs, dst_buf)

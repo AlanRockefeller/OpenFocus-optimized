@@ -84,6 +84,17 @@ def live_view(qapp, monkeypatch):
     panel.widget.deleteLater()
 
 
+@pytest.mark.parametrize('method', ['openfocus_a', 'openfocus_b', 'openfocus_c'])
+def test_openfocus_abc_live_preview_enabled_for_standalone_gallery_showcase(live_view, method):
+    """A/B/C live process visualization runs on main canvas alongside standalone Gallery wait window."""
+    manager, panel, _ = live_view
+    window = manager.window
+    window.set_fusion_method(method)
+    assert manager.start_render() == 'started'
+    assert manager._live_preview_timer is not None
+    assert manager._render_context.get('live_source_rows') == (0, 1)
+
+
 @pytest.mark.parametrize('outcome', ['finish', 'stale', 'cancel', 'error'])
 def test_live_canvas_keeps_previews_out_of_output_history(live_view, outcome):
     manager, panel, previous = live_view

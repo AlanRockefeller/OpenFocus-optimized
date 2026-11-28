@@ -22,11 +22,15 @@ def _until(qapp, predicate):
 @pytest.fixture
 def algorithm_host(qapp, extension, monkeypatch):
     from main import OpenFocus
+    from ui.algorithm_combo import retranslate_fusion_combo
     from ui.right_panel import create_right_panel
 
     host = QWidget()
     host.experimental_features = True
+    host.legacy_features = True
     parts = create_right_panel()
+    retranslate_fusion_combo(parts.combo_fusion, none_label="radio_no_fusion",
+                             none_hint="radio_no_fusion_hint", window=host)
     for name in ("combo_fusion", "combo_align", "fusion_parameter_panel",
                  "registration_parameter_panel", "chk_base_correct",
                  "chk_exposure_match", "chk_reverse_order", "chk_quick_preview",
@@ -406,12 +410,12 @@ def test_method_dropdown_groups_families_in_a_stable_order(qapp, algorithm_host)
 
     assert groups == [
         (trans.t("group_openfocus_methods"), ["openfocus_a", "openfocus_b", "openfocus_c"]),
-        (trans.t("group_stackmff_methods"), ["stackmffv3", "stackmffv2", "stackmff"]),
+        (trans.t("group_stackmff_methods"), ["stackmffv4", "stackmffv3", "stackmffv2", "stackmff"]),
         (trans.t("group_other_methods"), ["guided_filter", "gfgfgf", "dct", "dtcwt", "extension"]),
     ]
 
 
-@pytest.mark.parametrize('method', ['openfocus_a', 'openfocus_b', 'openfocus_c'])
+@pytest.mark.parametrize('method', ['openfocus_b', 'openfocus_c'])
 def test_openfocus_smoothing_edits_whole_levels(algorithm_host, method):
     host = algorithm_host
     host.set_fusion_method(method)
@@ -422,6 +426,15 @@ def test_openfocus_smoothing_edits_whole_levels(algorithm_host, method):
     assert editor.text() == '5' and host.fusion_parameters_for(method)['smoothing'] == 5
     editor.stepDown()
     assert editor.text() == '4' and host.fusion_parameters_for(method)['smoothing'] == 4
+
+
+def test_openfocus_a_omits_noop_smoothing_editor_and_preserves_saved_value(algorithm_host):
+    host = algorithm_host
+    host.set_fusion_parameters('openfocus_a', {'smoothing': 6.0})
+    host.set_fusion_method('openfocus_a')
+    panel = host.fusion_parameter_panel
+    assert 'smoothing' not in panel.editors
+    assert panel.values()['smoothing'] == 6.0
 
 
 def test_saved_fraction_survives_other_edits_and_method_switch(algorithm_host):

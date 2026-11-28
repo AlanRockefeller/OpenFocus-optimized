@@ -244,6 +244,7 @@ def test_settings_preserve_supported_tile_and_registration_ranges(settings_windo
 
 def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings_window):
     from PyQt6.QtWidgets import QTabWidget
+    from core import developer_options as dev_opts
     from dialogs.advanced_settings import AdvancedSettingsDialog
     from locales import trans
 
@@ -257,14 +258,20 @@ def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings
         ('advanced_tab_registration', [dialog.spin_reg_width, dialog.registration_options_disclosure]),
         ('advanced_tab_other', [dialog.chk_restore, dialog.chk_ask_scale,
                                 dialog.chk_auto_update, dialog.chk_include_beta]),
+        ('developer_options_tab', [dialog.edit_dev_key, dialog.btn_dev_key_toggle,
+                                   dialog.btn_dev_verify, dialog.btn_dev_lock,
+                                   dialog.chk_dev_community]),
     )
     dialog.show()
     try:
+        # Community/Gallery tab is strictly hidden by default unless unlocked & enabled.
         assert tabs.count() == len(pages) and tabs.currentIndex() == 0
         assert tabs.property('controlId') == 'advanced_settings_tabs'
         assert dialog.chk_usage.isChecked() and dialog.chk_auto_error_reports.isChecked()
         assert dialog.chk_usage.text() == trans.t('usage_enabled')
         assert dialog.chk_auto_error_reports.text() == trans.t('report_auto_setting')
+        assert not dialog.chk_dev_community.isEnabled()
+        assert not dialog.chk_dev_community.isChecked()
         for index, (key, controls) in enumerate(pages):
             assert tabs.tabText(index) == trans.t(key)
             tabs.setCurrentIndex(index)
@@ -274,17 +281,51 @@ def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings
         assert dialog.sensor_cleanup.isHidden() and dialog.openfocus_registration_panel.isHidden()
         keys = {key for key, _ in pages} | {'advanced_privacy', 'advanced_working_storage',
                                               'advanced_tile_memory_status', 'advanced_tile_manual',
-                                              'advanced_tile_neural_status'}
+                                              'advanced_tile_neural_status', 'gallery_settings_tab'}
         for code in trans.PACK_ORDER:
             assert all(trans.translations[code].get(key) for key in keys)
     finally:
         dialog.reject()
         dialog.deleteLater()
 
+    # When Community is unlocked and enabled via Developer Options, gallery_settings_tab appears.
+    dev_opts.save_developer_grant(
+        dev_opts.DeveloperGrant(
+            key_prefix="ofdev_test...",
+            label="Test",
+            features=[dev_opts.FEATURE_COMMUNITY],
+            verified_at="2026-11-27T00:00:00Z",
+            server_validated=True,
+        )
+    )
+    dev_opts.set_developer_feature_enabled(dev_opts.FEATURE_COMMUNITY, True)
+    unlocked_dialog = AdvancedSettingsDialog(settings_window)
+    unlocked_tabs = unlocked_dialog.findChild(QTabWidget)
+    unlocked_dialog.show()
+    try:
+        assert unlocked_tabs.count() == 6
+        assert unlocked_tabs.tabText(4) == trans.t('gallery_settings_tab')
+        assert unlocked_tabs.tabText(5) == trans.t('developer_options_tab')
+        unlocked_tabs.setCurrentIndex(4)
+        gallery_controls = [
+            unlocked_dialog.chk_danmaku_enabled, unlocked_dialog.combo_danmaku_position,
+            unlocked_dialog.spin_danmaku_font_size, unlocked_dialog.spin_danmaku_opacity,
+            unlocked_dialog.combo_danmaku_density, unlocked_dialog.gallery_download_dir,
+            unlocked_dialog.gallery_cache_dir, unlocked_dialog.spin_gallery_cache_limit,
+            unlocked_dialog.btn_clear_gallery_cache,
+        ]
+        assert all(control.isVisible() for control in gallery_controls)
+        assert all(unlocked_tabs.currentWidget().isAncestorOf(control) for control in gallery_controls)
+    finally:
+        unlocked_dialog.reject()
+        unlocked_dialog.deleteLater()
+        dev_opts.clear_developer_grant()
+
 
 def test_registration_page_fits_collapsed_and_expanded_controls(qapp, settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
+    settings_window.experimental_features = True
     dialog = AdvancedSettingsDialog(settings_window)
     try:
         dialog.show()
@@ -311,6 +352,7 @@ def test_collapsing_optional_settings_preserves_edits(settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
     from locales import trans
 
+    settings_window.experimental_features = True
     settings_window.current_fusion_method = lambda: 'stackmffv3'
     dialog = AdvancedSettingsDialog(settings_window)
     dialog.show()
@@ -540,6 +582,7 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
     store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
     monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
     window = settings_window
+    window.experimental_features = True
     window._registration_parameters_by_method = {
         'openfocus': {'max_shift_ratio': .12, 'reference_frame': 4, 'failure_policy': 'fail'},
         'ecc': {'failure_policy': 'continue'},
@@ -551,8 +594,14 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
 
     dialog = AdvancedSettingsDialog(window)
     editors = dialog.openfocus_registration_panel.editors
-    assert set(editors) == {'max_shift_ratio', 'rotation', 'magnification', 'reference_frame'}
-    assert editors['max_shift_ratio'].value() == .12
+    assert set(editors) == {
+        'max_shift_x_ratio', 'max_shift_y_ratio', 'rotation', 'magnification',
+        'auto_crop', 'interpolation', 'reference_frame',
+    }
+    assert editors['max_shift_x_ratio'].value() == .12
+    assert editors['max_shift_y_ratio'].value() == .12
+    assert editors['auto_crop'].isChecked() is True
+    assert editors['interpolation'].currentData() == 'lanczos'
     assert editors['reference_frame'].value() == 4
     editors['rotation'].setValue(8)
     dialog.reject()
@@ -561,15 +610,19 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
 
     dialog = AdvancedSettingsDialog(window)
     editors = dialog.openfocus_registration_panel.editors
-    for key, value in {'max_shift_ratio': .2, 'rotation': 8,
+    for key, value in {'max_shift_x_ratio': .2, 'max_shift_y_ratio': .15, 'rotation': 8,
                        'magnification': 5, 'reference_frame': 2}.items():
         editors[key].setValue(value)
+    editors['auto_crop'].setChecked(False)
+    editors['interpolation'].setCurrentIndex(editors['interpolation'].findData('cubic'))
     dialog._apply()
     assert dialog.result() == QDialog.DialogCode.Accepted
     restored = SimpleNamespace()
     settings_store.load_parameter_memories(restored)
     assert restored._registration_parameters_by_method['openfocus'] == {
-        'max_shift_ratio': .2, 'rotation': 8., 'magnification': 5.,
+        'max_shift_x_ratio': .2, 'max_shift_y_ratio': .15,
+        'rotation': 8., 'magnification': 5.,
+        'auto_crop': False, 'interpolation': 'cubic',
         'reference_frame': 2, 'failure_policy': 'fail'}
     assert restored._registration_parameters_by_method['ecc']['failure_policy'] == 'continue'
 
@@ -579,6 +632,7 @@ def test_openfocus_advanced_invalid_and_save_failure_roll_back(settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
     window = settings_window
+    window.experimental_features = True
     original = {'openfocus': {'reference_frame': 3}, 'ecc': {'failure_policy': 'continue'}}
     window._registration_parameters_by_method = original
     window.current_alignment_method = lambda: 'ecc'
@@ -803,6 +857,12 @@ def test_feedback_copy_matches_visible_log_and_export_failure_is_inline(qapp, mo
     assert "disk full" in dialog.diagnostic_status.text()
     assert "report.zip" in dialog.diagnostic_status.text()
     assert not dialog._export_path
+    from PyQt6.QtWidgets import QLabel
+    from locales import trans
+    label_texts = {lbl.text() for lbl in dialog.findChildren(QLabel)}
+    assert trans.t('feedback_local_export_scope') not in label_texts
+    assert trans.t('feedback_channels_hint') not in label_texts
+    assert trans.t('feedback_error_hint') not in label_texts
     dialog.deleteLater()
 
 

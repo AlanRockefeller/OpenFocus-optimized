@@ -58,7 +58,7 @@ def align_frames(images, alignment, shared, should_cancel, reverse_registration=
     if alignment != "none":
         settings = {"method": alignment, "brightness_reference": shared.get(
             "brightness_reference", "last" if shared.get("exposure_match", False) else "first"),
-            "accelerate_ecc": bool(shared.get('use_gpu', False)),
+            "accelerate_ecc": bool(shared.get('use_gpu', True)),
             "parameters": desktop_registration_parameters(alignment, shared.get('registration_parameters')),
             "defer_warps": defer_warps}
         if shared.get('reg_downscale_width') is not None:
@@ -210,7 +210,7 @@ class PreviewWorker(_CancellableWorker):
         constructor = {
             'algorithm': method,
             'fusion_parameters': resolve_fusion_parameters(method, own),
-            'use_gpu': bool(shared.get('use_gpu', False)),
+            'use_gpu': bool(shared.get('use_gpu', True)),
             'resource_preference': shared.get('resource_preference', 'balanced'),
             'tile_enabled': (False if method in ('openfocus_a', 'openfocus_b', 'openfocus_c')
                              else bool(shared.get('tile_enabled', True))),
@@ -296,7 +296,8 @@ class PreviewWorker(_CancellableWorker):
             raise ValueError("Fusion returned an invalid comparison image size.")
         if self.shared.get('sharpen_output', False):
             from utils.output_sharpen import sharpen_output
-            result = sharpen_output(result, self._should_cancel, strength=self.sharpen_strength)
+            result = sharpen_output(result, self._should_cancel, strength=self.sharpen_strength,
+                                    thread_count=params['thread_count'])
         x, y, w, h = bounds
         if context != bounds:
             result = result[y - y0:y - y0 + h, x - x0:x - x0 + w]

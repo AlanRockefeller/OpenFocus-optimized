@@ -1,7 +1,7 @@
 from typing import Optional
 
-from PyQt6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, QPropertyAnimation, QEasingCurve, pyqtProperty, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QInputDevice, QPainter, QPixmap, QPen, QRegion
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSizeF, Qt, QTimer, QPropertyAnimation, QEasingCurve, pyqtProperty, pyqtSignal
+from PyQt6.QtGui import QColor, QContextMenuEvent, QFont, QInputDevice, QPainter, QPixmap, QPen, QRegion
 from PyQt6.QtWidgets import QLabel
 
 from locales import trans
@@ -57,9 +57,13 @@ class MagnifierLabel(QLabel):
     roiChanged = pyqtSignal(QRectF)  # Emits normalized ROI (0-1) or base coords? Let's use base coords (pixels)
     roiDeleted = pyqtSignal()
     roiModeExitRequested = pyqtSignal()  # 请求退出ROI模式（点击X按钮或右键）
+    alignRoiChanged = pyqtSignal(QRectF)
+    alignRoiCleared = pyqtSignal()
+    alignRoiModeExitRequested = pyqtSignal()
     sourceRegionRequested = pyqtSignal(object, object)  # generation key, bounded region request
     sourceRegionsReleased = pyqtSignal(object)
     viewStateChanged = pyqtSignal()
+    displayPixmapChanged = pyqtSignal(bool)
 
     def __init__(self, text: Optional[str] = "", parent=None):
         super().__init__(parent)
@@ -74,6 +78,9 @@ class MagnifierLabel(QLabel):
         self._pan_button = Qt.MouseButton.NoButton
         self._pan_offset = QPointF(0, 0)
         self._last_mouse_pos = QPointF()
+        self._right_press_pos: Optional[QPointF] = None
+        self._right_drag_moved = False
+        self._suppress_mouse_context_menu = False
         self.setToolTip(trans.t("magnifier_hint"))
         trans.languageChanged.connect(self._update_magnifier_hint)
         self.setMouseTracking(True)
@@ -96,11 +103,23 @@ class MagnifierLabel(QLabel):
         self._zoom_indicator_animation = QPropertyAnimation(self, b"zoom_indicator_opacity")
         self._zoom_indicator_animation.setDuration(400)
         self._zoom_indicator_animation.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self._zoom_indicator_animation.finished.connect(self._on_zoom_indicator_animation_finished)
+        self._zoom_indicator_timer = QTimer(self)
+        self._zoom_indicator_timer.setSingleShot(True)
+        self._zoom_indicator_timer.setInterval(1000)
+        self._zoom_indicator_timer.timeout.connect(self._start_zoom_indicator_fade)
         self._space_pressed = False
         self._last_cursor_state = None
         
         # Cache for smooth panning
         self._composite_key = None
+        self._backing_pixmaps = [None, None]
+        self._backing_index = 0
+        self._interactive_transform = False
+        self._refine_timer = QTimer(self)
+        self._refine_timer.setSingleShot(True)
+        self._refine_timer.setInterval(90)
+        self._refine_timer.timeout.connect(self._refine_transform)
 
         # ROI Selection State
         self._roi_mode = False
@@ -110,6 +129,44 @@ class MagnifierLabel(QLabel):
         self._roi_original_rect = QRectF()
         self._roi_handle_size = 8
         self._hovering_handle = None  # None or handle ID string
+
+        # Alignment Detection Area State (visually & functionally distinct from Output ROI)
+        self._align_roi_mode = False
+        self._align_roi_rect: Optional[QRectF] = None  # In source image coordinates
+        self._align_roi_state = "none"
+        self._align_roi_start_pos = QPointF()
+        self._align_roi_original_rect = QRectF()
+        self._align_hovering_handle = None
+
+    @property
+    def align_roi_mode(self) -> bool:
+        return self._align_roi_mode
+
+    @align_roi_mode.setter
+    def align_roi_mode(self, enabled: bool):
+        self._reset_interaction()
+        self._align_roi_mode = bool(enabled)
+        self._update_cursor()
+        self.update()
+
+    def get_align_roi_rect(self) -> Optional[QRectF]:
+        """Return the current Alignment Detection Area in source image coordinates."""
+        return self._align_roi_rect
+
+    def set_align_roi_rect(self, rect: Optional[QRectF]) -> None:
+        if rect is not None and not self._source_size.isEmpty():
+            rect = self._clamp_roi_rect(rect)
+        self._align_roi_rect = rect
+        self.update()
+
+    def clear_align_roi(self) -> None:
+        had_rect = self._align_roi_rect is not None
+        self._align_roi_rect = None
+        self._align_roi_state = "none"
+        self._align_hovering_handle = None
+        if had_rect:
+            self.alignRoiCleared.emit()
+        self.update()
 
     @property
     def roi_mode(self):
@@ -133,17 +190,57 @@ class MagnifierLabel(QLabel):
         self._pan_button = Qt.MouseButton.NoButton
         self._last_mouse_pos = QPointF()
         self._roi_state = "none"
-        if self._hovering_handle is not None:
+        self._align_roi_state = "none"
+        if self._hovering_handle is not None or self._align_hovering_handle is not None:
             self._hovering_handle = None
+            self._align_hovering_handle = None
             self.update()
         self._last_cursor_state = None
         self.unsetCursor()
+        self._refine_timer.stop()
+        self._interactive_transform = False
+
+    def _begin_interactive_transform(self):
+        self._interactive_transform = True
+        self._refine_timer.start()
+
+    def _refine_transform(self):
+        self._refine_timer.stop()
+        self._interactive_transform = False
+        if self._base_pixmap is not None and not self._base_pixmap.isNull():
+            self._update_scaled_pixmap(clamp=False)
 
     def get_roi_rect(self) -> Optional[QRectF]:
         """Returns the current ROI in base image coordinates."""
         return self._roi_rect
 
+    def _clamp_point_to_source(self, point: QPointF) -> QPointF:
+        if self._source_size.isEmpty():
+            return QPointF(point)
+        return QPointF(
+            max(0.0, min(point.x(), self._source_size.width())),
+            max(0.0, min(point.y(), self._source_size.height())),
+        )
+
+    def _clamp_roi_rect(self, rect: QRectF, *, preserve_size: bool = False) -> QRectF:
+        if self._source_size.isEmpty():
+            return QRectF(rect)
+        max_w, max_h = self._source_size.width(), self._source_size.height()
+        if preserve_size:
+            w = min(rect.width(), max_w)
+            h = min(rect.height(), max_h)
+            x = max(0.0, min(rect.x(), max(0.0, max_w - w)))
+            y = max(0.0, min(rect.y(), max(0.0, max_h - h)))
+            return QRectF(x, y, w, h)
+        l = max(0.0, min(rect.left(), max_w))
+        t = max(0.0, min(rect.top(), max_h))
+        r = max(0.0, min(rect.right(), max_w))
+        b = max(0.0, min(rect.bottom(), max_h))
+        return QRectF(QPointF(l, t), QPointF(r, b)).normalized()
+
     def set_roi_rect(self, rect: Optional[QRectF]):
+        if rect is not None and not self._source_size.isEmpty():
+            rect = self._clamp_roi_rect(rect)
         self._roi_rect = rect
         self.update()
 
@@ -189,9 +286,20 @@ class MagnifierLabel(QLabel):
         hs = s / 2
         l, t, r, b = widget_roi.left(), widget_roi.top(), widget_roi.right(), widget_roi.bottom()
         
-        # Add delete button rect (top-right corner attached)
+        # Flip the delete button at the canvas edges, clear of the resize handle.
+        del_rect = QRectF()
         del_btn_size = 16
-        del_rect = QRectF(r, t - del_btn_size, del_btn_size, del_btn_size)
+        if (widget_roi.intersects(QRectF(self.rect()))
+                and min(self.width(), self.height()) >= del_btn_size):
+            del_x = r + hs
+            del_y = t - del_btn_size
+            if del_x + del_btn_size > self.width():
+                del_x = r - hs - del_btn_size
+            if del_y < 0:
+                del_y = t + hs
+            del_x = max(0.0, min(del_x, self.width() - del_btn_size))
+            del_y = max(0.0, min(del_y, self.height() - del_btn_size))
+            del_rect = QRectF(del_x, del_y, del_btn_size, del_btn_size)
         
         return {
             "tl": QRectF(l - hs, t - hs, s, s),
@@ -243,21 +351,36 @@ class MagnifierLabel(QLabel):
         self._source_key = source_key
         self._composite_key = None
         if pixmap is None or pixmap.isNull():
+            self._backing_pixmaps = [None, None]
             self._source_pixmap = None
             self._source_size = QSizeF()
             super().clear()
             self._magnifier_active = False
+            self._zoom_indicator_timer.stop()
+            self._zoom_indicator_animation.stop()
+            self._zoom_indicator_visible = False
+            self._zoom_indicator_opacity = 0.0
             self.viewStateChanged.emit()
+            self.displayPixmapChanged.emit(False)
             self.update()
             return
         self._source_size = QSizeF(*source_size) if source_size is not None else QSizeF(pixmap.size())
-        self._source_pixmap = source_pixmap if source_size is not None else pixmap
+        self._source_pixmap = pixmap if source_size is None else source_pixmap
+        if self._source_pixmap is not None and self._source_pixmap.isNull():
+            self._source_pixmap = None
         self.setText("")
         if changed_source and self._magnifier_active:
             self._ensure_native_loupe()
         self._update_scaled_pixmap()
         self.viewStateChanged.emit()
-        self._request_source_regions()
+        self.displayPixmapChanged.emit(True)
+
+    def pixmap(self) -> QPixmap:
+        if self._base_pixmap is not None and not self._base_pixmap.isNull():
+            self._update_scaled_pixmap(clamp=False, schedule_update=False)
+        canvas = self._backing_pixmaps[self._backing_index]
+        # Keep QLabel's QIcon cache out of the mutable backing buffers.
+        return QPixmap(canvas) if canvas is not None else super().pixmap()
 
     def set_source_region(self, pixmap, rect, *, source_key, request) -> bool:
         """Accept only the latest region of the current source generation."""
@@ -314,17 +437,18 @@ class MagnifierLabel(QLabel):
     def _request_source_regions(self):
         if self._source_pixmap is not None or self._base_pixmap is None or self._source_region_failed:
             return
-        scale, x, y = self._get_layout_params()
         dpr = self.devicePixelRatioF()
-        # A fit preview suffices until its actual pixels would be enlarged.
-        preview_scale = min(self._base_pixmap.width() / self._source_size.width(),
-                            self._base_pixmap.height() / self._source_size.height())
-        if scale * dpr > preview_scale:
-            visible = QRectF(x, y, *self._display_size()).intersected(QRectF(self.rect()))
-            if not visible.isEmpty():
-                rect = QRectF((visible.x() - x) / scale, (visible.y() - y) / scale,
-                              visible.width() / scale, visible.height() / scale)
-                self._request_region('view', rect, (visible.width() * dpr, visible.height() * dpr))
+        if not (self._is_panning and self._interactive_transform):
+            scale, x, y = self._get_layout_params()
+            # A fit preview suffices until its actual pixels would be enlarged.
+            preview_scale = min(self._base_pixmap.width() / self._source_size.width(),
+                                self._base_pixmap.height() / self._source_size.height())
+            if scale * dpr > preview_scale:
+                visible = QRectF(x, y, *self._display_size()).intersected(QRectF(self.rect()))
+                if not visible.isEmpty():
+                    rect = QRectF((visible.x() - x) / scale, (visible.y() - y) / scale,
+                                  visible.width() / scale, visible.height() / scale)
+                    self._request_region('view', rect, (visible.width() * dpr, visible.height() * dpr))
         if self._magnifier_active:
             source, target = self._magnifier_rects()
             self._request_region('loupe', source, (target.width() * dpr, target.height() * dpr))
@@ -337,6 +461,59 @@ class MagnifierLabel(QLabel):
         available = self._base_pixmap is not None and not self._base_pixmap.isNull()
         return self._zoom_factor, self._min_zoom, self._view_max_zoom(), available
 
+    def native_pixel_zoom_factor(self) -> float:
+        """Return the fit-relative zoom corresponding to 1:1 actual image pixels."""
+        if self._base_pixmap is None or self._base_pixmap.isNull():
+            return 1.0
+        scale = self._fit_scale() * self.devicePixelRatioF()
+        target = 1.0 / max(1e-6, scale)
+        return min(max(target, self._min_zoom), self._view_max_zoom())
+
+    def actual_zoom_percent(self) -> float:
+        """Return the displayed percentage relative to 1:1 actual pixels."""
+        if self._base_pixmap is None or self._base_pixmap.isNull():
+            return 0.0
+        return self._fit_scale() * self._zoom_factor * self.devicePixelRatioF() * 100.0
+
+    def set_view_zoom(
+        self,
+        target_zoom: float,
+        *,
+        interactive: bool = False,
+        show_indicator: bool = True,
+    ) -> None:
+        """Set fit-relative zoom anchored at viewport center."""
+        old_zoom, minimum, maximum, available = self.view_zoom_state()
+        if not available:
+            return
+        new_zoom = min(max(float(target_zoom), minimum), maximum)
+        centre = QPointF(self.width() / 2.0, self.height() / 2.0)
+        base_point = self._map_to_base(centre)
+        self._zoom_factor = new_zoom
+        after = self._map_from_base(base_point)
+        self._pan_offset += centre - after
+        scaled_w, scaled_h = self._display_size()
+        if scaled_w <= self.width() and scaled_h <= self.height():
+            self._pan_offset = QPointF(0, 0)
+        if interactive:
+            self._interactive_transform = True
+            self._refine_timer.start()
+        else:
+            self._interactive_transform = False
+            self._refine_timer.stop()
+        self._update_scaled_pixmap()
+        if show_indicator and abs(new_zoom - old_zoom) > 1e-6:
+            self._show_zoom_indicator()
+        self.viewStateChanged.emit()
+
+    def zoom_to_actual_pixels(self) -> None:
+        """Zoom the view cleanly to 1:1 actual source pixels."""
+        self.set_view_zoom(self.native_pixel_zoom_factor(), interactive=False, show_indicator=True)
+
+    def zoom_to_fit(self) -> None:
+        """Zoom the view cleanly to fit inside the canvas."""
+        self.reset_view()
+
     def zoom_view(self, zoom_in):
         """Zoom around the view centre, keeping the image within pan bounds."""
         old_zoom, minimum, maximum, available = self.view_zoom_state()
@@ -346,19 +523,15 @@ class MagnifierLabel(QLabel):
                     else max(old_zoom / 1.1, minimum))
         if new_zoom == old_zoom:
             return
-        centre = QPointF(self.width() / 2.0, self.height() / 2.0)
-        base_point = self._map_to_base(centre)
-        self._zoom_factor = new_zoom
-        after = self._map_from_base(base_point)
-        self._pan_offset += centre - after
-        scaled_w, scaled_h = self._display_size()
-        if scaled_w <= self.width() and scaled_h <= self.height():
-            self._pan_offset = QPointF(0, 0)
-        self._update_scaled_pixmap()
-        self._show_zoom_indicator()
-        self.viewStateChanged.emit()
+        self.set_view_zoom(new_zoom, interactive=False, show_indicator=True)
 
     def reset_view(self):
+        self._refine_timer.stop()
+        self._interactive_transform = False
+        self._zoom_indicator_timer.stop()
+        self._zoom_indicator_animation.stop()
+        self._zoom_indicator_visible = False
+        self._zoom_indicator_opacity = 0.0
         self._zoom_factor = 1.0
         self._pan_offset = QPointF(0, 0)
         self.viewStateChanged.emit()
@@ -382,6 +555,11 @@ class MagnifierLabel(QLabel):
         self._region_requests.clear()
         self._source_region_failed = False
         self._composite_key = None
+        self._backing_pixmaps = [None, None]
+        self._zoom_indicator_timer.stop()
+        self._zoom_indicator_animation.stop()
+        self._zoom_indicator_visible = False
+        self._zoom_indicator_opacity = 0.0
         self._zoom_factor = 1.0
         self._pan_offset = QPointF(0, 0)
         self._magnifier_active = False
@@ -389,6 +567,7 @@ class MagnifierLabel(QLabel):
         self.unsetCursor()
         super().clear()
         self.viewStateChanged.emit()
+        self.displayPixmapChanged.emit(False)
 
     def wheelEvent(self, event):
         if self._is_panning:
@@ -427,9 +606,13 @@ class MagnifierLabel(QLabel):
         # the touchpad while a key is held.
         if (_is_touchpad_gesture(event)
                 and not event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            previous = QPointF(self._pan_offset)
             self._pan_offset += _gesture_pan(event)
             self._clamp_pan_offset()
-            self._update_scaled_pixmap()
+            if self._pan_offset != previous:
+                self._begin_interactive_transform()
+                self._composite_key = None
+                self.update()
             event.accept()
             return
 
@@ -439,13 +622,9 @@ class MagnifierLabel(QLabel):
             return
 
         old_zoom = self._zoom_factor
-        step = 1.1
-        new_zoom = self._zoom_factor
-        
-        if delta > 0:
-            new_zoom = min(old_zoom * step, self._view_max_zoom())
-        else:
-            new_zoom = max(old_zoom / step, self._min_zoom)
+        steps = max(-4.0, min(delta / 120.0, 4.0))
+        factor = 1.1 ** steps
+        new_zoom = max(self._min_zoom, min(old_zoom * factor, self._view_max_zoom()))
 
         if new_zoom != old_zoom:
             # The image is centred within the label, so zoom changes its
@@ -485,11 +664,13 @@ class MagnifierLabel(QLabel):
             # hold (measured 30 px). Centre explicitly in that case so the
             # result is predictable instead of "almost anchored".
             scaled_w, scaled_h = self._display_size()
+            self._begin_interactive_transform()
             if scaled_w <= self.width() and scaled_h <= self.height():
                 self._pan_offset = QPointF(0, 0)
-                self._update_scaled_pixmap()
-            else:
-                self._update_scaled_pixmap(clamp=False)
+                self._clamp_pan_offset()
+            self._composite_key = None
+            self._request_source_regions()
+            self.update()
             self._show_zoom_indicator()
             self.viewStateChanged.emit()
 
@@ -498,21 +679,32 @@ class MagnifierLabel(QLabel):
     def _show_zoom_indicator(self) -> None:
         self._zoom_indicator_visible = True
         self._zoom_indicator_opacity = 1.0
+        self._zoom_indicator_timer.stop()
+        self._zoom_indicator_animation.stop()
+        self._zoom_indicator_timer.start()
+        self.update()
+
+    def _start_zoom_indicator_fade(self) -> None:
+        if not self._zoom_indicator_visible:
+            return
         self._zoom_indicator_animation.stop()
         self._zoom_indicator_animation.setStartValue(1.0)
         self._zoom_indicator_animation.setEndValue(0.0)
         self._zoom_indicator_animation.setDuration(400)
-        self._zoom_indicator_animation.finished.connect(self._on_zoom_indicator_animation_finished)
-        QTimer.singleShot(1000, self._zoom_indicator_animation.start)
+        self._zoom_indicator_animation.start()
 
     def _on_zoom_indicator_animation_finished(self) -> None:
         self._zoom_indicator_visible = False
-        self._zoom_indicator_animation.finished.disconnect(self._on_zoom_indicator_animation_finished)
+        self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._base_pixmap is not None and not self._base_pixmap.isNull():
-            self._update_scaled_pixmap()
+            self._clamp_pan_offset()
+            if self.isVisible() and event.oldSize().isValid() and event.oldSize() != event.size():
+                self._begin_interactive_transform()
+            self._composite_key = None
+            self.update()
             self.viewStateChanged.emit()
 
     def keyPressEvent(self, event):
@@ -524,11 +716,73 @@ class MagnifierLabel(QLabel):
                 self.update()
                 event.accept()
                 return
+        if self._align_roi_mode and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            if self._align_roi_rect is not None:
+                self.clear_align_roi()
+                event.accept()
+                return
+        if self._align_roi_mode and event.key() == Qt.Key.Key_Escape:
+            self.alignRoiModeExitRequested.emit()
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
         # Ensure we get keyboard focus when clicked
         self.setFocus(Qt.FocusReason.MouseFocusReason)
+
+        if self._is_panning:
+            super().mousePressEvent(event)
+            return
+
+        if (
+            self._space_pressed
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._base_pixmap is not None
+            and not self._base_pixmap.isNull()
+        ):
+            self._is_panning = True
+            self._pan_button = Qt.MouseButton.LeftButton
+            self._last_mouse_pos = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            event.accept()
+            return
+
+        if self._align_roi_mode and event.button() == Qt.MouseButton.LeftButton:
+            if self._base_pixmap is None:
+                return
+            pos = event.position()
+            base_pos = self._map_to_base(pos)
+            if self._align_roi_rect is not None:
+                screen_roi = self._roi_in_widget(self._align_roi_rect)
+                handles = self._get_handle_rects(screen_roi)
+                if "del" in handles and handles["del"].contains(pos):
+                    self.clear_align_roi()
+                    self.alignRoiModeExitRequested.emit()
+                    event.accept()
+                    return
+                for name, rect in handles.items():
+                    if name == "del":
+                        continue
+                    if rect.contains(pos):
+                        self._align_roi_state = f"resizing_{name}"
+                        self._align_roi_start_pos = base_pos
+                        self._align_roi_original_rect = QRectF(self._align_roi_rect)
+                        event.accept()
+                        return
+                if screen_roi.contains(pos):
+                    self._align_roi_state = "moving"
+                    self._align_roi_start_pos = base_pos
+                    self._align_roi_original_rect = QRectF(self._align_roi_rect)
+                    self.setCursor(Qt.CursorShape.SizeAllCursor)
+                    event.accept()
+                    return
+            self._align_roi_state = "creating"
+            self._align_roi_start_pos = self._clamp_point_to_source(base_pos)
+            self._align_roi_rect = None
+            event.accept()
+            return
 
         if self._roi_mode and event.button() == Qt.MouseButton.LeftButton:
             if self._base_pixmap is None:
@@ -571,14 +825,10 @@ class MagnifierLabel(QLabel):
             
             # Start new ROI (only if not clicking delete button)
             self._roi_state = "creating"
-            self._roi_start_pos = base_pos
+            self._roi_start_pos = self._clamp_point_to_source(base_pos)
             self._roi_rect = None
             # Do NOT emit roiDeleted here, otherwise it toggles the button off!
             event.accept()
-            return
-
-        if self._is_panning:
-            super().mousePressEvent(event)
             return
 
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -588,6 +838,17 @@ class MagnifierLabel(QLabel):
                 return
 
         if event.button() == Qt.MouseButton.RightButton:
+            if self._align_roi_mode:
+                pos = event.position()
+                is_inside = (self._align_roi_rect is not None
+                             and self._roi_in_widget(self._align_roi_rect).contains(pos))
+                if not is_inside:
+                    self._suppress_mouse_context_menu = True
+                    self._reset_interaction()
+                    self.alignRoiModeExitRequested.emit()
+                    self.update()
+                    event.accept()
+                    return
             # 在ROI模式下，右键点击非ROI区域退出ROI模式
             if self._roi_mode:
                 pos = event.position()
@@ -597,6 +858,7 @@ class MagnifierLabel(QLabel):
                 
                 if not is_inside_roi:
                     # 右键点击非ROI区域，请求退出ROI模式
+                    self._suppress_mouse_context_menu = True
                     self._roi_rect = None
                     self._reset_interaction()
                     self.roiModeExitRequested.emit()
@@ -608,26 +870,24 @@ class MagnifierLabel(QLabel):
                 self._is_panning = True
                 self._pan_button = Qt.MouseButton.RightButton
                 self._last_mouse_pos = event.position()
+                self._right_press_pos = event.position()
+                self._right_drag_moved = False
+                self._suppress_mouse_context_menu = True
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 event.accept()
                 return
+            self._suppress_mouse_context_menu = False
 
         if (
             event.button() == Qt.MouseButton.LeftButton
-            and self.pixmap() is not None
-            and not self.pixmap().isNull()
+            and self._base_pixmap is not None
+            and not self._base_pixmap.isNull()
         ):
-            if self._space_pressed:
-                self._is_panning = True
-                self._pan_button = Qt.MouseButton.LeftButton
-                self._last_mouse_pos = event.position()
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            else:
-                self._magnifier_active = True
-                self._magnifier_pos = event.position()
-                self._ensure_native_loupe()
-                self._request_source_regions()
-                self.setCursor(Qt.CursorShape.CrossCursor)
+            self._magnifier_active = True
+            self._magnifier_pos = event.position()
+            self._ensure_native_loupe()
+            self._request_source_regions()
+            self.setCursor(Qt.CursorShape.CrossCursor)
             self.update()
         super().mousePressEvent(event)
 
@@ -640,46 +900,55 @@ class MagnifierLabel(QLabel):
                         self._update_cursor()
                         self.update()
 
-                if self._last_mouse_pos.isNull():
-                    self._last_mouse_pos = event.position()
-                else:
-                    delta = event.position() - self._last_mouse_pos
-                    self._pan_offset.setX(self._pan_offset.x() + delta.x())
-                    self._pan_offset.setY(self._pan_offset.y() + delta.y())
-                    self._clamp_pan_offset()
-                    self._last_mouse_pos = event.position()
-                    self._update_scaled_pixmap()
+                if (
+                    self._pan_button == Qt.MouseButton.RightButton
+                    and self._right_press_pos is not None
+                    and (event.position() - self._right_press_pos).manhattanLength() > 4.0
+                ):
+                    self._right_drag_moved = True
+                if self._pan_to(event.position()):
+                    self._begin_interactive_transform()
+                    self.update()
             event.accept()
             return
+        if self._align_roi_mode:
+            pos = event.position()
+            if self._align_roi_state != "none":
+                self._update_align_roi_drag(pos)
+                self.update()
+                return
+            if self._align_roi_rect is not None:
+                screen_roi = self._roi_in_widget(self._align_roi_rect)
+                handles = self._get_handle_rects(screen_roi)
+                cursor = Qt.CursorShape.CrossCursor
+                if handles["del"].contains(pos):
+                    self.setCursor(Qt.CursorShape.PointingHandCursor)
+                    if self._align_hovering_handle != "del":
+                        self._align_hovering_handle = "del"
+                        self.update()
+                    return
+                for name, rect in handles.items():
+                    if name == "del":
+                        continue
+                    if rect.contains(pos):
+                        cursor = (Qt.CursorShape.SizeFDiagCursor if name in ("tl", "br")
+                                  else Qt.CursorShape.SizeBDiagCursor)
+                        break
+                else:
+                    if screen_roi.contains(pos):
+                        cursor = Qt.CursorShape.SizeAllCursor
+                self.setCursor(cursor)
+                if self._align_hovering_handle is not None:
+                    self._align_hovering_handle = None
+                    self.update()
+            else:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+
         if self._roi_mode:
             pos = event.position()
             if self._roi_state != "none":
-                base_pos = self._map_to_base(pos)
-                if self._roi_state == "creating":
-                    x = min(self._roi_start_pos.x(), base_pos.x())
-                    y = min(self._roi_start_pos.y(), base_pos.y())
-                    w = abs(base_pos.x() - self._roi_start_pos.x())
-                    h = abs(base_pos.y() - self._roi_start_pos.y())
-                    self._roi_rect = QRectF(x, y, w, h)
-                elif self._roi_state == "moving":
-                    dx = base_pos.x() - self._roi_start_pos.x()
-                    dy = base_pos.y() - self._roi_start_pos.y()
-                    r = self._roi_original_rect
-                    self._roi_rect = QRectF(r.x() + dx, r.y() + dy, r.width(), r.height())
-                elif self._roi_state.startswith("resizing_"):
-                    corner = self._roi_state.split("_")[1]
-                    r = self._roi_original_rect
-                    dx = base_pos.x() - self._roi_start_pos.x()
-                    dy = base_pos.y() - self._roi_start_pos.y()
-
-                    new_l, new_t, new_r, new_b = r.left(), r.top(), r.right(), r.bottom()
-
-                    if "l" in corner: new_l += dx
-                    if "t" in corner: new_t += dy
-                    if "r" in corner: new_r += dx
-                    if "b" in corner: new_b += dy
-
-                    self._roi_rect = QRectF(QPointF(new_l, new_t), QPointF(new_r, new_b)).normalized()
+                self._update_roi_drag(pos)
                 self.update()
                 return
 
@@ -724,31 +993,98 @@ class MagnifierLabel(QLabel):
             self.update()
         super().mouseMoveEvent(event)
 
+    def _pan_to(self, pos: QPointF) -> bool:
+        previous = QPointF(self._pan_offset)
+        self._pan_offset += pos - self._last_mouse_pos
+        self._last_mouse_pos = pos
+        self._clamp_pan_offset()
+        return self._pan_offset != previous
+
+    def _update_align_roi_drag(self, pos: QPointF) -> None:
+        base_pos = self._map_to_base(pos)
+        if self._align_roi_state == "creating":
+            point = self._clamp_point_to_source(base_pos)
+            self._align_roi_rect = QRectF(self._align_roi_start_pos, point).normalized()
+            return
+        delta = base_pos - self._align_roi_start_pos
+        rect = self._align_roi_original_rect
+        if self._align_roi_state == "moving":
+            self._align_roi_rect = self._clamp_roi_rect(rect.translated(delta), preserve_size=True)
+            return
+        corner = self._align_roi_state.split("_")[1]
+        left = rect.left() + (delta.x() if "l" in corner else 0)
+        top = rect.top() + (delta.y() if "t" in corner else 0)
+        right = rect.right() + (delta.x() if "r" in corner else 0)
+        bottom = rect.bottom() + (delta.y() if "b" in corner else 0)
+        self._align_roi_rect = self._clamp_roi_rect(QRectF(QPointF(left, top), QPointF(right, bottom)))
+
+    def _update_roi_drag(self, pos: QPointF) -> None:
+        base_pos = self._map_to_base(pos)
+        if self._roi_state == "creating":
+            point = self._clamp_point_to_source(base_pos)
+            self._roi_rect = QRectF(self._roi_start_pos, point).normalized()
+            return
+        delta = base_pos - self._roi_start_pos
+        rect = self._roi_original_rect
+        if self._roi_state == "moving":
+            self._roi_rect = self._clamp_roi_rect(rect.translated(delta), preserve_size=True)
+            return
+        corner = self._roi_state.split("_")[1]
+        left = rect.left() + (delta.x() if "l" in corner else 0)
+        top = rect.top() + (delta.y() if "t" in corner else 0)
+        right = rect.right() + (delta.x() if "r" in corner else 0)
+        bottom = rect.bottom() + (delta.y() if "b" in corner else 0)
+        self._roi_rect = self._clamp_roi_rect(QRectF(QPointF(left, top), QPointF(right, bottom)))
+
     def mouseReleaseEvent(self, event):
         if self._is_panning and event.button() == self._pan_button:
+            was_right_click = (
+                self._pan_button == Qt.MouseButton.RightButton
+                and not self._right_drag_moved
+                and self._right_press_pos is not None
+                and (event.position() - self._right_press_pos).manhattanLength() <= 4.0
+            )
+            self._right_press_pos = None
+            self._right_drag_moved = False
+            self._pan_to(event.position())
             self._reset_interaction()
             self._update_cursor()
+            if self._base_pixmap is not None and not self._base_pixmap.isNull():
+                self._update_scaled_pixmap(clamp=False)
             event.accept()
+            if (
+                was_right_click
+                and self.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+            ):
+                self.customContextMenuRequested.emit(event.position().toPoint())
             return
+        if self._align_roi_mode:
+            if event.button() == Qt.MouseButton.LeftButton and self._align_roi_state != "none":
+                self._update_align_roi_drag(event.position())
+                if self._align_roi_rect is None or self._align_roi_rect.width() < 8 or self._align_roi_rect.height() < 8:
+                    self._align_roi_rect = None
+                    self.alignRoiCleared.emit()
+                else:
+                    self.alignRoiChanged.emit(self._align_roi_rect)
+                self._align_roi_state = "none"
+                self.update()
+            return
+
         if self._roi_mode:
             if event.button() == Qt.MouseButton.LeftButton and self._roi_state != "none":
-                if self._roi_rect and (self._roi_rect.width() < 5 or self._roi_rect.height() < 5):
-                     # Too small, discard
-                     self._roi_rect = None
-                     # self.roiDeleted.emit() # Don't exit mode just for small drag
-                elif self._roi_rect:
+                self._update_roi_drag(event.position())
+                if self._roi_rect.width() < 5 or self._roi_rect.height() < 5:
+                    self._roi_rect = None
+                else:
                     self.roiChanged.emit(self._roi_rect)
-                
                 self._roi_state = "none"
                 self.update()
             return
 
 
         if event.button() == Qt.MouseButton.MiddleButton:
-            if self._base_pixmap is not None and not self._base_pixmap.isNull():
-                self.reset_view()
-                event.accept()
-                return
+            event.accept()
+            return
 
         if event.button() == Qt.MouseButton.LeftButton:
             if self._magnifier_active:
@@ -757,6 +1093,18 @@ class MagnifierLabel(QLabel):
                 self.update()
 
         super().mouseReleaseEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ContextMenu:
+            if (
+                self._suppress_mouse_context_menu
+                and event.reason() == QContextMenuEvent.Reason.Mouse
+            ):
+                self._suppress_mouse_context_menu = False
+                event.accept()
+                return True
+            self._suppress_mouse_context_menu = False
+        return super().event(event)
 
     def enterEvent(self, event):
         self.enterPreview.emit()
@@ -771,18 +1119,13 @@ class MagnifierLabel(QLabel):
         super().leaveEvent(event)
 
     def set_space_pressed(self, pressed: bool):
-        if self._base_pixmap is None or self._base_pixmap.isNull():
-            return
-            
-        # Always update state and cursor, removing the early return
-        # to ensure cursor is correct even if state seemed same
         self._space_pressed = pressed
-        
-        # If releasing space, stop panning immediately
-        if not pressed and self._is_panning:
+        # Releasing Space only ends a pan that Space started.
+        if not pressed and self._pan_button == Qt.MouseButton.LeftButton:
             self._is_panning = False
             self._pan_button = Qt.MouseButton.NoButton
             self._last_mouse_pos = QPointF()
+            self._refine_transform()
             
         self._update_cursor()
 
@@ -804,10 +1147,9 @@ class MagnifierLabel(QLabel):
         if self._base_pixmap is None or self._base_pixmap.isNull():
             super().paintEvent(event)
             return
-        self._update_scaled_pixmap(clamp=False)
+        self._update_scaled_pixmap(clamp=False, schedule_update=False)
         painter = QPainter(self)
-        painter.drawPixmap(QPointF(0, 0), self.pixmap())
-        self._request_source_regions()
+        painter.drawPixmap(QPointF(0, 0), self._backing_pixmaps[self._backing_index])
 
         if self._magnifier_active:
             source, target = self._magnifier_rects()
@@ -914,8 +1256,8 @@ class MagnifierLabel(QLabel):
                     painter.drawRect(rect)
                     
                 # Draw delete button
-                if "del" in handles:
-                    del_rect = handles["del"]
+                del_rect = handles["del"]
+                if not del_rect.isEmpty():
                     is_hover = (self._hovering_handle == "del")
                     
                     # Background
@@ -966,6 +1308,78 @@ class MagnifierLabel(QLabel):
                 painter.fillRect(res_bg, QColor(0, 0, 0, 180))
                 painter.drawText(res_bg, Qt.AlignmentFlag.AlignCenter, res_str)
 
+        if (self._align_roi_mode or self._align_roi_rect is not None) and self._base_pixmap is not None and not self._base_pixmap.isNull():
+            accent = QColor(0, 120, 215)
+            if self._align_roi_rect is None:
+                if self._align_roi_mode:
+                    painter.fillRect(self.rect(), QColor(0, 0, 0, 100))
+                    painter.setPen(QColor(255, 255, 255))
+                    font = QFont()
+                    font.setPointSize(11)
+                    font.setBold(True)
+                    painter.setFont(font)
+                    painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, trans.t("drag_align_area_hint"))
+            else:
+                screen_roi = self._roi_in_widget(self._align_roi_rect)
+                if self._align_roi_mode:
+                    full_region = QRegion(self.rect())
+                    dim_region = full_region.subtracted(QRegion(screen_roi.toRect()))
+                    painter.save()
+                    painter.setClipRegion(dim_region)
+                    painter.fillRect(self.rect(), QColor(0, 0, 0, 80))
+                    painter.restore()
+                # Subtle translucent accent tint inside detection box
+                painter.fillRect(screen_roi, QColor(0, 120, 215, 20))
+                # Distinct dashed accent border (solid border = Output ROI, dashed = Alignment Detection Area)
+                pen = QPen(accent, 2, Qt.PenStyle.DashLine)
+                pen.setDashPattern([6, 4])
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(screen_roi)
+
+                if self._align_roi_mode:
+                    handles = self._get_handle_rects(screen_roi)
+                    painter.setBrush(Qt.GlobalColor.white)
+                    painter.setPen(QPen(accent, 1.5))
+                    for name, rect in handles.items():
+                        if name == "del":
+                            continue
+                        painter.drawRect(rect)
+                    del_rect = handles["del"]
+                    if not del_rect.isEmpty():
+                        is_hover = (self._align_hovering_handle == "del")
+                        painter.setBrush(QColor(232, 17, 35) if is_hover else QColor(200, 50, 50))
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.drawRect(del_rect)
+                        painter.setPen(QPen(Qt.GlobalColor.white, 2))
+                        painter.drawLine(int(del_rect.left() + 4), int(del_rect.top() + 4),
+                                         int(del_rect.right() - 4), int(del_rect.bottom() - 4))
+                        painter.drawLine(int(del_rect.left() + 4), int(del_rect.bottom() - 4),
+                                         int(del_rect.right() - 4), int(del_rect.top() + 4))
+
+                # Distinct top-left badge so users never confuse with Output ROI
+                badge_font = QFont()
+                badge_font.setPointSize(9)
+                badge_font.setBold(True)
+                painter.setFont(badge_font)
+                fm = painter.fontMetrics()
+                badge_text = (
+                    f"{trans.t('align_area_badge')} · "
+                    f"{int(self._align_roi_rect.width())}×{int(self._align_roi_rect.height())}"
+                )
+                bw = fm.horizontalAdvance(badge_text) + 14
+                bh = fm.height() + 6
+                bx = max(2.0, min(screen_roi.left(), self.width() - bw - 2.0))
+                by = screen_roi.top() - bh - 3
+                if by < 2.0:
+                    by = screen_roi.top() + 3
+                badge_rect = QRectF(bx, by, bw, bh)
+                painter.setBrush(QColor(24, 24, 28, 215))
+                painter.setPen(QPen(accent, 1.5))
+                painter.drawRoundedRect(badge_rect, 4, 4)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
         self._draw_zoom_indicator(painter)
 
     def _draw_zoom_indicator(self, painter: QPainter) -> None:
@@ -1009,7 +1423,7 @@ class MagnifierLabel(QLabel):
                     max(1, self.height()) / height) * self._zoom_factor
         return width * scale, height * scale
 
-    def _update_scaled_pixmap(self, *, clamp=True):
+    def _update_scaled_pixmap(self, *, clamp=True, schedule_update=True):
         if self._base_pixmap is None or self._base_pixmap.isNull():
             super().clear()
             self._composite_key = None
@@ -1024,6 +1438,7 @@ class MagnifierLabel(QLabel):
         dpr = self.devicePixelRatioF()
         self._request_source_regions()
         key = (x, y, scaled_w, scaled_h, self.width(), self.height(), dpr,
+               self._interactive_transform,
                self._base_pixmap.cacheKey(),
                self._source_regions.get('view', (None,))[0].cacheKey()
                if 'view' in self._source_regions else None,
@@ -1031,22 +1446,43 @@ class MagnifierLabel(QLabel):
         if self._composite_key == key:
             return
 
-        # A widget-sized backing image avoids Qt's large-pixmap draw limits.
-        # Explicit target/source rectangles avoid both DPR-dependent sizing
-        # and integer blits disagreeing with the mouse transform.
-        result = QPixmap(max(1, round(self.width() * dpr)),
-                         max(1, round(self.height() * dpr)))
-        result.setDevicePixelRatio(dpr)
-        result.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(result)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        # Render into the other slot before presenting the new widget-sized canvas.
+        physical_width = self.width() * dpr
+        physical_height = self.height() * dpr
+        pw = max(1, round(physical_width))
+        ph = max(1, round(physical_height))
+        slot = self._backing_index ^ 1
+        result = self._backing_pixmaps[slot]
+        if (result is None or result.width() != pw or result.height() != ph
+                or result.devicePixelRatio() != dpr):
+            result = QPixmap(pw, ph)
+            result.setDevicePixelRatio(dpr)
+            self._backing_pixmaps[slot] = result
         visible = QRectF(x, y, scaled_w, scaled_h).intersected(QRectF(self.rect()))
+        # Fractional DPR can round the buffer beyond the painted rectangle.
+        draw_preview = (self._source_pixmap is None
+                        or (self._source_pixmap.hasAlphaChannel()
+                            and self._source_pixmap.cacheKey() != self._base_pixmap.cacheKey()))
+        covering_pixmap = self._base_pixmap if draw_preview else self._source_pixmap
+        full_opaque = (not covering_pixmap.hasAlphaChannel()
+                       and visible == QRectF(self.rect())
+                       and pw <= physical_width and ph <= physical_height)
+        if not full_opaque:
+            result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
+                              not self._interactive_transform)
         if not visible.isEmpty():
-            sx = self._base_pixmap.width() / scaled_w
-            sy = self._base_pixmap.height() / scaled_h
-            source = QRectF((visible.x() - x) * sx, (visible.y() - y) * sy,
-                            visible.width() * sx, visible.height() * sy)
-            painter.drawPixmap(visible, self._base_pixmap, source)
+            if full_opaque:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            if draw_preview:
+                sx = self._base_pixmap.width() / scaled_w
+                sy = self._base_pixmap.height() / scaled_h
+                source = QRectF((visible.x() - x) * sx, (visible.y() - y) * sy,
+                                visible.width() * sx, visible.height() * sy)
+                painter.drawPixmap(visible, self._base_pixmap, source)
+                if full_opaque:
+                    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
             pixels = self._source_pixmap
             region = QRectF(0, 0, self._source_size.width(), self._source_size.height())
             if pixels is None and 'view' in self._source_regions:
@@ -1060,12 +1496,14 @@ class MagnifierLabel(QLabel):
                     sx, sy = pixels.width() / tile_target.width(), pixels.height() / tile_target.height()
                     sample = QRectF((drawn.x() - tile_target.x()) * sx, (drawn.y() - tile_target.y()) * sy,
                                     drawn.width() * sx, drawn.height() * sy)
-                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, scale * dpr < 1)
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
+                                          (not self._interactive_transform) and scale * dpr < 1)
                     painter.drawPixmap(drawn, pixels, sample)
         painter.end()
+        self._backing_index = slot
         self._composite_key = key
-        super().setPixmap(result)
-        self.update()
+        if schedule_update:
+            self.update()
 
     def _clamp_pan_offset(self, scaled_width: int = None, scaled_height: int = None):
         if self._base_pixmap is None or self._base_pixmap.isNull():
@@ -1119,6 +1557,8 @@ class MagnifierLabel(QLabel):
             new_cursor = Qt.CursorShape.ClosedHandCursor
         elif self._space_pressed:
             new_cursor = Qt.CursorShape.OpenHandCursor
+        elif self._roi_mode or self._align_roi_mode:
+            new_cursor = Qt.CursorShape.CrossCursor
         elif self._magnifier_active:
             new_cursor = Qt.CursorShape.CrossCursor
         else:

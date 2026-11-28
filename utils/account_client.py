@@ -33,6 +33,7 @@ from constants import app_display_version
 from utils.app_paths import legacy_windows_account_dirs, shared_account_device_dir, user_data_dir
 from utils.logging_setup import get_logger, log_action
 from utils.report_client import ReportError, _file_lock
+from utils.tls import classify_network_error, https_handlers
 
 _logger = get_logger(__name__)
 
@@ -117,17 +118,20 @@ def log_sign_in_failure(method, error, elapsed_ms=None):
 
 
 class AccountError(Exception):
-    def __init__(self, category, status=None, retry_after=None, *, edge_request_id=None):
+    def __init__(self, category, status=None, retry_after=None, *, edge_request_id=None, reason=None):
         self.category = category
         self.status = status
         self.retry_after = retry_after
         self.edge_request_id = (edge_request_id if type(edge_request_id) is str
                                 and _EDGE_REQUEST_ID_PATTERN.fullmatch(edge_request_id) else None)
+        self.reason = reason if type(reason) is str else None
         super().__init__(category)
 
 
 def _retryable_login_request(error):
-    return error.category == 'network' or (error.category == 'http' and error.status in (408, 502, 503, 504))
+    return (error.category == 'network' and getattr(error, 'reason', None) != 'tls') or (
+        error.category == 'http' and error.status in (408, 502, 503, 504)
+    )
 
 
 def pkce_pair():
@@ -360,21 +364,43 @@ class TokenStore:
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             return None
 
+    def _write_keychain(self, raw):
+        encoded = base64.b64encode(raw).decode("ascii")
+        command = ('add-generic-password -U -s "OpenFocus Account" -a '
+                   + self._keychain_account + ' -w ' + encoded + '\n')
+        try:
+            subprocess.run(["/usr/bin/security", "-i"], input=command.encode(),
+                           capture_output=True, timeout=10, check=True)
+        except (OSError, subprocess.SubprocessError):
+            raise AccountError("storage") from None
+
     def save(self, session):
         if not _valid_session(session):
             raise AccountError("invalid_response")
         raw = json.dumps(session, separators=(",", ":"), allow_nan=False).encode("utf-8")
         if self._keychain:
-            encoded = base64.b64encode(raw).decode("ascii")
-            command = 'add-generic-password -U -s "OpenFocus Account" -a ' + self._keychain_account + ' -w ' + encoded + '\n'
-            try:
-                result = subprocess.run(["/usr/bin/security", "-i"], input=command.encode(), capture_output=True, timeout=10, check=True)
-                if result.returncode:
-                    raise OSError("Keychain write failed")
-            except (OSError, subprocess.SubprocessError):
-                raise AccountError("storage") from None
-            if self.load() != session:
+            self._write_keychain(raw)
+            previous = self.load()
+            if previous == session:
+                return
+            if previous is None:
                 raise AccountError("storage")
+            # An interactive update can succeed while leaving an older item in place.
+            try:
+                previous_raw = json.dumps(previous, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            except (ValueError, UnicodeError):
+                raise AccountError("storage") from None
+            self.clear()
+            try:
+                self._write_keychain(raw)
+                if self.load() != session:
+                    raise AccountError("storage")
+            except AccountError:
+                try:
+                    self._write_keychain(previous_raw)
+                except AccountError:
+                    pass
+                raise
             return
         try:
             if os.name == "nt":
@@ -424,7 +450,7 @@ def _http(method, url, body=None, token=None, timeout=15):
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+        with urllib.request.build_opener(_NoRedirect(), *https_handlers()).open(request, timeout=timeout) as response:
             raw = response.read(_MAX_RESPONSE + 1)
         if len(raw) > _MAX_RESPONSE:
             raise AccountError("invalid_response")
@@ -450,14 +476,28 @@ def _http(method, url, body=None, token=None, timeout=15):
         finally:
             exc.close()
         raise AccountError(category, exc.code, retry, edge_request_id=edge_request_id) from None
-    except (urllib.error.URLError, TimeoutError, OSError, HTTPException):
-        raise AccountError("network") from None
+    except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as exc:
+        reason = classify_network_error(exc)
+        _logger.debug(
+            "account_http_failed endpoint=%s category=network reason=%s exc=%s",
+            urllib.parse.urlsplit(url).path,
+            reason,
+            type(exc).__name__,
+        )
+        log_action("account_network_error", reason=reason)
+        raise AccountError("network", reason=reason) from None
     except (ValueError, UnicodeError):
         raise AccountError("invalid_response") from None
 
 
-class _CallbackServer(http.server.HTTPServer):
+class _CallbackServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, server_address, handler, bind_and_activate=True):
+        self.result_lock = threading.Lock()
+        super().__init__(server_address, handler, bind_and_activate)
 
     def server_bind(self):
         # HTTPServer resolves the bound IP through getfqdn(), which can block
@@ -519,12 +559,18 @@ class _HandoffHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        if not self._allowed() or self.server.proof_served:
+        if not self._allowed():
             self.send_error(403)
             return
-        self.server.proof_served = True
-        body = json.dumps({"proof": self.server.handoff_proof}, separators=(",", ":")).encode("ascii")
-        self.server.handoff_proof = None
+        with self.server.result_lock:
+            proof = self.server.handoff_proof
+            self.server.handoff_proof = None
+            if proof is not None:
+                self.server.proof_served = True
+        if proof is None:
+            self.send_error(403)
+            return
+        body = json.dumps({"proof": proof}, separators=(",", ":")).encode("ascii")
         self.send_response(200)
         self._cors()
         self.send_header("Content-Type", "application/json")
@@ -561,13 +607,21 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
                        "account_disabled", "sign_in_cancelled", "sign_in_expired")
             if expected_state is not None:
                 allowed += ("not_signed_in",)
-            self.server.error = errors[0] if not codes and len(errors) == 1 and errors[0] in allowed else "provider_error"
-            outcome = "not_signed_in" if self.server.error == "not_signed_in" else "error"
+            error = errors[0] if not codes and len(errors) == 1 and errors[0] in allowed else "provider_error"
+            code = None
+            outcome = "not_signed_in" if error == "not_signed_in" else "error"
         elif len(codes) == 1 and codes[0] and len(codes[0]) <= 4096:
-            self.server.code = codes[0]
+            code, error = codes[0], None
             outcome = "received"
         else:
             self.send_error(400)
+            return
+        with self.server.result_lock:
+            accepted = self.server.code is None and self.server.error is None
+            if accepted:
+                self.server.code, self.server.error = code, error
+        if not accepted:
+            self.send_error(409)
             return
         from utils._account_callback_page import render
 
@@ -861,9 +915,14 @@ class AccountClient:
             self._check_login(generation, cancel)
             _sign_in_stage.set("browser_launch")
             query = urllib.parse.urlencode(parameters)
-            if not webbrowser.open(self.base_url + "/v1/auth/" + provider + "/start?" + query):
-                raise AccountError("browser")
+            try:
+                opened = webbrowser.open(self.base_url + "/v1/auth/" + provider + "/start?" + query)
+            except (OSError, webbrowser.Error):
+                self._check_login(generation, cancel)
+                raise AccountError("browser") from None
             self._check_login(generation, cancel)
+            if not opened:
+                raise AccountError("browser")
             if on_started:
                 on_started()
             deadline = time.monotonic() + timeout
@@ -1053,8 +1112,8 @@ class AccountClient:
         with self._condition:
             return self._session is not None
 
-    def token(self, *, expected_owner=None):
-        """Return a bearer for the expected account, refreshing before expiry."""
+    def token(self, *, expected_owner=None, deadline=None):
+        """Return a bearer, bounded by an optional monotonic deadline for renewal."""
         with self._condition:
             session = None if self._logout_in_progress else self._session
             if not session or (expected_owner is not None and
@@ -1062,7 +1121,7 @@ class AccountClient:
                 return None
             needs_refresh = session['expires_at'] <= self._clock() + 86400
         if needs_refresh:
-            self.refresh(_expected_token=session['token'])
+            self.refresh(_expected_token=session['token'], _deadline=deadline)
         with self._condition:
             session = None if self._logout_in_progress else self._session
             if not session or (expected_owner is not None and
@@ -1070,14 +1129,17 @@ class AccountClient:
                 return None
             return session['token']
 
-    def refresh(self, *, _expected_token=None):
+    def refresh(self, *, _expected_token=None, _deadline=None):
         """Rotate once; concurrent callers share the same result or error."""
         with self._condition:
             if self._logout_in_progress:
                 return False
             if self._refreshing:
                 while self._refreshing:
-                    self._condition.wait()
+                    remaining = None if _deadline is None else _deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        raise AccountError("timeout")
+                    self._condition.wait(remaining)
                 if self._last_refresh_error:
                     raise self._last_refresh_error
                 return not self._logout_in_progress and bool(self._session)
@@ -1085,12 +1147,15 @@ class AccountClient:
                 return False
             if _expected_token is not None and self._session["token"] != _expected_token:
                 return True
+            timeout = 15 if _deadline is None else min(15, _deadline - time.monotonic())
+            if timeout <= 0:
+                raise AccountError("timeout")
             token = self._session["token"]
             generation = self._generation
             self._refreshing = True
             self._last_refresh_error = None
         try:
-            session = self._call("POST", "/v1/auth/refresh", token=token)
+            session = self._call("POST", "/v1/auth/refresh", token=token, timeout=timeout)
             with self._condition:
                 if generation != self._generation:
                     return False
@@ -1132,13 +1197,17 @@ class AccountClient:
 
     def terms(self):
         """Fetch and validate the official terms metadata; call from a worker."""
-        try:
-            result = self._call("GET", "/v1/terms")
-        except AccountError as exc:
-            if exc.status in (404, 405):
-                raise AccountError("terms_unavailable", exc.status,
-                                   edge_request_id=exc.edge_request_id) from None
-            raise
+        for attempt in range(2):
+            try:
+                result = self._call("GET", "/v1/terms")
+                break
+            except AccountError as exc:
+                if exc.status in (404, 405):
+                    raise AccountError("terms_unavailable", exc.status,
+                                       edge_request_id=exc.edge_request_id) from None
+                if attempt == 0 and _retryable_login_request(exc):
+                    continue
+                raise
         version = result.get("version")
         url = result.get("url")
         if (not isinstance(version, str) or not 1 <= len(version) <= 128

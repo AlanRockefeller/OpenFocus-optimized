@@ -302,7 +302,7 @@ class MultiFocusFusion:
     def descriptor(self):
         return get_fusion(self.algorithm)
 
-    def __init__(self, algorithm: str = FUSION_DEFAULT, use_gpu: bool = False,
+    def __init__(self, algorithm: str = FUSION_DEFAULT, use_gpu: bool = True,
                  tile_enabled: bool = True, tile_block_size: int = 1024,
                  tile_overlap: int = 256, tile_threshold: int = 2048,
                  ai_batch_size: int = 2,
@@ -315,7 +315,7 @@ class MultiFocusFusion:
         
         Args:
             algorithm (str): 融合算法名称,可选 'guided_filter', 'dct', 'dtcwt', 'stackmffv3'
-            use_gpu (bool): 是否使用GPU加速(CUDA/ROCm/XPU/MPS),默认为False
+            use_gpu (bool): 是否优先使用GPU加速(OpenCL / CUDA / ROCm / XPU / MPS),默认为True并在不可用时回退CPU
             ai_batch_size (int): StackMFF V3 批量处理大小，默认为2
             exposure_match (bool): 融合前匹配整栈曝光；OpenFocus A/B/C 使用
                 处理序首帧，其余算法使用末帧。分块前统一计算，默认 True。
@@ -353,6 +353,7 @@ class MultiFocusFusion:
         self.prepared_cache = None
         self.ecc_warp_device = None
         self.registration_warp_devices = {}
+        self.deferred_alignment_seconds = 0.0
         self.retain_preparation = False
         # 资源偏好（'balanced' | 'responsive' | 'maximum'）：只影响并发、
         # 预取和预算，不改变任何输出几何或数值路径。
@@ -468,7 +469,8 @@ class MultiFocusFusion:
 
     def _base_frame_image(self, input_source,
                           which: Optional[str] = None,
-                          exposure_gains=None, deferred_exposure=False) -> Optional[np.ndarray]:
+                          exposure_gains=None, deferred_exposure=False, *,
+                          should_cancel=None) -> Optional[np.ndarray]:
         """取基底参考帧（末帧/首帧），统一到 float32 0-255 域。"""
         which = which if which in ("last", "first") else self.base_frame
         frame = None
@@ -503,7 +505,7 @@ class MultiFocusFusion:
         if frame is None:
             return None
         from core.source_frames import resolve_frame
-        frame = resolve_frame(frame)
+        frame = resolve_frame(frame, should_cancel=should_cancel)
         if (deferred_exposure and gain is not None and frame.dtype == np.uint8
                 and not any(item.dtype == np.uint16 for item in input_source)):
             frame = apply_exposure_gain(frame, gain)
@@ -592,7 +594,7 @@ class MultiFocusFusion:
 
 
     def _apply_base_correction(self, fused, input_source, exposure_gains=None,
-                               deferred_exposure=False):
+                               deferred_exposure=False, *, should_cancel=None, thread_count=None):
         """out += LP(I_base) − LP(out)：细节层不动，基底低频对齐参考帧。
 
         这是用户显式选择 base_frame='last'/'first' 时的可选后处理，
@@ -601,10 +603,12 @@ class MultiFocusFusion:
         """
         if fused is None or self.base_frame == "none":
             return fused
+        from core.registration import _check_cancel
         from core.resource_policy import require_memory
         require_memory(fused.size * 4 * 6, user_limit=memory_budget_bytes())
         which = self.base_frame
-        base = self._base_frame_image(input_source, which, exposure_gains, deferred_exposure)
+        base = self._base_frame_image(input_source, which, exposure_gains, deferred_exposure,
+                                      should_cancel=should_cancel)
         if base is None:
             return fused
         import cv2
@@ -621,15 +625,24 @@ class MultiFocusFusion:
         if base.ndim == 3 and base.shape[2] == 1:
             base = base[:, :, 0]
         out = fused if fused.dtype == np.float32 else fused.astype(np.float32)
-        sigma = self.BASE_CORRECTION_SIGMA
-        low_out = cv2.GaussianBlur(out, (0, 0), sigma)
-        low_base = cv2.GaussianBlur(base, (0, 0), sigma)
+        sigma = float(self.BASE_CORRECTION_SIGMA)
+        _check_cancel(should_cancel)
+        from utils.memory import scoped_opencv_threads
+
+        with scoped_opencv_threads(thread_count or None):
+            low_out = cv2.GaussianBlur(out, (0, 0), sigma)
+            _check_cancel(should_cancel)
+            low_base = cv2.GaussianBlur(base, (0, 0), sigma)
+        _check_cancel(should_cancel)
         if low_base.ndim == 2 and low_out.ndim == 3:
             low_base = low_base[:, :, None]
         elif low_base.ndim == 3 and low_out.ndim == 2:
             low_base = low_base[:, :, 0]
-        corrected = out + (low_base - low_out).reshape(out.shape)
-        return np.clip(corrected, 0, 255).astype(fused.dtype)
+        np.subtract(low_base, low_out, out=low_out)
+        corrected = low_out.reshape(out.shape)
+        np.add(out, corrected, out=corrected)
+        np.clip(corrected, 0, 255, out=corrected)
+        return corrected.astype(fused.dtype, copy=False)
 
     def _validate_dct_environment(self) -> None:
         """验证DCT融合依赖"""
@@ -684,7 +697,8 @@ class MultiFocusFusion:
         """Fuse under one cancellable lease, including preparation and publication."""
         # A focus callback receives the merger's 2D positions and their scale.
         from core.resource_policy import heavy_job
-        from core.registration import RegistrationCancelled, deferred_ecc_warp_accelerator
+        from core.registration import (RegistrationCancelled, deferred_alignment_timer,
+                                       deferred_ecc_warp_accelerator)
         from core.frame_storage import scratch_directory
         from utils.logging_setup import log_operation, image_result_details
         from contextlib import nullcontext
@@ -702,14 +716,19 @@ class MultiFocusFusion:
             self._fallback_reasons = ()
             self.ecc_warp_device = None
             self.registration_warp_devices = {}
+            self.deferred_alignment_seconds = 0.0
             try:
                 # Every method resolves deferred frames here, in whole images or tiles.
-                with deferred_ecc_warp_accelerator(self.use_gpu) as warp:
+                with deferred_alignment_timer() as align_timer, deferred_ecc_warp_accelerator(self.use_gpu) as warp:
                     result = self._fuse_under_lease(
                         input_source, img_resize, should_cancel, progress_callback, ecc_warp=warp, **kwargs)
             except RegistrationCancelled:
                 operation.cancel()
                 raise
+            self.deferred_alignment_seconds = align_timer.elapsed
+            if align_timer.warps:
+                _profile().set('deferred_alignment', seconds=round(align_timer.elapsed, 6),
+                               warps=align_timer.warps)
             if warp is not None and warp.gpu_warps:
                 self.ecc_warp_device = ('CPU / ' if warp.cpu_warps else '') + warp.device_name
                 self.registration_warp_devices = warp.devices_by_method
@@ -735,6 +754,8 @@ class MultiFocusFusion:
                 raise RegistrationCancelled()
 
         check_cancel()
+        from core.source_frames import SOURCE_CACHE
+        SOURCE_CACHE.adapt_to_memory()
         self._tile_grid = None
         supplied = kwargs.pop('parameters', None)
         values = dict(self.fusion_parameters)
@@ -893,8 +914,8 @@ class MultiFocusFusion:
         from core.source_frames import NativePreparedCache, TileExposureCache
         has_uint16 = any(frame.dtype == np.uint16 for frame in input_source)
         native_neural_tiles = native_neural_tiles and needs_tiles
-        # Small V3 stacks can use the same per-crop exposure path as large stacks.
-        tile_raw_exposure = (self.algorithm == 'stackmffv3' and self.exposure_match
+        # Small V3/V4 stacks can use the same per-crop exposure path as large stacks.
+        tile_raw_exposure = (self.algorithm in ('stackmffv3', 'stackmffv4') and self.exposure_match
                              and self.tile_enabled and needs_tiles and img_resize is None
                              and has_uint16)
         cached_preparation = self.prepared_cache
@@ -1078,15 +1099,40 @@ class MultiFocusFusion:
                     max(h, height), max(w, width), kwargs, count)
                 decode = max(frame_resolution_bytes(frame) for frame in input_source)
                 budget = memory_budget_bytes()
-                # Keep staging mandatory when the streamed peak exceeds RAM.
-                required = (fixed + worker + decode + source_cache_growth_bytes(input_source)
-                            > budget)
+                openfocus_native_family = self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')
+                if openfocus_native_family:
+                    # OpenFocus A/B/C stream without retaining decoded sources and
+                    # spill large transient planes above the shared frame RAM cap.
+                    cache_growth = 0
+                    if (img_resize is None
+                            and all(frame.dtype in (np.uint8, np.uint16) for frame in input_source)):
+                        worker = min(worker, policy.frame_ram_budget(policy.probe_memory()))
+                else:
+                    cache_growth = source_cache_growth_bytes(input_source)
+                required = fixed + worker + decode + cache_growth > budget
                 # Stage decodes that cannot fit the frame cache even on a
-                # machine that has spare RAM at the start of this render.
+                # machine that has spare RAM at the start of this render, or
+                # processed disk stacks in OpenFocus B when scratch space is
+                # healthy and total footprint stays within the cache ceiling.
+                from core import frame_storage
+                from core.frame_resolution_cache import NATIVE_PREPARED_FRAME_LIMIT_BYTES
                 expensive_decode = max(128 * 1024 ** 2, min(budget // 4, FRAME_RAM_BUDGET_BYTES))
-                stage = required or (method_b and decode > expensive_decode and any(
-                    frame_resolution_bytes(input_source[index]) > expensive_decode
-                    for index in indices))
+                total_disk_bytes = (
+                    sum(int(getattr(input_source[index], 'nbytes', 0)) for index in indices)
+                    if method_b else 0
+                )
+                has_processed_disk = (
+                    method_b
+                    and 32 * 1024 * 1024 <= total_disk_bytes <= NATIVE_PREPARED_FRAME_LIMIT_BYTES
+                    and any(isinstance(input_source[index], ProcessedFrame) for index in indices)
+                    and frame_storage.assess_scratch(0, total_disk_bytes, 0).get('status') == 'ok'
+                )
+                stage = required or has_processed_disk or (
+                    method_b and decode > expensive_decode and any(
+                        frame_resolution_bytes(input_source[index]) > expensive_decode
+                        for index in indices
+                    )
+                )
             if indices and stage:
                 sources = [input_source[index] for index in indices]
                 scope = current()
@@ -1149,7 +1195,7 @@ class MultiFocusFusion:
             kws = dict(kwargs)
             kws.pop('block_size', None)
             kws.pop('overlap', None)
-            if self.algorithm != 'stackmffv3':
+            if self.algorithm not in ('stackmffv3', 'stackmffv4'):
                 kws.pop('focus_callback', None)
             with _profile().stage('tiled'):
                 result = self._fuse_tiled(
@@ -1164,34 +1210,76 @@ class MultiFocusFusion:
             if not spec.neural:
                 height = max(h, img_resize[1]) if img_resize else h
                 width = max(w, img_resize[0]) if img_resize else w
+                openfocus_native_family = self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')
                 estimates = {}
+                fixed = per_worker = decode_peak = 0
                 if spec.resource_estimator:
                     fixed, per_worker = resolve_runner(spec.resource_estimator)(height, width, kwargs, count)
                     if streaming_sources:
-                        from core.source_frames import (frame_has_mapped_pixels, frame_resolution_bytes,
+                        from core.source_frames import (frame_resolution_bytes,
                                                         source_cache_growth_bytes)
-                        if (self.algorithm == 'openfocus_b' and img_resize is None
-                                and all(frame.dtype in (np.uint8, np.uint16) and frame_has_mapped_pixels(frame)
+                        if (openfocus_native_family and img_resize is None
+                                and all(frame.dtype in (np.uint8, np.uint16)
                                         for frame in input_source)):
-                            # Its integer depth and merge planes spill to scratch
-                            # above the transient RAM cap. Device paths separately
-                            # admit their own host staging and VRAM.
+                            # OpenFocus A/B/C spill large transient planes to disk above
+                            # the shared frame RAM cap; device passes admit separately.
                             per_worker = min(per_worker, policy.frame_ram_budget(policy.probe_memory()))
-                        per_worker += max(frame_resolution_bytes(frame) for frame in input_source)
-                        fixed += source_cache_growth_bytes(input_source)
+                        decode_peak = max(frame_resolution_bytes(frame) for frame in input_source)
+                        per_worker += decode_peak
+                        if not openfocus_native_family:
+                            fixed += source_cache_growth_bytes(input_source)
                     estimates = {'fixed_bytes': fixed, 'per_worker_bytes': per_worker}
-                plan = policy.plan_execution(
-                    policy.Workload(algorithm=self.algorithm, frames=count,
-                        height=height, width=width, channels=3, itemsize=np.dtype(first.dtype).itemsize,
-                        outer_tasks=count if spec.parallel_frames else 1, **estimates),
-                    preference=self.resource_preference,
-                    user_threads=kwargs.get('thread_count'),
-                    ram_budget_override=memory_budget_bytes())
+                workload = policy.Workload(
+                    algorithm=self.algorithm, frames=count,
+                    height=height, width=width, channels=3, itemsize=np.dtype(first.dtype).itemsize,
+                    outer_tasks=count if spec.parallel_frames else 1, **estimates,
+                )
+                try:
+                    plan = policy.plan_execution(
+                        workload,
+                        preference=self.resource_preference,
+                        user_threads=kwargs.get('thread_count'),
+                        ram_budget_override=memory_budget_bytes(),
+                    )
+                except policy.ResourceLimitError:
+                    # Resizing keeps both the source and resized planes in RAM.
+                    if (img_resize is not None or not openfocus_native_family
+                            or not policy.probe_memory().ram_known):
+                        raise
+                    import gc
+                    from core.source_frames import SOURCE_CACHE
+
+                    SOURCE_CACHE.clear()
+                    gc.collect()
+                    budget_now = memory_budget_bytes()
+                    if budget_now <= 0:
+                        raise
+                    min_fixed = fixed
+                    if streaming_sources:
+                        min_worker = max(1, decode_peak or min(per_worker, min(height, 128) * width * 64))
+                    else:
+                        min_worker = max(1, min(per_worker, min(height, 128) * width * 64))
+                    if min_fixed + min_worker > budget_now:
+                        raise
+                    plan = policy.plan_execution(
+                        policy.Workload(
+                            algorithm=self.algorithm, frames=count,
+                            height=height, width=width, channels=3,
+                            itemsize=np.dtype(first.dtype).itemsize,
+                            outer_tasks=1, fixed_bytes=min_fixed, per_worker_bytes=min_worker,
+                        ),
+                        preference=self.resource_preference,
+                        user_threads=1,
+                        ram_budget_override=budget_now,
+                    )
+                    log_action(
+                        'openfocus_low_ram_degrade', algorithm=self.algorithm,
+                        required_bytes=min_fixed + min_worker, budget_bytes=budget_now,
+                    )
                 # OpenFocus admits the whole serial reconstruction here, then
                 # admits its independent FirstPass producers separately. Its
                 # global smoothing/pyramid maps are not live per producer.
-                kwargs['thread_count'] = (plan.native_threads if self.algorithm in
-                    ('openfocus_a', 'openfocus_b', 'openfocus_c') else plan.workers)
+                kwargs['thread_count'] = (plan.native_threads if openfocus_native_family else plan.workers)
                 if spec.ordered_plan:
                     kwargs['execution_plan'] = plan
             kwargs['should_cancel'] = should_cancel
@@ -1215,7 +1303,8 @@ class MultiFocusFusion:
         check_cancel()
         with _profile().stage('base_correction'):
             result = self._apply_base_correction(result, input_source, exposure_gains_,
-                                                 deferred_exposure)
+                                                 deferred_exposure, should_cancel=should_cancel,
+                                                 thread_count=kwargs.get('thread_count'))
         check_cancel()
         if streaming_sources:
             from core.source_frames import validate_frame_source
@@ -1348,6 +1437,35 @@ class MultiFocusFusion:
             device_callback=self._record_openfocus_device,
         )
     
+    def _fuse_stackmffv4(self,
+                         input_source: Union[str, List[np.ndarray]],
+                         img_resize: Optional[Tuple[int, int]] = None,
+                         model_path: Optional[str] = 'weights/stackmff_v4_flash.onnx',
+                         mode: str = 'soft',
+                         should_cancel=None,
+                         progress_callback=None,
+                         **kwargs) -> np.ndarray:
+        """StackMFF V4 (StreamFocusNet Flash) order-invariant fusion."""
+        from fusion_methods.stackmffv4 import DEFAULT_WEIGHTS, _stackmffv4_impl
+
+        if not model_path or model_path == DEFAULT_WEIGHTS:
+            model_path = resource_path('weights', os.path.basename(DEFAULT_WEIGHTS))
+
+        return _stackmffv4_impl(
+            input_source,
+            img_resize,
+            model_path,
+            self.use_gpu,
+            mode=mode,
+            should_cancel=should_cancel,
+            progress_callback=progress_callback,
+            thread_count=kwargs.get('thread_count'),
+            resource_preference=self.resource_preference,
+            execution_plan=kwargs.get('execution_plan'),
+            focus_callback=kwargs.get('focus_callback'),
+            tile_plan=kwargs.get('tile_plan'),
+        )
+
     def _fuse_stackmffv3(self,
                          input_source: Union[str, List[np.ndarray]],
                          img_resize: Optional[Tuple[int, int]] = None,
@@ -1782,7 +1900,9 @@ class MultiFocusFusion:
                 depth_threads = min(depth_threads, thread_count)
             global_depth = depth_map(depth_images, None, kernel, smoothing, should_cancel,
                                      thread_count=depth_threads, half_resolution=True,
-                                     preserve_detail=True, feather=kwargs.get('feather', 3))
+                                     preserve_detail=True, feather=kwargs.get('feather', 3),
+                                     use_gpu=self.use_gpu,
+                                     device_callback=self._record_openfocus_device)
             del depth_images
 
         if get_fusion(algorithm).resource_estimator:
@@ -1823,6 +1943,11 @@ class MultiFocusFusion:
             # Directory tiles decode full source frames. Serializing them keeps
             # simultaneous full-frame decodes out of the tile-only budget.
             optimal_threads = 1
+        elif (self.use_gpu and algorithm in OPENCL_FUSION_ALGORITHMS
+              and optimal_threads > 2 and ensure_openfocus_gpu_available()):
+            # OpenCL device work serializes on _device_lock; keeping at most two
+            # tile workers avoids holding many cropped stacks in RAM at once.
+            optimal_threads = 2
         acc = create_frame((h, w, channels), np.float32)
         weight = create_frame((h, w, 1), np.float32)
         acc[...] = 0
@@ -2073,7 +2198,9 @@ class MultiFocusFusion:
         count = len(imgs) if imgs is not None else len(files)
         from core.resource_policy import plan_neural_tiles, require_memory
         from fusion_methods.neural_runtime import (apply_inference_budget,
-                                                   estimate_inference_bytes, resolve_job_device)
+                                                   estimate_inference_bytes,
+                                                   estimate_linear_inference_bytes,
+                                                   resolve_job_device)
         from fusion_methods.neural_common import ATTENTION_PAD_ALIGN
         profile = _profile()
         requested_device = resolve_job_device(self.use_gpu)
@@ -2081,7 +2208,10 @@ class MultiFocusFusion:
         if mode_normalizer is not None:
             kwargs['mode'] = mode_normalizer(
                 kwargs.get('mode', self.fusion_parameters.get('mode', 'soft')))
-        hard_pick = self.algorithm == 'stackmffv3' and kwargs.get('mode') == 'hard'
+        hard_pick = self.algorithm in ('stackmffv3', 'stackmffv4') and kwargs.get('mode') == 'hard'
+        inference_estimator = (estimate_linear_inference_bytes
+                               if self.algorithm == 'stackmffv4'
+                               else estimate_inference_bytes)
 
         # Touch accumulator pages before reading the final child headroom.
         # Alignment, prepared frames and existing caches also belong to that
@@ -2112,7 +2242,7 @@ class MultiFocusFusion:
         with profile.stage('plan_neural_tiles'):
             block_size, tile_plan = plan_neural_tiles(
                 count, h, w, channels, block_size, requested_device,
-                estimate_inference_bytes, directory=imgs is None,
+                inference_estimator, directory=imgs is None,
                 itemsize=(max(frame.dtype.itemsize for frame in imgs)
                           if imgs is not None else np.dtype(out_dtype).itemsize),
                 source_resolution_bytes=source_resolution, source_cache_bytes=source_cache,
@@ -2369,6 +2499,17 @@ class MultiFocusFusion:
             focus_callback(focus, count - 1)
         return fused[:, :, 0] if channels == 1 else fused
 
+    def _fuse_tiled_stackmffv4(self, imgs, img_dir, h, w,
+                               channels, block_size, overlap, **kwargs):
+        """StackMFF V4 tiles: single-scale probability blend/pick, one inference per tile."""
+        from fusion_methods.stackmffv4 import DEFAULT_WEIGHTS, normalize_mode
+
+        return self._fuse_tiled_neural(
+            imgs, img_dir, h, w, channels, block_size, overlap,
+            label="StackMFF V4",
+            default_weights=self.descriptor.weights or DEFAULT_WEIGHTS,
+            mode_normalizer=normalize_mode, **kwargs)
+
     def _fuse_tiled_ai_batched(self, imgs, img_dir, h, w,
                                channels, block_size, overlap, **kwargs):
         """StackMFF V3 tiles: probability blend/pick, one inference per tile."""
@@ -2436,7 +2577,7 @@ class MultiFocusFusion:
 # 便捷函数
 def fuse_images(input_source: Union[str, List[np.ndarray]],
                 algorithm: str = FUSION_DEFAULT,
-                use_gpu: bool = False,
+                use_gpu: bool = True,
                 img_resize: Optional[Tuple[int, int]] = None,
                 tile_enabled: Optional[bool] = None,
                 tile_block_size: Optional[int] = None,
@@ -2451,7 +2592,7 @@ def fuse_images(input_source: Union[str, List[np.ndarray]],
     Args:
         input_source: 图像源(目录路径或图像列表)
             algorithm: 融合算法 ('guided_filter', 'dct', 'dtcwt', 'stackmffv3')
-        use_gpu: 是否使用GPU（当前版本将自动切换到CPU）
+        use_gpu: 是否优先使用GPU加速（不可用时自动回退CPU，默认True）
         img_resize: 目标尺寸
         ai_batch_size: StackMFF V3 批量处理大小（默认2）
         mode: StackMFF V3 输出模式，'soft'（概率加权，默认）或 'hard'（argmax）

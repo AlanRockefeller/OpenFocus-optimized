@@ -10,10 +10,10 @@ from core.recipes import capture_recipe, load_recipe, run_recipe, save_recipe, v
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH
 
 
-def _stack(folder, count=2):
+def _stack(folder, count=2, edge=64):
     folder.mkdir()
     for index in range(count):
-        image = np.zeros((64, 64, 3), dtype=np.uint8)
+        image = np.zeros((edge, edge, 3), dtype=np.uint8)
         image[8 + index * 8:40 + index * 8, 8:40] = 100 + index * 50
         assert cv2.imwrite(str(folder / f"{index}.png"), image)
 
@@ -50,13 +50,32 @@ def test_capture_relocate_and_execute(tmp_path):
     assert cv2.imread(str(moved / "result.png")) is not None
 
 
+def test_captured_recipe_replays_watermarked_output(tmp_path):
+    stack = tmp_path / 'stack'
+    _stack(stack, edge=256)
+    plain = tmp_path / 'plain.png'
+    marked = tmp_path / 'marked.png'
+    recipe = tmp_path / 'watermark.json'
+    base = ['-i', str(stack), '--align', 'none', '--cpu']
+    assert run_cli([*base, '-o', str(plain)]) == 0
+    capture_recipe(recipe, [*base, '-o', str(marked), '--watermark=-OpenFocus',
+                            '--watermark-opacity', '0.75', '--watermark-density', 'dense'])
+
+    assert run_recipe(recipe) == 0
+    plain_pixels = cv2.imread(str(plain))
+    marked_pixels = cv2.imread(str(marked))
+    assert marked_pixels is not None
+    assert marked_pixels.shape == plain_pixels.shape
+    assert not np.array_equal(plain_pixels, marked_pixels)
+
+
 def test_command_create_and_batch_dry_run(tmp_path):
     _stack(tmp_path / "stack")
     recipe = tmp_path / "recipe.json"
     assert run_cli(["recipe", "create", str(recipe), "-i", str(tmp_path / "stack"),
-                    "-d", str(tmp_path / "results"), "-m", "dct", "--experimental"]) == 0
+                    "-d", str(tmp_path / "results"), "-m", "stackmffv4", "--experimental"]) == 0
     options = load_recipe(recipe)['options']
-    assert options['method'] == 'dct'
+    assert options['method'] == 'stackmffv4'
     assert 'experimental' not in options
     assert run_cli(["recipe", "run", str(recipe), "--dry-run"]) == 2
     assert run_cli(["recipe", "run", str(recipe), "--dry-run", "--experimental"]) == 0
@@ -141,11 +160,13 @@ def test_recipe_preserves_grouping_and_output_sharpening(tmp_path, monkeypatch):
     from utils import output_sharpen
 
     strengths = []
+    thread_counts = []
     sharpen_output = output_sharpen.sharpen_output
 
-    def record_strength(image, should_cancel=None, *, strength):
+    def record_strength(image, should_cancel=None, *, strength, thread_count):
         strengths.append(strength)
-        return sharpen_output(image, should_cancel, strength=strength)
+        thread_counts.append(thread_count)
+        return sharpen_output(image, should_cancel, strength=strength, thread_count=thread_count)
 
     monkeypatch.setattr(output_sharpen, 'sharpen_output', record_strength)
     _stack(tmp_path / "stack", count=4)
@@ -161,6 +182,7 @@ def test_recipe_preserves_grouping_and_output_sharpening(tmp_path, monkeypatch):
     assert run_recipe(path, experimental=True) == 0
     assert cv2.imread(str(tmp_path / "out.png")) is not None
     assert strengths == [175]
+    assert thread_counts == [1]
 
 
 @pytest.mark.parametrize('version', [1, 2])

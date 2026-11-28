@@ -70,6 +70,18 @@ def test_tile_history_undo_redo_is_exact_at_16bit():
     assert history.redo() and (tgt == painted).all()
 
 
+def _release_call_before_error(raised):
+    """Let a failed call's frames go before its MemoryError does.
+
+    Python 3.10 clears a MemoryError before hiding it from the garbage
+    collector. Clearing releases the traceback, the failed call's frames and
+    their stored tiles, whose finalizers run Python code. A collection that
+    starts there frees the exception a second time and the interpreter
+    crashes. Python 3.11 and later hide the exception first.
+    """
+    raised.value.__traceback__ = None
+
+
 def _document(frames=None, result=None, **kwargs):
     frames = frames or [np.full((64, 64, 3), v, np.uint8)
                         for v in (60, 220)]
@@ -733,9 +745,10 @@ def test_dialog_stroke_and_apply_publish_once(qapp):
     dlg.end_stroke()
     assert dlg.doc.is_dirty
     assert dlg.btn_apply.isEnabled()
+    expected_shape = dlg.doc.base.shape
     assert dlg._apply() is True
     assert len(published) == 1
-    assert published[0][1].shape == dlg.doc.base.shape
+    assert published[0][1].shape == expected_shape
     dlg.close()
 
 
@@ -1057,7 +1070,7 @@ def test_render_completion_attaches_provenance(qapp, monkeypatch):
 
     w = W()
     manager = RenderManager(w)
-    manager._hide_progress_bar = lambda: None
+    manager._hide_progress_bar = lambda *, produced_output=False: None
     manager._restore_ui_controls = lambda: None
     manager._dispose_worker = lambda: None
     manager._compare_mode = False
@@ -1721,8 +1734,9 @@ def test_undo_metadata_failure_preserves_pixels_and_history(monkeypatch):
         raise MemoryError('injected metadata allocation failure')
 
     monkeypatch.setattr(RetouchDocument, '_trim_redo', fail)
-    with pytest.raises(MemoryError):
+    with pytest.raises(MemoryError) as raised:
         doc.undo()
+    _release_call_before_error(raised)
     np.testing.assert_array_equal(doc.working, pixels)
     assert doc.history._undo is undo and not doc.can_redo
     assert doc._cursor == cursor and doc._operations is operations
@@ -1744,10 +1758,84 @@ def test_stroke_copy_failure_aborts_and_allows_retry(monkeypatch):
 
     monkeypatch.setattr(doc.history, '_tile_copy', fail_second)
     assert doc.begin_stroke(30, 30)
-    with pytest.raises(MemoryError):
+    with pytest.raises(MemoryError) as raised:
         doc.stroke_to(200, 30)
+    _release_call_before_error(raised)
     np.testing.assert_array_equal(doc.working, image)
     assert not doc.stroke_active and not doc.can_undo
     monkeypatch.setattr(doc.history, '_tile_copy', original)
     assert doc.begin_stroke(30, 30)
     assert doc.end_stroke() == 'committed'
+
+
+def test_retouch_filmstrip_fits_64px_thumbnails_labels_and_scrollbar(qapp):
+    from PyQt6.QtCore import QSize
+
+    dlg, _ = _dialog(qapp)
+    try:
+        assert dlg.frame_list.iconSize() == QSize(64, 64)
+        grid = dlg.frame_list.gridSize()
+        label_h = max(18, dlg.frame_list.fontMetrics().height() + 4)
+        sb_h = max(14, dlg.frame_list.horizontalScrollBar().sizeHint().height())
+        assert grid.width() == 80
+        assert grid.height() >= 64 + label_h + 10
+        assert dlg.frame_list.height() >= grid.height() + sb_h
+        assert dlg.btn_prev.width() >= 32
+        assert dlg.btn_next.width() >= 32
+        for row in range(dlg.frame_list.count()):
+            hint = dlg.frame_list.item(row).sizeHint()
+            assert hint.height() >= 64 + dlg.frame_list.fontMetrics().height() + 8
+    finally:
+        dlg._allow_close = True
+        dlg.close()
+        dlg.deleteLater()
+
+
+def test_sharpness_worker_uses_bounded_preview_and_emits_progress(qapp, monkeypatch, tmp_path):
+    import cv2
+    from core.registration import PerspectiveWarp
+    from core.render_context import SourceFrame
+    from core.source_frames import ProcessedFrame, scan_source
+    from dialogs.retouch import _SharpnessWorker
+    import core.source_frames as sf
+
+    frames = []
+    for idx in range(2):
+        path = tmp_path / f"slice_{idx}.png"
+        img = np.zeros((120, 160, 3), dtype=np.uint8)
+        img[20:100, 30:130] = 60 + idx * 80
+        assert cv2.imwrite(str(path), img)
+        raw = scan_source(str(path))[0]
+        warped = ProcessedFrame(
+            raw,
+            PerspectiveWarp(
+                raw,
+                (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+                "float32",
+                (160, 120),
+            ),
+            (120, 160),
+            raw.dtype,
+        )
+        frames.append(SourceFrame(frame_id=f"{idx}", name=f"slice_{idx}.png", image=warped))
+
+    def forbid_full_resolve(*_args, **_kwargs):
+        raise AssertionError("Sharpness worker must not resolve full-resolution warped frames")
+
+    monkeypatch.setattr(sf, "resolve_frame", forbid_full_resolve)
+
+    worker = _SharpnessWorker(frames, request_id=7, preview_side=96)
+    seen_progress = []
+    seen_maps = []
+    errors = []
+    worker.progress.connect(lambda req, done, total: seen_progress.append((req, done, total)))
+    worker.ready.connect(lambda req, maps: seen_maps.append((req, maps)))
+    worker.failed.connect(lambda req, err: errors.append((req, err)))
+    worker.run()
+
+    assert errors == []
+    assert seen_progress == [(7, 1, 2), (7, 2, 2)]
+    assert len(seen_maps) == 1
+    assert set(seen_maps[0][1]) == {0, 1}
+    for m in seen_maps[0][1].values():
+        assert max(m.shape[:2]) <= 96

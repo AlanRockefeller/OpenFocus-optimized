@@ -48,21 +48,21 @@ need_ram free_ram need_disk free_disk in_flight ram_budget vram_budget rss_bytes
 peak_rss_bytes available_ram_bytes total_ram_bytes fixed_bytes per_worker_bytes
 inference_bytes ram_ceiling waited_ms exit_code total_bytes radius sigma threshold levels
 iterations kernel_size strength quality compression downscale width height smoothing feather N
-max_shift_ratio rotation magnification reference_frame exposure_reference_index
+max_shift_ratio max_shift_x_ratio max_shift_y_ratio max_rotation_deg max_scale_change rotation magnification reference_frame exposure_reference_index
 tile_block_size tile_overlap tile_threshold ai_batch_size registration_downscale_width
 group_number group_size group_overlap load_scale_factor roi_base_index button
 angle_dx angle_dy pixel_dx pixel_dy'''.split())
 _SHAPES = frozenset(('shape', 'first_shape'))
 _DTYPES = frozenset(('uint8', 'uint16', 'uint32', 'int8', 'int16', 'int32', 'float16', 'float32', 'float64', 'bool'))
 _NESTED = frozenset(('settings', 'parameters', 'fusion_parameters', 'registration_parameters'))
-_METHODS = frozenset('''stackmffv3 stackmffv2 stackmff openfocus_a openfocus_b
+_METHODS = frozenset('''stackmffv4 stackmffv3 stackmffv2 stackmff openfocus_a openfocus_b
 openfocus_c guided_filter gfgfgf dct dtcwt none homography ecc openfocus both'''.split())
 _METHOD_FIELDS = frozenset(('method', 'algorithm', 'registration', 'align', 'alignment'))
 _BOOL_FIELDS = frozenset(('preview', 'use_gpu', 'gpu_requested', 'cancelled', 'tile_enabled',
     'roi_only', 'reverse_order', 'fallback', 'fallback_cpu', 'exposure_match',
     'sharpen_output', 'reverse_registration', 'source_order_reversed', 'sensor_denoise',
     'defect_mask', 'flat_field', 'grouped', 'need_fusion', 'full_frame_roi',
-    'alignment_reused', 'alignment_computed'))
+    'alignment_reused', 'alignment_computed', 'auto_crop'))
 _CONTROLS = frozenset('''fusion_method alignment_method render compare_all quick_preview
 exposure_match base_correct reverse_order sharpen_output wipe source_frame result_frame roi'''.split())
 _CONTROL_ID = re.compile(r'^[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*){0,20}$')
@@ -79,6 +79,7 @@ _ENUMS = {
     'action': frozenset(('press', 'move', 'release', 'scroll')),
     'error_category': frozenset(('resource_limit', 'memory', 'os', 'value', 'runtime', 'other')),
     'error_origin': frozenset(('child_worker', 'child_setup_or_transfer', 'child_exit')),
+    'interpolation': frozenset(('lanczos', 'cubic', 'linear')),
     'render_stage': frozenset(('prepare', 'align', 'fuse', 'finish', 'finalize', 'publish', 'unknown')),
     'resource_status': frozenset(('unknown', 'insufficient')),
 }
@@ -88,13 +89,14 @@ _GPU_MODEL = re.compile(r'^(?:NVIDIA (?:GeForce (?:RTX|GTX) [1-9][0-9]{2,3}(?: T
 _STACK_FUNCTIONS = {
     'workers.py': frozenset(('run', '_run_admitted')),
     'registration.py': frozenset(('_align_homography_impl', 'align', 'register')),
-    'multi_focus_fusion.py': frozenset(('fuse', '_fuse_tiled_ai_batched', '_fuse_stackmffv3', '_fuse_openfocus_a', '_fuse_openfocus_b', '_fuse_openfocus_c')),
+    'multi_focus_fusion.py': frozenset(('fuse', '_fuse_tiled_ai_batched', '_fuse_tiled_stackmffv4', '_fuse_stackmffv4', '_fuse_stackmffv3', '_fuse_openfocus_a', '_fuse_openfocus_b', '_fuse_openfocus_c')),
     'image_loader.py': frozenset(('load_from_filepaths', 'load_from_folder', 'load_from_video', 'load_linear_raw_stack')),
-    'render_process.py': frozenset(('run', '_run_process', '_render_child')),
+    'render_process.py': frozenset(('run', '_run_process', '_render_child', '_run_decoded_render_job')),
     'resource_policy.py': frozenset(('require_memory', 'plan_execution')),
     'source_frames.py': frozenset(('resolve', 'decode', 'full_resolution', '_decode', 'resolve_frame')),
     'batch_converter.py': frozenset(('convert_one', 'convert_batch', '_decode', '_decode_tiff')),
     'stackmffv3.py': frozenset(('fuse', '_blend_tile')),
+    'stackmffv4.py': frozenset(('fuse', '_blend_tile')),
     'depth_map.py': frozenset(('compute_focus_index',)),
     'cli.py': frozenset(('_run_with_logging', 'main')),
 }

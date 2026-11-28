@@ -24,7 +24,9 @@ from dialogs.mosaic_mask import MosaicMaskDialog
 from core.registration import RegistrationCancelled
 from core.resource_policy import heavy_job, require_memory
 from locales import trans
+from ui.context_help import register_help_target
 from utils.image_utils import cv2_to_pixmap, imwrite_auto
+from utils.memory import InsufficientMemoryError
 from utils.settings_store import (get_last_dialog_dir, image_save_dir, image_save_filter,
                                   remember_image_save, set_last_dialog_dir)
 from utils.path_identity import same_path
@@ -465,6 +467,14 @@ class MosaicDialog(QDialog):
         self.add_outputs.clicked.connect(self._add_outputs)
         self.remove.clicked.connect(self._remove_selected)
         self.grid_apply.clicked.connect(self._apply_grid)
+        register_help_target(panel, "mosaic_layout")
+        register_help_target(assistant, "mosaic_align")
+        register_help_target(self.canvas, "mosaic_align")
+        register_help_target(self.auto, "mosaic_align")
+        register_help_target(self.cp_button, "mosaic_control_points")
+        register_help_target(self.mask_button, "mosaic_mask")
+        register_help_target(self.preview_button, "mosaic_export")
+        register_help_target(self.save, "mosaic_export")
         for control in (self.grid_rows, self.grid_cols):
             control.valueChanged.connect(self._refresh_controls)
         self.auto.clicked.connect(self._auto_align)
@@ -536,8 +546,9 @@ class MosaicDialog(QDialog):
     def _run(self, operation, status, success, settled=None):
         if self.worker is not None:
             return
+        from ui.progress import show_waiting
         self.status.setText(status)
-        self.progress.setRange(0, 0)
+        show_waiting(self.progress)
         worker = _Worker(operation, self)
         self.worker = worker
         worker.progress.connect(self._progress)
@@ -867,7 +878,7 @@ class MosaicDialog(QDialog):
             cached = existing.get(id(frame.preview))
             pixmap = cached[1] if cached is not None and cached[0] is frame.preview else cv2_to_pixmap(frame.preview)
             if pixmap.isNull():
-                raise MemoryError('Could not create mosaic preview pixmap')
+                raise InsufficientMemoryError('Could not create mosaic preview pixmap')
             result.append(pixmap)
         return result
 
@@ -1133,7 +1144,7 @@ class MosaicDialog(QDialog):
                 return
             pixmap = cv2_to_pixmap(image)
             if pixmap.isNull():
-                raise MemoryError('Could not create mosaic preview pixmap')
+                raise InsufficientMemoryError('Could not create mosaic preview pixmap')
             self._plan, self._plan_revision = captured, revision
             self._show_placement()
             self._updating = True
