@@ -436,6 +436,8 @@ _ADAPTER = 'core.algorithm_adapters:'
 _ALIGN_FAILURE = ParameterSpec('failure_policy', 'label_align_failure_policy', 'continue', choices=('continue', 'fail'), choice_labels=('align_failure_continue', 'align_failure_fail'))
 _ALIGN_SHIFT_X = ParameterSpec('max_shift_x_ratio', 'label_align_max_shift_x', 0.25, 0.0, 1.0, 0.01, 2, hint_key='align_max_shift_x_hint')
 _ALIGN_SHIFT_Y = ParameterSpec('max_shift_y_ratio', 'label_align_max_shift_y', 0.25, 0.0, 1.0, 0.01, 2, hint_key='align_max_shift_y_hint')
+_OPENFOCUS_SHIFT_X = ParameterSpec('max_shift_x_ratio', 'label_align_max_shift_x', 0.03, 0.0, 1.0, 0.01, 2, hint_key='align_max_shift_x_hint')
+_OPENFOCUS_SHIFT_Y = ParameterSpec('max_shift_y_ratio', 'label_align_max_shift_y', 0.03, 0.0, 1.0, 0.01, 2, hint_key='align_max_shift_y_hint')
 _ALIGN_MAX_ROT = ParameterSpec('max_rotation_deg', 'label_align_max_rotation', 15.0, 0.0, 180.0, 0.5, 1, hint_key='align_max_rotation_hint')
 _ALIGN_MAX_SCALE = ParameterSpec('max_scale_change', 'label_align_max_scale_change', 0.15, 0.0, 1.0, 0.01, 2, hint_key='align_max_scale_change_hint')
 _ALIGN_AUTO_CROP = ParameterSpec('auto_crop', 'label_align_auto_crop', True, choices=(True, False), hint_key='align_auto_crop_hint')
@@ -457,7 +459,7 @@ register_fusion(FusionAlgorithm(
     neural=True, roi=_ADAPTER + 'roi_neural', promotes_color=True,
     tile_decider=_ADAPTER + 'neural_needs_tiles', tile_runner=_FUSION_CLASS + '_fuse_tiled_stackmffv4',
     depth_planner='core.depth_map:_plan_stackmffv4_depth', weights='weights/stackmff_v4_flash.onnx',
-    category='ai', family='stackmff', streaming_sources=True, experimental=False, legacy=False))
+    category='ai', family='stackmff', streaming_sources=True, experimental=True, legacy=False))
 register_fusion(FusionAlgorithm(
     'stackmffv3', 'radio_stackmff', 'StackMFF V3', 'StackMFFV3',
     _FUSION_CLASS + '_fuse_stackmffv3', (_MODE, _V3_SCALE),
@@ -479,5 +481,5 @@ register_fusion(FusionAlgorithm('dtcwt', 'radio_dtcwt', 'DTCWT', 'DTCWT', _FUSIO
 register_registration(RegistrationAlgorithm('none', 'check_align_none', '', hint_key='check_align_none_hint'))
 register_registration(RegistrationAlgorithm('homography', 'check_align_homography', 'Homography', _ADAPTER + 'registration_homography', _PERSPECTIVE_ALIGN_PARAMS, hint_key='check_align_homography_hint'))
 register_registration(RegistrationAlgorithm('ecc', 'check_align_ecc', 'ECC', _ADAPTER + 'registration_ecc', _PERSPECTIVE_ALIGN_PARAMS, hint_key='check_align_ecc_hint'))
-register_registration(RegistrationAlgorithm('openfocus', 'check_align_of', 'OpenFocusAlign', _ADAPTER + 'registration_openfocus', (ParameterSpec('max_shift_ratio', 'label_align_shift_limit', .03, 0, 1, .01, 2), ParameterSpec('rotation', 'label_align_rotation', 0., 0, 180, .1, 2, hint_key='align_rotation_hint'), ParameterSpec('magnification', 'label_align_magnification', 5., 0, 99, .1, 2, hint_key='align_magnification_hint'), _ALIGN_FAILURE, ParameterSpec('reference_frame', 'label_align_reference_frame', 1, 1, 1000000, hint_key='align_reference_frame_hint')), hint_key='check_align_of_hint'))
+register_registration(RegistrationAlgorithm('openfocus', 'check_align_of', 'OpenFocusAlign', _ADAPTER + 'registration_openfocus', (_OPENFOCUS_SHIFT_X, _OPENFOCUS_SHIFT_Y, ParameterSpec('rotation', 'label_align_rotation', 0., 0, 180, .1, 2, hint_key='align_rotation_hint'), ParameterSpec('magnification', 'label_align_magnification', 5., 0, 99, .1, 2, hint_key='align_magnification_hint'), _ALIGN_AUTO_CROP, _ALIGN_INTERP, _ALIGN_FAILURE, ParameterSpec('reference_frame', 'label_align_reference_frame', 1, 1, 1000000, hint_key='align_reference_frame_hint')), hint_key='check_align_of_hint'))
 register_registration(RegistrationAlgorithm('both', 'check_align_both', 'Homography_ECC', steps=('homography', 'ecc'), hint_key='check_align_both_hint'))

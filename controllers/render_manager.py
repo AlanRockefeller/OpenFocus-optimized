@@ -2411,6 +2411,7 @@ class RenderManager:
                             source_indices=ctx.get("included"),
                             frame_ids=ctx.get("frame_ids"),
                             source_revision=ctx.get("source_revision", 0),
+                            source_content_revision=ctx.get("source_content_revision"),
                             parameters=ctx.get("parameters"),
                             fusion_details=getattr(self.worker, 'fusion_details', None),
                             registration_details=registration_details,
@@ -2526,7 +2527,7 @@ class RenderManager:
                 QApplication.alert(window)
                 if not preview and not compare:
                     from utils.sound_notify import play_completion_sound
-                    play_completion_sound(bool(getattr(window, "render_complete_sound", False)))
+                    play_completion_sound(bool(getattr(window, "render_complete_sound", True)))
 
                 # Crash auto-recovery: new outputs refresh the snapshot
                 from utils import recovery
@@ -2829,7 +2830,9 @@ class RenderManager:
             aligned=bool(registration_performed or (ctx.get("roi") and ctx.get("aligned"))),
             roi_rect=ctx.get("roi_rect"), frame_ids=ctx.get("frame_ids"),
             roi_mode=ctx.get("roi_mode"), source_indices=ctx.get("included"),
-            source_revision=ctx.get("source_revision", 0), parameters=ctx.get("parameters"),
+            source_revision=ctx.get("source_revision", 0),
+            source_content_revision=ctx.get("source_content_revision"),
+            parameters=ctx.get("parameters"),
             pixel_size_um=ctx.get("pixel_size_um"), source_px_um=ctx.get("source_px_um"),
             source_scale_factor=ctx.get("source_scale_factor", 1.0),
             icc_profile=ctx.get("icc_profile", b""),
@@ -3078,7 +3081,7 @@ class RenderManager:
         if isinstance(window, QWidget):
             QApplication.alert(window)
         from utils.sound_notify import play_completion_sound
-        play_completion_sound(bool(getattr(window, "render_complete_sound", False)))
+        play_completion_sound(bool(getattr(window, "render_complete_sound", True)))
         if failures and getattr(self, "_render_interactive", True):
             details = "\n".join(f"{self.algo_display_name(method)}: {reason}"
                                  for method, reason in failures)

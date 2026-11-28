@@ -219,14 +219,16 @@ class AlgorithmParameterPanel(QWidget):
                 continue
             if spec.choices:
                 label, editor, button = self._build_field(spec, resolved[spec.key], compact=True)
-                row_layout = QHBoxLayout()
-                row_layout.setContentsMargins(0, 0, 0, 0)
-                row_layout.setSpacing(6)
-                row_layout.addWidget(label)
-                row_layout.addWidget(editor, 1)
+                self._form.addWidget(label, grid_row, 0, Qt.AlignmentFlag.AlignVCenter)
                 if button is not None:
+                    row_layout = QHBoxLayout()
+                    row_layout.setContentsMargins(0, 0, 0, 0)
+                    row_layout.setSpacing(6)
+                    row_layout.addWidget(editor, 1)
                     row_layout.addWidget(button)
-                self._form.addLayout(row_layout, grid_row, 0, 1, 5)
+                    self._form.addLayout(row_layout, grid_row, 1, 1, 4)
+                else:
+                    self._form.addWidget(editor, grid_row, 1, 1, 4, Qt.AlignmentFlag.AlignVCenter)
                 grid_row += 1
                 idx += 1
                 continue
@@ -259,15 +261,17 @@ class AlgorithmParameterPanel(QWidget):
                     self._form.addWidget(ed1, grid_row, 3, Qt.AlignmentFlag.AlignVCenter)
                     j += 2
                 else:
-                    row_layout = QHBoxLayout()
-                    row_layout.setContentsMargins(0, 0, 0, 0)
-                    row_layout.setSpacing(6)
-                    row_layout.addWidget(lbl0)
-                    row_layout.addWidget(ed0)
+                    self._form.addWidget(lbl0, grid_row, 0, Qt.AlignmentFlag.AlignVCenter)
                     if btn0 is not None:
+                        row_layout = QHBoxLayout()
+                        row_layout.setContentsMargins(0, 0, 0, 0)
+                        row_layout.setSpacing(6)
+                        row_layout.addWidget(ed0)
                         row_layout.addWidget(btn0)
-                    row_layout.addStretch(1)
-                    self._form.addLayout(row_layout, grid_row, 0, 1, 5)
+                        row_layout.addStretch(1)
+                        self._form.addLayout(row_layout, grid_row, 1, 1, 4)
+                    else:
+                        self._form.addWidget(ed0, grid_row, 1, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
                     j += 1
                 grid_row += 1
             idx = run_end
@@ -288,8 +292,8 @@ class AlgorithmParameterPanel(QWidget):
                 editor.setSizeAdjustPolicy(
                     QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
                 editor.setMinimumContentsLength(8)
-                editor.setMinimumWidth(0)
-                editor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                editor.setMinimumWidth(92)
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 for index, choice in enumerate(spec.choices):
                     text = trans.t(spec.choice_labels[index]) if spec.choice_labels else str(choice)
                     editor.addItem(text, choice)
