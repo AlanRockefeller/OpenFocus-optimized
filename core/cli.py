@@ -903,10 +903,7 @@ def _fuse_stack_admitted_body(images, args):
             depth_frames, flipped = sort_frames_for_openfocus(
                 depth_frames, fusion_order)
         args._depth_frames = depth_frames
-        args._depth_paths = None
-        paths = getattr(args, "_stack_paths", None)
-        if paths and len(paths) == len(depth_frames):
-            args._depth_paths = list(paths)[::-1] if flipped else list(paths)
+        args._depth_paths = _depth_order_paths(args, len(depth_frames), flipped)
     raw_fusion_elapsed = time.monotonic() - t0
     deferred_align = min(float(getattr(fusion, 'deferred_alignment_seconds', 0.0) or 0.0), raw_fusion_elapsed)
     fusion_elapsed = max(0.0, raw_fusion_elapsed - deferred_align)
@@ -914,6 +911,21 @@ def _fuse_stack_admitted_body(images, args):
         _say(f"Registration warp ({args.align}) done in {deferred_align:.1f}s")
     _say(f"Fusion ({args.method}, device={info['device']}) done in {fusion_elapsed:.1f}s")
     return fused
+
+
+def _depth_order_paths(args, count, flipped):
+    """The loaded source paths in the order of `args._depth_frames`, or None.
+
+    `--align openfocus --sort desc` reverses the frames before registration
+    (`args._alignment_reversed`); otherwise the fusion's frame sort may
+    reverse them (`flipped`).  Exactly one reversal flips the paths."""
+    paths = getattr(args, "_stack_paths", None)
+    if not paths or len(paths) != count:
+        return None
+    paths = list(paths)
+    if bool(getattr(args, "_alignment_reversed", False)) != bool(flipped):
+        paths.reverse()
+    return paths
 
 
 def _inspect_grouped_cli(paths, args):

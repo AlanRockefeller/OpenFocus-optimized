@@ -210,3 +210,16 @@ def test_retouch_records_the_direction_and_replays_it(scene, tmp_path, monkeypat
     fresh.initialize_checkpoint()
     fresh.load_checkpoint(str(path))
     assert np.array_equal(fresh.working, doc.working)
+
+
+def test_cli_depth_paths_follow_every_frame_reversal():
+    from core.cli import _depth_order_paths
+    paths = ["a.ORF", "b.ORF", "c.ORF"]
+    args = SimpleNamespace(_stack_paths=paths, _alignment_reversed=False)
+    assert _depth_order_paths(args, 3, False) == paths
+    assert _depth_order_paths(args, 3, True) == paths[::-1]          # --sort desc in fusion
+    args._alignment_reversed = True                                   # --align openfocus --sort desc
+    assert _depth_order_paths(args, 3, False) == paths[::-1]
+    assert _depth_order_paths(args, 3, True) == paths
+    assert _depth_order_paths(args, 2, False) is None                 # frame count differs
+    assert _depth_order_paths(SimpleNamespace(), 3, False) is None
