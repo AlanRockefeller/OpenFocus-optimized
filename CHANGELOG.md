@@ -28,6 +28,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory it chose (`render.scratch`).
 
 ### Fixed
+- Show work whose size is not known yet as a still, empty progress bar. Qt's
+  busy animation, used before by Auto background, stack loading, the render
+  status bar, exports and other waits, drew a block that scrolled and wrapped
+  around the bar and jumped about while a worker kept the window busy.
 - Fuse each tile of a CPU tiled render once. When the image size made the
   last tile origin repeat (for example 1600, 2400 or 4000 pixels at the
   default 1024-pixel tile and 256-pixel overlap), that row or column of
