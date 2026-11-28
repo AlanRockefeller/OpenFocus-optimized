@@ -897,11 +897,16 @@ def _fuse_stack_admitted_body(images, args):
     # 计算，0/N-1 标签就指向相反的一端。
     if not getattr(args, "_grouped", False):
         depth_frames = list(images)
+        flipped = False
         if spec.sort_frames:
             from fusion_methods.openfocus_ab import sort_frames_for_openfocus
-            depth_frames, _flipped = sort_frames_for_openfocus(
+            depth_frames, flipped = sort_frames_for_openfocus(
                 depth_frames, fusion_order)
         args._depth_frames = depth_frames
+        args._depth_paths = None
+        paths = getattr(args, "_stack_paths", None)
+        if paths and len(paths) == len(depth_frames):
+            args._depth_paths = list(paths)[::-1] if flipped else list(paths)
     raw_fusion_elapsed = time.monotonic() - t0
     deferred_align = min(float(getattr(fusion, 'deferred_alignment_seconds', 0.0) or 0.0), raw_fusion_elapsed)
     fusion_elapsed = max(0.0, raw_fusion_elapsed - deferred_align)
@@ -1287,10 +1292,16 @@ def _auto_background(args, fused):
         def progress(fraction, message):
             args._progress(event="background", stage=message, fraction=round(fraction, 3))
     t0 = time.time()
+    near_end = None
+    paths = getattr(args, "_depth_paths", None)
+    if paths and len(paths) == len(frames):
+        from core.focus_order import focus_near_end
+        near_end = focus_near_end(paths)
     result = replace_background(
         frames, fused, preset=args.auto_background,
         clean=args.background_mode == "clean",
         keep_soft_parts=bool(getattr(args, "keep_soft_parts", False)),
+        near_end=near_end,
         aligned=args.align != "none", cancelled=cancelled,
         use_gpu=not getattr(args, 'cpu', False), progress=progress)
     if result.changed:
@@ -1570,6 +1581,7 @@ def _run_batch(args, _emit_json=None, _allow_summary=None) -> int:
             elif folder_args.group_size:
                 fused = _fuse_grouped(paths, folder_args)
             else:
+                folder_args._stack_paths = list(paths)
                 images = _load_images(
                     paths, thread_count=folder_args.threads,
                     resource_preference=folder_args.resource_preference,
@@ -2355,6 +2367,7 @@ def _run_cli_parsed(args) -> int:
             if args.native_raw:
                 images, native_metadata = _load_native_stack(paths, args)
             elif not args.group_size:
+                args._stack_paths = list(paths)
                 with performance_profile.current().stage('load', resources=True):
                     images = _load_images(
                         paths, thread_count=getattr(args, "threads", 0) or 0,
