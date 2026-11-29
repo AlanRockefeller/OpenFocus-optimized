@@ -167,3 +167,22 @@ def test_cancellation_stops_between_bands():
 def test_other_platforms_keep_cv2():
     src = np.random.default_rng(12).integers(0, 65536, (100, 120, 3), dtype=np.uint16)
     assert lw.warp(src, MATRICES['near'], (120, 100), cv2.INTER_LANCZOS4) is None
+
+
+@native
+def test_binding_rejects_bad_layouts():
+    mod = lw._native()
+    src = np.zeros((40, 50, 3), np.uint16)
+    out = np.zeros((40, 50, 3), np.uint16)
+    minv = np.eye(3).reshape(9)
+    overlapping = np.lib.stride_tricks.as_strided(lw.weight_table(), shape=(512, 128), strides=(64 * 4, 4))
+    with pytest.raises(ValueError):
+        mod.of_lanczos4_warp_u16_rows(src, out, minv, overlapping, 0, 40, True)
+    with pytest.raises(ValueError):
+        mod.of_lanczos4_warp_u16_rows(src, src, minv, lw.weight_table(), 0, 40, True)  # overlap
+
+
+@native
+def test_declines_rows_shorter_than_one_row():
+    src = np.zeros((120, 1, 3), np.uint16).transpose(1, 0, 2)  # shape (1, 120, 3), strides (6, 6, 2)
+    assert lw.warp(src, MATRICES['near'], (120, 1), cv2.INTER_LANCZOS4) is None

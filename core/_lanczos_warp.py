@@ -120,7 +120,9 @@ def self_check():
 def _eligible(src, dsize, flags, destination):
     if flags not in _FLAGS or not isinstance(src, np.ndarray) or src.dtype != np.uint16:
         return False
-    if src.ndim != 3 or src.shape[2] != 3 or src.strides[2] != 2 or src.strides[1] != 6 or src.strides[0] <= 0:
+    # Packed pixels and rows at least one full row apart, as the kernel requires.
+    if (src.ndim != 3 or src.shape[2] != 3 or src.strides[2] != 2 or src.strides[1] != 6
+            or src.strides[0] < 6 * src.shape[1]):
         return False
     w, h = (int(v) for v in dsize)
     if not (0 < w < 32767 and 0 < h < 32767 and 0 < src.shape[0] < 32767 and 0 < src.shape[1] < 32767):

@@ -178,11 +178,14 @@ OTHER DEALINGS IN THE SOFTWARE.
 ## OpenCV — image processing, and the Lanczos4 warp arithmetic
 
 - **Upstream**: https://github.com/opencv/opencv
-- **Version**: 4.11 or later (the `opencv-python` / `opencv-python-headless`
-  wheels).
-- **License**: Apache License 2.0, the same text as this project's `LICENSE`.
-  The wheels are used without modification, and frozen builds keep their
-  distribution metadata and license files.
+- **Version**: the `opencv-python` / `opencv-python-headless` wheels the
+  requirements select (no minimum is set). The reproduced warp arithmetic was
+  checked against OpenCV 4.11.0 and 5.0.0, and the native warp checks itself
+  against the installed OpenCV before use.
+- **License**: the OpenCV project and its wheels are Apache License 2.0, the
+  same text as this project's `LICENSE`. The wheels are used without
+  modification, and frozen builds keep their distribution metadata and license
+  files.
 - **Reimplemented arithmetic**: `cpp/lanczos_warp.cpp` and the
   `lanczos4_interior_c3_u16_avx2` kernel in `cpp/simd_avx2.cpp` reproduce the
   INTER_LANCZOS4 perspective warp in OpenCV's `modules/imgproc/src/imgwarp.cpp`.
@@ -191,7 +194,42 @@ OTHER DEALINGS IN THE SOFTWARE.
   bytes as `cv2.warpPerspective`. The weight table is read from the installed
   OpenCV at run time (`core/_lanczos_warp.py`), not copied. The AVX2
   vectorisation, the gating and the self-check against OpenCV are OpenFocus
-  code.
+  code. `imgwarp.cpp` carries the 3-clause BSD license header below, and
+  OpenCV's project-wide notice follows it.
+
+```
+                          License Agreement
+               For Open Source Computer Vision Library
+
+Copyright (C) 2000-2008, Intel Corporation, all rights reserved.
+Copyright (C) 2009, Willow Garage Inc., all rights reserved.
+Copyright (C) 2014-2015, Itseez Inc., all rights reserved.
+Third party copyrights are property of their respective owners.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+  * Redistribution's of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+
+  * Redistribution's in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+
+  * The name of the copyright holders may not be used to endorse or promote products
+    derived from this software without specific prior written permission.
+
+This software is provided by the copyright holders and contributors "as is" and
+any express or implied warranties, including, but not limited to, the implied
+warranties of merchantability and fitness for a particular purpose are disclaimed.
+In no event shall the Intel Corporation or contributors be liable for any direct,
+indirect, incidental, special, exemplary, or consequential damages
+(including, but not limited to, procurement of substitute goods or services;
+loss of use, data, or profits; or business interruption) however caused
+and on any theory of liability, whether in contract, strict liability,
+or tort (including negligence or otherwise) arising in any way out of
+the use of this software, even if advised of the possibility of such damage.
+```
 
 ```
 Copyright (C) 2000-2022, Intel Corporation, all rights reserved.

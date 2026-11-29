@@ -760,7 +760,7 @@ void of_lanczos4_warp_u16_rows_py(ConstAnyCpuArray src, AnyCpuArray dst,
     if (minv.dtype() != nb::dtype<double>() || minv.size() != 9 || minv.ndim() != 1 || minv.stride(0) != 1) {
         throw std::invalid_argument("lanczos4 warp: minv must be 9 contiguous float64 values");
     }
-    if (wtab.dtype() != nb::dtype<float>() || wtab.size() != 1024 * 64 || wtab.ndim() != 2
+    if (wtab.dtype() != nb::dtype<float>() || wtab.ndim() != 2 || wtab.shape(0) != 1024 || wtab.shape(1) != 64
             || wtab.stride(1) != 1 || wtab.stride(0) != 64) {
         throw std::invalid_argument("lanczos4 warp: wtab must be a contiguous 1024x64 float32 table");
     }
