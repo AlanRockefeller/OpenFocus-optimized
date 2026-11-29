@@ -24,6 +24,7 @@ _STORAGE_UNSET = object()
 _RENDER_STAGE_KEYS = {
     'waiting': 'render_stage_waiting', 'prepare': 'render_stage_prepare',
     'align': 'render_stage_align', 'fuse': 'render_stage_fuse',
+    'mask': 'fusion_mask_applying',
     'finalize': 'render_stage_finalize', 'publish': 'render_stage_publish',
 }
 
@@ -406,7 +407,17 @@ class RenderManager:
         values["sort_mode"] = "desc" if values["stack_reverse_order"] else "asc"
         values["exposure_reference_index"] = (
             included.index(reference_row) if reference_row in included else None)
+        if method != 'none':
+            masks = self._fusion_masks_for(included, queue_item)
+            if masks:
+                values['fusion_masks'] = masks
         return values
+
+    def _fusion_masks_for(self, included, queue_item):
+        source_masks = ((queue_item.options or {}).get('fusion_masks', {}) if queue_item is not None
+                        else getattr(self.window, 'fusion_masks', {}))
+        return ({index: source_masks[row] for index, row in enumerate(included) if row in source_masks}
+                if source_masks else {})
 
     def _disk_cache_eligible(self) -> bool:
         window = self.window
@@ -1160,6 +1171,14 @@ class RenderManager:
 
         from core.substack_utils import prepare_output_images_for_stacking
         prepared_images, needs_alignment = prepare_output_images_for_stacking(raw_images)
+        from core.image_loader import common_profile_values
+        from utils.image_utils import srgb_icc_profile
+
+        frame_profiles = tuple(
+            srgb_icc_profile() if meta is not None and shared_linear_metadata is None
+            else getattr(rec, 'icc_profile', b'') or b''
+            for rec, meta in zip(valid_records, linear_metas)
+        )
 
         if needs_alignment:
             ws_align = window.current_alignment_method()
@@ -1191,7 +1210,8 @@ class RenderManager:
             "alignment": effective_alignment,
             "composite_label": label,
             "linear_dng_metadata": shared_linear_metadata,
-            "icc_profile": getattr(valid_records[0], "icc_profile", b"") or b"",
+            "icc_profile": common_profile_values(frame_profiles),
+            "frame_icc_profiles": frame_profiles,
             "from_substack_count": _from_substack_count,
         }
         window.statusBar().showMessage(
@@ -1579,7 +1599,9 @@ class RenderManager:
             registration_parameters = window.registration_parameters_for(alignment_method)
             need_fusion = force_algorithm is not None or method != "none"
         requested_steps = alignment_steps(alignment_method)
+        fusion_masks = self._fusion_masks_for(included_idx, queue_item) if need_fusion and not is_stack_outputs else {}
         collect_report = bool(getattr(window, 'collect_alignment_report', False) and requested_steps and not is_stack_outputs)
+        cached_defect_repair = None
         if is_stack_outputs:
             alignment_key = None
             reusable = False
@@ -1604,7 +1626,15 @@ class RenderManager:
                             and getattr(window, "aligned_images", None)
                             and len(window.aligned_images) == len(stack_images)
                             and getattr(window, "alignment_request_key", None) == alignment_key
-                            and not cleanup)
+                            and not manual_cleanup)
+            if reusable and auto_defect_repair:
+                cached_defect_repair = getattr(window, 'alignment_defect_repair', None)
+                reusable = cached_defect_repair is not None
+        if reusable and requested_steps and fusion_masks:
+            from core.fusion_masks import has_alignment_geometry
+
+            aligned = reusable_aligned_slice if is_substack else window.aligned_images
+            reusable = all(has_alignment_geometry(aligned[index]) for index in fusion_masks)
         preview = getattr(window, 'chk_quick_preview', None)
         queue_preview = bool((queue_item.options or {}).get("preview", False)) if queue_item is not None else False
         preview_requested = queue_preview if queue_item is not None else (preview is not None and preview.isChecked())
@@ -1846,7 +1876,7 @@ class RenderManager:
             # it; the alignment is a global transform, so scaling it to the
             # preview grid is exact.
             # Reuse requires the exact frame selection and registration parameters.
-            if reusable and not collect_report:
+            if reusable and not collect_report and not fusion_masks:
                 effective_alignment = "none"
                 effective_aligned_images = window.aligned_images
                 source_images = effective_aligned_images
@@ -1967,6 +1997,15 @@ class RenderManager:
         # stack than the one the UI shows (quick preview and ROI mode hand the
         # worker downscaled / cropped copies instead of window.raw_images).
         from core.image_loader import stack_icc_profile
+        from core.fusion_color import plan_fusion_colors
+
+        profiles = getattr(window, 'image_icc_profiles', ()) or ()
+        frame_profiles = (stack_outputs.get('frame_icc_profiles', ()) if is_stack_outputs else
+                          tuple(profiles[i] if i < len(profiles) else b'' for i in included_idx))
+        linear_metadata = (stack_outputs['linear_dng_metadata'] if is_stack_outputs
+                           else getattr(window, 'linear_dng_metadata', None))
+        fusion_color = (plan_fusion_colors(stack_images, frame_profiles)
+                        if need_fusion and linear_metadata is None else None)
         custom_output_label = None
         if is_stack_outputs:
             custom_output_label = stack_outputs["composite_label"]
@@ -2011,6 +2050,7 @@ class RenderManager:
                 getattr(getattr(window, 'roi_registration_details', None), 'dispatch', ())
                 if use_roi_aligned_images else
                 getattr(window, 'alignment_registration_dispatch', ()) if reusable else ()),
+            "cached_defect_repair": cached_defect_repair if reusable and not collect_report else None,
             "filenames": list(stack_filenames),
             "included": list(included_idx),
             "source_revision": getattr(window, "source_revision", 0),
@@ -2018,12 +2058,10 @@ class RenderManager:
             "alignment_key": alignment_key,
             "disk_alignment_options": disk_alignment_options,
             "full_filenames": list(window.image_filenames),
-            "icc_profile": (stack_outputs["icc_profile"] if is_stack_outputs
+            "icc_profile": (fusion_color.output_profile if fusion_color is not None
+                            else stack_outputs["icc_profile"] if is_stack_outputs
                             else stack_icc_profile(window, included_idx)),
-            "linear_dng_metadata": (
-                deepcopy(stack_outputs["linear_dng_metadata"]) if is_stack_outputs
-                else deepcopy(getattr(window, "linear_dng_metadata", None))
-            ),
+            "linear_dng_metadata": deepcopy(linear_metadata),
             # Match the frames actually sent to the worker, not every loaded
             # file: EXIF/source provenance is indexed by processed_images.
             "source_paths": (() if is_stack_outputs else tuple(
@@ -2032,10 +2070,8 @@ class RenderManager:
                 if 0 <= i < len(getattr(window, "image_source_paths", ()) or ())
             )),
             "frame_exif": (() if is_stack_outputs else self._source_exif_snapshot(included_idx)),
-            "frame_icc_profiles": (() if is_stack_outputs else tuple(
-                (getattr(window, "image_icc_profiles", ()) or ())[i]
-                if i < len(getattr(window, "image_icc_profiles", ()) or ()) else b""
-                for i in included_idx)),
+            "frame_icc_profiles": frame_profiles,
+            "fusion_color": fusion_color,
             "parameters": self._processing_parameters(
                 method, queue_item=queue_item, included=() if is_stack_outputs else included_idx),
             "substack": is_substack,
@@ -2128,6 +2164,7 @@ class RenderManager:
             and queue_item is None and need_fusion
             and method in ('openfocus_a', 'openfocus_b', 'openfocus_c')
             and not self._preview_mode and roi_rect is None and not use_roi_aligned_images
+            and not fusion_masks
             and getattr(window, 'live_preview_page', None) is not None
             and not window.wipe_active and not getattr(window, 'roi_mode_active', False))
         if live_preview:
@@ -2171,6 +2208,7 @@ class RenderManager:
             auto_defect_repair=auto_defect_repair,
             roi_preprocessed=use_roi_aligned_images,
             roi_defect_repair=getattr(window, 'roi_defect_repair', None) if use_roi_aligned_images else None,
+            aligned_defect_repair=self._render_context['cached_defect_repair'],
             source_paths=source_paths,
             load_scale_factor=getattr(window, "current_scale_factor", 1.0),
             disk_cache=disk_cache_request,
@@ -2183,6 +2221,8 @@ class RenderManager:
             preview=self._preview_mode,
             profile_performance=bool(getattr(window, "profile_performance", False)),
             alignment_roi=getattr(window, "alignment_roi", None),
+            fusion_masks=fusion_masks,
+            fusion_color=fusion_color,
         )
         self.worker.storage_directory = storage_override
         self.worker.live_preview_requested = live_preview
@@ -2191,6 +2231,7 @@ class RenderManager:
         self.worker.error_signal.connect(self.on_render_error)
         self.worker.progress_signal.connect(self.on_render_progress)
         self.worker.stage_signal.connect(self.on_render_stage)
+        self.worker.cpu_fallback_signal.connect(self.on_render_cpu_fallback)
         window.statusBar().clearMessage()
         gallery = getattr(window, "gallery_controller", None)
         if gallery is not None:
@@ -2381,7 +2422,9 @@ class RenderManager:
         if not reuse and getattr(self.worker, 'alignment_reused', False):
             reuse = 'session'
         if reuse in ('session', 'roi'):
-            registration_details = RegistrationDetails(ctx.get('cached_registration_dispatch', ()), reuse)
+            registration_details = RegistrationDetails(
+                ctx.get('cached_registration_dispatch', ()), reuse,
+                getattr(registration_details, 'applied_warp', None))
         elif registration_details is None and registration_performed:
             registration_details = RegistrationDetails()
         effective_registration = bool(registration_details is not None)
@@ -2445,6 +2488,8 @@ class RenderManager:
                             fusion_details=getattr(self.worker, 'fusion_details', None),
                             registration_details=registration_details,
                             linear_dng_metadata=ctx.get("linear_dng_metadata"),
+                            icc_profile=ctx.get('icc_profile', b''),
+                            fusion_color=ctx.get('fusion_color'),
                             source_exif=((ctx.get("frame_exif") or (b"",))[0]),
                             frame_exif=ctx.get("frame_exif"),
                             frame_icc_profiles=ctx.get("frame_icc_profiles"),
@@ -2498,7 +2543,11 @@ class RenderManager:
                         window.btn_preview_roi.setChecked(False)
                         window.btn_preview_roi.blockSignals(False)
                 if preview:
-                    window.preview_result = {"kind": "fusion", "image": fusion_result}
+                    window.preview_result = {
+                        "kind": "fusion", "image": fusion_result,
+                        "icc_profile": (context or {}).get('icc_profile', b''),
+                        "linear_dng_metadata": (context or {}).get('linear_dng_metadata'),
+                    }
                     # The draft is on the canvas, not in the history. Clear
                     # the old row so Ctrl+S cannot mistake a previous formal
                     # result for the draft the user is looking at.
@@ -2592,7 +2641,13 @@ class RenderManager:
                         if metadata is not None:
                             from utils.linear_dng import develop_linear
                             display = develop_linear(display, metadata)
-                        pixmap = cv2_to_pixmap(display)
+                        from core.display_profiles import display_profile_for
+
+                        managed = getattr(window, 'enable_ui_icc_preview', True)
+                        profiles = (context or {}).get('frame_icc_profiles') or (b'',)
+                        pixmap = cv2_to_pixmap(display, icc_profile=profiles[0] if metadata is None else b'',
+                                               apply_icc=managed,
+                                               display_profile=display_profile_for(window) if managed else b'')
                         window.lbl_result_img.set_display_pixmap(pixmap)
                         window.preview_result = {"kind": "registration", "image": first}
                         display_committed = True
@@ -2666,6 +2721,8 @@ class RenderManager:
                 window.last_alignment_options = context["alignment_identity"]
                 window.alignment_request_key = context["alignment_key"]
                 window.alignment_registration_dispatch = getattr(registration_details, 'dispatch', ())
+                window.alignment_defect_repair = getattr(
+                    self.worker, 'defect_repair', ctx.get('cached_defect_repair'))
                 refresh_aligned = getattr(window, '_on_cached_alignment_updated', None)
                 if callable(refresh_aligned):
                     refresh_aligned()
@@ -2673,12 +2730,21 @@ class RenderManager:
                 # encode); writing it here again re-encoded the whole stack on
                 # the GUI thread for nothing.
 
-            started_at = (context or {}).get('started_at')
-            total_time = monotonic() - started_at if started_at is not None else alignment_time + fusion_time
+            timings = getattr(self.worker, 'render_timings', None) or {}
+            preparation_time = timings.get('preparation_seconds', 0.0)
+            finalization_time = timings.get('finalization_seconds', 0.0)
+            processing_time = preparation_time + alignment_time + fusion_time + finalization_time
+            started_at = ctx.get('started_at')
+            total_time = monotonic() - started_at if started_at is not None else processing_time
+            dispatch_time = max(0.0, total_time - processing_time)
             if result_info is not None:
-                result_info['elapsed_seconds'] = round(total_time, 3)
+                result_info.update({name: round(seconds, 3) for name, seconds in timings.items()})
+                result_info.update(elapsed_seconds=round(total_time, 3),
+                                   dispatch_display_seconds=round(dispatch_time, 3),
+                                   alignment_reuse=reuse)
 
-            info_lines = []
+            info_lines = [trans.t('info_total_time').format(total_time)]
+            completion_notice = ''
             if fusion_result is not None:
                 height, width = fusion_result.shape[:2]
                 info_lines.append(trans.t("status_res_fmt").format(width, height))
@@ -2695,6 +2761,12 @@ class RenderManager:
             else:
                 info_lines.append(trans.t("info_align_none"))
                 info_lines.append(trans.t("info_align_time").format(0.0))
+            if timings and effective_registration:
+                info_lines.append(trans.t('info_registration_stage_time').format(
+                    timings['registration_stage_seconds']))
+                if timings['deferred_warp_seconds'] > 0:
+                    info_lines.append(trans.t('info_deferred_warp_time').format(
+                        timings['deferred_warp_seconds']))
             from controllers.output_manager import registration_tooltip_lines
             info_lines.extend(registration_tooltip_lines(registration_details))
 
@@ -2709,14 +2781,17 @@ class RenderManager:
                     compare_method or fusion_method)
                 info_lines.append(trans.t("info_fusion_method").format(method_name))
                 info_lines.append(trans.t("info_fusion_time").format(fusion_time))
-                info_lines.append(trans.t("info_fusion_device").format(device_name))
-                estimate = (context or {}).get('memory_estimate')
-                if estimate and estimate.accelerator and device_name == 'CPU':
-                    from fusion_methods.neural_runtime import display_name
-                    info_lines.append(trans.t('render_memory_fallback_actual').format(
-                        device=display_name(estimate.accelerator)))
+                from controllers.output_manager import fusion_device_lines
+                details = getattr(self.worker, 'fusion_details', None)
+                info_lines.extend(fusion_device_lines(details) or [
+                    trans.t('info_fusion_device').format(device_name)])
+                if details is not None and details.cpu_fallback:
+                    completion_notice = trans.t('render_gpu_cpu_fallback') + ' '
 
-            info_lines.append(trans.t("info_total_time").format(total_time))
+            if timings:
+                info_lines.extend((trans.t('info_preparation_time').format(preparation_time),
+                                   trans.t('info_finalization_time').format(finalization_time),
+                                   trans.t('info_dispatch_display_time').format(dispatch_time)))
             if self.alignment_diagnostics[0]:
                 fallback_count = len({entry['frame_index'] for entry in self.alignment_diagnostics[0]
                                       if entry.get('status') == 'fallback' and 'frame_index' in entry})
@@ -2740,12 +2815,10 @@ class RenderManager:
                     else:
                         summary_prefix = trans.t("stack_outputs_done").format(
                             count=len((context or {}).get("source_output_names") or ()))
-                    window.statusBar().showMessage(
-                        summary_prefix + " — " + " · ".join(info_lines), 15000)
                 else:
-                    window.statusBar().showMessage(
-                        trans.t("dialog_completed_title") + " — "
-                        + " · ".join(info_lines), 15000)
+                    summary_prefix = trans.t('dialog_completed_title')
+                window.statusBar().showMessage(
+                    completion_notice + summary_prefix + ' · ' + ' · '.join(info_lines), 15000)
             if (fusion_result is not None and not preview
                     and window.output_list.count() > 0):
                 newest = window.output_list.item(0)
@@ -2764,8 +2837,10 @@ class RenderManager:
                 self.last_error = "Render completed without producing a result"
             else:
                 from utils.logging_setup import log_action
-                log_action('render_finished', preview=bool(preview), seconds=round(total_time, 2),
-                           alignment_seconds=round(alignment_time, 2), fusion_seconds=round(fusion_time, 2))
+                log_action('render_finished', preview=bool(preview), seconds=round(total_time, 3),
+                           alignment_seconds=round(alignment_time, 3), fusion_seconds=round(fusion_time, 3),
+                           alignment_reuse=reuse, dispatch_display_seconds=round(dispatch_time, 3),
+                           **{name: round(seconds, 3) for name, seconds in timings.items()})
 
         except Exception as exc:
             if not display_committed:
@@ -2871,6 +2946,7 @@ class RenderManager:
             pixel_size_um=ctx.get("pixel_size_um"), source_px_um=ctx.get("source_px_um"),
             source_scale_factor=ctx.get("source_scale_factor", 1.0),
             icc_profile=ctx.get("icc_profile", b""),
+            fusion_color=ctx.get('fusion_color'),
             source_exif=((ctx.get("frame_exif") or (b"",))[0]),
             frame_exif=ctx.get("frame_exif"), frame_icc_profiles=ctx.get("frame_icc_profiles"),
             rendered_depth=getattr(self.worker, 'rendered_depth', None),
@@ -3032,6 +3108,14 @@ class RenderManager:
         else:
             worker.is_cancelled = True
 
+
+    def on_render_cpu_fallback(self, reasons: tuple) -> None:
+        if self._render_is_cancelling():
+            return
+        text = trans.t('render_gpu_cpu_fallback')
+        if reasons:
+            text += ' ' + reasons[-1]
+        self.window.statusBar().showMessage(text, 15000)
 
     def on_render_stage(self, stage: str) -> None:
         self._render_progress_stage = stage

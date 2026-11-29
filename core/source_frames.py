@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image
 
 from core.frame_storage import is_mapped_frame, store_frame
+from core.fusion_color import FusionColorTransform
 from utils.image_utils import read_image_exif
 from utils.logging_setup import get_logger
 
@@ -386,6 +387,61 @@ def _file_generation(stream):
     if not stat.st_ino or not change:
         return None
     return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, change
+
+
+_change_time_volumes = {}
+_change_time_lock = threading.Lock()
+
+
+def _windows_change_time_trusted(path):
+    """Whether ``path`` is on a fixed NTFS volume.
+
+    Only there can a file's change time not be set back: every rewrite,
+    replacement or timestamp reset moves it. Other volumes answer False.
+    """
+    root = os.path.splitdrive(os.path.abspath(path))[0] + os.sep
+    with _change_time_lock:
+        trusted = _change_time_volumes.get(root)
+    if trusted is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.GetDriveTypeW.argtypes = (wintypes.LPCWSTR,)
+        kernel32.GetDriveTypeW.restype = wintypes.UINT
+        kernel32.GetVolumeInformationW.argtypes = (
+            wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD)
+        kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+        name = ctypes.create_unicode_buffer(26)
+        try:
+            trusted = bool(
+                kernel32.GetDriveTypeW(root) == 3      # DRIVE_FIXED
+                and kernel32.GetVolumeInformationW(root, None, 0, None, None, None, name, 26)
+                and name.value.strip().upper() == 'NTFS')
+        except OSError:
+            trusted = False
+        with _change_time_lock:
+            _change_time_volumes[root] = trusted
+    return trusted
+
+
+def _file_generation_at(path):
+    """``_file_generation`` of the file at ``path``, or None when it cannot be told.
+
+    A remembered content digest may be reused only while this value is
+    unchanged: a rewrite or timestamp reset moves the change time, and a
+    replacement also moves the identity. Platforms and volumes without a
+    dependable change time answer None, so callers verify the bytes again.
+    """
+    if os.name == 'nt' and not _windows_change_time_trusted(path):
+        return None
+    try:
+        with open(path, 'rb') as stream:
+            return _file_generation(stream)
+    except OSError:
+        return None
 
 
 def _small(image, edge=PREVIEW_EDGE):
@@ -1250,6 +1306,8 @@ class ProcessedFrame:
             with frame_region(image) as borrowed:
                 matched = self.processor._apply(borrowed, cancelled, mapped=True)
                 return image if matched is borrowed else matched
+        if isinstance(self.processor, FusionColorTransform):
+            return self.processor(image, should_cancel=cancelled)
         from core.registration import PerspectiveWarp, _ORIGINAL_PERSPECTIVE_CALL, _merge_cancel_callbacks
         from core import openfocus_alignment as _oa
         direct_tiff = is_direct_rgb_tiff(self.source)
@@ -1604,6 +1662,19 @@ def _try_resolve_region_direct(frame, x, y, width, height, *, channels=None,
     )
     if cache_can_store_full:
         return None
+    if isinstance(processor, FusionColorTransform):
+        if isinstance(target.source, np.ndarray):
+            from core.frame_storage import frame_region
+
+            with frame_region(target.source, (slice(ty, ty + th), slice(tx, tx + tw))) as pixels:
+                region = processor(pixels, should_cancel=should_cancel)
+        else:
+            pixels = _try_resolve_region_direct(
+                target.source, tx, ty, tw, th, should_cancel=should_cancel, borrow=borrow)
+            if pixels is None:
+                return None
+            region = processor(pixels, should_cancel=should_cancel)
+        return region if tc is None else region[..., :tc]
     if isinstance(processor, PerspectiveWarp) and PerspectiveWarp.__call__ is _ORIGINAL_PERSPECTIVE_CALL:
         region = processor.warp_region(
             target.source, tx, ty, tw, th, channels=tc, should_cancel=should_cancel)
@@ -2246,6 +2317,10 @@ def map_native_rgb_tiffs(frames, should_cancel=None):
     result = []
     for frame in frames:
         _check_resolution_cancel(should_cancel)
+        if type(frame) is ProcessedFrame and isinstance(frame.processor, FusionColorTransform):
+            source, = map_native_rgb_tiffs((frame.source,), should_cancel)
+            result.append(frame if source is frame.source else replace(frame, source=source))
+            continue
         if (isinstance(frame, SourceFrame) and frame.scale == 1 and not frame.transforms
                 and frame.orientation == 1 and not frame.raw_sensor_shape and frame.linear_metadata is None
                 and os.path.splitext(frame.path)[1].lower() in ('.tif', '.tiff')):
@@ -2612,7 +2687,7 @@ def _tiff_scan_entries(pages, page_index, header_only, should_cancel):
 
 
 def _scan_tiff(tif, path, stamp, scale, header_only, page_index, should_cancel,
-               metadata_out, px_size_out):
+               metadata_out, px_size_out, profiles_out):
     from core.image_loader import (UnsupportedColorSpace, _safe_exif_bytes, _tiff_page_exif,
                                    _tiff_page_profile, validate_tiff_page)
     from utils.image_utils import SourceExifTooLarge
@@ -2633,6 +2708,7 @@ def _scan_tiff(tif, path, stamp, scale, header_only, page_index, should_cancel,
             pass  # Use the existing calibration reader for unusual tag layouts.
 
     frames = []
+    profile_cache = {} if profiles_out is not None else None
     for index, page, following in _tiff_scan_entries(tif.pages, page_index, header_only, should_cancel):
         if not validate_tiff_page(path, page):
             _validate_tiff_alpha(page, should_cancel)
@@ -2652,15 +2728,18 @@ def _scan_tiff(tif, path, stamp, scale, header_only, page_index, should_cancel,
                                   grayscale=page.samplesperpixel in (1, 2) and page.photometric in (0, 1),
                                   preview_is_available=not isinstance(preview, _UnavailablePreview)))
         del preview
-        if metadata_out is not None:
+        if metadata_out is not None or profiles_out is not None:
             try:
-                raw_exif = _tiff_page_exif(tif, page, path)
-                profile = _tiff_page_profile(path, page)
+                raw_exif = _tiff_page_exif(tif, page, path) if metadata_out is not None else b''
+                profile = _tiff_page_profile(path, page, cache=profile_cache)
             except (SourceExifTooLarge, UnsupportedColorSpace, InterruptedError):
                 raise
             except (OSError, ValueError, TypeError, EOFError):
                 raw_exif, profile = b'', b''
-            metadata_out.append((_safe_exif_bytes(path, raw_exif), profile))
+            if metadata_out is not None:
+                metadata_out.append((_safe_exif_bytes(path, raw_exif), profile))
+            if profiles_out is not None:
+                profiles_out.append(profile)
     return frames
 
 
@@ -2711,7 +2790,7 @@ def _scan_linear_raw_calibration(path, raw, generation, tiff_source, should_canc
 
 
 def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=None, should_cancel=None,
-                metadata_out=None, px_size_out=None):
+                metadata_out=None, px_size_out=None, profiles_out=None):
     """Read headers and bounded previews; linear RAW calibration may unpack the sensor."""
     from core.image_loader import is_raw_source
     _check_preview_cancel(should_cancel)
@@ -2728,7 +2807,7 @@ def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=
             raw_source = bool(tif.is_dng)
             if not raw_source:
                 frames = _scan_tiff(tif, path, stamp, scale, header_only, page_index, should_cancel,
-                                    metadata_out, px_size_out)
+                                    metadata_out, px_size_out, profiles_out)
     else:
         raw_source = is_raw_source(path)
     if raw_source:
@@ -2759,14 +2838,17 @@ def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=
                                   linear_metadata=metadata, preview_is_display=True,
                                   native_shape=(height, width, 3), raw_sensor_shape=sensor_shape,
                                   preview_is_available=not isinstance(preview, _UnavailablePreview)))
+        if profiles_out is not None:
+            from utils.image_utils import srgb_icc_profile
+            profiles_out.append(b'' if linear else srgb_icc_profile())
     elif not tiff_source:
         with Image.open(path) as image:
-            from core.image_loader import _JPEG_EXTENSIONS, validate_pil_header
+            from core.image_loader import _JPEG_EXTENSIONS, _pil_source_dtype, validate_pil_header
             validate_pil_header(path, image)
             width, height = image.size
             bands = image.getbands()
             alpha = 'A' in bands or 'transparency' in image.info
-            dtype = np.dtype(np.uint16 if image.mode in ('I', 'I;16', 'I;16B') else np.uint8)
+            dtype = _pil_source_dtype(image)
             grayscale = image.mode in ('1', 'L', 'I', 'I;16', 'I;16B') and not alpha
             jpeg_components = (len(bands)
                                if image.format == 'JPEG' and image.mode in ('L', 'RGB') and not alpha
@@ -2775,18 +2857,17 @@ def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=
                                 if jpeg_components else None)
             parsed_exif = read_image_exif(image)
             orientation = int(parsed_exif.get(274, 1))
-            if extension == '.png':
-                # Pillow presents RGB16 PNG as RGB8; the IHDR bit depth is
-                # still authoritative for the original pixel decoder.
-                with open(path, 'rb') as stream:
-                    header = stream.read(26)
-                if header[:8] == b'\x89PNG\r\n\x1a\n' and len(header) == 26 and header[24] == 16:
-                    dtype = np.dtype(np.uint16)
             if orientation in (5, 6, 7, 8):
                 width, height = height, width
             if metadata_out is not None:
                 from core.image_loader import _pil_metadata_from_image
-                metadata_out.append(_pil_metadata_from_image(path, image, pre_exif=parsed_exif))
+                metadata = _pil_metadata_from_image(path, image, pre_exif=parsed_exif)
+                metadata_out.append(metadata)
+                if profiles_out is not None:
+                    profiles_out.append(metadata[1])
+            elif profiles_out is not None:
+                from core.image_loader import _pil_image_profile
+                profiles_out.append(_pil_image_profile(path, image))
             preview = None
             if not header_only:
                 preview = _orient(_pil_preview(image, itemsize=dtype.itemsize, alpha=alpha,
