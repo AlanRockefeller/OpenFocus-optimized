@@ -17,6 +17,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
 ### Changed
+- Load camera-linear RAW stacks without decoding every sensor while reading
+  their calibration. Each frame's white balance is read from LibRaw's file
+  header, and the camera color matrix is decoded once per camera, then reused
+  for frames whose header calibration matches exactly. A 15-frame 20 MP ORF
+  stack's file scan drops from about 3.1 s to 0.6 s on 2 threads. Files whose
+  values cannot be read this way use the previous path.
 - Retouch shows a selected input frame sooner. A frame without a captured
   preview (a RAW file without an embedded preview, for example) first gets a
   bounded display from a reduced RAW decode, then the full-resolution frame
