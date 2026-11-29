@@ -2646,15 +2646,9 @@ def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=
             metadata = None
             if linear:
                 from utils.linear_dng import (LinearDNGMetadata, _camera_identity,
-                                              _linear_dng_calibration, _validate_metadata)
-                is_dng = tiff_source
-                if not is_dng:
-                    import tifffile
-                    try:
-                        with tifffile.TiffFile(path) as tif:
-                            is_dng = tif.is_dng
-                    except (OSError, ValueError, tifffile.TiffFileError):
-                        pass
+                                              _linear_dng_calibration, _validate_metadata,
+                                              is_dng_file)
+                is_dng = tiff_source or is_dng_file(path)
                 if is_dng:
                     metadata = _linear_dng_calibration(path)
                 else:
