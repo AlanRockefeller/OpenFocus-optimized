@@ -45,6 +45,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory it chose (`render.scratch`).
 
 ### Fixed
+- Write the messages of twelve processing modules to the session log. They
+  used loggers outside the `openfocus` namespace, whose file handler does not
+  pass records on, so OpenFocus B's GPU fallback warnings and full-GPU-depth
+  decisions, the ECC GPU resize device, OpenCL Lanczos4 warp diagnostics,
+  source preview and temporary-directory warnings, background fill and RAW
+  develop diagnostics never reached the log or a report bundle. Closing the
+  session log now also restores the logger's propagation, so embedding and
+  test handlers receive these records again.
 - Auto background no longer blurs out-of-focus foreground in front of the
   subject (moss or leaves between the lens and the subject). When the source
   files' EXIF focus steps tell which end of the stack is near, that direction
