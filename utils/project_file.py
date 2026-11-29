@@ -1,7 +1,8 @@
 """Project files reference source frames and reproducible processing settings.
 
-Output pixels and retouch history are not stored. File-backed flat-field
-corrections are restored only while their reference remains unchanged.
+Ordinary projects store processing settings. Retouch projects store verified
+history and lossless assets. File-backed flat-field corrections are restored
+only while their reference remains unchanged.
 
 Lazy frames record container path, zero-based page, working scale and ordered
 transforms. Legacy pathless arrays are persisted as TIFF files in the adjacent
@@ -81,8 +82,9 @@ def template_from_state(state):
     return validate_template_settings({key: settings[key] for key in TEMPLATE_SETTINGS if key in settings})
 
 
-def atomic_json_write(path, data):
+def atomic_json_write(path, data, *, should_cancel=None):
     """Write JSON beside its destination and replace it only after success."""
+    _check_project_cancel(should_cancel)
     fd, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix='.tmp')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -91,6 +93,7 @@ def atomic_json_write(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         apply_destination_mode(temporary, path)
+        _check_project_cancel(should_cancel)
         os.replace(temporary, path)
     except BaseException:
         try:
@@ -320,6 +323,7 @@ def _collect_state(window) -> Dict[str, Any]:
             if getattr(image, "path", None) and image.scale != baseline["scale"]:
                 key = (os.path.normcase(os.path.abspath(image.path)), image.page)
                 snapshot_scales[key] = baseline["scale"] / image.scale
+    fusion_masks = getattr(window, 'fusion_masks', {})
     for index, (path, name) in enumerate(zip(paths, names)):
         path = os.path.abspath(path)
         key = os.path.normcase(path)
@@ -327,6 +331,8 @@ def _collect_state(window) -> Dict[str, Any]:
             source_indices[key] = len(sources)
             sources.append(path)
         frame = {"source": source_indices[key], "name": name}
+        if index in fusion_masks:
+            frame['fusion_mask'] = fusion_masks[index]
         image = images[index] if index < len(images) else None
         if getattr(image, "path", None):
             frame["page"] = getattr(image, "page", None)
@@ -637,7 +643,7 @@ def _validate_recovery_document(document):
 
 
 def validate_project(path: str, source_root: Optional[str] = None, *, require_sources=True,
-                     should_cancel=None) -> Tuple[bool, str, Dict[str, Any]]:
+                     should_cancel=None, allow_retouch=False) -> Tuple[bool, str, Dict[str, Any]]:
     """Read and validate a project file. Returns (ok, error, state).
 
     The resolved paths are stored back into the state as `resolved_sources`,
@@ -653,6 +659,16 @@ def validate_project(path: str, source_root: Optional[str] = None, *, require_so
     version = state.get("openfocus_project")
     if not isinstance(version, int) or not 1 <= version <= FORMAT_VERSION:
         return False, "unsupported project format version", {}
+    if "retouch_session" in state:
+        if not allow_retouch:
+            return False, "Open a resumable retouch project in the desktop retouch workspace", {}
+        from utils.retouch_project import validate_retouch_project_state
+        try:
+            validate_retouch_project_state(path, state)
+        except (OSError, ValueError) as exc:
+            return False, str(exc), {}
+        _check_project_cancel(should_cancel)
+        return True, "", state
     try:
         if "recovery_document" in state:
             _validate_recovery_document(state["recovery_document"])
@@ -741,6 +757,10 @@ def validate_project(path: str, source_root: Optional[str] = None, *, require_so
                         _validate_source_transforms([operation], frame.get("scale", 1.0), require_sources=False)
                     else:
                         raise ValueError("invalid frame transformations")
+            if 'fusion_mask' in frame:
+                from core.fusion_masks import validate_mask_strokes
+
+                frame['fusion_mask'] = validate_mask_strokes(frame['fusion_mask'])
     except (ValueError, TypeError) as exc:
         return False, str(exc), {}
     project_dir = os.path.dirname(os.path.abspath(path))
@@ -934,7 +954,7 @@ def _relocated_sources(state, root, project_dir, *, should_cancel=None):
 
 def validate_project_for_open(window, path):
     """Offer a relocation map for explicit confirmation before loading pixels."""
-    ok, error, state = validate_project(path)
+    ok, error, state = validate_project(path, allow_retouch=True)
     if ok or "source file(s) missing:" not in error:
         return ok, error, state
     from PyQt6.QtWidgets import QMessageBox
@@ -1235,6 +1255,9 @@ def _apply_settings(window, state: Dict[str, Any]) -> None:
         lm.import_state(labels)
 
     frame_count = len(getattr(window, "raw_images", None) or [])
+    window.fusion_masks = {i: frame['fusion_mask']
+                           for i, frame in enumerate(state.get('frame_order') or ())
+                           if i < frame_count and frame.get('fusion_mask')}
     reference = settings.get("exposure_reference_index")
     window.exposure_reference_index = (
         reference if type(reference) is int and 0 <= reference < frame_count else None)
