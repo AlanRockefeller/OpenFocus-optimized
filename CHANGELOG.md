@@ -54,6 +54,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Give HTML animation exports and 3D turntable GIF and video exports the
   permissions a direct write would give them. They were staged through a
   temporary file and kept its owner-only mode (0600), unlike the other exports.
+- Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
+  in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
+  signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.
+  A truncated TIFF header is now reported as not a DNG instead of raising.
 - Write the messages of twelve processing modules to the session log. They
   used loggers outside the `openfocus` namespace, whose file handler does not
   pass records on, so OpenFocus B's GPU fallback warnings and full-GPU-depth
