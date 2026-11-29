@@ -83,20 +83,20 @@ def _make_stack(folder, n=3):
     return paths
 
 
-def test_save_records_the_folder_of_every_frame(tmp_path):
+def test_save_records_the_folder_of_every_frame(tmp_path, monkeypatch):
     stack_dir = str(tmp_path / "stack")
     paths = _make_stack(stack_dir)
     # frames reached through a share/second folder: the current folder is not
     # where they live
-    w = _window(paths, str(tmp_path / "elsewhere"))
+    monkeypatch.chdir(tmp_path)
+    w = _window([os.path.relpath(p) for p in paths], str(tmp_path / "elsewhere"))
 
     proj = str(tmp_path / "session.ofproj")
     ok, err = project_file.save_project(w, proj)
     assert ok, err
 
     state = json.load(open(proj, encoding="utf-8"))
-    assert [os.path.basename(p) for p in state["sources"]] == [
-        "f0.png", "f1.png", "f2.png"]
+    assert state["sources"] == paths
     assert set(state["source_folders"]) == {stack_dir}
 
 
@@ -182,6 +182,44 @@ def test_project_keeps_base_frame_correction(tmp_path):
     restored = _window(paths, src)
     project_file._apply_after_load(restored, state)
     assert restored.base_frame_correct is True
+
+
+def test_project_round_trip_keeps_excluded_exposure_reference_and_render_options(tmp_path):
+    src = str(tmp_path / "src")
+    paths = _make_stack(src)
+    paths.reverse()
+    window = _window(paths, src)
+    window.exposure_reference_index = 1
+    window.excluded_frames = {1}
+    window.exposure_match_rgb = True
+    window.auto_defect_repair = True
+    path = tmp_path / "session.ofproj"
+    ok, error = project_file.save_project(window, path)
+    assert ok, error
+    ok, error, state = project_file.validate_project(path)
+    assert ok, error
+    assert state["frame_order"][1]["name"] == window.image_filenames[1]
+
+    restored = _window(paths, src)
+    project_file._apply_after_load(restored, state)
+    assert restored.exposure_reference_index == 1
+    assert restored.excluded_frames == {1}
+    assert restored.exposure_match_rgb is True
+    assert restored.auto_defect_repair is True
+    template = project_file.template_from_state(state)
+    assert template["exposure_match_rgb"] is True
+    assert template["auto_defect_repair"] is True
+    assert "exposure_reference_index" not in template
+
+    for key in ("exposure_reference_index", "exposure_match_rgb", "auto_defect_repair"):
+        del state["settings"][key]
+    project_file.atomic_json_write(path, state)
+    ok, error, state = project_file.validate_project(path)
+    assert ok, error
+    project_file._apply_after_load(restored, state)
+    assert restored.exposure_reference_index is None
+    assert restored.exposure_match_rgb is False
+    assert restored.auto_defect_repair is False
 
 
 def test_output_sharpening_round_trip(tmp_path):
@@ -456,6 +494,39 @@ def test_saved_registration_parameters_are_complete(tmp_path):
     assert target.registration_parameters_for("openfocus") == source.registration_parameters_for("openfocus")
 
 
+@pytest.mark.parametrize('document', ['project', 'template'])
+@pytest.mark.parametrize('scale', [None, 'dual'])
+def test_stackmff_scale_in_saved_settings(tmp_path, document, scale):
+    paths = _make_stack(str(tmp_path / 'sources'), n=1)
+    source = _window(paths, str(tmp_path))
+    method = 'stackmffv3'
+    source.set_fusion_method(method)
+    source.set_fusion_parameters(method, {'mode': 'hard', 'inference_scale': 'dual'})
+    if document == 'project':
+        path = tmp_path / 'scale.ofproj'
+        assert project_file.save_project(source, str(path))[0]
+    else:
+        path = tmp_path / 'scale.oftemplate'
+        project_file.save_template(source, str(path))
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    parameters = saved['settings']['method_parameters'][method]
+    assert parameters == {'mode': 'hard', 'inference_scale': 'dual'}
+    if scale is None:
+        del parameters['inference_scale']
+        path.write_text(json.dumps(saved), encoding='utf-8')
+
+    target = _window(paths, str(tmp_path))
+    target.set_fusion_parameters(method, {'inference_scale': 'dual' if scale is None else 'single'})
+    if document == 'project':
+        ok, error, state = project_file.validate_project(str(path))
+        assert ok, error
+        project_file._apply_after_load(target, state)
+    else:
+        project_file.apply_template(target, project_file.load_template(str(path)))
+    assert target.current_fusion_method() == method
+    assert target.fusion_parameters_for(method) == {'mode': 'hard', 'inference_scale': scale or 'single'}
+
+
 @pytest.mark.parametrize("block", [0, 1, 63, -5])
 def test_project_tile_size_below_minimum_falls_back_to_default(tmp_path, block):
     # A 0- or 1-pixel tile from a hand-edited project would split a
@@ -519,10 +590,140 @@ def test_relative_source_folder_resolves_against_the_project(tmp_path, monkeypat
     assert state["resolved_sources"] == [str(project_dir / "frames" / "f0.png")]
 
 
-def test_save_project_refuses_to_overwrite_a_source_frame(tmp_path):
+def test_project_round_trips_video_loaded_from_a_relative_path(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.image_loader import ImageStackLoader
+
+    working_dir = tmp_path / "working"
+    project_dir = tmp_path / "project"
+    relative = os.path.join("media", "sample.avi")
+    original = working_dir / relative
+    decoy = project_dir / relative
+    for path, levels in ((original, (18, 57)), (decoy, (176, 231))):
+        path.parent.mkdir(parents=True)
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (32, 24))
+        try:
+            assert writer.isOpened()
+            for level in levels:
+                writer.write(np.full((24, 32, 3), level, np.uint8))
+        finally:
+            writer.release()
+
+    monkeypatch.chdir(working_dir)
+    loader = ImageStackLoader()
+    ok, error, images, names = loader.load_from_video(relative)
+    assert ok, error
+    window = _window(loader.image_paths, str(original.parent))
+    window.raw_images, window.image_filenames = images, names
+
+    monkeypatch.chdir(project_dir)
+    project = project_dir / "video.ofproj"
+    ok, error = project_file.save_project(window, project)
+    assert ok, error
+    saved = json.loads(project.read_text(encoding="utf-8"))
+    assert saved["sources"] == [str(original)]
+    assert saved["source_folders"] == [str(original.parent)]
+    ok, error, state = project_file.validate_project(project)
+    assert ok, error
+
+    restored = _window([], str(project_dir))
+    restored.image_loader = ImageStackLoader()
+
+    def load_video(*, video, scale, prepare_options, on_success, **kwargs):
+        ok, error, frames, filenames = restored.image_loader.load_from_video(video, scale)
+        assert ok, error
+        options = prepare_options(SimpleNamespace(base_images=frames, filenames=filenames))
+        restored.raw_images = options.working_images
+        restored.image_filenames = options.filenames
+        on_success()
+
+    restored.source_manager = SimpleNamespace(_start_load_worker=load_video)
+    project_file.apply_project(restored, state)
+    assert restored.image_filenames == names
+    np.testing.assert_allclose([image.mean() for image in restored.raw_images], [18, 57], atol=3)
+
+    original.unlink()
+    ok, error, state = project_file.validate_project(project)
+    assert not ok and "source file(s) missing" in error and state == {}
+
+
+@pytest.mark.parametrize("relative", ["sample.avi", os.path.join("media", "sample.avi")])
+@pytest.mark.parametrize("version", [1, 4])
+def test_generated_legacy_video_uses_its_working_directory_path(tmp_path, monkeypatch, relative, version):
+    project_dir = tmp_path / "project"
+    working_dir = tmp_path / "working"
+    original = working_dir / relative
+    decoy = project_dir / relative
+    for path in (original, decoy):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    monkeypatch.chdir(working_dir)
+    saved = {"openfocus_project": version, "app_version": "1.67" if version == 1 else "2.1.0",
+             "sources": [relative], "source_folders": [os.path.dirname(relative)], "settings": {}}
+    if version == 4:
+        saved["frame_order"] = [{"source": 0, "name": "sample_frame_0000.png"}]
+    project = project_dir / "legacy.ofproj"
+    project.write_text(json.dumps(saved), encoding="utf-8")
+
+    ok, error, state = project_file.validate_project(project)
+    assert ok, error
+    assert state["resolved_sources"] == [str(original)]
+
+    original.unlink()
+    ok, error, state = project_file.validate_project(project)
+    assert not ok and "source file(s) missing" in error and state == {}
+
+    ok, error, state = project_file.validate_project(project, source_root=decoy.parent)
+    assert ok, error
+    assert state["resolved_sources"] == [str(decoy)]
+
+
+@pytest.mark.parametrize("source, folder, app_version", [
+    ("sample.avi", None, "1.25"),
+    ("sample.avi", "media", "2.1.0"),
+    (os.path.join("media", "sample.avi"), None, None),
+    (os.path.join("media", "sample.avi"), "media", None),
+])
+def test_portable_video_resolves_from_the_project(tmp_path, monkeypatch, source, folder, app_version):
+    project_dir = tmp_path / "project"
+    working_dir = tmp_path / "working"
+    relative = os.path.join(folder, os.path.basename(source)) if folder else source
+    original = project_dir / relative
+    decoy = working_dir / relative
+    for path in (original, decoy):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    if folder and relative != source:
+        (project_dir / source).touch()
+    monkeypatch.chdir(working_dir)
+    version = 1 if app_version == "1.25" else 4
+    saved = {"openfocus_project": version, "sources": [source], "settings": {}}
+    if folder is not None:
+        saved["source_folders"] = [folder]
+    if app_version is not None:
+        saved["app_version"] = app_version
+    project = project_dir / "portable.ofproj"
+    project.write_text(json.dumps(saved), encoding="utf-8")
+
+    ok, error, state = project_file.validate_project(project)
+    assert ok, error
+    assert state["resolved_sources"] == [str(original)]
+
+    original.unlink()
+    ok, error, state = project_file.validate_project(project)
+    assert not ok and "source file(s) missing" in error and state == {}
+
+
+@pytest.mark.parametrize("recorded_paths", ["valid", "missing", "empty"])
+def test_save_project_refuses_to_overwrite_a_source_frame(tmp_path, recorded_paths):
     paths = _make_stack(str(tmp_path / "stack"), n=2)
     before = open(paths[1], "rb").read()
     window = _window(paths, str(tmp_path / "stack"))
+    if recorded_paths == "missing":
+        window.image_source_paths = [str(tmp_path / "moved" / os.path.basename(path)) for path in paths]
+    elif recorded_paths == "empty":
+        window.image_source_paths = []
     ok, error = project_file.save_project(window, paths[1])
     assert not ok and "source" in error.lower()
     assert open(paths[1], "rb").read() == before
@@ -531,36 +732,3 @@ def test_save_project_refuses_to_overwrite_a_source_frame(tmp_path):
     assert not project_file.save_project(window, spelled)[0]
     assert open(paths[1], "rb").read() == before
     assert project_file.save_project(window, str(tmp_path / "stack" / "session.ofproj"))[0]
-
-
-@pytest.mark.parametrize('document', ['project', 'template'])
-@pytest.mark.parametrize('scale', [None, 'dual'])
-def test_stackmff_scale_in_saved_settings(tmp_path, document, scale):
-    paths = _make_stack(str(tmp_path / 'sources'), n=1)
-    source = _window(paths, str(tmp_path))
-    method = 'stackmffv3'
-    source.set_fusion_method(method)
-    source.set_fusion_parameters(method, {'mode': 'hard', 'inference_scale': 'dual'})
-    if document == 'project':
-        path = tmp_path / 'scale.ofproj'
-        assert project_file.save_project(source, str(path))[0]
-    else:
-        path = tmp_path / 'scale.oftemplate'
-        project_file.save_template(source, str(path))
-    saved = json.loads(path.read_text(encoding='utf-8'))
-    parameters = saved['settings']['method_parameters'][method]
-    assert parameters == {'mode': 'hard', 'inference_scale': 'dual'}
-    if scale is None:
-        del parameters['inference_scale']
-        path.write_text(json.dumps(saved), encoding='utf-8')
-
-    target = _window(paths, str(tmp_path))
-    target.set_fusion_parameters(method, {'inference_scale': 'dual' if scale is None else 'single'})
-    if document == 'project':
-        ok, error, state = project_file.validate_project(str(path))
-        assert ok, error
-        project_file._apply_after_load(target, state)
-    else:
-        project_file.apply_template(target, project_file.load_template(str(path)))
-    assert target.current_fusion_method() == method
-    assert target.fusion_parameters_for(method) == {'mode': 'hard', 'inference_scale': scale or 'single'}

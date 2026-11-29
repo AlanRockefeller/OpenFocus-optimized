@@ -8,6 +8,7 @@ from utils.sensor_cleanup import (
     SensorCleanupCancelled,
     cleanup_sensor_image,
     load_sensor_defect_mask,
+    repair_persistent_defects,
     validate_sensor_source_orientation,
 )
 
@@ -16,6 +17,52 @@ def _save_mask(tmp_path, mask):
     path = tmp_path / "mask.png"
     assert cv2.imwrite(str(path), mask)
     return path
+
+
+@pytest.mark.parametrize('dtype,scale', [(np.uint8, 1), (np.uint16, 257)])
+def test_repairs_persistent_sites_without_touching_transient_ones(dtype, scale):
+    from core.source_frames import resolve_frame
+
+    frames = [np.full((260, 18, 4), (90 * scale, 100 * scale, 110 * scale, 200 * scale), dtype)
+              for _ in range(3)]
+    for index, frame in enumerate(frames):
+        frame[256, 7, 2] = (250 + index) * scale
+        frame[0, 5, 1] = 0
+        frame[30, index * 3, 0] = 240 * scale
+    originals = [frame.copy() for frame in frames]
+    repaired = repair_persistent_defects(frames)
+    for frame, original, output in zip(frames, originals, repaired):
+        expected = original.copy()
+        expected[256, 7, 2] = 110 * scale
+        expected[0, 5, 1] = 100 * scale
+        np.testing.assert_array_equal(resolve_frame(output), expected)
+        np.testing.assert_array_equal(frame, original)
+
+
+@pytest.mark.parametrize('limit', [0, 32768])
+@pytest.mark.parametrize('shape', [(1, 21), (17, 21)])
+def test_repairs_matching_polarity_at_edges_and_excludes_clusters(monkeypatch, limit, shape):
+    from core.source_frames import resolve_frame
+    from utils import sensor_cleanup
+
+    monkeypatch.setattr(sensor_cleanup, '_SPARSE_DEFECT_LIMIT', limit)
+    gray = np.full(shape, 101, np.uint8)
+    color = np.full(shape + (4,), (20002, 21002, 20003, 12345), np.uint16)
+    # An isolated corner defect has fewer than eight valid neighbors.
+    gray[0, 0], color[0, 0, 1] = 251, 65535
+    gray[0, 3], color[0, 3, 1] = 251, 0  # Changed polarity.
+    gray[0, 7:9] = [251, 0]
+    color[0, 7:9, 1] = [65535, 0]  # Adjacent opposite-polarity sites.
+    color[0, 1, :3] = (20001, 21001, 20004)
+    color[0, 16, 3] = 65535  # Alpha cannot create a repair site.
+    frames = [gray, color]
+    corrected = repair_persistent_defects(frames)
+
+    for frame, descriptor in zip(frames, corrected):
+        expected = frame.copy()
+        neighboring = frame[:2, :2].reshape(-1, *frame.shape[2:])[1:]
+        expected[0, 0] = np.rint(np.median(neighboring, axis=0))
+        np.testing.assert_array_equal(resolve_frame(descriptor), expected)
 
 
 def test_disabled_cleanup_leaves_input_untouched():

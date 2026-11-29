@@ -139,6 +139,11 @@ def test_exposure_gains_matches_fallback(monkeypatch):
     assert image_utils.exposure_gains([np.zeros((8, 8, 3), np.uint8)] * 2) == [1.0, 1.0]
 
 
+def test_rgb_mode_keeps_scalar_gains_for_grayscale():
+    frames = [np.full((8, 8), level, np.uint8) for level in (30, 60, 120)]
+    assert image_utils.exposure_gains(frames, reference_index=1, match_rgb=True) == [2.0, 1.0, 0.5]
+
+
 def test_image_kernel_memory_refusal_does_not_disable_future_admission(monkeypatch):
     from utils import _image_kernels
 
@@ -216,6 +221,23 @@ def test_apply_exposure_gain_bit_exact(monkeypatch, dtype, layout, gain):
     np.testing.assert_array_equal(actual, expected)
     if layout == "bgra":
         np.testing.assert_array_equal(actual[..., 3], frame[..., 3])
+
+
+@pytest.mark.parametrize('channels', [3, 4])
+@pytest.mark.parametrize('dtype', [np.uint8, np.uint16, np.float32])
+def test_rgb_exposure_gain_matches_numpy_and_preserves_alpha(dtype, channels):
+    rng = np.random.default_rng(403)
+    limit = 65535 if dtype == np.uint16 else 255
+    frame = rng.uniform(0, limit, size=(137, 131, channels)).astype(dtype)
+    gain = (0.793017293, 1.0732197321, 2.9593061)
+    expected = frame.astype(np.float32)
+    expected[..., :3] = np.clip(expected[..., :3] * np.float32(gain), 0, limit)
+    expected = expected.astype(dtype)
+
+    np.testing.assert_array_equal(image_utils.apply_exposure_gain(frame, gain), expected)
+    if dtype == np.float32:
+        image_utils.apply_exposure_gain(frame, gain, copy=False)
+        np.testing.assert_array_equal(frame, expected)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

@@ -13,10 +13,10 @@ import math
 import re
 import tempfile
 import shutil
+import stat
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils.file_modes import (apply_default_directory_mode, apply_default_mode,
-                              apply_destination_mode)
+from utils.file_modes import apply_default_directory_mode, apply_destination_mode
 
 from core.algorithms import (fusion_algorithms, registration_algorithms, get_fusion, get_registration,
                              migrate_openfocus_parameters, resolve_fusion_parameters,
@@ -39,10 +39,11 @@ TEMPLATE_SUFFIX = ".oftemplate"
 TEMPLATE_VERSION = 2
 TEMPLATE_SETTINGS = (
     "fusion_method", "alignment_method", "stack_reverse_order",
-    "base_frame_correct", "exposure_match", "thread_count", "tile_enabled",
+    "base_frame_correct", "exposure_match", "exposure_match_rgb", "thread_count", "tile_enabled",
     "tile_block_size", "tile_overlap", "tile_threshold", "reg_downscale_width",
     "ai_batch_size", "method_parameters", "registration_parameters",
     "brightness_by_method", "sharpen_output", "sharpen_strength", "sensor_denoise",
+    "auto_defect_repair",
 )
 
 
@@ -51,7 +52,10 @@ def validate_template_settings(settings, *, old_parameters=False):
     if not isinstance(settings, dict) or set(settings) - set(TEMPLATE_SETTINGS):
         raise ValueError("invalid template settings")
     settings = json.loads(json.dumps(settings, allow_nan=False))
-    for key in ("stack_reverse_order", "base_frame_correct", "exposure_match", "tile_enabled", "sharpen_output", "sensor_denoise"):
+    settings.setdefault("exposure_match_rgb", False)
+    settings.setdefault("auto_defect_repair", False)
+    for key in ("stack_reverse_order", "base_frame_correct", "exposure_match", "exposure_match_rgb",
+                "tile_enabled", "sharpen_output", "sensor_denoise", "auto_defect_repair"):
         if key in settings and type(settings[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
     settings["sharpen_strength"] = validate_sharpen_strength(
@@ -219,6 +223,9 @@ def _collect_state(window) -> Dict[str, Any]:
         if callable(brightness) else bool(getattr(window, "base_frame_correct", False)),
         "exposure_match": bool(brightness("exposure_match", method))
         if callable(brightness) else bool(getattr(window, "exposure_match", False)),
+        "exposure_match_rgb": bool(getattr(window, "exposure_match_rgb", False)),
+        "exposure_reference_index": getattr(window, "exposure_reference_index", None),
+        "auto_defect_repair": bool(getattr(window, "auto_defect_repair", False)),
         "thread_count": getattr(window, "thread_count", 4),
         "tile_enabled": getattr(window, "tile_enabled", True),
         "tile_block_size": getattr(window, "tile_block_size", 1024),
@@ -283,24 +290,24 @@ def _collect_state(window) -> Dict[str, Any]:
     images = list(getattr(window, "raw_images", ()) or ())
     if not names:
         names = [f"frame_{index + 1:04d}.tif" for index in range(len(images))]
-    abs_paths = []
+    paths = []
     for i, name in enumerate(names):
         image = images[i] if i < len(images) else None
         descriptor_path = getattr(image, "path", None)
         if descriptor_path:
-            abs_paths.append(os.path.abspath(descriptor_path))
+            paths.append(descriptor_path)
             continue
         if i < len(recorded) and recorded[i] and os.path.isfile(recorded[i]):
-            abs_paths.append(recorded[i])
+            paths.append(recorded[i])
             continue
         cand = os.path.join(folder, name)
         if os.path.isfile(cand):
-            abs_paths.append(cand)
+            paths.append(cand)
             continue
         # 多页 TIFF 的每帧是合成名（X_page_NNN.tif），磁盘上只有容器
         # X.tif——不映射回容器的话工程永远校验失败，快照也无法恢复
         mapped = _multipage_container_for(name, folder)
-        abs_paths.append(mapped if mapped else name)
+        paths.append(mapped if mapped else name)
     # Decode each container once; a separate ordered frame list preserves
     # deleted, repeated and reordered TIFF pages without expanding N pages N times.
     source_indices = {}
@@ -313,8 +320,9 @@ def _collect_state(window) -> Dict[str, Any]:
             if getattr(image, "path", None) and image.scale != baseline["scale"]:
                 key = (os.path.normcase(os.path.abspath(image.path)), image.page)
                 snapshot_scales[key] = baseline["scale"] / image.scale
-    for index, (path, name) in enumerate(zip(abs_paths, names)):
-        key = os.path.normcase(os.path.abspath(path))
+    for index, (path, name) in enumerate(zip(paths, names)):
+        path = os.path.abspath(path)
+        key = os.path.normcase(path)
         if key not in source_indices:
             source_indices[key] = len(sources)
             sources.append(path)
@@ -328,16 +336,11 @@ def _collect_state(window) -> Dict[str, Any]:
             if snapshot_scale is not None:
                 frame.update(snapshot=True, snapshot_scale=snapshot_scale)
         frame_order.append(frame)
-    abs_paths = sources
     return {
         "openfocus_project": FORMAT_VERSION,
         "app_version": app_display_version(),
-        "sources": abs_paths,
-        # Folder each frame was read from, so the stack still round-trips after
-        # the frames are reached through another directory (moved, network
-        # share, appended from a second folder).
-        "source_folders": [os.path.dirname(p) if os.path.dirname(p) else ""
-                           for p in abs_paths],
+        "sources": sources,
+        "source_folders": [os.path.dirname(path) for path in sources],
         "scale_factor": getattr(window, "current_scale_factor", 1.0),
         "source_px_um": getattr(window, "source_px_um", None),
         "linear_raw": getattr(window, "linear_dng_metadata", None) is not None,
@@ -432,7 +435,7 @@ def remove_project_snapshot(path):
     _retire_owned_files(owned)
 
 
-def _persist_pathless_sources(window, state, project_path, created, directories, private=False):
+def _persist_pathless_sources(window, state, project_path, created, directories, *, private=False):
     """Create a private generation for in-memory and foreign-owned sources."""
     import numpy as np
     from utils.frame_pixels import run_pixel_worker
@@ -450,14 +453,23 @@ def _persist_pathless_sources(window, state, project_path, created, directories,
     if not pending:
         return
     root = os.path.abspath(str(project_path) + ".sources")
+    directory_mode = 0o700 if private else 0o777
+    if not private and os.name != 'nt':
+        try:
+            previous_mode = os.stat(project_path).st_mode
+        except FileNotFoundError:
+            previous_mode = 0
+        if stat.S_ISREG(previous_mode):
+            # Keep new source snapshots within the existing project's access.
+            file_mode = 0o600 | (previous_mode & 0o066)
+            directory_mode = file_mode | ((file_mode & 0o444) >> 2) | ((file_mode & 0o222) >> 1)
+
     def persist():
-        os.makedirs(root, exist_ok=True)
+        os.makedirs(root, mode=directory_mode, exist_ok=True)
         if os.path.islink(root):
             raise OSError("Project sidecar directory is a symbolic link")
         directory = tempfile.mkdtemp(prefix="generation-", dir=root)
         directories.add(directory)
-        if not private:
-            apply_default_directory_mode(directory)
         paths = {}
         for index, image, source, pathless in pending:
             fd, destination = tempfile.mkstemp(suffix=".tif", dir=directory)
@@ -468,8 +480,6 @@ def _persist_pathless_sources(window, state, project_path, created, directories,
                     raise OSError("Cannot preserve project source: " + destination)
             else:
                 shutil.copyfile(source, destination)
-            if not private:
-                apply_default_mode(destination)
             paths[index] = (destination, pathless)
         return paths
     paths = run_pixel_worker(window, "OpenFocus project", persist)
@@ -483,6 +493,7 @@ def _persist_pathless_sources(window, state, project_path, created, directories,
         folders.append(os.path.dirname(source))
         order.append(updated)
     state.update(sources=sources, source_folders=folders, frame_order=order)
+    return directory_mode
 
 
 def save_project(window, path: str, *, recovery_document=None,
@@ -500,17 +511,18 @@ def save_project(window, path: str, *, recovery_document=None,
     if limitations:
         return False, "Export the processed source stack before saving a project: " + "; ".join(limitations)
     from utils.path_identity import same_path
-    if any(same_path(path, source) for source in getattr(window, "image_source_paths", None) or ()):
-        return False, "Cannot overwrite a source image"
     created, directories = set(), set()
     committed = False
-    old_owned = _owned_sidecars(path)
     try:
         state = _collect_state(window)
+        if any(same_path(path, source) for source in state["sources"]):
+            return False, "Cannot overwrite a source image"
+        old_owned = _owned_sidecars(path)
         if recovery_document is not None:
             _validate_recovery_document(recovery_document)
             state["recovery_document"] = dict(recovery_document)
-        _persist_pathless_sources(window, state, path, created, directories, private)
+        directory_mode = _persist_pathless_sources(window, state, path, created, directories,
+                                                  private=private)
         _validate_source_transforms(state.get("source_transforms", []), state["scale_factor"])
         missing = [source for source in state["sources"] if not os.path.isfile(source)]
         if missing:
@@ -536,6 +548,12 @@ def save_project(window, path: str, *, recovery_document=None,
                     os.fsync(f.fileno())
             if not private:
                 apply_destination_mode(tmp, path)
+                # Match the manifest's individual ACL entries before making
+                # the generation accessible under its directory policy.
+                for sidecar in created:
+                    apply_destination_mode(sidecar, tmp)
+                for directory in directories:
+                    apply_default_directory_mode(directory, limit=directory_mode)
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -564,13 +582,34 @@ def save_project(window, path: str, *, recovery_document=None,
 
 def _resolve_sources(state: Dict[str, Any], project_dir: str, *, should_cancel=None) -> Optional[List[str]]:
     """Locate every recorded frame. Returns the aligned path list, or None.
-    Absolute references must still exist. Legacy bare names may resolve next
-    to the project or in their recorded folder; a missing absolute reference
-    never silently binds to an unrelated same-named file.
+    Legacy generated video paths are relative to the working directory.
+    Other relative paths resolve from the project or its recorded folders.
+    Missing absolute references require explicit relocation.
     """
     recorded_folders = state.get("source_folders") or []
+    sources = state["sources"]
+    if len(sources) == 1 and not os.path.isabs(sources[0]):
+        from core.image_loader import ImageStackLoader
+
+        recorded = sources[0]
+        if os.path.splitext(recorded)[1].lower() in ImageStackLoader.SUPPORTED_VIDEO_FORMATS:
+            app_version = state.get("app_version")
+            # Older saves copied the video import argument and its dirname
+            # verbatim, including an empty folder for a bare filename.
+            if (isinstance(app_version, str) and app_version
+                    and recorded_folders == [os.path.dirname(recorded)]):
+                source = recorded
+            elif recorded_folders and recorded_folders[0]:
+                source = os.path.join(project_dir, str(recorded_folders[0]), os.path.basename(recorded))
+            else:
+                source = os.path.join(project_dir, recorded)
+            # A video must use the selected location even if another file
+            # with the same name exists next to the project.
+            source = os.path.abspath(source)
+            return [source] if _project_source_exists(source, should_cancel) else None
+
     resolved: List[str] = []
-    for i, recorded in enumerate(state.get("sources", [])):
+    for i, recorded in enumerate(sources):
         name = os.path.basename(recorded)
         candidates = [recorded] if os.path.isabs(recorded) else []
         if not os.path.isabs(recorded):
@@ -636,6 +675,12 @@ def validate_project(path: str, source_root: Optional[str] = None, *, require_so
     except ValueError as exc:
         return False, str(exc), {}
     settings = state.setdefault("settings", {})
+    settings.setdefault("exposure_match_rgb", False)
+    if type(settings["exposure_match_rgb"]) is not bool:
+        return False, "invalid inter-frame RGB balancing setting", {}
+    settings.setdefault("auto_defect_repair", False)
+    if type(settings["auto_defect_repair"]) is not bool:
+        return False, "invalid automatic defect repair setting", {}
     if type(settings.get("sharpen_output", False)) is not bool:
         return False, "invalid output sharpening setting", {}
     try:
@@ -670,6 +715,10 @@ def validate_project(path: str, source_root: Optional[str] = None, *, require_so
             or (frame.get("page") is not None and
                 (type(frame["page"]) is not int or frame["page"] < 0)) for frame in frames)):
         return False, "invalid project frame order", {}
+    reference = settings.setdefault("exposure_reference_index", None)
+    if reference is not None and (type(reference) is not int or reference < 0
+                                  or (frames is not None and reference >= len(frames))):
+        return False, "invalid exposure matching reference frame", {}
     try:
         for frame in frames or ():
             _check_project_cancel(should_cancel)
@@ -1139,6 +1188,15 @@ def _apply_settings(window, state: Dict[str, Any]) -> None:
     exp_chk = getattr(window, "chk_exposure_match", None)
     if exp_chk is not None:
         exp_chk.setChecked(exposure_match)
+    window.exposure_match_rgb = settings.get("exposure_match_rgb", False)
+    exp_rgb_chk = getattr(window, "chk_exposure_match_rgb", None)
+    if exp_rgb_chk is not None:
+        exp_rgb_chk.setChecked(window.exposure_match_rgb)
+    repair = settings.get("auto_defect_repair", False)
+    repair_chk = getattr(window, "chk_auto_defect_repair", None)
+    if repair_chk is not None:
+        repair_chk.setChecked(repair)
+    window.auto_defect_repair = repair
 
     # thread_count is still saved for provenance, but it describes the computer
     # that saved the file. Applying it on open, crash recovery or the
@@ -1176,9 +1234,12 @@ def _apply_settings(window, state: Dict[str, Any]) -> None:
     if lm is not None and hasattr(lm, "import_state"):
         lm.import_state(labels)
 
+    frame_count = len(getattr(window, "raw_images", None) or [])
+    reference = settings.get("exposure_reference_index")
+    window.exposure_reference_index = (
+        reference if type(reference) is int and 0 <= reference < frame_count else None)
     excluded = settings.get("excluded_frames")
     if excluded is not None:
-        frame_count = len(getattr(window, "raw_images", None) or [])
         window.excluded_frames = {
             int(i) for i in excluded
             if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < frame_count}
