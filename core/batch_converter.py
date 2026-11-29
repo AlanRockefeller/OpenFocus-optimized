@@ -20,7 +20,7 @@ import tifffile
 
 from core import image_loader
 from utils.image_utils import imwrite_auto, to_display_uint8, export_exif, read_image_exif
-from utils.memory import available_memory_bytes
+from utils.memory import InsufficientMemoryError, available_memory_bytes
 from core import resource_policy
 from utils.logging_setup import log_operation, log_action
 from locales import trans
@@ -279,9 +279,9 @@ def _admit(path, page, output_dir, ext=None):
     estimate, disk = estimate_job(path, page, ext)
     available = available_memory_bytes()
     if not available:
-        raise MemoryError(trans.t('converter_memory_unknown'))
+        raise InsufficientMemoryError(trans.t('converter_memory_unknown'))
     if estimate > available // 2:
-        raise MemoryError(trans.t('converter_memory_error'))
+        raise InsufficientMemoryError(trans.t('converter_memory_error'))
     if disk_usage(output_dir).free < disk:
         raise OSError(trans.t('converter_space_error'))
 
@@ -809,6 +809,35 @@ def _embedded_raw_jpegs(path, should_cancel=None):
             if encoded is not None:
                 yield encoded
             return
+    # ORF (TIFF layout, non-TIFF magic) and CR3 (ISO boxes) are not TIFF
+    # files to tifffile; their previews are located by bounded header reads.
+    from core import raw_container_previews as containers
+    try:
+        with open(path, 'rb') as stream:
+            signature = stream.read(12)
+            size = os.fstat(stream.fileno()).st_size
+            if signature[:4] in containers.ORF_MAGIC:
+                ranges = containers.orf_jpeg_ranges(stream, size, should_cancel)
+            elif signature[4:12] == b'ftypcrx ':
+                ranges = containers.cr3_jpeg_ranges(stream, size, should_cancel)
+            else:
+                ranges = None
+    except InterruptedError:
+        raise
+    except OSError:
+        return
+    if ranges is not None:
+        try:
+            for offset, length in ranges:
+                encoded = payload(offset, length)
+                if encoded is not None:
+                    yield encoded
+                    encoded = None
+        except InterruptedError:
+            raise
+        except OSError:
+            pass
+        return
     try:
         with tifffile.TiffFile(path) as tif:
             candidates = list(_raw_preview_pages(tif, should_cancel))
@@ -896,7 +925,7 @@ def thumbnail_rgb(path, size=(96, 72)):
             if first is None:
                 raise ValueError('No full-resolution TIFF page is available')
             following = takewhile(lambda page: page.is_reduced, pages)
-            candidates = chain((first,), _matching_tiff_previews(first, following))
+            candidates = chain((first,), _matching_tiff_previews(first, following, should_cancel=None))
             small = [p for p in candidates if p.imagewidth * p.imagelength <= 4_000_000
                      and p.photometric.name in ('RGB', 'MINISBLACK')]
             if not small:

@@ -35,6 +35,7 @@ import cv2
 import numpy as np
 
 from locales import trans
+from ui.context_help import register_help_target
 from ui.styles import tokens
 from utils.design_tokens import SPACE
 from utils import scalebar
@@ -93,6 +94,7 @@ class ScaleBarDialog(QDialog):
         workspace = WorkspaceSplitter()
         workspace.addWidget(scroll)
         root.addWidget(workspace, 1)
+        register_help_target(self, "scalebar")
 
         self._target_form = self._group(form_col, "scalebar_target")
         self._calibration_form = form = self._group(form_col, "scalebar_section_calibration")
@@ -168,6 +170,7 @@ class ScaleBarDialog(QDialog):
         self.font_combo = QFontComboBox()
         self.font_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.font_combo.setMinimumContentsLength(14)
+        self.font_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         family = getattr(window, "scale_bar_font_family", "") or ""
         self.font_combo.setCurrentFont(QFont(family or self.font().family()))
         text_form.addRow(trans.t("scalebar_font"), self.font_combo)
@@ -208,6 +211,7 @@ class ScaleBarDialog(QDialog):
         self.output_combo = QComboBox()
         self.output_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.output_combo.setMinimumContentsLength(14)
+        self.output_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         manager = getattr(window, "output_manager", None)
         outputs = getattr(window, "output_list", None)
         if manager is not None and outputs is not None:
@@ -340,6 +344,8 @@ class ScaleBarDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.setObjectName("dialogButtonBar")
+        buttons.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        buttons.setContentsMargins(SPACE["sm"], SPACE["xs"], SPACE["sm"], SPACE["xs"])
         self._ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self._ok_button.setText(trans.t("label_apply_close"))
         self._ok_button.setObjectName("primaryButton")
@@ -382,7 +388,7 @@ class ScaleBarDialog(QDialog):
             self.mode_combo.setCurrentIndex(
                 self.mode_combo.findData(CALIBRATION_MANUAL))
         self._refresh_preview()
-        workspace.fit_dialog(880, 630)
+        workspace.fit_dialog(920, 660)
 
     # ------------------------------------------------------------------
     def _header_text(self) -> str:

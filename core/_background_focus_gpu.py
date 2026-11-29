@@ -3,6 +3,7 @@
 import numpy as np
 
 from fusion_methods._openfocus_gpu import (
+    _build_cached_program, _get_shared_context, _invalidate_shared_context,
     GpuError, _device, _device_lock, _free_vram, opencl_device_name,
 )
 from utils.logging_setup import get_logger
@@ -87,15 +88,31 @@ def _band_pixels(device, frames, index_bytes):
     return pixels
 
 
+def _ieee_float32(cl, device):
+    required = cl.device_fp_config.DENORM | cl.device_fp_config.INF_NAN | cl.device_fp_config.ROUND_TO_NEAREST
+    return device.single_fp_config & required == required
+
+
+def device_available():
+    """Return whether `reduce_focus` has a device to try; its band budget may still decline."""
+    try:
+        import pyopencl as cl
+        device = _device(cl)
+        return device is not None and _ieee_float32(cl, device)
+    except Exception:
+        return False
+
+
 def _get_or_build_kernel(cl, device):
     """Return cached (ctx, queue, kernel) for this OpenCL device."""
+    ctx = _get_shared_context(cl, device)
     key = device.int_ptr
     cached = _PROGRAM_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and cached[0] is ctx:
         return cached
-    ctx = cl.Context(devices=[device])
     queue = cl.CommandQueue(ctx, device=device)
-    kernel = cl.Kernel(cl.Program(ctx, _KERNEL).build(), 'reduce_focus')
+    program = _build_cached_program(cl, device, ctx, _KERNEL)
+    kernel = cl.Kernel(program, 'reduce_focus')
     entry = (ctx, queue, kernel)
     _PROGRAM_CACHE[key] = entry
     return entry
@@ -109,14 +126,13 @@ def reduce_focus(energy, check_cancel):
         check_cancel()
     try:
         check_cancel()
-        device = None
+        device = ctx = None
         try:
             import pyopencl as cl
             device = _device(cl)
             if device is None:
                 raise GpuError('No available OpenCL GPU')
-            required = cl.device_fp_config.DENORM | cl.device_fp_config.INF_NAN | cl.device_fp_config.ROUND_TO_NEAREST
-            if device.single_fp_config & required != required:
+            if not _ieee_float32(cl, device):
                 raise GpuError('OpenCL device lacks IEEE float32 arithmetic')
             band = min(height * width, _band_pixels(device, frames, np.dtype(indices_type).itemsize))
             ctx, queue, kernel = _get_or_build_kernel(cl, device)
@@ -130,6 +146,7 @@ def reduce_focus(energy, check_cancel):
         except Exception as exc:
             if device is not None:
                 _PROGRAM_CACHE.pop(device.int_ptr, None)
+            _invalidate_shared_context(ctx)
             raise GpuError('Could not initialize background focus reduction') from exc
         completed = False
         try:
@@ -146,6 +163,7 @@ def reduce_focus(energy, check_cancel):
                         cl.enqueue_copy(queue, array[start:start + count], buf)
                 except Exception as exc:
                     _PROGRAM_CACHE.pop(device.int_ptr, None)
+                    _invalidate_shared_context(ctx)
                     raise GpuError('OpenCL background focus reduction failed') from exc
             completed = True
         finally:
@@ -153,6 +171,7 @@ def reduce_focus(energy, check_cancel):
                 queue.finish()
             except Exception as exc:
                 _PROGRAM_CACHE.pop(device.int_ptr, None)
+                _invalidate_shared_context(ctx)
                 if completed:
                     raise GpuError('OpenCL background focus synchronization failed') from exc
             finally:

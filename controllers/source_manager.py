@@ -9,11 +9,31 @@ from PyQt6.QtGui import QAction, QIcon, QKeySequence, QDragEnterEvent, QDropEven
 from utils.file_dialogs import FileDialog
 from PyQt6.QtWidgets import QListWidgetItem, QMenu, QMessageBox, QDialog
 
-from core.workers import StackLoadWorker
-from dialogs import DownsampleDialog
 from utils import show_message_box, show_warning_box
+from utils.frame_pixels import window_unavailable
 from ui import styles as ui_styles
 from locales import trans
+
+_LAZY_IMPORTS = {
+    'StackLoadWorker': ('core.workers', 'StackLoadWorker'),
+    'DownsampleDialog': ('dialogs', 'DownsampleDialog'),
+}
+
+
+def _resolve_lazy(name: str):
+    value = globals().get(name)
+    if value is not None:
+        return value
+    module_name, attr = _LAZY_IMPORTS[name]
+    value = getattr(__import__(module_name, fromlist=[attr]), attr)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str):
+    if name in _LAZY_IMPORTS:
+        return _resolve_lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class StackReviewWorker(QThread):
@@ -50,6 +70,19 @@ class LoadOptions:
     source_icc_profiles: list[bytes] | None = None
 
 
+def _is_output_list_drag(event) -> bool:
+    """True for a drag started from OpenFocus's own output list.
+
+    Those drags hand result files to other applications. Dropping one back on
+    the main window used to start an import, and the import dialogs opened
+    inside the drag's own nested event loop."""
+    source = getattr(event, 'source', None)
+    if not callable(source):
+        return False
+    from widgets.output_list import OutputListWidget
+    return isinstance(source(), OutputListWidget)
+
+
 class SourceManager(QObject):
     """Handles source list interactions and bookkeeping for the main window."""
 
@@ -57,6 +90,7 @@ class SourceManager(QObject):
         super().__init__()
         self.window = window
         self._review_worker = None
+        self._retiring_review_workers = set()
         self._review_action = None
         self._review_frames = ()
         self._review_results = []
@@ -65,6 +99,11 @@ class SourceManager(QObject):
         self._review_notice_timer.setSingleShot(True)
         self._review_notice_timer.setInterval(5000)
         self._review_notice_timer.timeout.connect(self._expire_review_notice)
+        self._render_prewarm_timer = QTimer(self)
+        self._render_prewarm_timer.setSingleShot(True)
+        self._render_prewarm_timer.setInterval(400)
+        self._render_prewarm_timer.timeout.connect(self._start_render_prewarm)
+        self._render_prewarm_stack = None
         self._stack_baseline = None
         window.linear_dng_metadata = None
         self._review_error = ""
@@ -88,6 +127,7 @@ class SourceManager(QObject):
         return (getattr(self, "_load_worker", None) is not None
                 or getattr(render, "worker", None) is not None
                 or bool(getattr(render, "_compare_mode", False))
+                or bool(getattr(render, "_substack_mode", False))
                 or getattr(window, "roi_alignment_worker", None) is not None
                 or getattr(batch, "_worker", None) is not None
                 or getattr(batch, "_thread", None) is not None)
@@ -96,6 +136,7 @@ class SourceManager(QObject):
         render = getattr(self.window, "render_manager", None)
         return (getattr(render, "worker", None) is not None
                 or getattr(render, "_pending_storage", None) is not None
+                or bool(getattr(render, "_substack_mode", False))
                 or (getattr(render, "_compare_mode", False)
                     and getattr(render, "_render_after_load", None) is None))
 
@@ -125,11 +166,8 @@ class SourceManager(QObject):
             show_warning_box(window, trans.t("reset_stack_title"), trans.t("reset_stack_busy"))
             return
         self._load_generation = getattr(self, "_load_generation", 0) + 1
-        if self._review_worker is not None:
-            self._review_worker.cancel()
-        self._review_frames = ()
-        self._review_results = []
-        self._review_status_key = None
+        self._cancel_render_prewarm()
+        self._clear_review()
         window.raw_images = list(baseline["images"])
         window.base_images = list(baseline["images"])
         window.image_filenames = list(baseline["filenames"])
@@ -201,6 +239,12 @@ class SourceManager(QObject):
             worker.deleteLater()
             return
         self._review_worker = None
+        if window_unavailable(self.window):
+            self._review_frames = ()
+            self._review_results = []
+            self._review_status_key = None
+            worker.deleteLater()
+            return
         if not self._review_matches_stack(worker.frames):
             self._review_status_key = "stack_review_stale"
         elif worker._cancelled:
@@ -221,6 +265,8 @@ class SourceManager(QObject):
         self.decorate_source_items()
 
     def _expire_review_notice(self):
+        if window_unavailable(self.window):
+            return
         if self._review_status_key == 'stack_review_cancelled':
             self._review_status_key = None
             self.refresh_review_text()
@@ -292,7 +338,12 @@ class SourceManager(QObject):
             self._review_results = []
             self._review_status_key = "stack_review_stale"
 
+    def _cancel_render_prewarm(self) -> None:
+        self._render_prewarm_timer.stop()
+        self._render_prewarm_stack = None
+
     def _clear_review(self):
+        self._review_notice_timer.stop()
         worker = self._review_worker
         if worker is not None:
             worker.cancel()
@@ -303,7 +354,8 @@ class SourceManager(QObject):
         self._review_results = []
         self._review_status_key = None
         self._review_error = ''
-        self.refresh_review_text()
+        if not window_unavailable(self.window):
+            self.refresh_review_text()
 
     # ------------------------------------------------------------------
     # UI helpers
@@ -331,18 +383,25 @@ class SourceManager(QObject):
         if label is not None:
             label.setText(self._source_count_text())
 
-    def _confirm_mixed_sizes(self, images) -> bool:
-        """Frames of different sizes in one dropped file set: ask whether to
-        continue (fusion needs one size; the user may resize afterwards)."""
-        shapes = {(img.shape[0], img.shape[1]) for img in images}
-        if len(shapes) <= 1:
+    def _is_non_interactive_modal_env(self) -> bool:
+        """Return True when blocking confirmation modals cannot be answered by a user."""
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
             return True
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        return app is not None and app.platformName().strip().lower() == "offscreen"
+
+    def _confirm_size_mismatch(self, text: str, informative_text: str) -> bool:
+        self._last_size_mismatch_error = None
+        if getattr(self, "_non_interactive_confirm", False) or self._is_non_interactive_modal_env():
+            self._last_size_mismatch_error = text
+            return False
         msg = QMessageBox(self.window)
         from utils.ui_utils import style_message_box
         style_message_box(msg)
         msg.setWindowTitle(trans.t("msg_size_mismatch_title"))
-        msg.setText(trans.t("msg_size_mismatch_stack_text"))
-        msg.setInformativeText(trans.t("msg_size_mismatch_open_info"))
+        msg.setText(text)
+        msg.setInformativeText(informative_text)
         msg.setIcon(QMessageBox.Icon.Warning)
         msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         yes_btn = msg.button(QMessageBox.StandardButton.Yes)
@@ -354,16 +413,52 @@ class SourceManager(QObject):
         msg.setStyleSheet(ui_styles.MESSAGE_BOX_STYLE)
         return msg.exec() == QMessageBox.StandardButton.Yes
 
+    def _confirm_mixed_sizes(self, images) -> bool:
+        """Frames of different sizes in one dropped file set: ask whether to
+        continue (fusion needs one size; the user may resize afterwards)."""
+        shapes = {(img.shape[0], img.shape[1]) for img in images}
+        if len(shapes) <= 1:
+            return True
+        return self._confirm_size_mismatch(
+            trans.t("msg_size_mismatch_stack_text"),
+            trans.t("msg_size_mismatch_open_info"),
+        )
+
     def _show_linear_profile_notice(self, metadata) -> None:
         if getattr(metadata, "profile_tags", None):
             show_message_box(self.window, trans.t("linear_raw_caption"),
                              trans.t("linear_raw_profile_hint"), "",
                              QMessageBox.Icon.Information)
 
+    def _show_load_issues_notice(self, worker, loaded_count: int) -> None:
+        if getattr(worker, "video", None):
+            return
+        loader = getattr(self.window, "image_loader", None)
+        if loader is None:
+            return
+        failed = int(getattr(loader, "failed_count", 0) or 0)
+        skipped = int(getattr(loader, "skipped_derived_count", 0) or 0)
+        if failed <= 0 and skipped <= 0:
+            return
+        if failed > 0 and skipped > 0:
+            message = trans.t("msg_load_frames_partial").format(
+                loaded=loaded_count, failed=failed, skipped=skipped)
+        elif failed > 0:
+            message = trans.t("msg_load_frames_failed").format(
+                loaded=loaded_count, failed=failed)
+        else:
+            message = trans.t("msg_load_frames_skipped_derived").format(
+                loaded=loaded_count, skipped=skipped)
+        status_bar = getattr(self.window, "statusBar", None)
+        bar = status_bar() if callable(status_bar) else None
+        if bar is not None:
+            bar.showMessage(message, 9000)
+
     def _start_load_worker(self, folder=None, video=None, filepaths=None,
                            scale=1.0, append=False, on_success=None,
                            accept_event=None, prepare_options=None, on_error=None,
-                           linear_raw=False, on_finished=None, crash_restore=False) -> None:
+                           linear_raw=False, on_finished=None, crash_restore=False,
+                           non_interactive: bool = False) -> None:
         """Run the loader on a background thread and apply results on the
         UI thread when it finishes."""
         window = self.window
@@ -463,7 +558,7 @@ class SourceManager(QObject):
                 show_warning_box(window, trans.t("msg_load_failed"), message)
             return True
 
-        self._load_worker = StackLoadWorker(
+        self._load_worker = _resolve_lazy('StackLoadWorker')(
             window.image_loader, folder=folder, video=video,
             filepaths=filepaths, scale=scale,
             thread_count=getattr(window, "thread_count", 0),
@@ -485,10 +580,8 @@ class SourceManager(QObject):
         generation = self._load_generation
 
         def load_is_current():
-            from PyQt6 import sip
-            return (not (isinstance(window, QObject) and sip.isdeleted(window))
+            return (not window_unavailable(window)
                     and not getattr(worker, "is_cancelled", False)
-                    and not getattr(window, "_shutting_down", False)
                     and generation == getattr(self, "_load_generation", -1))
 
         # Preparing or displaying frames may run a nested Qt event loop. Keep
@@ -532,24 +625,36 @@ class SourceManager(QObject):
                         transform_frame(image, 'resize', width=max(1, int(image.shape[1] * factor)),
                                         height=max(1, int(image.shape[0] * factor)))
                         for image in images]
-                mixed_ok = self._confirm_mixed_sizes(images if crash_restore else load_options.working_images)
-                if not load_is_current():
-                    return
-                if reject_changed_append():
-                    return
-                if not mixed_ok:
-                    if on_error is not None:
-                        on_error("CANCELLED")
-                    return
-                append_ok = not append or self._confirm_append_dimensions(load_options.working_images)
-                if not load_is_current():
-                    return
-                if reject_changed_append():
-                    return
-                if not append_ok:
-                    if on_error is not None:
-                        on_error("CANCELLED")
-                    return
+                prev_non_interactive = getattr(self, "_non_interactive_confirm", False)
+                self._non_interactive_confirm = bool(non_interactive)
+                self._last_size_mismatch_error = None
+                try:
+                    mixed_ok = self._confirm_mixed_sizes(images if crash_restore else load_options.working_images)
+                    if not load_is_current():
+                        return
+                    if reject_changed_append():
+                        return
+                    if not mixed_ok:
+                        mismatch_err = getattr(self, "_last_size_mismatch_error", None)
+                        self._last_size_mismatch_error = None
+                        result_error = mismatch_err or "CANCELLED"
+                        if on_error is not None:
+                            on_error(result_error)
+                        return
+                    append_ok = not append or self._confirm_append_dimensions(load_options.working_images)
+                    if not load_is_current():
+                        return
+                    if reject_changed_append():
+                        return
+                    if not append_ok:
+                        mismatch_err = getattr(self, "_last_size_mismatch_error", None)
+                        self._last_size_mismatch_error = None
+                        result_error = mismatch_err or "CANCELLED"
+                        if on_error is not None:
+                            on_error(result_error)
+                        return
+                finally:
+                    self._non_interactive_confirm = prev_non_interactive
                 if prepare_options is not None and not crash_restore:
                     load_options = prepare_options(load_options)
                 if not load_is_current():
@@ -642,6 +747,8 @@ class SourceManager(QObject):
                     from utils import recovery
                     recovery.write_snapshot(window)
                 self._show_linear_profile_notice(getattr(window, "linear_dng_metadata", None))
+                if load_is_current():
+                    self._show_load_issues_notice(worker, len(images))
                 worker._load_applied = load_is_current()
             except Exception as exc:  # pylint: disable=broad-except
                 result_error = str(exc) or "Load failed"
@@ -694,6 +801,25 @@ class SourceManager(QObject):
         self._show_load_status()
         worker.start()
 
+    def _start_render_prewarm(self) -> None:
+        window = self.window
+        stack = self._render_prewarm_stack
+        self._render_prewarm_stack = None
+        if window_unavailable(window):
+            return
+        if (os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+                or os.environ.get("OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER")):
+            return
+        render = getattr(window, "render_manager", None)
+        if (render is None or getattr(render, "_closing", False) or self._reset_busy()
+                or getattr(render, "_pending_storage", None) is not None):
+            return
+        if stack != (getattr(self, "_load_generation", 0), id(window.raw_images),
+                     getattr(window, "source_revision", 0)):
+            return
+        from core.render_process import prewarm_persistent_worker
+        prewarm_persistent_worker()
+
     def _finish_load_worker(self, worker) -> None:
         if self._load_worker is worker:
             self._load_worker = None
@@ -702,6 +828,12 @@ class SourceManager(QObject):
                 if widget is not None:
                     widget.hide()
             self._start_queued_render(worker)
+            if (getattr(worker, "_load_applied", False)
+                    and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+                    and not os.environ.get("OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER")):
+                self._render_prewarm_stack = (getattr(self, "_load_generation", 0),
+                                              id(worker._load_stack), worker._load_revision)
+                self._render_prewarm_timer.start()
         worker.deleteLater()
 
     def _start_queued_render(self, worker) -> None:
@@ -734,13 +866,11 @@ class SourceManager(QObject):
                 if render._render_after_load is not request:
                     return
                 render._render_after_load = None
-                from PyQt6 import sip
-                if isinstance(self.window, QObject) and sip.isdeleted(self.window):
+                if window_unavailable(self.window):
                     return
                 render._hide_progress_bar()
                 render.refresh_action_labels()
-                current = (not getattr(self.window, '_shutting_down', False)
-                           and getattr(self, "_load_worker", None) is None
+                current = (getattr(self, "_load_worker", None) is None
                            and request["load_generation"] == getattr(self, "_load_generation", 0)
                            and self.window.raw_images is source_ref
                            and getattr(self.window, "source_revision", 0) == revision
@@ -771,6 +901,7 @@ class SourceManager(QObject):
 
     def _show_load_status(self) -> None:
         from PyQt6.QtWidgets import QPushButton, QLabel, QProgressBar
+        from ui.progress import show_waiting
         window = self.window
         button = getattr(self, "_load_cancel_button", None)
         if button is None:
@@ -778,15 +909,13 @@ class SourceManager(QObject):
             self._load_progress_bar = QProgressBar()
             self._load_progress_bar.setMaximumWidth(140)
             self._load_progress_bar.setFormat("%p%")
-            self._load_progress_bar.setRange(0, 0)
             window.statusBar().add_activity(self._load_status_label)
             window.statusBar().add_activity(self._load_progress_bar)
             button = QPushButton(trans.t("btn_cancel_generic"))
             button.clicked.connect(self.cancel_load)
             window.statusBar().add_activity(button)
             self._load_cancel_button = button
-        self._load_progress_bar.setRange(0, 0)
-        self._load_progress_bar.setValue(0)
+        show_waiting(self._load_progress_bar)
         button.setEnabled(True)
         button.show()
         self._load_status_label.setText(trans.t("msg_loading_stack"))
@@ -796,22 +925,24 @@ class SourceManager(QObject):
     def _show_restore_progress(self) -> None:
         worker = self.sender()
         if worker is not None and worker is getattr(self, '_load_worker', None) and not worker.is_cancelled:
+            from ui.progress import show_waiting
             self._load_status_label.setText(trans.t('update_restore_running'))
-            self._load_progress_bar.setRange(0, 0)
-            self._load_progress_bar.setValue(0)
+            show_waiting(self._load_progress_bar)
 
     def _on_load_progress(self, done: int, total: int) -> None:
         worker = self.sender()
         if (worker is None or worker is not getattr(self, "_load_worker", None)
-                or worker.is_cancelled or worker.video):
+                or worker.is_cancelled):
             return
         text = trans.t("msg_loading_stack")
         if total > 0:
+            total = max(total, done)
             self._load_progress_bar.setRange(0, total)
             self._load_progress_bar.setValue(done)
             text = f"{text} ({done}/{total})"
         else:
-            self._load_progress_bar.setRange(0, 0)
+            from ui.progress import show_waiting
+            show_waiting(self._load_progress_bar)
             text = f"{text} ({done})"
         self._load_status_label.setText(text)
 
@@ -848,7 +979,7 @@ class SourceManager(QObject):
         if not getattr(window, "ask_load_scale", True):
             return float(getattr(window, "load_scale_default", 1.0) or 1.0)
         current_scale = getattr(window, "current_scale_factor", 1.0)
-        dlg = DownsampleDialog(window, initial_scale=current_scale,
+        dlg = _resolve_lazy('DownsampleDialog')(window, initial_scale=current_scale,
                                show_dont_ask=True, source_paths=paths,
                                source_folder=folder, source_video=video,
                                linear_raw=linear_raw)
@@ -914,8 +1045,11 @@ class SourceManager(QObject):
 
         # 同一文件夹再次导入按"重新加载"处理：追加只会得到帧数翻倍的
         # 重复栈（恢复会话后再导入、拖同一文件夹两次都触发过）
-        same_folder = (os.path.normcase(os.path.abspath(folder_path)) == os.path.normcase(
-            os.path.abspath(getattr(window, "current_folder_path", "") or "")))
+        current_folder = getattr(window, "current_folder_path", "") or ""
+        same_folder = bool(current_folder) and (
+            os.path.normcase(os.path.abspath(folder_path))
+            == os.path.normcase(os.path.abspath(current_folder))
+        )
         if same_folder and getattr(window, "linear_dng_metadata", None) is not None:
             linear_raw = True
         else:
@@ -1008,6 +1142,8 @@ class SourceManager(QObject):
             self.load_video_stack(video_path)
 
     def can_accept_drag(self, event: QDragEnterEvent) -> bool:
+        if _is_output_list_drag(event):
+            return False
         if not event.mimeData().hasUrls():
             return False
 
@@ -1020,6 +1156,9 @@ class SourceManager(QObject):
         return True
 
     def handle_drop_event(self, event: QDropEvent) -> None:
+        if _is_output_list_drag(event):
+            event.ignore()
+            return
         urls = event.mimeData().urls()
         if not urls:
             return
@@ -1281,24 +1420,14 @@ class SourceManager(QObject):
         except Exception:
             return True
 
-        msg = QMessageBox(window)
-        msg.setWindowTitle(trans.t("msg_size_mismatch_title"))
-        msg.setText(trans.t("msg_size_mismatch_text"))
-        msg.setInformativeText(trans.t("msg_size_mismatch_info"))
-        msg.setIcon(QMessageBox.Icon.Warning)
-        msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        yes_btn = msg.button(QMessageBox.StandardButton.Yes)
-        no_btn = msg.button(QMessageBox.StandardButton.No)
-        if yes_btn:
-            yes_btn.setText(trans.t("btn_continue"))
-        if no_btn:
-            no_btn.setText(trans.t("btn_cancel_generic"))
-        msg.setStyleSheet(ui_styles.MESSAGE_BOX_STYLE)
-        ret = msg.exec()
-        return ret == QMessageBox.StandardButton.Yes
+        return self._confirm_size_mismatch(
+            trans.t("msg_size_mismatch_text"),
+            trans.t("msg_size_mismatch_info"),
+        )
 
     def clear_image_stack(self) -> None:
         window = self.window
+        self._cancel_render_prewarm()
         worker = getattr(self, "_load_worker", None)
         if worker is not None:
             worker.request_cancel()
@@ -1376,13 +1505,17 @@ class SourceManager(QObject):
             self._source_hover = SourceHover(self, self.window.file_list)
         self._source_hover.invalidate()
         window = self.window
-        window.file_list.blockSignals(True)
-        window.file_list.clear()
-
+        file_list = window.file_list
+        pause_updates = (hasattr(file_list, 'setUpdatesEnabled')
+                         and getattr(file_list, 'updatesEnabled', lambda: True)())
+        if pause_updates:
+            file_list.setUpdatesEnabled(False)
+        signals_blocked = bool(file_list.blockSignals(True))
         try:
+            file_list.clear()
             for filename, thumbnail in zip(filenames, thumbnails):
                 item = QListWidgetItem(QIcon(thumbnail), filename)
-                window.file_list.addItem(item)
+                file_list.addItem(item)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             show_message_box(
                 window,
@@ -1392,8 +1525,12 @@ class SourceManager(QObject):
                 QMessageBox.Icon.Critical,
             )
         finally:
-            self.decorate_source_items()
-            window.file_list.blockSignals(False)
+            try:
+                self.decorate_source_items()
+            finally:
+                file_list.blockSignals(signals_blocked)
+                if pause_updates:
+                    file_list.setUpdatesEnabled(True)
 
         self.update_source_images_count()
 
@@ -1410,21 +1547,24 @@ class SourceManager(QObject):
         return {row for item in window.file_list.selectedItems()
                 if 0 <= (row := window.file_list.row(item)) < count}
 
-    def show_source_context_menu(self, position: QPoint) -> None:
+    def _build_source_context_menu(self, rows: set[int]) -> QMenu:
         window = self.window
         view = window.file_list
-        target = view.itemAt(position)
-        if target is None:
-            return
-        if not target.isSelected():
-            view.setCurrentItem(target, QItemSelectionModel.SelectionFlag.ClearAndSelect)
-        rows = self._selected_source_rows()
-        if not rows:
-            return
         excluded = getattr(window, "excluded_frames", set())
         menu = QMenu(view)
         menu.setToolTipsVisible(True)
-        menu.addAction(self._review_action)
+        if self._review_action is not None:
+            menu.addAction(self._review_action)
+        substack_action = menu.addAction(trans.t("action_render_substacks"))
+        substack_action.setToolTip(trans.t("action_render_substacks_hint"))
+        try:
+            active_count = len(window.included_indices())
+        except Exception:
+            active_count = len(getattr(window, "raw_images", ()) or ())
+        substack_action.setEnabled(active_count >= 4 and not self._render_blocks_load())
+        substack_action.triggered.connect(
+            lambda: getattr(window, "show_render_substacks_dialog", lambda *_a, **_k: None)()
+        )
         menu.addSeparator()
 
         include_action = menu.addAction(trans.t("source_include_selected"))
@@ -1437,9 +1577,24 @@ class SourceManager(QObject):
             self._selected_source_rows(), included=False))
         menu.addSeparator()
         menu.addAction(trans.t("action_delete"), self.delete_selected_source_images)
+        return menu
 
-        menu.exec(view.viewport().mapToGlobal(position))
-        menu.deleteLater()
+    def show_source_context_menu(self, position: QPoint) -> None:
+        window = self.window
+        view = window.file_list
+        target = view.itemAt(position)
+        if target is None:
+            return
+        if not target.isSelected():
+            view.setCurrentItem(target, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        rows = self._selected_source_rows()
+        if not rows:
+            return
+        menu = self._build_source_context_menu(rows)
+        try:
+            menu.exec(view.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
 
     def delete_source_image(self, item: QListWidgetItem) -> None:
         window = self.window
@@ -1454,12 +1609,7 @@ class SourceManager(QObject):
 
         window.transform_manager.invalidate_processing_results(clear_output_view=False, preserve_outputs=True)
 
-        self._pop_sequence(window.image_filenames, row)
-        self._pop_sequence(window.raw_images, row)
-        self._pop_sequence(getattr(window, "base_images", None), row)
-        self._pop_sequence(getattr(window, "image_source_paths", None), row)
-        self._pop_sequence(getattr(window, "image_source_exifs", None), row)
-        self._pop_sequence(getattr(window, "image_icc_profiles", None), row)
+        self._pop_frame_at(row)
         self._remap_exclusions_after_delete([row])
 
         if window.raw_images:
@@ -1505,12 +1655,7 @@ class SourceManager(QObject):
         rows.sort(reverse=True)
 
         for row in rows:
-            self._pop_sequence(window.image_filenames, row)
-            self._pop_sequence(window.raw_images, row)
-            self._pop_sequence(getattr(window, "base_images", None), row)
-            self._pop_sequence(getattr(window, "image_source_paths", None), row)
-            self._pop_sequence(getattr(window, "image_source_exifs", None), row)
-            self._pop_sequence(getattr(window, "image_icc_profiles", None), row)
+            self._pop_frame_at(row)
         self._remap_exclusions_after_delete(rows)
 
         if window.raw_images:
@@ -1518,6 +1663,12 @@ class SourceManager(QObject):
             window.transform_manager.reload_image_stack(initial_index=target_index)
         else:
             self.clear_image_stack()
+
+    def _pop_frame_at(self, row: int) -> None:
+        window = self.window
+        for attr in ("image_filenames", "raw_images", "base_images",
+                     "image_source_paths", "image_source_exifs", "image_icc_profiles"):
+            self._pop_sequence(getattr(window, attr, None), row)
 
     def _remap_exclusions_after_delete(self, rows) -> None:
         removed = set(rows)
@@ -1609,8 +1760,14 @@ class SourceManager(QObject):
             window.last_alignment_options = None
         window.is_images_aligned = bool(key and tuple(window.included_indices()) == key[1])
         window.transform_manager.reset_roi_selection()
+        invalidate_aligned = getattr(window, "_invalidate_aligned_preview", None)
+        if callable(invalidate_aligned):
+            invalidate_aligned(refresh=True)
         self._refresh_source_count()
         self.decorate_source_items()
+        sync_substack = getattr(window, "_sync_substack_actions", None)
+        if callable(sync_substack):
+            sync_substack()
         # Inclusion changes the processing revision but leaves the source
         # frames in place. Replace any preview request invalidated by it.
         if getattr(window, '_source_preview_workers', None):

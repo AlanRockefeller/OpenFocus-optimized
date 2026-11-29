@@ -5,31 +5,54 @@ from dataclasses import replace
 from typing import Any, Optional
 
 import cv2
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6 import sip
+from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from utils.file_dialogs import FileDialog
 from PyQt6.QtWidgets import QMessageBox, QProgressDialog, QInputDialog
 
-from dialogs import DurationDialog
 from ui import styles as ui_styles
+from ui.progress import show_waiting
 from utils import (
     show_error_box,
     show_message_box,
     show_success_box,
     show_warning_box,
 )
-from core.workers import GifSaverWorker
 from locales import trans
+
+_LAZY_IMPORTS = {
+    'GifSaverWorker': ('core.workers', 'GifSaverWorker'),
+    'DurationDialog': ('dialogs', 'DurationDialog'),
+    'HtmlAnimationDialog': ('dialogs.html_animation', 'HtmlAnimationDialog'),
+}
+
+
+def _resolve_lazy(name: str):
+    value = globals().get(name)
+    if value is not None:
+        return value
+    module_name, attr = _LAZY_IMPORTS[name]
+    value = getattr(__import__(module_name, fromlist=[attr]), attr)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str):
+    if name in _LAZY_IMPORTS:
+        return _resolve_lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from utils.image_utils import ImageWriteError, imwrite_auto
 from utils import scalebar
 from utils.export_paths import create_stack_directory, frame_export_name
 from core.source_frames import resolve_frame, materialize_frames
-from utils.frame_pixels import run_pixel_worker
+from utils.frame_pixels import is_qobject_alive, run_pixel_worker, window_unavailable
 from utils.platform_utils import configure_native_worker_stack
 
 _IMAGE_WRITE_MESSAGE_KEYS = {
     "exif_too_large": "image_write_exif_too_large",
     "icc_too_large": "image_write_icc_too_large",
     "tiff_too_large": "image_write_tiff_too_large",
+    "jp2_unavailable": "image_write_jp2_unavailable",
 }
 
 
@@ -49,6 +72,8 @@ ALLOWED_EXPORT_EXTENSION_MAP = {
     ".tif": ".tif",
     ".tiff": ".tiff",
     ".webp": ".webp",
+    ".jp2": ".jp2",
+    ".psd": ".psd",
     ".dng": ".dng",
 }
 
@@ -100,9 +125,9 @@ class LayeredTiffWorker(QThread):
     def run(self):
         try:
             from core.source_frames import ProcessedFrame, SourceFrame
-            from utils.layered_tiff import (MAX_WORKING_BYTES, _cancelled, _preflight,
-                                            _preflight_structure, export_layered_tiff,
-                                            protect_sources, source_paths)
+            from utils.layered_tiff import (MAX_WORKING_BYTES, LayeredExportTooLarge,
+                                            _cancelled, _preflight, _preflight_structure,
+                                            export_layered_tiff, protect_sources, source_paths)
             cancelled = self._cancelled.is_set
             _cancelled(cancelled)
             sources_to_protect = source_paths(
@@ -115,7 +140,8 @@ class LayeredTiffWorker(QThread):
             sources = [self.image, *(frame.image for frame in self.context.frames)]
             developed_bytes = 0
             if metadata is not None:
-                from core.resource_policy import require_memory
+                from core.resource_policy import (ResourceLimitError, probe_resources,
+                                                  ram_ceiling, require_memory)
                 developed_bytes = sum(source.nbytes for source in sources)
                 pixels = self.image.shape[0] * self.image.shape[1]
                 largest = max(source.shape[0] * source.shape[1] for source in sources)
@@ -124,9 +150,13 @@ class LayeredTiffWorker(QThread):
                     for frame in self.context.frames)
                 strips = max(min(128, source.shape[0]) * source.shape[1] * 80
                              for source in sources)
-                require_memory(developed_bytes + layers * 8 + largest * 24 + strips
-                               + len(self.icc_profile) * 2 + 16 * 1024 * 1024,
-                               user_limit=MAX_WORKING_BYTES)
+                needed = (developed_bytes + layers * 8 + largest * 24 + strips
+                          + len(self.icc_profile) * 2 + 16 * 1024 * 1024)
+                try:
+                    require_memory(needed, user_limit=MAX_WORKING_BYTES)
+                except ResourceLimitError as exc:
+                    raise LayeredExportTooLarge(
+                        needed, min(MAX_WORKING_BYTES, ram_ceiling(probe_resources()))) from exc
             image = resolve_frame(self.image, should_cancel=cancelled)
             _cancelled(cancelled)
             if image.shape != self.image.shape or image.dtype != self.image.dtype:
@@ -167,10 +197,145 @@ class LayeredTiffWorker(QThread):
         except Exception as exc:  # Errors must reach the GUI thread.
             if self._cancelled.is_set():
                 self.completed.emit(False, '')
+            elif isinstance(exc, LayeredExportTooLarge):
+                self.completed.emit(False, layered_tiff_too_large_message(exc.needed, exc.limit))
             else:
                 self.completed.emit(False, str(exc) or type(exc).__name__)
         else:
             self.completed.emit(True, os.fsdecode(self.path))
+
+
+def _format_bytes(count):
+    if count >= 1024 ** 3:
+        return f'{count / 1024 ** 3:.1f} GB'
+    return f'{max(1, round(count / 1024 ** 2))} MB'
+
+
+def layered_tiff_too_large_message(needed, limit):
+    """Explain a layered TIFF refusal: what the format holds and why it needs memory."""
+    return trans.t('layered_tiff_too_large').format(
+        needed=_format_bytes(needed), limit=_format_bytes(limit))
+
+
+class LayeredPsdWorker(QThread):
+    completed = pyqtSignal(bool, str)
+    progress_changed = pyqtSignal(int, int, str, str)
+
+    def __init__(self, path, image, context, icc_profile):
+        super().__init__()
+        configure_native_worker_stack(self)
+        self.path = path
+        self.image = image
+        self.context = context
+        self.icc_profile = icc_profile
+        self.source_paths = ()
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        self._cancelled.set()
+
+    def _emit_progress(self, current: int, total: int, stage: str, detail: str = "") -> None:
+        if not self._cancelled.is_set():
+            self.progress_changed.emit(int(current), int(total), str(stage), str(detail))
+
+    def run(self):
+        try:
+            from core.psd_export import export_layered_psd
+            from utils.layered_tiff import protect_sources, source_paths
+
+            cancelled = self._cancelled.is_set
+            sources_to_protect = source_paths(
+                self.source_paths,
+                getattr(self.context, "source_paths", ()) if self.context is not None else (),
+                (
+                    name
+                    for frame in (getattr(self.context, "frames", ()) or ())
+                    if (name := getattr(frame, "name", None)) and os.path.isabs(name)
+                ),
+            )
+            protect_sources((self.path,), sources_to_protect)
+            image = resolve_frame(self.image, should_cancel=cancelled)
+            metadata = getattr(self.context, "linear_dng_metadata", None) if self.context is not None else None
+            profile = self.icc_profile or b""
+            context = self.context
+            if metadata is not None:
+                from utils.linear_dng import develop_linear
+                from utils.image_utils import srgb_icc_profile
+                profile = srgb_icc_profile()
+                image = develop_linear(image, metadata)
+                if context is not None and getattr(context, "frames", None):
+                    developed_frames = []
+                    for frame in context.frames:
+                        if cancelled():
+                            raise ValueError("Layered PSD export cancelled")
+                        pixels = resolve_frame(frame.image, should_cancel=cancelled)
+                        developed_frames.append(replace(frame, image=develop_linear(pixels, metadata)))
+                    context = replace(context, frames=tuple(developed_frames), linear_dng_metadata=None)
+            export_layered_psd(
+                self.path,
+                image,
+                context,
+                icc_profile=profile,
+                cancelled=cancelled,
+                progress=self._emit_progress,
+                protected_sources=sources_to_protect,
+            )
+        except Exception as exc:
+            if self._cancelled.is_set():
+                self.completed.emit(False, "")
+            else:
+                self.completed.emit(False, str(exc) or type(exc).__name__)
+        else:
+            self.completed.emit(True, os.fsdecode(self.path))
+
+
+class HtmlAnimationWorker(QThread):
+    progress = pyqtSignal(int, int)
+    completed = pyqtSignal(bool, str, int)
+
+    def __init__(self, path, frames, labels, fused_image, options, linear_dng_metadata=None):
+        super().__init__()
+        configure_native_worker_stack(self)
+        self.path = path
+        self.frames = tuple(frames)
+        self.labels = tuple(labels) if labels is not None else ()
+        self.fused_image = fused_image
+        self.options = options
+        self.linear_dng_metadata = linear_dng_metadata
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        self._cancelled.set()
+
+    def run(self):
+        from core.html_animation_export import (
+            HtmlAnimationExportCancelled,
+            export_html_animation,
+        )
+        try:
+            written = export_html_animation(
+                self.path,
+                self.frames,
+                labels=self.labels,
+                fused_image=self.fused_image,
+                options=self.options,
+                progress_callback=lambda i, n: self.progress.emit(i, n),
+                should_cancel=self._cancelled.is_set,
+                linear_dng_metadata=self.linear_dng_metadata,
+            )
+            self.completed.emit(True, written, len(self.frames))
+        except HtmlAnimationExportCancelled:
+            self.completed.emit(False, 'CANCELLED', 0)
+        except Exception as exc:
+            if self._cancelled.is_set():
+                self.completed.emit(False, 'CANCELLED', 0)
+            else:
+                self.completed.emit(False, str(exc) or type(exc).__name__, 0)
+
+
+def _window_unavailable(window: Any) -> bool:
+    """True when the host window is torn down or closing."""
+    return window_unavailable(window)
 
 
 class ExportManager:
@@ -179,10 +344,15 @@ class ExportManager:
     def __init__(self, window: Any) -> None:
         self.window = window
         self.gif_progress_dialog: Optional[QProgressDialog] = None
-        self.gif_worker: Optional[GifSaverWorker] = None
+        self.gif_worker: Optional[Any] = None
         self.layered_worker: Optional[LayeredTiffWorker] = None
         self.layered_progress_dialog: Optional[QProgressDialog] = None
         self._layered_record = None
+        self.psd_worker: Optional[LayeredPsdWorker] = None
+        self.psd_progress_dialog: Optional[QProgressDialog] = None
+        self._psd_record = None
+        self.html_anim_worker: Optional[HtmlAnimationWorker] = None
+        self.html_anim_progress_dialog: Optional[Any] = None
 
     def normalize_export_path(self, file_path: str,
                               fallback_extension: str = DEFAULT_EXPORT_EXTENSION,
@@ -243,18 +413,73 @@ class ExportManager:
             method = self.window.current_fusion_method()
         return "None" if method == "none" else get_fusion(method).file_tag
 
-    def _align_tag(self) -> str:
+    def _align_tag(self, method: str | None = None) -> str:
         from core.algorithms import get_registration
 
-        method = self.window.current_alignment_method()
+        if method is None:
+            method = self.window.current_alignment_method()
         return "NoAlign" if method == "none" else get_registration(method).file_tag
 
-    def generate_default_filename(self, *, fusion_method: str | None = None) -> str:
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        name = (f"OpenFocus_{timestamp}_{self._fusion_tag(fusion_method)}_"
-                f"{self._align_tag()}")
-        from utils.export_paths import prefix_output_name
-        return prefix_output_name(getattr(self.window, "output_name_prefix", ""), name)
+    def generate_default_filename(
+        self,
+        *,
+        fusion_method: str | None = None,
+        alignment_method: str | None = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> str:
+        now = datetime.datetime.now()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+        f_tag = self._fusion_tag(fusion_method)
+        a_tag = self._align_tag(alignment_method)
+        default_name = f"OpenFocus_{timestamp}_{f_tag}_{a_tag}"
+        prefix = getattr(self.window, "output_name_prefix", "")
+        template = (getattr(self.window, "output_filename_template", "") or "").strip()
+        if not template:
+            from utils.export_paths import prefix_output_name
+            return prefix_output_name(prefix, default_name)
+
+        from core.filename_template import apply_output_naming, build_template_context
+        w = self.window
+        method_id = fusion_method if fusion_method is not None else w.current_fusion_method()
+        params_getter = getattr(w, "fusion_parameters_for", None)
+        fusion_params = (
+            params_getter(method_id)
+            if callable(params_getter) and method_id and method_id != "none"
+            else {}
+        )
+        filenames = (
+            getattr(w, "image_filenames", None)
+            or getattr(w, "image_source_paths", None)
+            or ()
+        )
+        fusion_img = getattr(w, "fusion_result", None)
+        width = height = None
+        if fusion_img is not None and hasattr(fusion_img, "shape") and len(fusion_img.shape) >= 2:
+            height, width = int(fusion_img.shape[0]), int(fusion_img.shape[1])
+        else:
+            raw = getattr(w, "raw_images", None) or ()
+            if raw and hasattr(raw[0], "shape") and len(raw[0].shape) >= 2:
+                height, width = int(raw[0].shape[0]), int(raw[0].shape[1])
+
+        ctx = build_template_context(
+            filenames=filenames,
+            folder_path=str(getattr(w, "current_folder_path", "") or ""),
+            method=f_tag,
+            align=a_tag,
+            frame_count=len(getattr(w, "raw_images", None) or filenames),
+            width=width,
+            height=height,
+            fusion_params=fusion_params,
+            now=now,
+        )
+        if context:
+            ctx.update(context)
+        return apply_output_naming(
+            default_name,
+            template=template,
+            prefix=prefix,
+            context=ctx,
+        )
 
     def selected_output(self):
         """(image, default filename) of the output the user has selected in
@@ -343,6 +568,7 @@ class ExportManager:
 
         progress = QProgressDialog(trans.t('layered_tiff_exporting'),
                                    trans.t('btn_cancel'), 0, 0, window)
+        show_waiting(progress)
         progress.setWindowTitle(trans.t('action_export_layered_tiff'))
         progress.setStyleSheet(ui_styles.PROGRESS_DIALOG_STYLE)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -368,6 +594,8 @@ class ExportManager:
             self.layered_progress_dialog.show()
 
     def _layered_tiff_completed(self, success, message):
+        if _window_unavailable(self.window):
+            return
         if success:
             if self._layered_record is not None and self.layered_worker is not None:
                 # Layered output contains the captured pixels without live
@@ -376,6 +604,10 @@ class ExportManager:
                 self.window.output_manager._mark_record_exported(
                     self._layered_record, self.layered_worker.image, message,
                     {'labels': [], 'scale': None, 'watermark': None})
+            # Only a layered export that worked becomes the Save dialog's
+            # default format; the dialog remembered plain TIFF until now.
+            from utils.settings_store import remember_image_save
+            remember_image_save(message, trans.t('layered_tiff_filter'))
             from utils.output_share import notify_saved_path
             notify_saved_path(self.window, message)
         elif message:
@@ -383,11 +615,264 @@ class ExportManager:
                            f"{trans.t('msg_save_failed_text')}\n{message}")
 
     def _layered_tiff_finished(self):
-        if self.layered_progress_dialog is not None:
-            self.layered_progress_dialog.close()
-            self.layered_progress_dialog = None
+        dialog, self.layered_progress_dialog = self.layered_progress_dialog, None
+        if is_qobject_alive(dialog):
+            dialog.close()
         self.layered_worker = None
         self._layered_record = None
+
+    def export_layered_psd(self, record, original, path) -> None:
+        """Export the selected output (plus aligned source layers and masks) as PSD v1."""
+        window = self.window
+        if self.psd_worker is not None:
+            return
+        if record is None or getattr(record, "image", None) is None:
+            show_warning_box(
+                window,
+                trans.t("action_export_layered_psd"),
+                trans.t("layered_psd_no_result"),
+            )
+            return
+        root, ext = os.path.splitext(path)
+        if not ext:
+            path = root + ".psd"
+        elif ext.lower() not in (".psd", ".psb"):
+            show_error_box(
+                window,
+                trans.t("msg_save_failed_title"),
+                trans.t("layered_psd_extension"),
+            )
+            return
+        context = getattr(record, "context", None)
+        try:
+            from utils.layered_tiff import source_paths
+            frozen_sources = source_paths(
+                getattr(record, "source_paths", ()),
+                getattr(context, "source_paths", ()) if context is not None else (),
+                (
+                    name
+                    for frame in (getattr(context, "frames", ()) or ())
+                    if (name := getattr(frame, "name", None)) and os.path.isabs(name)
+                ),
+            )
+            self._safe_export_path(path, frozen_sources)
+            if context is not None and "source_paths" in getattr(context, "__dataclass_fields__", {}):
+                context = replace(context, source_paths=frozen_sources)
+        except (ValueError, OSError) as exc:
+            show_error_box(window, trans.t("msg_save_failed_title"), str(exc))
+            return
+
+        progress = QProgressDialog(
+            trans.t("layered_psd_exporting"), trans.t("btn_cancel"), 0, 0, window
+        )
+        show_waiting(progress)
+        progress.setWindowTitle(trans.t("action_export_layered_psd"))
+        progress.setStyleSheet(ui_styles.PROGRESS_DIALOG_STYLE)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        self.psd_progress_dialog = progress
+        profile = getattr(record, "icc_profile", b"") or (
+            getattr(context, "icc_profile", b"") if context is not None else b""
+        )
+        worker = LayeredPsdWorker(path, record.image, context, profile)
+        worker.source_paths = frozen_sources
+        self.psd_worker = worker
+        self._psd_record = original
+        progress.canceled.connect(self._cancel_layered_psd)
+        worker.progress_changed.connect(self._layered_psd_progress)
+        worker.completed.connect(self._layered_psd_completed)
+        worker.finished.connect(self._layered_psd_finished)
+        progress.show()
+        worker.start()
+
+    def _layered_psd_progress(self, current: int, total: int, stage: str, detail: str) -> None:
+        dialog = self.psd_progress_dialog
+        if not is_qobject_alive(dialog) or (self.psd_worker is not None and self.psd_worker._cancelled.is_set()):
+            return
+        if total > 0:
+            if dialog.maximum() != total:
+                dialog.setRange(0, total)
+            dialog.setValue(max(0, min(total, current)))
+        if stage == "masks":
+            base = trans.t("layered_psd_progress_masks")
+            dialog.setLabelText(f"{base} ({detail})" if detail else base)
+        elif stage == "layer":
+            ctx = getattr(self.psd_worker, "context", None) if self.psd_worker is not None else None
+            n_sources = len(getattr(ctx, "frames", ()) or ()) if ctx is not None else 0
+            if n_sources > 0:
+                n_layers = n_sources + 1
+                mask_steps = max(0, total - n_layers - 1) if total > n_layers else 0
+            else:
+                n_layers = max(1, total - 2) if total >= 3 else max(1, total - 1)
+                mask_steps = 1 if total >= 3 else 0
+            layer_num = max(1, min(n_layers, current - mask_steps))
+            base = trans.t("layered_psd_progress_layer").format(
+                current=layer_num, total=n_layers
+            )
+            if detail:
+                short_name = detail if len(detail) <= 32 else detail[:29] + "..."
+                dialog.setLabelText(f"{base} ({short_name})")
+            else:
+                dialog.setLabelText(base)
+        elif stage == "composite":
+            dialog.setLabelText(trans.t("layered_psd_progress_composite"))
+
+    def _cancel_layered_psd(self):
+        if self.psd_worker is not None:
+            self.psd_worker.cancel()
+        if self.psd_progress_dialog is not None:
+            self.psd_progress_dialog.setLabelText(trans.t("depth_cancelling"))
+            self.psd_progress_dialog.setCancelButton(None)
+            self.psd_progress_dialog.show()
+
+    def _layered_psd_completed(self, success, message):
+        if _window_unavailable(self.window):
+            return
+        if success:
+            if self._psd_record is not None and self.psd_worker is not None:
+                self.window.output_manager._mark_record_exported(
+                    self._psd_record,
+                    self.psd_worker.image,
+                    message,
+                    {"labels": [], "scale": None, "watermark": None},
+                )
+            from utils.output_share import notify_saved_path
+            notify_saved_path(self.window, message)
+        elif message:
+            show_error_box(
+                self.window,
+                trans.t("action_export_layered_psd"),
+                f"{trans.t('msg_save_failed_text')}\n{message}",
+            )
+
+    def _layered_psd_finished(self):
+        dialog, self.psd_progress_dialog = self.psd_progress_dialog, None
+        if is_qobject_alive(dialog):
+            dialog.close()
+        self.psd_worker = None
+        self._psd_record = None
+
+    def export_layered_psd_dialog(self, item=None) -> None:
+        """Prompt for a .psd destination and export the selected output as a layered PSD."""
+        window = self.window
+        output_manager = getattr(window, "output_manager", None)
+        output_list = getattr(window, "output_list", None)
+        target_item = item if item is not None else (output_list.currentItem() if output_list is not None else None)
+        original = output_manager.record_for_item(target_item) if (output_manager is not None and target_item is not None) else None
+        if original is None and getattr(window, "fusion_result", None) is not None:
+            from controllers.output_manager import OutputRecord
+            original = OutputRecord.create(
+                window.fusion_result,
+                self.generate_default_filename(),
+                context=getattr(window, "last_render_context", None),
+            )
+        if original is None or getattr(original, "image", None) is None:
+            show_warning_box(
+                window,
+                trans.t("action_export_layered_psd"),
+                trans.t("layered_psd_no_result"),
+            )
+            return
+        record = original.snapshot_for_export()
+        default_name = self.filename_from_label(record.label) + ".psd"
+        from utils.settings_store import image_save_default, remember_image_save
+        file_path, _ = FileDialog.getSaveFileName(
+            window,
+            trans.t("action_export_layered_psd"),
+            image_save_default(default_name),
+            trans.t("layered_psd_filter"),
+        )
+        if not file_path:
+            return
+        remember_image_save(file_path)
+        self.export_layered_psd(record, original, file_path)
+
+    def _contrast_target(self, item=None):
+        """Return (image, default_stem, source_paths) for contrast map export."""
+        window = self.window
+        output_manager = getattr(window, "output_manager", None)
+        output_list = getattr(window, "output_list", None)
+        target_item = item if item is not None else (output_list.currentItem() if output_list is not None else None)
+        record = output_manager.record_for_item(target_item) if (output_manager is not None and target_item is not None) else None
+        if record is not None and getattr(record, "image", None) is not None:
+            return record.image, self.filename_from_label(record.label) + "_contrast", getattr(record, "source_paths", ())
+        if getattr(window, "fusion_result", None) is not None:
+            return window.fusion_result, self.generate_default_filename() + "_contrast", ()
+        raw = getattr(window, "raw_images", None) or ()
+        if raw:
+            idx = max(0, min(len(raw) - 1, int(getattr(window, "current_display_index", 0) or 0)))
+            names = getattr(window, "image_filenames", None) or ()
+            stem = os.path.splitext(names[idx])[0] if idx < len(names) else f"frame_{idx + 1}"
+            return raw[idx], self.filename_from_label(stem) + "_contrast", ()
+        return None, "", ()
+
+    def export_contrast_map_dialog(self, item=None) -> None:
+        """Compute and save a 16-bit/8-bit grayscale or colorized contrast map."""
+        window = self.window
+        target_image, default_stem, extra_sources = self._contrast_target(item=item)
+        if target_image is None:
+            show_warning_box(
+                window,
+                trans.t("contrast_map_title"),
+                trans.t("contrast_map_no_image"),
+            )
+            return
+        filters = trans.t("contrast_map_filter")
+        from utils.settings_store import image_save_default, remember_image_save
+        file_path, selected_filter = FileDialog.getSaveFileName(
+            window,
+            trans.t("contrast_map_title"),
+            image_save_default(default_stem + ".png"),
+            filters,
+        )
+        if not file_path:
+            return
+        remember_image_save(file_path)
+        root, ext = os.path.splitext(file_path)
+        if not ext:
+            ext = ".tif" if "tif" in (selected_filter or "").lower() else ".png"
+            file_path = root + ext
+        colorized = "8" in (selected_filter or "") and (
+            "color" in (selected_filter or "").lower()
+            or "伪彩" in (selected_filter or "")
+            or "カラー" in (selected_filter or "")
+            or "farb" in (selected_filter or "").lower()
+            or "color" in (selected_filter or "").lower()
+            or "컬러" in (selected_filter or "")
+            or "gekleurd" in (selected_filter or "").lower()
+            or "kolor" in (selected_filter or "").lower()
+            or "цвет" in (selected_filter or "").lower()
+        )
+        try:
+            self._safe_export_path(file_path, extra_sources)
+            from core.depth_products import export_contrast_map
+
+            def _write():
+                pixels = resolve_frame(target_image)
+                return export_contrast_map(
+                    file_path,
+                    pixels,
+                    bit_depth=8 if colorized else 16,
+                    colormap="turbo" if colorized else None,
+                )
+
+            if run_pixel_worker(window, trans.t("contrast_map_title"), _write):
+                from utils.output_share import notify_saved_path
+                notify_saved_path(window, file_path)
+            else:
+                show_error_box(
+                    window,
+                    trans.t("msg_save_failed_title"),
+                    trans.t("msg_save_failed_text"),
+                    trans.t("msg_save_failed_info_write"),
+                )
+        except Exception as exc:
+            show_error_box(
+                window,
+                trans.t("msg_save_failed_title"),
+                trans.t("msg_save_failed_text"),
+                image_write_error_text(exc),
+            )
 
     def save_result(self) -> None:
         window = self.window
@@ -449,8 +934,9 @@ class ExportManager:
             record = output_manager.record_for_image(result_to_save)
         baked = bool(record is not None and record.annotations_baked)
         preview_record = getattr(window, '_wipe_preview_record', None)
-        metadata = (preview_record.linear_dng_metadata
-                    if preview_record is not None and preview_record.image is result_to_save else None)
+        metadata = record.linear_dng_metadata if record is not None else None
+        if metadata is None and preview_record is not None and preview_record.image is result_to_save:
+            metadata = preview_record.linear_dng_metadata
         if metadata is None and result_to_save is window.fusion_result:
             render_context = getattr(getattr(window, 'render_manager', None), '_render_context', None) or {}
             metadata = render_context.get('linear_dng_metadata')
@@ -459,9 +945,13 @@ class ExportManager:
         wm_cfg = watermark.export_cfg(window, target='output', record=record)
         if not default_filename:
             default_filename = self.generate_default_filename()
+        tiff32_filter = trans.t('export_filter_tiff32')
+        jp2_filter = trans.t('export_filter_jp2')
+        psd_filter = trans.t('layered_psd_filter')
         filters = ('PNG 8/16-bit (*.png);;TIFF 8/16-bit (*.tif *.tiff);;'
-                   'JPG 8-bit (*.jpg);;BMP 8-bit (*.bmp);;WebP 8-bit (*.webp);;'
-                   + trans.t('linear_dng_filter'))
+                   + tiff32_filter + ';;JPG 8-bit (*.jpg);;'
+                   + jp2_filter + ';;BMP 8-bit (*.bmp);;WebP 8-bit (*.webp);;'
+                   + trans.t('linear_dng_filter') + ';;' + psd_filter)
         from utils.settings_store import (image_save_default, image_save_filter,
                                           remember_image_save)
         file_path, selected_filter = FileDialog.getSaveFileName(
@@ -473,32 +963,59 @@ class ExportManager:
         remember_image_save(file_path, selected_filter)
 
         try:
+            if selected_filter == psd_filter or os.path.splitext(file_path)[1].lower() == '.psd':
+                from controllers.output_manager import OutputRecord
+                original = record
+                if original is not None:
+                    export_record = original.snapshot_for_export()
+                else:
+                    export_record = OutputRecord.create(
+                        result_to_save, default_filename,
+                        context=getattr(window, 'last_render_context', None),
+                    )
+                self.export_layered_psd(export_record, original, file_path)
+                return
             file_path = self.normalize_export_path(file_path, selected_filter=selected_filter)
             from utils.logging_setup import log_action, log_operation
             log_action('export_image', path=file_path)
             if os.path.splitext(file_path)[1].lower() == '.dng':
-                if metadata is None or (record is not None and record.watermark_baked):
+                if (metadata is None or (record is not None
+                        and (record.annotations_baked or record.watermark_baked))):
                     show_warning_box(window, trans.t('linear_dng_filter'),
                                      trans.t('linear_dng_requires_raw'))
                     return
                 from controllers.output_manager import OutputRecord
-                record = OutputRecord.create(result_to_save, default_filename)
-                record.linear_dng_metadata = metadata
-                if wm_cfg:
-                    record.watermark_config = dict(wm_cfg)
-                    record.watermark_initialized = True
+                original = record
+                if original is not None:
+                    export_record = original.snapshot_for_export()
+                    if export_record.linear_dng_metadata is None:
+                        export_record.linear_dng_metadata = metadata
+                else:
+                    export_record = OutputRecord.create(result_to_save, default_filename)
+                    export_record.linear_dng_metadata = metadata
+                    export_record.source_paths = tuple(
+                        getattr(window, 'image_source_paths', ()) or ())
+                if wm_cfg and not export_record.watermark_initialized:
+                    export_record.watermark_config = dict(wm_cfg)
+                    export_record.watermark_initialized = True
                 window.output_manager.start_linear_dng_export(
-                    record, None, file_path, labels,
-                    px_size_um=scalebar.effective_px_um(window))
+                    export_record, original, file_path, labels,
+                    px_size_um=(None if original is not None
+                                else scalebar.effective_px_um(window)))
                 return
             render_context = getattr(record, 'context', None) if record is not None else None
             if render_context is None and result_to_save is window.fusion_result:
                 render_context = getattr(window, 'last_render_context', None)
-            source_exif = (getattr(render_context, 'source_exif', b'')
-                           if render_context is not None else
-                           getattr(record, 'source_exif', b'') if record is not None else b'')
+            strip_exif = bool(getattr(window, 'strip_exif_on_export', False))
+            source_exif = b'' if strip_exif else (
+                getattr(render_context, 'source_exif', b'')
+                if render_context is not None else
+                getattr(record, 'source_exif', b'') if record is not None else b''
+            )
             profile = (getattr(render_context, 'icc_profile', b'')
                        if render_context is not None else b'')
+            float32_tiff = (selected_filter == tiff32_filter)
+            wm_exif_meta = watermark.context_exif_meta(window, target='output', record=record) if wm_cfg else None
             def write_result():
                 image = resolve_frame(result_to_save)
                 icc = profile
@@ -515,15 +1032,20 @@ class ExportManager:
                                                      output_id=record.output_id if record else None)
                     image = scalebar.burn(image, cfg)
                 if wm_cfg:
-                    image = watermark.burn(image, wm_cfg)
+                    image = watermark.burn(image, wm_cfg, exif_meta=wm_exif_meta, value=1)
+                if float32_tiff and ext in ('.tif', '.tiff'):
+                    from utils.image_utils import to_normalized_float32
+                    image = to_normalized_float32(image)
                 with log_operation("export_image_write", path=file_path, extension=ext,
                                    shape=image.shape, dtype=str(image.dtype)) as operation:
                     written = imwrite_auto(file_path, image, get_imwrite_params(ext),
-                                           exif=source_exif, icc_profile=icc)
+                                           exif=source_exif, icc_profile=icc,
+                                           strip_exif=strip_exif)
                     if not written:
                         operation.fail()
                     return written
-            self._safe_export_path(file_path)
+            self._safe_export_path(
+                file_path, record.source_paths if record is not None else ())
             if run_pixel_worker(window, trans.t('action_save'), write_result):
                 from utils.output_share import notify_saved_path
                 notify_saved_path(window, file_path)
@@ -566,17 +1088,23 @@ class ExportManager:
                 QMessageBox.Icon.Critical,
             )
 
-    def save_aligned_frames_as(self, frames, filenames, label: str = '', *, destination=None, extension=None, record=None, labels_snapshot=None):
+    def save_aligned_frames_as(self, frames, filenames, label: str = '', *, destination=None,
+                               extension=None, record=None, labels_snapshot=None, progress=None,
+                               show_status=True):
         """Export in-memory aligned pixels once, into one chosen stack folder."""
         return self._save_frames_as(tuple(frames), tuple(filenames), 'registered', label,
                                     destination=destination, extension=extension, record=record,
-                                    labels_snapshot=labels_snapshot)
+                                    labels_snapshot=labels_snapshot, progress=progress,
+                                    show_status=show_status)
 
-    def save_aligned_stack_as(self, source_dir: str, label: str = '', *, destination=None, extension=None, record=None):
+    def save_aligned_stack_as(self, source_dir: str, label: str = '', *, destination=None,
+                              extension=None, record=None, progress=None, show_status=True):
         return self._save_aligned_dir(source_dir, label, destination=destination,
-                                      extension=extension, record=record)
+                                      extension=extension, record=record, progress=progress,
+                                      show_status=show_status)
 
-    def _save_aligned_dir(self, source_dir: str, label: str = '', *, destination=None, extension=None, record=None):
+    def _save_aligned_dir(self, source_dir: str, label: str = '', *, destination=None,
+                          extension=None, record=None, progress=None, show_status=True):
         """Already exported stacks retain their pixels without reburning annotations.
 
         A watermark that is not yet in those pixels is independent of baked
@@ -591,9 +1119,12 @@ class ExportManager:
         return self._save_frames_as(
             (os.path.join(source_dir, name) for name in names), names,
             'registered', os.path.basename(source_dir), baked=True,
-            destination=destination, extension=extension, record=record)
+            destination=destination, extension=extension, record=record, progress=progress,
+            show_status=show_status)
 
-    def _save_frames_as(self, frames, filenames, target, label='', *, baked=False, destination=None, extension=None, record=None, labels_snapshot=None):
+    def _save_frames_as(self, frames, filenames, target, label='', *, baked=False, destination=None,
+                        extension=None, record=None, labels_snapshot=None, progress=None,
+                        show_status=True):
         window = self.window
         frames, filenames = tuple(frames), tuple(filenames)
         annotate = not baked and not getattr(record, 'annotations_baked', False)
@@ -683,19 +1214,32 @@ class ExportManager:
                 stored_source_exif = stored_frame_exif[0]
         metadata = (getattr(record, 'linear_dng_metadata', None) if record is not None
                     else getattr(window, 'linear_dng_metadata', None))
+        from utils.frame_pixels import PixelProgress, invoke_pixel_worker
+        cancellable = len(frames) > 1
+        if progress is None and cancellable:
+            progress = PixelProgress()
+        should_cancel = (lambda: progress.cancelled) if progress is not None else None
+
         def write_frames():
             saved = 0
+            total = len(frames)
             for index, frame in enumerate(frames):
+                if progress is not None and progress.cancelled:
+                    break
                 name = frame_export_name(filenames[index] if index < len(filenames) else '', index, extension)
                 from utils.export_paths import publish_unique
                 path = os.path.join(directory, name)
                 try:
                     if baked and not extension:
                         import shutil
-                        path = publish_unique(path, lambda staging: shutil.copy2(frame, staging))
+                        path = publish_unique(
+                            path, lambda staging: shutil.copy2(frame, staging),
+                            should_cancel=should_cancel)
                         saved += 1
+                        if progress is not None:
+                            progress.update(index + 1, total)
                         continue
-                    image = _read_image_any(frame) if baked else resolve_frame(frame)
+                    image = _read_image_any(frame) if baked else resolve_frame(frame, should_cancel=should_cancel)
                     if image is None:
                         raise OSError(f'Cannot read {frame}')
                     if metadata is not None and not baked:
@@ -707,34 +1251,66 @@ class ExportManager:
                         image = labels.prepare_bgr_image(target, image, index)
                         image = scalebar.burn(image, cfg)
                     if wm_cfg:
-                        image = watermark.burn(image, wm_cfg)
+                        wm_meta = watermark.context_exif_meta(
+                            window, target='source' if target == 'input' else target,
+                            record=record, frame_index=index)
+                        image = watermark.burn(image, wm_cfg, exif_meta=wm_meta, value=index + 1)
+                    strip_exif = bool(getattr(window, 'strip_exif_on_export', False))
                     frame_exif = b''
                     frame_profile = stored_frame_icc[index] if index < len(stored_frame_icc) else b''
                     if metadata is not None and not baked:
                         from utils.image_utils import srgb_icc_profile
                         frame_profile = srgb_icc_profile()
-                    if baked:
-                        from core.image_loader import _read_exif_bytes, _read_icc_profile
-                        frame_exif = _read_exif_bytes(frame)
+                    if not strip_exif:
+                        if baked:
+                            from core.image_loader import _read_exif_bytes, _read_icc_profile
+                            frame_exif = _read_exif_bytes(frame)
+                            frame_profile = _read_icc_profile(frame)
+                        elif index < len(stored_frame_exif):
+                            frame_exif = stored_frame_exif[index]
+                        elif index == 0:
+                            frame_exif = stored_source_exif
+                    elif baked:
+                        from core.image_loader import _read_icc_profile
                         frame_profile = _read_icc_profile(frame)
-                    elif index < len(stored_frame_exif):
-                        frame_exif = stored_frame_exif[index]
-                    elif index == 0:
-                        frame_exif = stored_source_exif
-                    path = publish_unique(path, lambda staging: imwrite_auto(
-                        staging, image, get_imwrite_params('.' + extension.lower()),
-                        exif=frame_exif, icc_profile=frame_profile))
+                    path = publish_unique(
+                        path, lambda staging: imwrite_auto(
+                            staging, image, get_imwrite_params('.' + extension.lower()),
+                            exif=frame_exif, icc_profile=frame_profile, strip_exif=strip_exif),
+                        should_cancel=should_cancel)
                     saved += 1
                 except Exception as exc:
-                    failures.append(f'{path}: {image_write_error_text(exc)}')
+                    if progress is None or not progress.cancelled:
+                        failures.append(f'{path}: {image_write_error_text(exc)}')
+                if progress is not None:
+                    progress.update(index + 1, total)
             return saved
-        saved = run_pixel_worker(window, trans.t('action_save'), write_frames)
+        saved = invoke_pixel_worker(
+            run_pixel_worker, window, trans.t('action_save'), write_frames,
+            progress=progress, cancellable=cancellable)
+        cancelled = progress is not None and progress.cancelled and saved < len(frames)
+        if cancelled and not saved:
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
+        if _window_unavailable(window):
+            return None
+        if cancelled:
+            status_bar = getattr(window, 'statusBar', None)
+            if show_status and callable(status_bar) and status_bar() is not None:
+                status_bar().showMessage(trans.t('compare_cancelled'), 8000)
+            return None
         if failures:
             show_message_box(window, trans.t('msg_save_failed_title'),
                              trans.t('msg_stack_saved_info').format(saved=saved, total=len(frames), folder=directory),
                              '\n'.join(failures), QMessageBox.Icon.Warning)
-        else:
-            window.statusBar().showMessage(trans.t('output_save_aligned_done').format(n=saved, path=directory), 9000)
+        elif show_status:
+            from utils.output_share import show_status_path_message
+            show_status_path_message(
+                window,
+                trans.t('output_save_aligned_done').format(n=saved, path=directory),
+                directory, 9000)
         return directory if saved == len(frames) and saved else None
 
     def _registered_record(self):
@@ -781,7 +1357,7 @@ class ExportManager:
                       window, target='source' if target_type == 'input' else 'registered',
                       record=record))
 
-        duration_dialog = DurationDialog(window)
+        duration_dialog = _resolve_lazy('DurationDialog')(window)
         if not duration_dialog.exec():
             return
 
@@ -797,34 +1373,28 @@ class ExportManager:
         if file_path:
             remember_image_save(file_path)
 
-        if not file_path:
+        if not file_path or self.gif_worker is not None or _window_unavailable(window):
             return
         if os.path.splitext(file_path)[1].lower() != '.gif':
             file_path = os.path.splitext(file_path)[0] + '.gif'
 
         try:
-            self._safe_export_path(file_path)
+            self._safe_export_path(
+                file_path, record.source_paths if record is not None else ())
         except ValueError as exc:
             show_error_box(window, trans.t('msg_save_failed_title'), trans.t('msg_save_failed_text'), str(exc))
             return
 
-        self.gif_progress_dialog = QProgressDialog(
-            trans.t("msg_gif_saving_text"),
-            trans.t("btn_cancel"),
-            0,
-            0,
-            window,
-        )
+        from utils.frame_pixels import _PixelProgress
+        self.gif_progress_dialog = _PixelProgress(
+            window, trans.t('msg_gif_saving_text'), cancellable=True)
         self.gif_progress_dialog.setWindowTitle(trans.t("msg_gif_processing_title"))
-        self.gif_progress_dialog.setStyleSheet(
-            ui_styles.PROGRESS_DIALOG_STYLE)
         self.gif_progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        self.gif_progress_dialog.setMinimumDuration(0)
         self.gif_progress_dialog.canceled.connect(self._cancel_gif)
         self.gif_progress_dialog.show()
 
         duration_sec = duration_ms / 1000.0
-        self.gif_worker = GifSaverWorker(
+        self.gif_worker = _resolve_lazy('GifSaverWorker')(
             images_to_save, file_path, duration_sec, labels,
             target_type, scale_cfg=scale_cfg, watermark_cfg=wm_cfg,
             linear_dng_metadata=metadata)
@@ -838,9 +1408,7 @@ class ExportManager:
         if self.gif_worker:
             self.gif_worker.cancel()
         if self.gif_progress_dialog:
-            self.gif_progress_dialog.setLabelText(trans.t('depth_cancelling'))
-            self.gif_progress_dialog.setCancelButton(None)
-            self.gif_progress_dialog.show()
+            self.gif_progress_dialog.mark_cancelling()
 
     def _gif_thread_finished(self):
         worker = self.gif_worker
@@ -851,20 +1419,25 @@ class ExportManager:
     def on_gif_saved(self, success: bool, message: str, duration_ms: int) -> None:
         window = self.window
 
-        if self.gif_progress_dialog:
-            self.gif_progress_dialog.close()
-            self.gif_progress_dialog = None
+        dialog, self.gif_progress_dialog = self.gif_progress_dialog, None
+        if is_qobject_alive(dialog):
+            dialog.finish()
+            dialog.deleteLater()
+
+        if _window_unavailable(window):
+            return
 
         if message == 'CANCELLED':
             window.statusBar().showMessage(trans.t('compare_cancelled'), 8000)
             return
 
         if success:
-            show_success_box(
+            _show_saved_box_with_open_folder(
                 window,
                 trans.t("msg_success"),
                 trans.t("msg_gif_saved_text"),
                 trans.t("msg_gif_saved_info").format(message=message, duration=duration_ms),
+                message if os.path.exists(str(message or '')) else "",
             )
         else:
             show_message_box(
@@ -918,25 +1491,37 @@ class ExportManager:
         try:
             metadata = (getattr(record, 'linear_dng_metadata', None) if record is not None
                         else getattr(window, 'linear_dng_metadata', None))
-            self._safe_export_path(file_path)
+            self._safe_export_path(
+                file_path, record.source_paths if record is not None else ())
             from utils.image_utils import srgb_icc_profile
+            from utils.frame_pixels import PixelProgress, invoke_pixel_worker
             profile = srgb_icc_profile() if metadata is not None else b''
-            if run_pixel_worker(window, trans.t('action_save_multipage_tiff'),
-                                lambda: _write_lazy_multipage_tiff(
-                                    file_path, images, labels, label_target, cfg, metadata, profile,
-                                    wm_cfg)):
-                show_success_box(
+            progress = PixelProgress() if len(images) > 1 else None
+            saved = invoke_pixel_worker(
+                run_pixel_worker, window, trans.t('action_save_multipage_tiff'),
+                lambda: _write_lazy_multipage_tiff(
+                    file_path, images, labels, label_target, cfg, metadata, profile,
+                    wm_cfg, progress=progress),
+                progress=progress,
+            )
+            if _window_unavailable(window):
+                return
+            if saved:
+                _show_saved_box_with_open_folder(
                     window, trans.t("msg_success"),
                     trans.t("msg_multipage_saved_text"),
                     trans.t("msg_multipage_saved_info").format(
-                        count=len(images), path=file_path))
+                        count=len(images), path=file_path),
+                    file_path,
+                )
             else:
                 show_error_box(window, trans.t("msg_save_failed_title"),
                                trans.t("msg_save_failed_text"),
                                trans.t("msg_save_failed_info_write"))
         except Exception as exc:  # pylint: disable=broad-except
-            show_error_box(window, trans.t("msg_error"),
-                           trans.t("msg_save_failed_text"), image_write_error_text(exc))
+            if not _window_unavailable(window):
+                show_error_box(window, trans.t("msg_error"),
+                               trans.t("msg_save_failed_text"), image_write_error_text(exc))
 
     def save_processed_input_stack(self) -> None:
         window = self.window
@@ -945,9 +1530,157 @@ class ExportManager:
             return
         self._save_frames_as(window.raw_images, window.image_filenames, 'input')
 
+    def export_html_animation(self) -> None:
+        """Export a self-contained single-file HTML5 interactive focus-stack viewer."""
+        window = self.window
+        if self.html_anim_worker is not None:
+            return
+        reg_frames = list(getattr(window, 'registration_results', ()) or ())
+        raw_frames = list(getattr(window, 'raw_images', ()) or ())
+        if not reg_frames and not raw_frames:
+            show_warning_box(
+                window,
+                trans.t('action_export_html_animation'),
+                trans.t('html_anim_no_frames'),
+            )
+            return
+
+        selected_out = self.selected_output()
+        fused_img = selected_out[0] if selected_out is not None else getattr(window, 'fusion_result', None)
+        folder_name = os.path.basename(getattr(window, 'current_folder_path', '') or '').strip()
+        default_title = folder_name or "OpenFocus Interactive Focus Stack"
+
+        dlg = _resolve_lazy('HtmlAnimationDialog')(
+            window,
+            has_registered=bool(reg_frames),
+            has_input=bool(raw_frames),
+            has_fused=fused_img is not None,
+            default_title=default_title,
+        )
+        if not dlg.exec():
+            return
+
+        options = dlg.options()
+        source_choice = dlg.selected_source()
+        if source_choice == 'registered' and reg_frames:
+            frames = tuple(reg_frames)
+            names = tuple(getattr(window, 'registration_filenames', getattr(window, 'image_filenames', ())) or ())
+            record = self._registered_record()
+        else:
+            frames = tuple(raw_frames if raw_frames else reg_frames)
+            names = tuple(getattr(window, 'image_filenames', ()) or ())
+            record = None
+
+        default_filename = self.generate_default_filename() + "_interactive.html"
+        from utils.settings_store import image_save_default, remember_image_save
+        file_path, _ = FileDialog.getSaveFileName(
+            window,
+            trans.t('action_export_html_animation'),
+            image_save_default(default_filename),
+            "Interactive HTML (*.html);;All Files (*)",
+        )
+        if not file_path or self.html_anim_worker is not None or _window_unavailable(window):
+            return
+        if os.path.splitext(file_path)[1].lower() not in ('.html', '.htm'):
+            file_path = os.path.splitext(file_path)[0] + '.html'
+        remember_image_save(file_path)
+
+        try:
+            self._safe_export_path(
+                file_path, record.source_paths if record is not None else ())
+        except ValueError as exc:
+            show_error_box(window, trans.t('msg_save_failed_title'), trans.t('msg_save_failed_text'), str(exc))
+            return
+
+        metadata = (getattr(record, 'linear_dng_metadata', None) if record is not None
+                    else getattr(window, 'linear_dng_metadata', None))
+
+        from utils.frame_pixels import _PixelProgress
+        self.html_anim_progress_dialog = _PixelProgress(
+            window, trans.t('html_anim_exporting'), cancellable=True)
+        self.html_anim_progress_dialog.setWindowTitle(trans.t('action_export_html_animation'))
+        self.html_anim_progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.html_anim_progress_dialog.canceled.connect(self._cancel_html_animation)
+        self.html_anim_progress_dialog.show()
+
+        self.html_anim_worker = HtmlAnimationWorker(
+            file_path,
+            frames,
+            names,
+            fused_img if options.include_fused_frame else None,
+            options,
+            linear_dng_metadata=metadata,
+        )
+        self.html_anim_worker.completed.connect(self._on_html_animation_saved)
+        self.html_anim_worker.finished.connect(self._html_animation_thread_finished)
+        self.html_anim_worker.start()
+
+    def _cancel_html_animation(self):
+        if self.html_anim_worker is not None:
+            self.html_anim_worker.cancel()
+        if self.html_anim_progress_dialog is not None:
+            self.html_anim_progress_dialog.mark_cancelling()
+
+    def _html_animation_thread_finished(self):
+        worker = self.html_anim_worker
+        self.html_anim_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_html_animation_saved(self, success: bool, message: str, count: int) -> None:
+        window = self.window
+        dialog, self.html_anim_progress_dialog = self.html_anim_progress_dialog, None
+        if is_qobject_alive(dialog):
+            dialog.finish()
+            dialog.deleteLater()
+        if _window_unavailable(window):
+            return
+        if message == 'CANCELLED':
+            window.statusBar().showMessage(trans.t('compare_cancelled'), 8000)
+            return
+        if success:
+            _show_saved_box_with_open_folder(
+                window,
+                trans.t('msg_success'),
+                trans.t('html_anim_saved_text'),
+                trans.t('html_anim_saved_info').format(count=count, path=message),
+                message if os.path.exists(str(message or '')) else "",
+            )
+        else:
+            show_error_box(
+                window,
+                trans.t('msg_save_failed_title'),
+                trans.t('msg_save_failed_text'),
+                message,
+            )
+
+
+def _show_saved_box_with_open_folder(window, title: str, text: str, info: str,
+                                     reveal_path: str) -> None:
+    """Show a completion box with an optional Open Folder button."""
+    from utils.ui_utils import show_success_box as _default_show_success_box
+    if show_success_box is not _default_show_success_box or not reveal_path or not os.path.exists(reveal_path):
+        show_success_box(window, title, text, info)
+        return
+    msg_box = QMessageBox(window)
+    msg_box.setWindowTitle(title)
+    msg_box.setText(text)
+    if info:
+        msg_box.setInformativeText(info)
+    msg_box.setIcon(QMessageBox.Icon.Information)
+    msg_box.setStyleSheet(ui_styles.MESSAGE_BOX_STYLE)
+    msg_box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    open_btn = msg_box.addButton(
+        trans.t("action_open_folder"), QMessageBox.ButtonRole.ActionRole)
+    msg_box.exec()
+    if not _window_unavailable(window) and msg_box.clickedButton() is open_btn:
+        from utils.file_manager import select_in_file_manager
+        select_in_file_manager(
+            reveal_path, parent=window, on_finished=lambda _ok: None)
+
 
 def _write_lazy_multipage_tiff(path, frames, labels, target, cfg, metadata=None, profile=b'',
-                               watermark_cfg=None):
+                               watermark_cfg=None, progress=None):
     """Resolve one source at a time; the unified TIFF writer converts bands."""
     from core.image_loader import _has_transparency
 
@@ -965,6 +1698,8 @@ def _write_lazy_multipage_tiff(path, frames, labels, target, cfg, metadata=None,
         else:
             page_specs = known
 
+    total = len(frames) if isinstance(frames, (list, tuple)) else 0
+
     def pages():
         for index, frame in enumerate(frames):
             image = resolve_frame(frame)
@@ -979,6 +1714,8 @@ def _write_lazy_multipage_tiff(path, frames, labels, target, cfg, metadata=None,
                 from utils import watermark
                 image = watermark.burn(image, watermark_cfg)
             yield image
+            if progress is not None and total > 0:
+                progress.update(index + 1, total)
             del image
 
     # This desktop workflow historically used TiffWriter's uncompressed

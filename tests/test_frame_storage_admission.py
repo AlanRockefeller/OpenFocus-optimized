@@ -1,6 +1,7 @@
 """Regression coverage for temporary frame admission and rejected imports."""
 import gc
 import os
+import sys
 import weakref
 from collections import namedtuple
 from types import SimpleNamespace
@@ -326,6 +327,11 @@ def test_failed_load_does_not_restore_over_newer_stack(qapp, monkeypatch, cancel
     assert loader.image_paths == ['replacement'] and loader.px_size_um == 9
 
 
+def _app_folder(volume):
+    """The app scratch folder automatic placement creates on a volume."""
+    return os.path.join(str(volume), frame_storage.SCRATCH_FOLDER_NAME)
+
+
 def _fake_volumes(monkeypatch, tmp_path, default_available, alternative_available):
     default, alternative = tmp_path / 'default', tmp_path / 'alternative'
     default.mkdir()
@@ -348,7 +354,7 @@ def test_default_uses_alternative_and_releases_views(monkeypatch, tmp_path):
     with frame_storage.scratch_directory():
         mapped = materialize_frames(pixels, staging_bytes=96, prefer_ram=False)
         directory = os.path.dirname(mapped[0].filename)
-        assert os.path.dirname(directory) == str(alternative)
+        assert os.path.dirname(directory) == _app_folder(alternative)
         assert all(os.path.dirname(frame.filename) == directory for frame in mapped)
         np.testing.assert_array_equal(mapped[0], pixels[0])
         view = mapped[0][:]
@@ -372,18 +378,171 @@ def test_explicit_directory_never_falls_back(monkeypatch, tmp_path):
     assert not list(default.iterdir()) and not list(alternative.iterdir())
 
 
+@pytest.mark.parametrize('goal,expected', [(50, 'default'), (1000, 'alternative')])
+def test_ram_backed_temp_is_ranked_after_disk_for_large_jobs(monkeypatch, tmp_path, goal, expected):
+    default, alternative = _fake_volumes(monkeypatch, tmp_path, 5000, 5000)
+    monkeypatch.setattr(frame_storage, '_ram_backed', lambda path: path == str(default))
+    monkeypatch.setattr(frame_storage, '_ram_backed_limit', lambda: 100)
+    with frame_storage.scratch_directory():
+        chosen = frame_storage.select_scratch(0, preferred_size=goal)
+    if expected == 'default':
+        assert chosen == str(default)
+    else:
+        # Both volumes fit; the RAM-backed default waits behind the disk.
+        assert os.path.dirname(chosen) == _app_folder(alternative)
+
+
+def test_scratch_candidates_are_listed_only_as_far_as_needed(monkeypatch):
+    listed = []
+
+    def candidates(explicit, source_paths):
+        for candidate in ('temp', 'disk', 'other'):
+            listed.append(candidate)
+            yield candidate
+
+    monkeypatch.setattr(frame_storage, '_scratch_candidates', candidates)
+    monkeypatch.setattr(frame_storage, '_ram_backed', lambda path: path == 'temp')
+    monkeypatch.setattr(frame_storage, '_ram_backed_limit', lambda: 100)
+    # A small job takes the RAM-backed temp without listing the volumes after it.
+    assert next(frame_storage._ordered_candidates(None, (), 50)) == 'temp'
+    assert listed == ['temp']
+    # A large job passes over it to the first disk volume, and still lists no further.
+    listed.clear()
+    ordered = frame_storage._ordered_candidates(None, (), 1000)
+    assert next(ordered) == 'disk'
+    assert listed == ['temp', 'disk']
+    assert list(ordered) == ['other', 'temp']
+
+
+def test_explicit_ram_backed_directory_is_still_used(monkeypatch, tmp_path):
+    default, alternative = _fake_volumes(monkeypatch, tmp_path, 5000, 5000)
+    monkeypatch.setattr(frame_storage, '_ram_backed', lambda path: True)
+    monkeypatch.setattr(frame_storage, '_ram_backed_limit', lambda: 100)
+    frame_storage.configure_storage_directory(default)
+    try:
+        with frame_storage.scratch_directory():
+            assert frame_storage.select_scratch(0, preferred_size=1000) == str(default)
+    finally:
+        frame_storage.configure_storage_directory(None)
+
+
+def test_source_volume_scratch_goes_to_its_app_folder_not_the_source_folder(monkeypatch, tmp_path):
+    volume = tmp_path / 'volume'
+    photos = volume / 'photos'
+    photos.mkdir(parents=True)
+    source = photos / 'frame.tif'
+    source.write_bytes(b'x')
+    monkeypatch.setattr(frame_storage, '_default_is_local', lambda path: False)
+    monkeypatch.setattr(frame_storage, '_local_mounts', lambda: [str(volume)])
+    monkeypatch.setattr(frame_storage, '_space', lambda path: (None, 0, 10000))
+    with frame_storage.scratch_directory():
+        chosen = frame_storage.select_scratch(0, [str(source)], preferred_size=100)
+        assert os.path.dirname(chosen) == _app_folder(volume)
+        assert sorted(p.name for p in photos.iterdir()) == ['frame.tif']
+    # The job folder is removed; the app folder stays for the next job.
+    assert os.path.isdir(_app_folder(volume)) and not os.listdir(_app_folder(volume))
+
+
+def test_render_binds_scratch_for_the_whole_job_before_its_stages(qapp, monkeypatch, tmp_path):
+    import cv2
+    from core.source_frames import scan_source
+    paths = []
+    for value in (1000, 2000):
+        path = tmp_path / f'frame{value}.tif'
+        assert cv2.imwrite(str(path), np.full((40, 56, 3), value, np.uint16))
+        paths.append(path)
+    frames = [scan_source(str(path))[0] for path in paths]
+    # Room for registration's few frames, not for the render's frame cache.
+    default, alternative = _fake_volumes(monkeypatch, tmp_path, 1024 * 1024, 1024 ** 4)
+    events = []
+    monkeypatch.setattr(workers, 'log_action', lambda event, **details: events.append((event, details)))
+    worker = workers.RenderWorker(frames, algorithm='openfocus_b', alignment='ecc',
+                                  exposure_match=True, use_gpu=False, thread_count=1)
+    monkeypatch.setattr(worker, '_run_admitted_body',
+                        lambda: frame_storage.capture_scratch().directory)
+    with frame_storage.scratch_directory():
+        bound = worker._run_admitted()
+    assert os.path.dirname(bound) == _app_folder(alternative)
+    scratch = [details for event, details in events if event == 'render.scratch']
+    assert scratch and scratch[0]['directory'] == bound and scratch[0]['goal_bytes'] > 1024 * 1024
+
+
+def test_render_without_a_whole_job_volume_leaves_selection_to_its_stages(
+        qapp, monkeypatch, tmp_path):
+    import cv2
+    from core import source_frames
+    from core.source_frames import scan_source
+    path = tmp_path / 'frame.tif'
+    assert cv2.imwrite(str(path), np.full((40, 56, 3), 1000, np.uint16))
+    frames = [scan_source(str(path))[0]]
+
+    def no_volume(*args, **kwargs):
+        raise frame_storage.ScratchSpaceError(str(tmp_path), 0, 0)
+    monkeypatch.setattr(source_frames, 'select_frame_scratch', no_volume)
+    worker = workers.RenderWorker(frames, algorithm='openfocus_b', alignment='ecc',
+                                  exposure_match=True, use_gpu=False, thread_count=1)
+    monkeypatch.setattr(worker, '_run_admitted_body',
+                        lambda: frame_storage.capture_scratch().directory)
+    warnings = []
+    monkeypatch.setattr(workers.logger, 'warning', lambda message, *args, **kwargs: warnings.append(message))
+    with frame_storage.scratch_directory():
+        assert worker._run_admitted() is None
+    assert any('whole render' in message for message in warnings)
+
+
+def _deny_folder(monkeypatch, folder):
+    """Make creating ``folder`` fail as on a volume root the user cannot write."""
+    original = os.makedirs
+    def makedirs(path, *args, **kwargs):
+        if os.path.abspath(path) == os.path.abspath(folder):
+            raise PermissionError(13, 'Permission denied', str(path))
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(os, 'makedirs', makedirs)
+
+
 def test_unwritable_alternative_is_skipped(monkeypatch, tmp_path):
     from core.source_frames import materialize_frames
     default, alternative = _fake_volumes(monkeypatch, tmp_path, 0, 10000)
-    original = frame_storage.tempfile.mkdtemp
-    def denied(*args, **kwargs):
-        if kwargs.get('dir') == str(alternative):
-            raise PermissionError('denied')
-        return original(*args, **kwargs)
-    monkeypatch.setattr(frame_storage.tempfile, 'mkdtemp', denied)
+    _deny_folder(monkeypatch, _app_folder(alternative))
+    monkeypatch.setattr(frame_storage, '_user_scratch_folder', lambda: None)
     with pytest.raises(frame_storage.ScratchSpaceError):
         materialize_frames([np.zeros((4, 4), np.uint8)])
     assert not list(default.iterdir()) and not list(alternative.iterdir())
+
+
+def test_unwritable_volume_root_uses_the_user_cache_folder_on_that_volume(monkeypatch, tmp_path):
+    # Photos under a root-owned mount (such as /home), and a RAM-backed /tmp too
+    # small for the job: the user's cache folder on the photo volume holds it.
+    default, volume = _fake_volumes(monkeypatch, tmp_path, 100, 10000)
+    photos = volume / 'alan' / 'Pictures'
+    photos.mkdir(parents=True)
+    source = photos / 'frame.tif'
+    source.write_bytes(b'x')
+    user = volume / 'alan' / '.cache' / 'OpenFocus' / 'scratch'
+    _deny_folder(monkeypatch, _app_folder(volume))
+    monkeypatch.setattr(frame_storage, '_user_scratch_folder', lambda: str(user))
+    monkeypatch.setattr(frame_storage, '_ram_backed', lambda path: path == str(default))
+    monkeypatch.setattr(frame_storage, '_ram_backed_limit', lambda: 500)
+    with frame_storage.scratch_directory():
+        chosen = frame_storage.select_scratch(0, [str(source)], preferred_size=1000)
+        assert os.path.dirname(chosen) == str(user)
+        assert sorted(p.name for p in photos.iterdir()) == ['frame.tif']
+    assert not os.path.exists(_app_folder(volume)) and not os.listdir(user)
+
+
+def test_user_cache_folder_on_another_volume_is_not_used(monkeypatch, tmp_path):
+    default, volume = _fake_volumes(monkeypatch, tmp_path, 0, 10000)
+    user = tmp_path / 'elsewhere' / 'scratch'
+    user.parent.mkdir()
+    _deny_folder(monkeypatch, _app_folder(volume))
+    monkeypatch.setattr(frame_storage, '_user_scratch_folder', lambda: str(user))
+    real_volume = frame_storage._scratch_volume
+    monkeypatch.setattr(frame_storage, '_scratch_volume',
+                        lambda path: 'other' if str(path).startswith(str(tmp_path / 'elsewhere'))
+                        else real_volume(path))
+    with frame_storage.scratch_directory(), pytest.raises(frame_storage.ScratchSpaceError):
+        frame_storage.select_scratch(1000)
+    assert not user.exists()
 
 
 @pytest.mark.parametrize('operation', ['fusion', 'registration', 'retained'])
@@ -434,18 +593,84 @@ def test_bounded_workspace_hint_precedes_ram_only_fallback(monkeypatch, tmp_path
     default, alternative = _fake_volumes(monkeypatch, tmp_path, 3, 1000)
     with frame_storage.scratch_directory():
         directory = frame_storage.select_scratch(0, preferred_size=10000, working_size=500)
-        assert os.path.dirname(directory) == str(alternative)
+        assert os.path.dirname(directory) == _app_folder(alternative)
         result = frame_storage.create_frame((2, 2), np.uint16)
         result[:] = [[7, 257], [1001, 65535]]
         np.testing.assert_array_equal(result, [[7, 257], [1001, 65535]])
     assert not list(default.iterdir())
 
 
+def test_openfocus_spill_keeps_both_reference_chains_within_scratch(monkeypatch, tmp_path):
+    from core import resource_policy
+    from core.registration import ImageRegistration
+
+    mib = 1024 ** 2
+    first = np.random.default_rng(37).integers(0, 256, (512, 512, 3), dtype=np.uint8)
+    frames = [np.roll(first, 2, axis=1), first, np.roll(first, -2, axis=1)]
+    default, alternative = _fake_volumes(monkeypatch, tmp_path, mib // 2, 2 * mib)
+    capacity = frame_storage._space
+
+    def remaining(path):
+        volume = default if os.path.commonpath((str(default), path)) == str(default) else alternative
+        return None, 0, capacity(path)[2] - sum(
+            mapping.stat().st_size for mapping in volume.rglob('openfocus-frame-*.bin')
+        )
+
+    snapshot = resource_policy.ResourceSnapshot(
+        available_ram=4 * 1024 ** 3, total_ram=4 * 1024 ** 3, commit_headroom=19 * mib,
+    )
+    monkeypatch.setattr(frame_storage, '_space', remaining)
+    monkeypatch.setattr(resource_policy, 'FRAME_RAM_BUDGET_BYTES', 1)
+    monkeypatch.setattr(resource_policy, 'probe_memory', lambda: snapshot)
+    monkeypatch.setattr(resource_policy, 'probe_resources', lambda kind='CPU': snapshot)
+    registration = ImageRegistration('openfocus', defer_warps=True, parameters={
+        'reference_frame': 2, 'max_shift_ratio': 0.02, 'magnification': 0.0,
+    })
+    with frame_storage.scratch_directory():
+        registration.process(frames, thread_count=1)
+        assert os.path.dirname(frame_storage.storage_directory()) == _app_folder(alternative)
+        left, center, right = registration.alignment_plan.transforms
+        assert center.is_identity and not left.is_identity and not right.is_identity
+    # The job folder is removed; the app folder stays for the next job.
+    assert not list(default.iterdir()) and not os.listdir(_app_folder(alternative))
+    assert os.listdir(alternative) == [frame_storage.SCRATCH_FOLDER_NAME]
+
+
+def test_materialization_spills_snapshot_to_admit_next_decode(monkeypatch, tmp_path):
+    from core import resource_policy as policy, source_frames
+
+    pixels = [np.full((128, 128), value, np.uint16) for value in (17, 29)]
+    sources = [source_frames.SourceFrame(f'{i}.png', 0, image.shape, image.dtype, None, (1, 0))
+               for i, image in enumerate(pixels)]
+    ceiling = 8 * 1024 ** 2
+    decode_peak = ceiling - pixels[0].nbytes // 2
+    baseline_ram = frame_storage.ram_snapshot_bytes()
+
+    def probe(kind='CPU'):
+        return policy.ResourceSnapshot(
+            available_ram=6 * 1024 ** 3, total_ram=8 * 1024 ** 3,
+            commit_headroom=ceiling - (frame_storage.ram_snapshot_bytes() - baseline_ram),
+        )
+
+    def decode(frame, *, should_cancel=None):
+        policy.require_memory(decode_peak, probe())
+        return pixels[0 if frame is sources[0] else 1]
+
+    monkeypatch.setattr(policy, 'probe_memory', probe)
+    monkeypatch.setattr(policy, 'probe_resources', probe)
+    monkeypatch.setattr(source_frames, 'resolve_frame', decode)
+    monkeypatch.setattr(source_frames, 'frame_resolution_bytes', lambda frame: decode_peak)
+    with frame_storage.scratch_directory(explicit_directory=tmp_path), source_frames.without_source_cache_growth():
+        stored = source_frames.materialize_frames(sources, thread_count=1)
+    assert frame_storage.is_mapped_frame(stored[0])
+    np.testing.assert_array_equal(stored, pixels)
+
+
 def test_optional_estimate_prefers_larger_volume_without_rejecting_explicit(monkeypatch, tmp_path):
     default, alternative = _fake_volumes(monkeypatch, tmp_path, 100, 1000)
     with frame_storage.scratch_directory():
         chosen = frame_storage.select_scratch(50, preferred_size=500)
-        assert os.path.dirname(chosen) == str(alternative)
+        assert os.path.dirname(chosen) == _app_folder(alternative)
     frame_storage.configure_storage_directory(default)
     with frame_storage.scratch_directory():
         assert frame_storage.select_scratch(50, preferred_size=500) == str(default)
@@ -467,7 +692,7 @@ def test_independent_scopes_keep_their_own_directory(monkeypatch, tmp_path):
             return selected
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         first, second = list(pool.map(job, (50, 200)))
-    assert first == str(default) and os.path.dirname(second) == str(alternative)
+    assert first == str(default) and os.path.dirname(second) == _app_folder(alternative)
 
 
 def test_unavailable_saved_directory_falls_back_and_recovers(monkeypatch, tmp_path):
@@ -529,7 +754,7 @@ def test_preview_keeps_alternative_directory_alive(monkeypatch, tmp_path):
     with frame_storage.scratch_directory():
         directory = frame_storage.select_scratch(4)
         preview = store_preview(np.zeros((2, 2), np.uint8))
-    assert os.path.dirname(directory) == str(alternative)
+    assert os.path.dirname(directory) == _app_folder(alternative)
     assert os.path.exists(preview.path)
     del preview
     gc.collect()
@@ -563,7 +788,7 @@ def test_import_preview_respects_available_temporary_storage(monkeypatch, tmp_pa
     assert ok, message
     preview_path = frames[0].preview.path
     directory = os.path.dirname(preview_path)
-    assert os.path.dirname(directory) == str(alternative)
+    assert os.path.dirname(directory) == _app_folder(alternative)
     np.testing.assert_array_equal(display_image(frames[0]), pixels)
     assert not list(default.iterdir())
     del frames, loader
@@ -590,7 +815,7 @@ def test_unsafe_default_is_not_selected_automatically(monkeypatch, tmp_path):
     monkeypatch.setattr(frame_storage, '_default_is_local', lambda path: False)
     with frame_storage.scratch_directory():
         chosen = frame_storage.select_scratch(16)
-        assert os.path.dirname(chosen) == str(alternative)
+        assert os.path.dirname(chosen) == _app_folder(alternative)
     assert not list(default.iterdir())
 
 
@@ -631,7 +856,7 @@ def test_cancelled_materialization_cleans_alternative(monkeypatch, tmp_path):
         else:
             raise AssertionError('cancellation did not stop materialization')
     gc.collect()
-    assert os.path.dirname(directory) == str(alternative)
+    assert os.path.dirname(directory) == _app_folder(alternative)
     assert not os.path.exists(directory)
 
 
@@ -675,9 +900,19 @@ def test_linux_recognizes_fixed_mounts_and_rejects_network_or_removable(monkeypa
     assert frame_storage._default_is_local('/run/temp')
     assert not frame_storage._default_is_local('/media/USB/tmp')
     assert not frame_storage._default_is_local('/mnt/network/tmp')
+    assert frame_storage._ram_backed('/run/temp/openfocus')
+    assert not frame_storage._ram_backed('/media/Drive One/tmp')
 
 
-def test_macos_recognizes_internal_fixed_volumes_only(monkeypatch):
+@pytest.fixture
+def stand_in_volume_answers():
+    """Answers a stand-in gives must not be remembered for other tests."""
+    frame_storage._forget_volume_facts()
+    yield
+    frame_storage._forget_volume_facts()
+
+
+def test_macos_recognizes_internal_fixed_volumes_only(monkeypatch, stand_in_volume_answers):
     import plistlib
     import subprocess
 
@@ -709,6 +944,141 @@ def test_macos_recognizes_internal_fixed_volumes_only(monkeypatch):
     assert frame_storage._default_is_local('/private/var/folders/app/tmp')
     assert not frame_storage._default_is_local('/Volumes/USB/tmp')
     assert not frame_storage._default_is_local('/Volumes/Network/tmp')
+
+
+def _macos_volume_queries(monkeypatch, *, fail_info=(), mounts=1):
+    """Stand in for macOS: count diskutil and df calls against a mount table."""
+    import plistlib
+    import subprocess
+
+    calls = []
+    table = {'signature': (mounts, ('Macintosh HD',))}
+    disks = {'disk0s1': {'Internal': True, 'RemovableMedia': False, 'MountPoint': '/System/Volumes/Data'},
+             'disk2s1': {'Internal': True, 'RemovableMedia': False, 'MountPoint': '/Volumes/Work'}}
+
+    def run(command, timeout, text=False):
+        calls.append(command[:3])
+        if command[0] == '/bin/df':
+            return 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk0s1 100 1 99 1% /\n'
+        if command[1] == 'list':
+            return plistlib.dumps({'AllDisks': list(disks)})
+        name = command[-1].removeprefix('/dev/')
+        if name in fail_info:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return plistlib.dumps(disks[name])
+
+    monkeypatch.setattr(frame_storage, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(frame_storage, 'subprocess', SimpleNamespace(
+        check_output=run, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(frame_storage, '_mount_table_signature', lambda: table['signature'])
+    return calls, table, fail_info
+
+
+def _real_folders(root, *names):
+    """Folders that exist, so locality answers can be keyed by their file system."""
+    folders = []
+    for name in names:
+        (root / name).mkdir()
+        folders.append(str(root / name))
+    return folders
+
+
+def test_macos_volume_answers_are_reused_until_the_mounted_volumes_change(monkeypatch, tmp_path, stand_in_volume_answers):
+    temp, other = _real_folders(tmp_path, 'tmp', 'var')
+    calls, table, _ = _macos_volume_queries(monkeypatch)
+
+    assert [frame_storage._default_is_local(temp) for _ in range(5)] == [True] * 5
+    assert len(calls) == 2  # one df and one diskutil info
+    first = frame_storage._local_mounts()
+    assert first == ['/System/Volumes/Data', '/Volumes/Work']
+    first.append('caller edit')
+    assert frame_storage._local_mounts() == ['/System/Volumes/Data', '/Volumes/Work']
+    assert len(calls) == 5  # one list and two info calls more
+    assert frame_storage._default_is_local(other)
+    assert len(calls) == 7  # another path is another question
+
+    table['signature'] = ((b'/', b'/dev/disk1', (1, 2)), (b'/Volumes/Camera', b'/dev/disk5', (5, 6)))
+    assert frame_storage._default_is_local(temp)
+    assert frame_storage._local_mounts() == ['/System/Volumes/Data', '/Volumes/Work']
+    assert len(calls) == 12
+
+
+def test_macos_volume_failures_are_asked_again(monkeypatch, tmp_path, stand_in_volume_answers):
+    temp, other = _real_folders(tmp_path, 'tmp', 'var')
+    failing = {'disk0s1'}
+    calls, _, _ = _macos_volume_queries(monkeypatch, fail_info=failing)
+
+    assert not frame_storage._default_is_local(temp)
+    assert frame_storage._local_mounts() == ['/Volumes/Work']  # one disk did not answer
+    asked = len(calls)
+    failing.clear()
+    assert frame_storage._default_is_local(temp)
+    assert frame_storage._local_mounts() == ['/System/Volumes/Data', '/Volumes/Work']
+    assert len(calls) == asked + 5
+    assert frame_storage._default_is_local(temp)
+    assert len(calls) == asked + 5
+
+
+@pytest.mark.parametrize('error', [OSError('getfsstat failed'), AttributeError('getfsstat'),
+                                   TypeError('no C library handle'), ValueError('bad count')])
+def test_macos_volume_answers_are_not_kept_without_a_mount_signature(monkeypatch, tmp_path, stand_in_volume_answers, error):
+    temp, other = _real_folders(tmp_path, 'tmp', 'var')
+    calls, _, _ = _macos_volume_queries(monkeypatch)
+
+    def unavailable():
+        raise error
+
+    monkeypatch.setattr(frame_storage, '_mount_table_signature', unavailable)
+    assert frame_storage._default_is_local(temp)
+    assert frame_storage._default_is_local(temp)
+    assert len(calls) == 4
+
+
+def test_macos_volume_answers_survive_concurrent_tile_threads(monkeypatch, tmp_path, stand_in_volume_answers):
+    temp, other = _real_folders(tmp_path, 'tmp', 'var')
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls, _, _ = _macos_volume_queries(monkeypatch)
+    with ThreadPoolExecutor(8) as pool:
+        answers = list(pool.map(lambda _: frame_storage._default_is_local(temp), range(64)))
+    assert answers == [True] * 64
+    assert 2 <= len(calls) <= 16  # threads that start together may each ask once
+
+
+def test_macos_locality_follows_a_retargeted_symbolic_link(monkeypatch, tmp_path, stand_in_volume_answers):
+    calls, _, _ = _macos_volume_queries(monkeypatch)
+    first, second = _real_folders(tmp_path, 'first', 'second')
+    link = tmp_path / 'TMPDIR'
+    link.symlink_to(first, target_is_directory=True)
+    assert frame_storage._default_is_local(str(link))
+    assert frame_storage._default_is_local(str(link))
+    asked = len(calls)
+    link.unlink()
+    link.symlink_to(second, target_is_directory=True)
+    assert frame_storage._default_is_local(str(link))
+    assert len(calls) == asked + 2  # the link now reaches another folder: asked again
+
+
+def test_macos_paths_that_cannot_be_resolved_are_asked_each_time(monkeypatch, tmp_path, stand_in_volume_answers):
+    calls, _, _ = _macos_volume_queries(monkeypatch)
+    missing = str(tmp_path / 'missing')
+    assert frame_storage._default_is_local(missing)
+    assert frame_storage._default_is_local(missing)
+    assert len(calls) == 4
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='reads the macOS mount table')
+def test_macos_mount_signature_lists_every_mounted_file_system():
+    import subprocess
+    signature = frame_storage._mount_table_signature()
+    mounted = {entry[0].decode() for entry in signature}
+    assert '/' in mounted
+    listed = subprocess.check_output(['/sbin/mount'], text=True)
+    for line in listed.splitlines():
+        point = line.split(' on ', 1)[1].rsplit(' (', 1)[0]
+        assert point in mounted, point
+    assert all(len(entry[2]) == 2 for entry in signature)
+    assert frame_storage._mount_table_signature() == signature
 
 
 def test_collecting_snapshot_during_admission_reclaims_budget_without_deadlock(tmp_path):
@@ -760,3 +1130,20 @@ def test_collecting_snapshot_during_admission_reclaims_budget_without_deadlock(t
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True, text=True, timeout=20)
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_flush_mapped_frame_handles_mapped_and_ram_arrays(tmp_path):
+    plain = np.zeros((4, 4, 3), np.uint8)
+    assert frame_storage.flush_mapped_frame(plain) is False
+
+    mapped = frame_storage.create_frame((8, 8, 3), np.uint8, directory=str(tmp_path))
+    with frame_storage.frame_region(mapped, slice(0, 4), write=True) as region:
+        region[...] = 19
+    ro_view = frame_storage.open_frame(frame_storage.describe_frame(mapped))
+    try:
+        assert frame_storage.flush_mapped_frame(ro_view) is False
+        assert frame_storage.flush_mapped_frame(mapped) is True
+        assert np.all(mapped[:4] == 19)
+    finally:
+        del ro_view, mapped
+        gc.collect()

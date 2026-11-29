@@ -1,10 +1,12 @@
 """OpenFocus A: Burt response with low-detail background blending."""
 
+import os
+
 import cv2
 import numpy as np
 from core.frame_storage import (
     create_transient_frame as create_frame, create_frame as create_disk_frame,
-    frame_region,
+    flush_mapped_frame, frame_region, is_mapped_frame,
 )
 from fusion_methods._openfocus_pixels import frame_codes, frame_gray_codes, gray_codes, output_codes
 from fusion_methods._openfocus_execution import execution_job, configure_rows, run_bands
@@ -115,7 +117,7 @@ def _hard_pyramid(gray, radius, should_cancel, check_cancel):
         def reduce_rows(start, stop):
             check_cancel(should_cancel)
             down2_rows(current, reduced, start, stop)
-        run_bands(shape[0], 128, reduce_rows)
+        run_bands(shape[0], 128, reduce_rows, width=shape[1])
         if level == 0:
             half_gray = reduced
         else:
@@ -124,10 +126,99 @@ def _hard_pyramid(gray, radius, should_cancel, check_cancel):
             def laplacian_rows(start, stop):
                 check_cancel(should_cancel)
                 burt_laplacian_rows(current, reduced, laplacian, start, stop)
-            run_bands(current.shape[0], 128, laplacian_rows)
+            run_bands(current.shape[0], 128, laplacian_rows, width=current.shape[1])
             offset = end
         current = reduced
     return half_gray, laplacians, len(shapes) - 1
+
+
+def _soft_log_cache(response, frames, img_resize, workers):
+    """Reserve a RAM-only cache after allowing for the remaining soft passes."""
+    from core import resource_policy as policy
+    from core.multi_focus_fusion import memory_budget_bytes
+    from core.source_frames import frame_resolution_bytes
+
+    cache_bytes = len(frames) * response.nbytes
+    budget = min(policy.ram_budget(policy.probe_memory()), memory_budget_bytes())
+    if cache_bytes > budget // 4:
+        return None
+
+    height, width = response.shape
+    pixels = height * width
+    band_pixels = min(128, height) * width
+    channels = max(frame.shape[2] if len(frame.shape) == 3 else 1 for frame in frames)
+    frame_bytes = pixels * channels * 4
+    decode_bytes = max(frame_resolution_bytes(frame, metadata_only=True) for frame in frames)
+    # Codes, gray pyramid, and response coexist with the active Burt band.
+    response_bytes = frame_bytes + pixels * 16 + response.nbytes + band_pixels * 64 + width * 64
+    prepare_bytes = frame_bytes
+    if img_resize is not None:
+        source_bytes = max(frame.shape[0] * frame.shape[1] *
+                           (frame.shape[2] if len(frame.shape) == 3 else 1) * 4
+                           for frame in frames)
+        response_bytes = max(response_bytes, 2 * (source_bytes + frame_bytes))
+        prepare_bytes = source_bytes + 2 * frame_bytes
+    # The log maximum already exists. The last pass adds a denominator,
+    # the output, and band work while prepared frames are in flight.
+    remaining_bytes = max(
+        workers * (decode_bytes + response_bytes),
+        workers * (decode_bytes + prepare_bytes) + response.nbytes + frame_bytes
+        + band_pixels * max(64, 24 + channels * 8),
+    )
+    if cache_bytes + remaining_bytes > budget:
+        return None
+
+    try:
+        return np.empty((len(frames), height, width), dtype=response.dtype)
+    except MemoryError:
+        return None
+
+
+def _background_plane(shape, nbytes, frames, workers):
+    """Allocate the low-response accumulators in RAM whenever they fit.
+
+    Small planes share the transient frame cap. A larger plane is admitted
+    against half the comfortable RAM budget after reserving every in-flight
+    decode, because a disk-backed plane is read and rewritten for every
+    source. Otherwise it is mapped to disk, as before.
+    """
+    from core import resource_policy as policy
+    from core.frame_storage import ram_snapshot_bytes
+
+    limit = _BACKGROUND_RAM_LIMIT_BYTES
+    if limit != _DEFAULT_BACKGROUND_RAM_LIMIT:
+        allocate = create_frame if nbytes <= limit else create_disk_frame
+        return allocate(shape, np.float32)
+    snapshot = policy.probe_memory()
+    frame_budget = policy.frame_ram_budget(snapshot)
+    reserve = 0
+    if nbytes > _DEFAULT_BACKGROUND_RAM_LIMIT and len(frames) > 1:
+        from core.source_frames import frame_resolution_bytes
+
+        decode_peak = max(frame_resolution_bytes(frames[i]) for i in range(1, len(frames)))
+        reserve = workers * decode_peak
+        frame_budget = min(frame_budget, policy.ram_ceiling(snapshot) - reserve)
+    if nbytes <= frame_budget - ram_snapshot_bytes():
+        return create_frame(shape, np.float32)
+    if nbytes + reserve <= policy.ram_budget(snapshot) // 2:
+        try:
+            policy.require_memory(nbytes + reserve, snapshot)
+            return np.empty(shape, np.float32)
+        except MemoryError:
+            pass
+    return create_disk_frame(shape, np.float32)
+
+
+def _writeback_selection(*planes):
+    if os.name != 'nt' or not any(is_mapped_frame(plane) for plane in planes):
+        return
+    from core import resource_policy as policy
+
+    # A child allocation cap cannot tell us whether Windows is short on
+    # reclaimable pages. Use the machine's reserve-protected headroom.
+    if policy._detected_ram_ceiling(policy.probe_memory()) < 256 * 1024 * 1024:
+        for plane in planes:
+            flush_mapped_frame(plane)
 
 
 @execution_job
@@ -136,7 +227,7 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                      blend_mode: str = 'hard', soft_gamma: float = 1.0,
                      feather_theta: float = 0.9,
                      should_cancel=None, progress_callback=None,
-                     use_gpu: bool = False, device_callback=None, *, live_preview=None):
+                     use_gpu: bool = True, device_callback=None, *, live_preview=None):
     """Fuse with the Burt-pyramid focus response.
 
     ``kernel_size=2*R+1`` controls ``floor(log2(R))+3`` levels. Smoothing is
@@ -187,23 +278,37 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
         progress_callback(0, len(frames))
     _check_cancel(should_cancel)
 
+    from core.source_frames import resolve_frame, without_source_cache_growth
+
+    def produce_response(index, cancelled):
+        source = frames[index]
+        with without_source_cache_growth():
+            code = frame_codes(source, img_resize, cancelled)
+        return _response(code, radius, cancelled, _check_cancel,
+                         u8=source.dtype == np.uint8)
+
     def produce(index, cancelled):
         source = frames[index]
         if native_hard and source.dtype in (np.uint8, np.uint16):
-            from core.source_frames import resolve_frame
-
             _check_cancel(cancelled)
-            frame = resolve_frame(source, should_cancel=cancelled)
+            with without_source_cache_growth():
+                frame = resolve_frame(source, should_cancel=cancelled)
             _check_cancel(cancelled)
             gray = frame_gray_codes(frame, None, cancelled)
             return frame, (gray, *_hard_pyramid(gray, radius, cancelled, _check_cancel))
-        code = frame_codes(source, img_resize, cancelled)
+        with without_source_cache_growth():
+            code = frame_codes(source, img_resize, cancelled)
         if hard:
             gray = gray_codes(code, cancelled, u8=source.dtype == np.uint8)
             return code, (gray, *_hard_pyramid(gray, radius, cancelled, _check_cancel))
         response = _response(code, radius, cancelled, _check_cancel,
                              u8=source.dtype == np.uint8)
-        return _prepare_frame(source, img_resize, cancelled), response
+        with without_source_cache_growth():
+            return _prepare_frame(source, img_resize, cancelled), response
+
+    def prepare(index, cancelled):
+        with without_source_cache_growth():
+            return _prepare_frame(frames[index], img_resize, cancelled)
 
     soft = blend_mode == 'soft'
     feather = blend_mode == 'feather'
@@ -212,13 +317,14 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
     step = 0
 
     output = best = None
-    produced = _ordered_frame_results(len(frames), produce, workers, should_cancel)
+    first_pass_fn = produce if hard else produce_response
+    produced = _ordered_frame_results(len(frames), first_pass_fn, workers, should_cancel)
     try:
         if feather:
             # pass 1: streaming top-2 (value + index) per pixel
             i1 = i2 = None
             v1 = v2 = None
-            for index, (frame, response) in produced:
+            for index, response in produced:
                 _check_cancel(should_cancel)
                 if i1 is None:
                     i1 = np.full(response.shape, index, np.int32)
@@ -246,7 +352,7 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                               scratch_bytes=min(128, response.shape[0]) * response.shape[1] * 8)
                 if live_preview is not None:
                     live_preview.show_positions(i1, index, len(frames), len(frames) - 1)
-                del frame, response
+                del response
                 step += 1
                 if progress_callback is not None:
                     progress_callback(step, total_steps)
@@ -257,9 +363,6 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
             blend2 = w2 >= float(feather_theta)
 
             # pass 2: weighted accumulation over top-2 picks
-            def prepare(index, cancelled):
-                return _prepare_frame(frames[index], img_resize, cancelled)
-
             accumulated = None
             produced = _ordered_frame_results(len(frames), prepare, workers, should_cancel)
             for index, frame in produced:
@@ -286,9 +389,9 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                     progress_callback(step, total_steps)
             output = accumulated
         elif soft:
-            def _log_rows(response):
-                """In-place log of a copy, rows blocked."""
-                out = np.empty_like(response)
+            def _log_rows(response, out=None):
+                if out is None:
+                    out = np.empty_like(response)
                 def log_rows(start, stop):
                     _check_cancel(should_cancel)
                     rows = slice(start, stop)
@@ -298,18 +401,23 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                           scratch_bytes=min(128, response.shape[0]) * response.shape[1] * 4)
                 return out
 
-            # pass 1: per-pixel max of log response
+            # Pass 1: keep the per-pixel log maximum, and retain logs when admitted.
             log_max = None
-            for index, (frame, response) in produced:
+            cached_logs = None
+            for index, response in produced:
                 _check_cancel(should_cancel)
-                lr = _log_rows(response)
                 if log_max is None:
-                    log_max = lr
+                    log_max = _log_rows(response)
+                    cached_logs = _soft_log_cache(response, frames, img_resize, workers)
+                    if cached_logs is not None:
+                        np.copyto(cached_logs[0], log_max)
                 else:
+                    lr = _log_rows(response, None if cached_logs is None else cached_logs[index])
                     np.maximum(log_max, lr, out=log_max)
+                    del lr
+                del response
                 if live_preview is not None:
                     live_preview.update_best(log_max, index, len(frames))
-                del frame, response, lr
                 step += 1
                 if progress_callback is not None:
                     progress_callback(step, total_steps)
@@ -317,35 +425,45 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
             produced.close()
 
             # pass 2: softmax denominator with the stabilized exponent
-            denom = None
-            produced = _ordered_frame_results(len(frames), produce, workers, should_cancel)
-            for index, (frame, response) in produced:
+            denom = np.zeros_like(log_max)
+            if cached_logs is None:
+                produced = _ordered_frame_results(len(frames), produce_response, workers, should_cancel)
+                responses = produced
+            else:
+                responses = enumerate(cached_logs)
+            for _, response in responses:
                 _check_cancel(should_cancel)
-                lr = _log_rows(response)
-                if denom is None:
-                    denom = np.zeros_like(lr)
+                lr = _log_rows(response) if cached_logs is None else response
                 def denominator(start, stop):
                     _check_cancel(should_cancel)
                     rows = slice(start, stop)
                     denom[rows] += np.exp(_soft_gamma * (lr[rows] - log_max[rows]))
                 run_bands(denom.shape[0], 128, denominator,
                           scratch_bytes=min(128, denom.shape[0]) * denom.shape[1] * 24)
-                del frame, response, lr
+                del response, lr
                 step += 1
                 if progress_callback is not None:
                     progress_callback(step, total_steps)
             _check_cancel(should_cancel)
             produced.close()
+            del responses
 
-            # pass 3: weighted accumulation
+            # Pass 3: accumulate source pixels with the normalized weights.
             accumulated = None
-            produced = _ordered_frame_results(len(frames), produce, workers, should_cancel)
-            for index, (frame, response) in produced:
+            producer = produce if cached_logs is None else prepare
+            produced = _ordered_frame_results(len(frames), producer, workers, should_cancel)
+            for index, result in produced:
                 _check_cancel(should_cancel)
+                if cached_logs is None:
+                    frame, response = result
+                    lr = _log_rows(response)
+                    del response
+                else:
+                    frame, lr = result, cached_logs[index]
+                del result
                 if accumulated is None:
                     accumulated = np.zeros(frame.shape, np.float32)
                     height, width = accumulated.shape[:2]
-                lr = _log_rows(response)
                 def accumulate_soft(start, stop):
                     _check_cancel(should_cancel)
                     rows = slice(start, stop)
@@ -357,10 +475,11 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                         accumulated[rows] += weight * frame[rows]
                 run_bands(height, 128, accumulate_soft,
                           scratch_bytes=min(128, height) * width * 64)
-                del frame, response, lr
+                del frame, lr
                 step += 1
                 if progress_callback is not None:
                     progress_callback(step, total_steps)
+            del cached_logs, log_max, denom
             output = accumulated
         else:
             from fusion_methods._openfocus_kernels import (
@@ -379,13 +498,8 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                     # and packed response statistics for each live band.
                     background_shape = (height, width, channels + 2)
                     background_bytes = height * width * (channels + 2) * 4
-                    from constants import FRAME_RAM_BUDGET_BYTES
-                    bg_ram_limit = (FRAME_RAM_BUDGET_BYTES
-                                    if _BACKGROUND_RAM_LIMIT_BYTES == _DEFAULT_BACKGROUND_RAM_LIMIT
-                                    else _BACKGROUND_RAM_LIMIT_BYTES)
-                    allocate = (create_frame if background_bytes <= bg_ram_limit
-                                else create_disk_frame)
-                    background = allocate(background_shape, np.float32)
+                    background = _background_plane(background_shape, background_bytes,
+                                                   frames, workers)
                     no_background = background[:0]
                     band_state = [A_BACKGROUND] * ((height + band - 1) // band)
                     mapped_band_bytes = min(band, height) * width * (channels + 2) * 4
@@ -402,7 +516,8 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                         return
                     args = (frame, *pyramid, response, best, output, start, stop, scale, first)
                     if state == A_BACKGROUND:
-                        with frame_region(background, slice(start, stop), write=True) as region:
+                        with frame_region(background, slice(start, stop), write=True,
+                                          writeback=True) as region:
                             band_state[slot] = select_rows(*args, region)
                     else:
                         band_state[slot] = select_rows(*args, no_background)
@@ -412,6 +527,7 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                     _check_cancel(should_cancel)
                     live_preview.update_best(best, index, len(frames))
                 del frame, pyramid
+                _writeback_selection(best, output)
                 if progress_callback is not None:
                     progress_callback(index + 1, len(frames))
                 _check_cancel(should_cancel)
@@ -427,7 +543,9 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
             if band_state[start // band] == A_BACKGROUND:
                 with frame_region(background, slice(start, stop)) as region:
                     blend_low_response_rows(output, best, region, start, stop)
-        run_bands(height, band, blend_background, scratch_bytes=mapped_band_bytes)
+        if A_BACKGROUND in band_state:
+            run_bands(height, band, blend_background, scratch_bytes=mapped_band_bytes)
+            _writeback_selection(output)
         del best, background, no_background
         SOURCE_CACHE.clear()
         result = output_codes(output, frames, should_cancel, e37=True)

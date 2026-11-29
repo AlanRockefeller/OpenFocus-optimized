@@ -11,13 +11,14 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
+from PyQt6 import sip
 from PyQt6.QtCore import QItemSelectionModel, QPoint, Qt, QThread, QSignalBlocker, pyqtSignal
 from PyQt6.QtGui import QAction, QActionGroup, QIcon, QPixmap, QImage
 from utils.file_dialogs import FileDialog
 from PyQt6.QtWidgets import (QListWidgetItem, QMenu, QMessageBox,
                              QProgressDialog)
 
-from controllers.export_manager import get_imwrite_params, image_write_error_text
+from controllers.export_manager import _window_unavailable, get_imwrite_params, image_write_error_text
 from utils import (show_error_box, show_message_box, show_success_box,
                    show_warning_box)
 from utils.settings_store import get_drag_export_format, set_drag_export_format
@@ -31,7 +32,8 @@ from utils.file_manager import select_in_file_manager
 from utils.output_share import (encode_jpeg_preview, file_urls_mime_data,
                                 jpeg_mime_data, set_clipboard_payload)
 from core.source_frames import resolve_frame
-from utils.frame_pixels import preview_pixels as source_display_image, run_pixel_worker
+from utils.frame_pixels import (is_qobject_alive, preview_pixels as source_display_image,
+                                run_pixel_worker, safe_disconnect)
 
 from utils.platform_utils import configure_native_worker_stack
 # Item-data roles: the folder of an align-only result, and the stable
@@ -409,6 +411,8 @@ class OutputRecord:
     source_paths: tuple = ()
     fusion_details: Any = None
     registration_details: Any = None
+    source_output_names: tuple = ()
+    source_output_ids: tuple = ()
 
     @classmethod
     def create(cls, image, label: str, *, context=None, kind: str = "fusion",
@@ -452,6 +456,14 @@ class OutputRecord:
             return False
         return self.annotations_changed or (self.exported_image is not None
                                             and self.exported_image is not self.image)
+
+    def snapshot_for_export(self) -> "OutputRecord":
+        """Clone the record with isolated annotation configs for an export job."""
+        return replace(
+            self,
+            scale_bar_config=deepcopy(self.scale_bar_config),
+            watermark_config=deepcopy(self.watermark_config),
+        )
 
 
 def _thumbnail_bgr(image, size: int):
@@ -512,8 +524,7 @@ class OutputManager:
             self._start_stack_thumbnail()
 
     def _start_stack_thumbnail(self) -> None:
-        from PyQt6 import sip
-        if sip.isdeleted(self.window) or getattr(self.window, '_shutting_down', False):
+        if _window_unavailable(self.window):
             self._stack_thumbnail_queue.clear()
             return
         while self._stack_thumbnail_queue:
@@ -528,7 +539,7 @@ class OutputManager:
 
             def complete():
                 self._stack_thumbnail_worker = None
-                if not sip.isdeleted(self.window) and not getattr(self.window, '_shutting_down', False):
+                if not _window_unavailable(self.window):
                     for row in range(self.window.output_list.count()):
                         item = self.window.output_list.item(row)
                         record = self.record_for_item(item)
@@ -622,6 +633,11 @@ class OutputManager:
             h, w = record.image.shape[:2]
             lines.append(trans.t('status_res_fmt').format(w, h))
         lines.extend(line for line in record.tooltip_details if line not in lines)
+        if record.source_output_names:
+            lineage = trans.t("stack_outputs_lineage").format(
+                sources=", ".join(record.source_output_names))
+            if lineage not in lines:
+                lines.append(lineage)
         details = record.registration_details or getattr(record.context, 'registration_details', None)
         lines.extend(line for line in registration_tooltip_lines(details) if line not in lines)
         if record.kind in ('fusion', 'compare'):
@@ -787,7 +803,8 @@ class OutputManager:
 
     def update_output_list_for_fusion(self, label: str, *, context=None,
                                       linear_dng_metadata=None, source_paths=(),
-                                      fusion_details=None, registration_details=None) -> None:
+                                      fusion_details=None, registration_details=None,
+                                      source_output_names=(), source_output_ids=()) -> None:
         window = self.window
 
         image = None
@@ -804,6 +821,10 @@ class OutputManager:
                 record.linear_dng_metadata = deepcopy(linear_dng_metadata)
             if source_paths:
                 record.source_paths = tuple(source_paths)
+            if source_output_names:
+                record.source_output_names = tuple(str(name) for name in source_output_names)
+            if source_output_ids:
+                record.source_output_ids = tuple(str(oid) for oid in source_output_ids)
         self._insert_output(image, label, record)
 
     def add_batch_outputs(self, paths, watermark_baked: bool = False) -> int:
@@ -819,16 +840,41 @@ class OutputManager:
         """
         import os
 
-
         window = self.window
-        added = 0
+        valid_paths = []
         for path in paths:
             try:
-                if not os.path.isfile(path):
-                    continue
-                from core.source_frames import scan_source
-                image = run_pixel_worker(window, trans.t('action_save'),
-                                         lambda path=path: scan_source(path)[0])
+                if os.path.isfile(path):
+                    valid_paths.append(path)
+            except Exception:
+                continue
+        if not valid_paths:
+            return 0
+
+        from utils.frame_pixels import PixelProgress, invoke_pixel_worker
+        progress = PixelProgress() if len(valid_paths) > 1 else None
+
+        def scan_all():
+            from core.source_frames import scan_source
+            loaded = []
+            total = len(valid_paths)
+            for idx, path in enumerate(valid_paths):
+                try:
+                    loaded.append((path, scan_source(path, page_index=0)[0]))
+                except Exception:
+                    pass
+                if progress is not None:
+                    progress.update(idx + 1, total)
+            return loaded
+
+        scanned = invoke_pixel_worker(
+            run_pixel_worker, window, trans.t('msg_loading_stack'),
+            scan_all, progress=progress)
+        if _window_unavailable(window):
+            return 0
+        added = 0
+        for path, image in scanned:
+            try:
                 label = os.path.basename(path)
                 # Batch files are already on disk and have no in-memory
                 # provenance; mark them as such instead of guessing frames.
@@ -962,6 +1008,40 @@ class OutputManager:
             return None
         return current
 
+    def _publish_output_transaction(self, record: OutputRecord) -> OutputRecord:
+        """Atomically insert and display an output, rolling back on display failure."""
+        window = self.window
+        previous = getattr(window, "fusion_result", None)
+        previous_row = window.output_list.currentRow()
+        previous_view = self._capture_result_view()
+        item = None
+        try:
+            window.fusion_result = record.image
+            # trim=False: history eviction happens only after the new result
+            # is committed. Evicting first meant a failed display could still
+            # have dropped an older output permanently.
+            item = self._insert_output(
+                record.image, record.label, record,
+                tooltip=trans.t("retouch_unexported"), trim=False)
+            if self.display_specific_fusion_result(record.image) is False:
+                raise RuntimeError(trans.t("msg_display_fusion_failed_text"))
+        except Exception:
+            # Publication is atomic: a failed display must not leave a
+            # half-created entry, a switched view, or a changed selection.
+            if item is not None:
+                row = window.output_list.row(item)
+                if row >= 0:
+                    self._remove_row(row)
+            window.fusion_result = previous
+            if previous_row >= 0:
+                window.output_list.setCurrentRow(previous_row)
+            self._restore_result_view(previous_view)
+            self.update_output_count()
+            raise
+        self._trim_history()
+        self.update_output_count()
+        return record
+
     def add_retouched_output(self, base_record: OutputRecord,
                              image) -> OutputRecord:
         """Publish an independent snapshot of pixels borrowed for this call."""
@@ -992,37 +1072,7 @@ class OutputManager:
         record.annotations_baked = base_record.annotations_baked
         record.linear_dng_metadata = deepcopy(base_record.linear_dng_metadata)
         record.source_paths = base_record.source_paths
-        window = self.window
-        previous = getattr(window, "fusion_result", None)
-        previous_row = window.output_list.currentRow()
-        previous_view = self._capture_result_view()
-        item = None
-        try:
-            window.fusion_result = image
-            # trim=False: history eviction happens only after the new result
-            # is committed. Evicting first meant a failed display could still
-            # have dropped an older output permanently.
-            item = self._insert_output(
-                image, label, record, tooltip=trans.t("retouch_unexported"),
-                trim=False)
-            if self.display_specific_fusion_result(image) is False:
-                raise RuntimeError(trans.t("msg_display_fusion_failed_text"))
-        except Exception:
-            # Publication is atomic: a failed display must not leave a
-            # half-created entry, a switched view, or a changed selection.
-            if item is not None:
-                row = window.output_list.row(item)
-                if row >= 0:
-                    self._remove_row(row)
-            window.fusion_result = previous
-            if previous_row >= 0:
-                window.output_list.setCurrentRow(previous_row)
-            self._restore_result_view(previous_view)
-            self.update_output_count()
-            raise
-        self._trim_history()
-        self.update_output_count()
-        return record
+        return self._publish_output_transaction(record)
 
     def publish_compare_output(self, record: OutputRecord) -> OutputRecord:
         """Add a full-frame result adopted from the method comparison.
@@ -1033,85 +1083,140 @@ class OutputManager:
         """
         if record is None or record.image is None:
             raise ValueError("a result image is required")
-        window = self.window
         if not getattr(record, "stack_lineage", 0):
-            record.stack_lineage = watermark.stack_lineage(window)
-        previous = getattr(window, "fusion_result", None)
-        previous_row = window.output_list.currentRow()
-        previous_view = self._capture_result_view()
-        item = None
-        try:
-            window.fusion_result = record.image
-            item = self._insert_output(
-                record.image, record.label, record,
-                tooltip=trans.t("retouch_unexported"), trim=False)
-            if self.display_specific_fusion_result(record.image) is False:
-                raise RuntimeError(trans.t("msg_display_fusion_failed_text"))
-        except Exception:
-            if item is not None:
-                row = window.output_list.row(item)
-                if row >= 0:
-                    self._remove_row(row)
-            window.fusion_result = previous
-            if previous_row >= 0:
-                window.output_list.setCurrentRow(previous_row)
-            self._restore_result_view(previous_view)
-            self.update_output_count()
-            raise
-        self._trim_history()
-        self.update_output_count()
-        return record
+            record.stack_lineage = watermark.stack_lineage(self.window)
+        return self._publish_output_transaction(record)
 
     # ------------------------------------------------------------------
     # Export protection for unexported retouched outputs
     # ------------------------------------------------------------------
+    def _validate_export_path(self, path: str, record: Optional[OutputRecord] = None) -> None:
+        source_paths = record.source_paths if record is not None else ()
+        if source_paths:
+            self.window.export_manager._safe_export_path(path, source_paths)
+        else:
+            self.window.export_manager._safe_export_path(path)
+
+    @staticmethod
+    def _format_failure_details(failures) -> str:
+        return "\n".join(
+            f"{path}: {image_write_error_text(error) if isinstance(error, ImageWriteError) else (error or trans.t('msg_save_failed_info_write'))}"
+            for path, error in failures
+        )
+
     def export_records(self, records) -> bool:
         """Export a frozen selection; preserve existing targets and all failures."""
         records = [record for record in records if record is not None]
         if not records:
             return True
         window = self.window
-        snapshots = [(record, replace(record, scale_bar_config=deepcopy(record.scale_bar_config))) for record in records]
+        snapshots = [(record, record.snapshot_for_export()) for record in records]
         labels = window.label_manager.snapshot()
         folder = FileDialog.getExistingDirectory(
             window, trans.t('action_save'), get_last_dialog_dir(), FileDialog.Option.ShowDirsOnly)
-        if not folder:
+        if not folder or _window_unavailable(window):
             return False
+        from utils.frame_pixels import PixelProgress, invoke_pixel_worker
         set_last_dialog_dir(folder)
         written, failed = [], []
+        prepared_images = []
+        aligned_entries = []
         for original, record in snapshots:
             name = window.export_manager.filename_from_label(record.label)
             path = os.path.join(folder, os.path.splitext(name)[0] + '.png')
+            annotation_state = self._annotation_state(record, labels)
+            if record.kind == 'aligned':
+                aligned_entries.append((original, record, path, annotation_state))
+                continue
             try:
-                annotation_state = self._annotation_state(record, labels)
-                if record.kind == 'aligned':
-                    path = self._export_aligned_record(record, destination=folder, labels_snapshot=labels)
-                    if not path:
-                        raise OSError(trans.t('msg_save_failed_info_write'))
-                else:
-                    from utils.export_paths import publish_unique
-                    path = publish_unique(path, lambda staged: self._write_record(record, staged, labels))
-                self._mark_record_exported(original, record.image, path, annotation_state)
-                written.append(path)
+                self._validate_export_path(path, record)
+                cfg = scalebar.export_cfg(window, record=record)
+                calibration = scalebar.calibration_px_um(window, record)
+                prepared_images.append(
+                    (original, record, path, cfg, calibration, annotation_state))
             except Exception as exc:
                 failed.append((path or record.label, image_write_error_text(exc)))
+
+        if prepared_images:
+            from utils.export_paths import publish_unique
+
+            progress = PixelProgress()
+            cancellable = len(prepared_images) > 1
+            should_cancel = (lambda: progress.cancelled) if cancellable else None
+
+            def write_all_images():
+                outcomes = []
+                total = len(prepared_images)
+                for idx, (original, record, path, cfg, calibration, state) in enumerate(prepared_images):
+                    if progress.cancelled:
+                        break
+                    try:
+                        saved_path = publish_unique(
+                            path,
+                            lambda staged, r=record, c=cfg, cal=calibration, s=state:
+                                self._write_record_pixels(r, staged, labels, c, cal, s,
+                                                          should_cancel=should_cancel),
+                            should_cancel=should_cancel,
+                        )
+                        outcomes.append((original, record, saved_path, state, None))
+                    except Exception as exc:
+                        outcomes.append((original, record, path, state, exc))
+                    progress.update(idx + 1, total)
+                return outcomes
+
+            outcomes = invoke_pixel_worker(
+                run_pixel_worker, window, trans.t('action_save'),
+                write_all_images, progress=progress, cancellable=cancellable)
+            if _window_unavailable(window):
+                return False
+            for original, record, saved_path, state, error in outcomes:
+                if error is not None:
+                    failed.append((saved_path or record.label, image_write_error_text(error)))
+                else:
+                    self._mark_record_exported(original, record.image, saved_path, state)
+                    written.append(saved_path)
+            if progress.cancelled:
+                window.statusBar().showMessage(trans.t('compare_cancelled'), 8000)
+                return False
+
+        for original, record, path, annotation_state in aligned_entries:
+            progress = PixelProgress()
+            try:
+                exported_path = self._export_aligned_record(
+                    record, destination=folder, labels_snapshot=labels, progress=progress)
+                if _window_unavailable(window):
+                    return False
+                if exported_path:
+                    self._mark_record_exported(
+                        original, record.image, exported_path, annotation_state)
+                    written.append(exported_path)
+                elif not progress.cancelled:
+                    raise OSError(trans.t('msg_save_failed_info_write'))
+            except Exception as exc:
+                failed.append((path or record.label, image_write_error_text(exc)))
+            if progress.cancelled:
+                return False
         self._report_export_result(written, failed, folder)
         return not failed
 
-    def _write_record(self, record, path, labels):
-        source_paths = record.source_paths
-        if source_paths:
-            self.window.export_manager._safe_export_path(path, source_paths)
-        else:
-            self.window.export_manager._safe_export_path(path)
+    def _write_record(self, record, path, labels, *, float32_tiff: bool = False):
+        self._validate_export_path(path, record)
         cfg = scalebar.export_cfg(self.window, record=record)
         calibration = scalebar.calibration_px_um(self.window, record)
         state = self._annotation_state(record, labels)
-        return run_pixel_worker(self.window, trans.t('action_save'),
-                                lambda: self._write_record_pixels(record, path, labels, cfg, calibration, state))
+        return run_pixel_worker(
+            self.window,
+            trans.t('action_save'),
+            lambda: self._write_record_pixels(
+                record, path, labels, cfg, calibration, state, float32_tiff=float32_tiff
+            ),
+        )
 
-    def _write_record_pixels(self, record, path, labels, cfg, calibration, state):
-        image = resolve_frame(record.image)
+    def _write_record_pixels(
+        self, record, path, labels, cfg, calibration, state, *,
+        should_cancel=None, float32_tiff: bool = False,
+    ):
+        image = resolve_frame(record.image, should_cancel=should_cancel)
         if image is None:
             raise ValueError(trans.t('msg_no_valid_image_text'))
         metadata = record.linear_dng_metadata
@@ -1133,7 +1238,8 @@ class OutputManager:
         if metadata is not None:
             from utils.linear_dng import develop_linear
             image = develop_linear(image, metadata)
-        if image.ndim == 3 and image.shape[2] == 4 and os.path.splitext(path)[1].lower() != '.png':
+        ext = os.path.splitext(path)[1].lower()
+        if image.ndim == 3 and image.shape[2] == 4 and ext != '.png':
             raise ValueError(trans.t('transparent_desktop_unsupported').format(path=path))
         if not record.annotations_baked:
             image = labels.prepare_bgr_image('output', image, 0, output_id=record.output_id)
@@ -1141,23 +1247,30 @@ class OutputManager:
         wm_cfg = state.get('watermark')
         if wm_cfg:
             from utils import watermark
-            image = watermark.burn(image, wm_cfg)
+            wm_meta = watermark.context_exif_meta(self.window, target='output', record=record)
+            image = watermark.burn(image, wm_cfg, exif_meta=wm_meta, value=1)
+        if float32_tiff and ext in ('.tif', '.tiff'):
+            from utils.image_utils import to_normalized_float32
+            image = to_normalized_float32(image)
+        strip_exif = bool(getattr(self.window, 'strip_exif_on_export', False))
         from core.image_loader import _read_exif_bytes, _read_icc_profile
         baked_path = record.export_path if record.annotations_baked else ""
         if baked_path:
-            exif = _read_exif_bytes(baked_path)
+            exif = b"" if strip_exif else _read_exif_bytes(baked_path)
             profile = _read_icc_profile(baked_path)
         else:
             record_context = getattr(record, 'context', None)
-            exif = (getattr(record_context, 'source_exif', b'')
-                    or getattr(record, 'source_exif', b'') or b'')
+            exif = b"" if strip_exif else (
+                getattr(record_context, 'source_exif', b'')
+                or getattr(record, 'source_exif', b'') or b''
+            )
             profile = (getattr(record_context, 'icc_profile', b'')
                        or getattr(record, 'icc_profile', b''))
         if metadata is not None:
             from utils.image_utils import srgb_icc_profile
             profile = srgb_icc_profile()
-        if not imwrite_auto(path, image, get_imwrite_params(os.path.splitext(path)[1]),
-                            exif=exif, icc_profile=profile):
+        if not imwrite_auto(path, image, get_imwrite_params(ext),
+                            exif=exif, icc_profile=profile, strip_exif=strip_exif):
             raise OSError(trans.t('msg_save_failed_info_write'))
 
     def _mark_record_exported(self, record, image, path, annotations=None):
@@ -1171,28 +1284,32 @@ class OutputManager:
                 self._refresh_output_tooltip(row)
                 break
 
-    def _export_aligned_record(self, record, *, destination=None, labels_snapshot=None):
+    def _export_aligned_record(self, record, *, destination=None, labels_snapshot=None, progress=None):
         exporter = self.window.export_manager
         if record.aligned_frames:
             return exporter.save_aligned_frames_as(record.aligned_frames, record.aligned_names,
                                                     record.label, destination=destination, record=record,
-                                                    labels_snapshot=labels_snapshot)
+                                                    labels_snapshot=labels_snapshot, progress=progress)
         if not record.export_path or not os.path.isdir(record.export_path):
             raise OSError(record.export_path or record.label)
         return exporter.save_aligned_stack_as(record.export_path, record.label,
-                                              destination=destination, record=record)
+                                              destination=destination, record=record, progress=progress)
 
     def _report_export_result(self, written, failed, folder) -> None:
         """One summary for a multi-file export, with the failing paths."""
         window = self.window
         if not failed:
-            window.statusBar().showMessage(
+            from utils.output_share import show_status_path_message
+            reveal_target = written[0] if len(written) == 1 else folder
+            show_status_path_message(
+                window,
                 trans.t("msg_export_count_done").format(
-                    n=len(written), path=folder).replace("\n", " "), 8000)
+                    n=len(written), path=folder),
+                reveal_target,
+                8000,
+            )
             return
-        detail = "\n".join(
-            f"{path}: {image_write_error_text(error) if isinstance(error, ImageWriteError) else (error or trans.t('msg_save_failed_info_write'))}"
-            for path, error in failed)
+        detail = self._format_failure_details(failed)
         show_error_box(
             window, trans.t("msg_save_failed_title"),
             trans.t("msg_export_partial_text").format(
@@ -1302,6 +1419,16 @@ class OutputManager:
             # An export with no recorded annotation state cannot be proven
             # current; write a fresh file instead of sharing a stale one.
             return ""
+        # A deferred batch result can be backed by the exported file itself.
+        # Do not pass on a file that was replaced after that record was opened.
+        from core.source_frames import SourceFrame
+        if isinstance(record.image, SourceFrame):
+            from utils.path_identity import same_path
+            if same_path(path, record.image.path):
+                try:
+                    record.image.validate_source()
+                except OSError:
+                    return ""
         return path
 
     def _share_preview_pixels(self, record, labels):
@@ -1375,9 +1502,7 @@ class OutputManager:
             try:
                 if not self._share_temp_dir or not os.path.isdir(self._share_temp_dir):
                     self._share_temp_dir = tempfile.mkdtemp(prefix='openfocus-share-')
-                record = replace(
-                    original, scale_bar_config=deepcopy(original.scale_bar_config),
-                    watermark_config=deepcopy(original.watermark_config))
+                record = original.snapshot_for_export()
                 name = self.window.export_manager.filename_from_label(record.label)
                 path = unique_path(os.path.join(
                     self._share_temp_dir, os.path.splitext(name)[0] + '.png'))
@@ -1398,9 +1523,7 @@ class OutputManager:
 
     def _report_share_failure(self, paths, failures) -> None:
         ok = sum(1 for path in paths or () if path)
-        detail = "\n".join(
-            f"{path}: {image_write_error_text(error) if isinstance(error, ImageWriteError) else (error or trans.t('msg_save_failed_info_write'))}"
-            for path, error in failures)
+        detail = self._format_failure_details(failures)
         show_error_box(
             self.window, trans.t("msg_share_failed_title"),
             trans.t("msg_export_partial_text").format(
@@ -1418,9 +1541,7 @@ class OutputManager:
         window = self.window
         try:
             labels = window.label_manager.snapshot()
-            snapshot = replace(
-                record, scale_bar_config=deepcopy(record.scale_bar_config),
-                watermark_config=deepcopy(record.watermark_config))
+            snapshot = record.snapshot_for_export()
             jpeg = run_pixel_worker(
                 window, trans.t("share_copy_preview"),
                 lambda: encode_jpeg_preview(
@@ -1469,15 +1590,35 @@ class OutputManager:
             trans.t("msg_share_files_copied").format(n=len(paths)).replace(
                 "\n", " "), 5000)
 
+    @staticmethod
+    def _aligned_reveal_path(record) -> str:
+        """Exported directory for an aligned-stack record when present on disk."""
+        if record is None or record.kind != "aligned":
+            return ""
+        path = getattr(record, "export_path", "") or ""
+        if record.exported and path and os.path.isdir(path):
+            return path
+        return ""
+
+    def _share_reveal_item_supported(self, item) -> bool:
+        if self._share_item_supported(item):
+            return True
+        record = self.record_for_item(item) if item is not None else None
+        return bool(self._aligned_reveal_path(record))
+
     def share_reveal(self, target_item) -> None:
         record = self._share_record_for_item(target_item, attach=True)
-        if not self._share_record_supported(record):
+        aligned_path = self._aligned_reveal_path(record)
+        if aligned_path:
+            path = aligned_path
+        elif self._share_record_supported(record):
+            paths, failures = self._share_files_for_records([record])
+            if failures:
+                self._report_share_failure(paths, failures)
+                return
+            path = str(paths[0])
+        else:
             return
-        paths, failures = self._share_files_for_records([record])
-        if failures:
-            self._report_share_failure(paths, failures)
-            return
-        path = str(paths[0])
 
         def finished(opened, error=None):
             if not opened:
@@ -1506,11 +1647,45 @@ class OutputManager:
                 target_item, QItemSelectionModel.SelectionFlag.NoUpdate)
         return target_item
 
+    def stackable_selected_records(self, target_item=None) -> list[OutputRecord]:
+        """Selected image-bearing output records in chronological (oldest-first) order."""
+        window = self.window
+        selected = list(window.output_list.selectedItems())
+        if target_item is not None and target_item not in selected:
+            selected = [target_item]
+        # Rows are newest-first (row 0 = latest); sort descending by row so
+        # chronological / substack order (Substack 1 -> 2 -> 3) is preserved.
+        ordered = sorted(
+            ((window.output_list.row(item), item) for item in selected),
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+        records = []
+        for row, item in ordered:
+            if row < 0:
+                continue
+            record = self._share_record_for_item(item, attach=True)
+            if record is not None and record.kind != "aligned" and record.image is not None:
+                records.append(record)
+        return records
+
+    def stack_selected_outputs(self, records=None, *, composite_label: str | None = None,
+                               interactive: bool = True):
+        """Directly fuse 2+ selected output records into a new composite output."""
+        if records is None:
+            records = self.stackable_selected_records()
+        return self.window.render_manager.start_stack_outputs(
+            list(records),
+            composite_label=composite_label,
+            interactive=interactive,
+        )
+
     def _build_output_context_menu(self, target_item) -> QMenu:
         window = self.window
         menu = QMenu(window.output_list)
+        menu.setToolTipsVisible(True)
 
-        delete_action = QAction(trans.t("action_delete"), window)
+        delete_action = QAction(trans.t("action_delete"), menu)
         delete_action.triggered.connect(self.delete_selected_output_images)
         menu.addAction(delete_action)
 
@@ -1518,21 +1693,49 @@ class OutputManager:
         # they retain the previous current-row behaviour.
         action_target = (target_item if target_item is not None
                          else window.output_list.currentItem())
-        save_as_action = QAction(trans.t("action_save_as"), window)
+        save_as_action = QAction(trans.t("action_save_as"), menu)
         save_as_action.triggered.connect(
             lambda: self.save_output_image_as(action_target))
         save_as_action.setEnabled(action_target is not None)
         menu.addAction(save_as_action)
 
-        retouch_action = QAction(trans.t("action_retouch"), window)
+        record = self.record_for_item(action_target)
+        export_psd_action = QAction(trans.t("action_export_layered_psd"), menu)
+        export_psd_action.triggered.connect(
+            lambda: window.export_manager.export_layered_psd_dialog(action_target))
+        export_psd_action.setEnabled(record is not None and record.image is not None)
+        menu.addAction(export_psd_action)
+
+        contrast_action = QAction(trans.t("action_export_contrast_map"), menu)
+        contrast_action.triggered.connect(
+            lambda: window.export_manager.export_contrast_map_dialog(action_target))
+        contrast_action.setEnabled(record is not None and record.image is not None)
+        menu.addAction(contrast_action)
+
+        retouch_action = QAction(trans.t("action_retouch"), menu)
         retouch_action.triggered.connect(
             lambda: window.show_retouch_dialog(action_target))
-        record = self.record_for_item(action_target)
         retouch_action.setEnabled(record is not None and record.retouchable)
         menu.addAction(retouch_action)
 
+        stackable = self.stackable_selected_records(target_item)
+        render_mgr = getattr(window, "render_manager", None)
+        render_busy = bool(
+            render_mgr is not None
+            and (getattr(render_mgr, "_render_worker_active", lambda: False)()
+                 or getattr(render_mgr, "_compare_mode", False)
+                 or getattr(render_mgr, "_substack_mode", False))
+        )
+        stack_outputs_action = QAction(trans.t("action_stack_selected_outputs"), menu)
+        stack_outputs_action.setToolTip(trans.t("action_stack_selected_outputs_hint"))
+        stack_outputs_action.setEnabled(len(stackable) >= 2 and not render_busy)
+        stack_outputs_action.triggered.connect(
+            lambda _checked=False, recs=tuple(stackable): self.stack_selected_outputs(list(recs))
+        )
+        menu.addAction(stack_outputs_action)
+
         share_menu = menu.addMenu(trans.t("menu_share"))
-        preview_action = QAction(trans.t("share_copy_preview"), window)
+        preview_action = QAction(trans.t("share_copy_preview"), share_menu)
         preview_action.triggered.connect(
             lambda: self.share_copy_preview(target_item))
         preview_action.setEnabled(self._share_item_supported(target_item))
@@ -1543,19 +1746,19 @@ class OutputManager:
             selected = [target_item]
         paths_ok = (target_item is not None and bool(selected) and all(
             self._share_item_supported(item) for item in selected))
-        paths_action = QAction(trans.t("share_copy_paths"), window)
+        paths_action = QAction(trans.t("share_copy_paths"), share_menu)
         paths_action.triggered.connect(
             lambda: self.share_copy_paths(target_item))
         paths_action.setEnabled(paths_ok)
         share_menu.addAction(paths_action)
 
-        reveal_action = QAction(trans.t("share_reveal"), window)
+        reveal_action = QAction(trans.t("share_reveal"), share_menu)
         reveal_action.triggered.connect(
             lambda: self.share_reveal(target_item))
-        reveal_action.setEnabled(self._share_item_supported(target_item))
+        reveal_action.setEnabled(self._share_reveal_item_supported(target_item))
         share_menu.addAction(reveal_action)
 
-        private_action = QAction(trans.t("share_private_link"), window)
+        private_action = QAction(trans.t("share_private_link"), share_menu)
         private_action.setEnabled(False)
         share_menu.addAction(private_action)
 
@@ -1576,7 +1779,25 @@ class OutputManager:
     def show_output_context_menu(self, position: QPoint) -> None:
         target_item = self._prepare_output_context_selection(position)
         menu = self._build_output_context_menu(target_item)
-        menu.exec(self.window.output_list.mapToGlobal(position))
+        try:
+            menu.exec(self.window.output_list.mapToGlobal(position))
+        finally:
+            menu.deleteLater()
+
+    def _sync_output_selection_after_removal(self, min_row: int) -> None:
+        window = self.window
+        if window.fusion_results:
+            new_index = min(max(0, min_row), len(window.fusion_results) - 1)
+            window.output_list.setCurrentRow(new_index)
+            self.display_output_image_in_result_view(window.output_list.item(new_index))
+        else:
+            window.fusion_result = None
+            window.lbl_result_img.clear()
+            window.lbl_result_img.setText(trans.t("result_hint"))
+            window.result_control_bar.setVisible(False)
+        if getattr(window, "wipe_active", False) and hasattr(window, "refresh_wipe_controls"):
+            window.refresh_wipe_controls()
+
 
     def delete_output_image(self, item: QListWidgetItem) -> None:
         window = self.window
@@ -1588,20 +1809,7 @@ class OutputManager:
             return
 
         self._remove_row(row)
-
-        # Output history changed: resync the wipe B-side slider range
-        if getattr(window, "wipe_active", False) and hasattr(window, "refresh_wipe_controls"):
-            window.refresh_wipe_controls()
-
-        if window.fusion_results:
-            new_index = min(row, len(window.fusion_results) - 1)
-            window.output_list.setCurrentRow(new_index)
-            self.display_output_image_in_result_view(window.output_list.item(new_index))
-        else:
-            window.fusion_result = None
-            window.lbl_result_img.clear()
-            window.lbl_result_img.setText(trans.t("result_hint"))
-            window.result_control_bar.setVisible(False)
+        self._sync_output_selection_after_removal(row)
 
     def export_all_results(self) -> None:
         records = [self.record_for_row(row) for row in range(self.window.output_list.count())]
@@ -1618,10 +1826,7 @@ class OutputManager:
         if (record.image is None or record.linear_dng_metadata is None
                 or record.annotations_baked or record.watermark_baked):
             raise ValueError(trans.t('linear_dng_export_failed'))
-        if record.source_paths:
-            self.window.export_manager._safe_export_path(path, record.source_paths)
-        else:
-            self.window.export_manager._safe_export_path(path)
+        self._validate_export_path(path, record)
         if px_size_um is None:
             px_size_um = scalebar.calibration_px_um(self.window, record)
         state = self._annotation_state(record, labels)
@@ -1629,7 +1834,9 @@ class OutputManager:
                                        px_size_um=px_size_um)
         progress = None
         if show_progress:
+            from ui.progress import show_waiting
             progress = QProgressDialog(trans.t('action_save'), trans.t('btn_cancel'), 0, 0, self.window)
+            show_waiting(progress)
             progress.setWindowTitle(trans.t('linear_dng_filter'))
             progress.setWindowModality(Qt.WindowModality.WindowModal)
             progress.setMinimumDuration(0)
@@ -1638,11 +1845,12 @@ class OutputManager:
         _ACTIVE_LINEAR_DNG_WORKERS.add(worker)
         if progress is not None:
             progress.canceled.connect(worker.cancel)
-        self.window.destroyed.connect(worker.cancel)
+        destroyed_signal = getattr(self.window, 'destroyed', None)
+        if destroyed_signal is not None:
+            destroyed_signal.connect(worker.cancel)
 
         def completed(success, message):
-            from PyQt6 import sip
-            if sip.isdeleted(self.window):
+            if _window_unavailable(self.window):
                 return
             if success:
                 if original is not None:
@@ -1657,9 +1865,10 @@ class OutputManager:
                 completion(success, message)
 
         def finished():
-            from PyQt6 import sip
             _ACTIVE_LINEAR_DNG_WORKERS.discard(worker)
-            if progress is not None and not sip.isdeleted(progress):
+            if is_qobject_alive(self.window) and destroyed_signal is not None:
+                safe_disconnect(destroyed_signal, worker.cancel)
+            if is_qobject_alive(progress):
                 progress.close()
             self.linear_dng_worker = None
             self.linear_dng_progress = None
@@ -1682,22 +1891,25 @@ class OutputManager:
             image = window.fusion_results[row] if 0 <= row < len(window.fusion_results) else None
             original = OutputRecord.create(image, item.text())
             item.setData(OUTPUT_RECORD_ROLE, original)
-        record = replace(original,
-                         scale_bar_config=deepcopy(original.scale_bar_config),
-                         watermark_config=deepcopy(original.watermark_config))
+        record = original.snapshot_for_export()
         try:
             labels = window.label_manager.snapshot()
             if record.kind == 'aligned':
                 path = self._export_aligned_record(record, labels_snapshot=labels)
-                if path:
+                if path and not _window_unavailable(window) and not sip.isdeleted(item):
                     self._mark_record_exported(original, record.image, path, self._annotation_state(record, labels))
                     item.setData(ALIGNED_DIR_ROLE, path)
                 return
             default_filename = window.export_manager.filename_from_label(record.label)
             layered_filter = trans.t('layered_tiff_filter')
-            filters = ('PNG 8/16-bit (*.png);;TIFF 8/16-bit (*.tif *.tiff);;JPG 8-bit (*.jpg);;'
-                       'WebP 8-bit (*.webp);;BMP 8-bit (*.bmp);;'
-                       + trans.t('linear_dng_filter') + ';;' + layered_filter)
+            tiff32_filter = trans.t('export_filter_tiff32')
+            jp2_filter = trans.t('export_filter_jp2')
+            psd_filter = trans.t('layered_psd_filter')
+            filters = ('PNG 8/16-bit (*.png);;TIFF 8/16-bit (*.tif *.tiff);;'
+                       + tiff32_filter + ';;JPG 8-bit (*.jpg);;'
+                       + jp2_filter + ';;WebP 8-bit (*.webp);;BMP 8-bit (*.bmp);;'
+                       + trans.t('linear_dng_filter') + ';;' + layered_filter
+                       + ';;' + psd_filter)
             from utils.settings_store import (image_save_default, image_save_filter,
                                               remember_image_save)
             file_path, selected_filter = FileDialog.getSaveFileName(
@@ -1705,9 +1917,17 @@ class OutputManager:
                 filters, image_save_filter(filters))
             if not file_path:
                 return
-            remember_image_save(file_path, selected_filter)
+            # Layered TIFF is memory-hungry and often refused. Remember plain
+            # TIFF for now; a layered export that succeeds makes itself the
+            # default (see ExportManager._layered_tiff_completed), so a failed
+            # or cancelled attempt never sticks.
+            remember_image_save(file_path, 'TIFF 8/16-bit (*.tif *.tiff)'
+                                if selected_filter == layered_filter else selected_filter)
             if selected_filter == layered_filter:
                 window.export_manager.export_layered_tiff(record, original, file_path)
+                return
+            if selected_filter == psd_filter or os.path.splitext(file_path)[1].lower() == '.psd':
+                window.export_manager.export_layered_psd(record, original, file_path)
                 return
             file_path = window.export_manager.normalize_export_path(file_path, selected_filter=selected_filter)
             if os.path.splitext(file_path)[1].lower() == '.dng':
@@ -1718,7 +1938,7 @@ class OutputManager:
                     return
                 self.start_linear_dng_export(record, original, file_path, labels)
                 return
-            self._write_record(record, file_path, labels)
+            self._write_record(record, file_path, labels, float32_tiff=(selected_filter == tiff32_filter))
             self._mark_record_exported(original, record.image, file_path, self._annotation_state(record, labels))
             from utils.output_share import notify_saved_path
             notify_saved_path(window, file_path)
@@ -1752,16 +1972,7 @@ class OutputManager:
         for row in rows:
             self._remove_row(row)
 
-        if window.fusion_results:
-            min_row = min(rows) if rows else 0
-            new_index = min(min_row, len(window.fusion_results) - 1)
-            window.output_list.setCurrentRow(new_index)
-            self.display_output_image_in_result_view(window.output_list.item(new_index))
-        else:
-            window.fusion_result = None
-            window.lbl_result_img.clear()
-            window.lbl_result_img.setText(trans.t("result_hint"))
-            window.result_control_bar.setVisible(False)
+        self._sync_output_selection_after_removal(min(rows) if rows else 0)
 
     # ------------------------------------------------------------------
     # Display helpers
@@ -1797,7 +2008,21 @@ class OutputManager:
                 watermark_canvas=source_shape,
                 annotations_baked=bool(record is not None and record.annotations_baked))
             display_image = to_display_uint8(image)
-            window.lbl_result_img.set_display_pixmap(cv2_to_pixmap(display_image))
+            profile = b""
+            if metadata is None:
+                if record is not None:
+                    profile = (
+                        getattr(record, "icc_profile", b"")
+                        or getattr(getattr(record, "context", None), "icc_profile", b"")
+                        or b""
+                    )
+                else:
+                    ctx = getattr(window, "last_render_context", None)
+                    profile = getattr(ctx, "icc_profile", b"") or b""
+            apply_icc = bool(getattr(window, "enable_ui_icc_preview", True))
+            window.lbl_result_img.set_display_pixmap(
+                cv2_to_pixmap(display_image, icc_profile=profile, apply_icc=apply_icc)
+            )
             window.result_control_bar.setVisible(False)
             window.lbl_result_info.setText("-- / --")
 
@@ -1827,6 +2052,13 @@ class OutputManager:
         self._release_registration_regions(self._registration_region_key)
         record = self.record_for_item(item)
         if record is not None and record.kind == 'aligned':
+            generation = self._registration_preview_generation
+
+            def is_current():
+                return (not _window_unavailable(window)
+                        and generation == self._registration_preview_generation
+                        and window.output_list.currentItem() is item)
+
             window.fusion_result = None
             window.registration_results = []
             try:
@@ -1834,11 +2066,12 @@ class OutputManager:
                     images = record.aligned_frames
                 else:
                     from core.source_frames import scan_source
+                    folder, names = record.export_path, record.aligned_names
                     def read_stack():
-                        return [scan_source(os.path.join(record.export_path, name))[0]
-                                for name in record.aligned_names]
-                    images = run_pixel_worker(window, trans.t('retouch_title'), read_stack)
-                if window.output_list.currentItem() is not item:
+                        return [scan_source(os.path.join(folder, name), page_index=0)[0]
+                                for name in names]
+                    images = run_pixel_worker(window, trans.t('msg_loading_stack'), read_stack)
+                if not is_current():
                     return
                 window.registration_results = list(images)
                 window.registration_filenames = list(record.aligned_names)
@@ -1851,8 +2084,9 @@ class OutputManager:
                 window.result_control_bar.setVisible(bool(images))
                 self.show_registration_result(0)
             except Exception as exc:
-                show_error_box(window, trans.t('msg_display_error_title'),
-                               trans.t('msg_display_registration_failed_text'), str(exc))
+                if is_current():
+                    show_error_box(window, trans.t('msg_display_error_title'),
+                                   trans.t('msg_display_registration_failed_text'), str(exc))
             return
         if row < len(window.fusion_results):
             window.fusion_result = window.fusion_results[row]
@@ -1941,13 +2175,12 @@ class OutputManager:
         _ACTIVE_REGISTRATION_PREVIEW_WORKERS.add(worker)
 
         def complete():
-            from PyQt6 import sip
             self._registration_preview_worker = None
             _ACTIVE_REGISTRATION_PREVIEW_WORKERS.discard(worker)
             if prefetch and worker.isInterruptionRequested():
                 self._registration_prefetched.discard(self._registration_cache_key(index, frame, record))
             window = self.window
-            if not sip.isdeleted(window) and not getattr(window, '_shutting_down', False):
+            if not _window_unavailable(window):
                 frames = window.registration_results
                 current_record = self.record_for_item(window.output_list.currentItem())
                 valid = (generation == self._registration_preview_generation
@@ -2030,7 +2263,14 @@ class OutputManager:
             key = ('registered', getattr(record, 'output_id', None), id(frame),
                    self._registration_preview_generation)
             self._registration_region_key = key
-            pixmap = cv2_to_pixmap(image)
+            reg_profile = b""
+            if metadata is None and record is not None:
+                frame_iccs = getattr(record, "frame_icc_profiles", ()) or ()
+                reg_profile = (
+                    frame_iccs[index] if 0 <= index < len(frame_iccs) else b""
+                ) or getattr(record, "icc_profile", b"") or b""
+            apply_icc = bool(getattr(window, "enable_ui_icc_preview", True))
+            pixmap = cv2_to_pixmap(image, icc_profile=reg_profile, apply_icc=apply_icc)
             native = pixmap if isinstance(frame, np.ndarray) and image.shape[:2] == source_shape[:2] else None
             view.set_display_pixmap(pixmap, source_size=(source_shape[1], source_shape[0]),
                                     source_key=key, source_pixmap=native)
@@ -2076,34 +2316,36 @@ class OutputManager:
         baked = bool(record is not None and record.annotations_baked)
         metadata = (record.linear_dng_metadata if record is not None and record.kind == 'aligned'
                     else getattr(window, 'linear_dng_metadata', None))
+        reg_profile = b""
+        if metadata is None and record is not None and bool(getattr(window, "enable_ui_icc_preview", True)):
+            frame_iccs = getattr(record, "frame_icc_profiles", ()) or ()
+            reg_profile = (
+                frame_iccs[index] if 0 <= index < len(frame_iccs) else b""
+            ) or getattr(record, "icc_profile", b"") or b""
         worker = SourceRegionWorker(frame, key, target='registered', index=index,
             labels=None if baked else window.label_manager.snapshot(),
             scale_cfg=None if baked else scalebar.export_cfg(window, target='registered', record=record),
             watermark_cfg=watermark.export_cfg(window, target='registered', record=record),
-            metadata=metadata)
+            metadata=metadata,
+            icc_profile=reg_profile)
         self._registration_region_worker = worker
         _ACTIVE_REGISTRATION_REGION_WORKERS.add(worker)
 
         def ready(decoded_key, completed_request, pixels, rect):
-            from PyQt6 import sip
-            if (not sip.isdeleted(window) and not getattr(window, '_shutting_down', False)
-                    and decoded_key == self._registration_region_key):
-                window.lbl_result_img.set_source_region(cv2_to_pixmap(pixels), rect,
+            if not _window_unavailable(window) and decoded_key == self._registration_region_key:
+                window.lbl_result_img.set_source_region(cv2_to_pixmap(pixels, apply_icc=False), rect,
                     source_key=decoded_key, request=completed_request)
 
         def failed(decoded_key, message):
-            from PyQt6 import sip
-            if (not sip.isdeleted(window) and not getattr(window, '_shutting_down', False)
-                    and decoded_key == self._registration_region_key):
+            if not _window_unavailable(window) and decoded_key == self._registration_region_key:
                 window.statusBar().showMessage(message)
 
         def finished():
-            from PyQt6 import sip
             _ACTIVE_REGISTRATION_REGION_WORKERS.discard(worker)
             if self._registration_region_worker is worker:
                 self._registration_region_worker = None
             worker.deleteLater()
-            if not sip.isdeleted(window) and not getattr(window, '_shutting_down', False):
+            if not _window_unavailable(window):
                 pending = list(self._registration_region_pending.values())
                 self._registration_region_pending.clear()
                 for pending_key, pending_request in pending:

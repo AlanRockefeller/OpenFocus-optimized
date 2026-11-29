@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://github.com/Xinzhe99/OpenFocus/releases"><img src="https://img.shields.io/github/v/release/Xinzhe99/OpenFocus?label=release&color=2f81f7" alt="Release"></a>
   <a href="https://github.com/Xinzhe99/OpenFocus/stargazers"><img src="https://img.shields.io/github/stars/Xinzhe99/OpenFocus?color=e3b341" alt="Stars"></a>
-  <a href="./docs/THIRD_PARTY_NOTICES.md"><img src="https://img.shields.io/badge/license-MIT%20%2B%20model%20terms-3fb950" alt="License: MIT and model terms"></a>
+  <a href="./docs/THIRD_PARTY_NOTICES.md"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20model%20terms-3fb950" alt="License: Apache-2.0 and model terms"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
 </p>
 
@@ -215,9 +215,10 @@ Control the desktop app through a token-protected local channel.
 - **Languages** — twelve UI languages with automatic locale detection.
 - **Memory** — bounded frame/tile work, disk-backed intermediates and neural models loaded only when selected.
 
-OpenFocus A, B and C are the stable fusion methods. To use the other fusion
-methods, enable **Experimental features** in Advanced Settings or pass
-`--experimental` to the headless CLI.
+OpenFocus A, B and C, Guided Filter, GFG-FGF, DCT and DTCWT are the stable
+fusion methods. To use the experimental fusion methods (StackMFF V1/V2/V3),
+enable **Experimental features** in Advanced Settings or pass `--experimental`
+to the headless CLI.
 
 StackMFF V1/V2/V3 run with the bundled ONNX Runtime. **Settings → AI acceleration
 components** can install TensorRT and PyTorch CUDA on compatible Windows NVIDIA
@@ -331,8 +332,8 @@ Questions, ideas or feedback? Join our [Discord community](https://discord.gg/Ja
     <th align="center">Official account</th>
   </tr>
   <tr>
-    <td align="center" valign="top"><img src="assets/readme/wechat-group.png" alt="QR code for the OpenFocus WeChat group" width="260"></td>
-    <td align="center" valign="top"><img src="assets/readme/wechat-official-account.jpg" alt="QR code for the OpenFocus WeChat official account" width="260"></td>
+    <td align="center" valign="top"><img src="https://account.openfocus.top/v1/qr/wechat-group" alt="QR code for the OpenFocus WeChat group" width="260"></td>
+    <td align="center" valign="top"><img src="https://account.openfocus.top/v1/qr/wechat-official-account" alt="QR code for the OpenFocus WeChat official account" width="260"></td>
   </tr>
 </table>
 
@@ -344,15 +345,16 @@ Questions, ideas or feedback? Join our [Discord community](https://discord.gg/Ja
     <th align="center">PayPal · International</th>
   </tr>
   <tr>
-    <td align="center" valign="top"><img src="assets/readme/alipay-coffee.jpg" alt="Alipay QR code to support OpenFocus" width="260"></td>
-    <td align="center" valign="top"><a href="https://paypal.me/XinZEN0602"><img src="assets/readme/paypal-coffee.png" alt="PayPal QR code with the PayPal mark; scan or click to support OpenFocus" width="260"></a><br><a href="https://paypal.me/XinZEN0602">Scan or click to donate via PayPal</a></td>
+    <td align="center" valign="top"><img src="https://account.openfocus.top/v1/qr/alipay" alt="Alipay QR code to support OpenFocus" width="260"></td>
+    <td align="center" valign="top"><a href="https://paypal.me/XinZEN0602"><img src="https://account.openfocus.top/v1/qr/paypal" alt="PayPal QR code with the PayPal mark; scan or click to support OpenFocus" width="260"></a><br><a href="https://paypal.me/XinZEN0602">Scan or click to donate via PayPal</a></td>
   </tr>
 </table>
 
 <a id="license"></a>
 ## License
 
-The OpenFocus application is released under the [MIT License](./LICENSE).
+The OpenFocus application is released under the [Apache License, Version 2.0](./LICENSE)
+(see [NOTICE](./NOTICE)).
 The retrained StackMFF V1/V2 wrappers and weights have separate StackMFF V3
 License 1.0 terms, which restrict redistribution, inclusion in other projects
 and commercial use without the licensor's prior written permission. The
@@ -365,7 +367,7 @@ bundled StackMFF V3 v2.0 snapshot remains MIT licensed. See the full
 Run from a checkout:
 
 ```bash
-conda create -n openfocus python=3.10
+conda create -n openfocus python=3.12
 conda activate openfocus
 pip install -r requirements.txt
 python main.py
@@ -377,6 +379,15 @@ Install the shared development tools and run the regression suite:
 python -m pip install -r requirements-dev.txt
 python -m pytest -q --timeout=90 --timeout-method=thread
 ```
+
+CI runs the full suite as consecutive slices, one pytest process per CPU core,
+which takes a fraction of the single-process time:
+
+```bash
+python tools/parallel_tests.py --timeout=180 --timeout-method=thread
+```
+
+Add `--jobs N` to use fewer processes than cores.
 
 On a headless host, set `QT_QPA_PLATFORM=offscreen`. CI uses these same dependency
 files on Windows, macOS and Linux. A change to processing, cancellation or GUI

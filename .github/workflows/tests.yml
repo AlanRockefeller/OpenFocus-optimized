@@ -1,10 +1,10 @@
 name: Tests
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  # Pull requests run only the static checks. This nightly run of the Linux
+  # and Windows suites on main finds what those miss within a day.
+  schedule:
+    - cron: '23 10 * * *'
   workflow_call:
     inputs:
       ref:
@@ -19,6 +19,10 @@ on:
         description: Run the OS-matrix pytest suite and headless wheel checks
         type: boolean
         default: true
+      run_macos:
+        description: Include macOS in the suite (its runners are often unavailable)
+        type: boolean
+        default: false
       run_engineering:
         description: Run the remote OpenFocus large-source acceptance gates
         type: boolean
@@ -37,6 +41,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS runs for release validation and when a manual run asks for
+        # it. In 203 runs up to November 2026 GitHub cancelled 24 macOS job
+        # attempts because no runner was free within 15 minutes, each one
+        # marking a healthy run failed, while macOS alone caught two
+        # problems. Its runners also come with three or five cores, so the
+        # same job takes 7 or 14 minutes.
+        exclude:
+          - os: ${{ inputs.ref == '' && !inputs.run_macos && 'macos-latest' || 'none' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -52,7 +64,7 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: 'pip'
 
       - name: Install Qt system libraries and CJK fonts (Linux)
@@ -122,7 +134,11 @@ jobs:
             export QT_QPA_FONTDIR="${SYSTEMROOT:-C:/Windows}/Fonts"
           fi
           set +e
-          pytest -v --timeout=90 --timeout-method=thread
+          # Consecutive slices of the suite, one pytest process per runner
+          # core. The processes compete for the cores, so a test gets twice
+          # the time limit that the single-process checks above use.
+          python tools/parallel_tests.py --capture=fd --durations=10 --timeout=180 --timeout-method=thread \
+            --crash-selection "$RUNNER_TEMP/openfocus-pytest-crash.json"
           pytest_exit=$?
           echo "exit_code=$pytest_exit" >> "$GITHUB_OUTPUT"
           exit "$pytest_exit"
@@ -136,13 +152,20 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTHONFAULTHANDLER: '1'
         run: |
+          crash_selection="$RUNNER_TEMP/openfocus-pytest-crash.json"
+          if [[ -s "$crash_selection" ]]; then
+            export OPENFOCUS_PYTEST_SLICE_FILE="$crash_selection"
+            pytest_args=(-p tools.parallel_tests)
+          else
+            pytest_args=(--collect-only)
+          fi
           lldb --batch \
             -o 'settings set target.process.stop-on-exec false' \
             -o 'process handle SIGILL -s true -n false -p true' \
             -o run -k 'thread backtrace all' -k 'register read' \
             -k 'disassemble --pc --count 16' -k 'image list' \
-            -- python -m pytest -o addopts='' -vv -s -x \
-               --timeout=90 --timeout-method=thread 2>&1 | tee "$RUNNER_TEMP/macos-lldb.txt"
+            -- python -m pytest -o addopts='' -vv -s \
+               --timeout=180 --timeout-method=thread "${pytest_args[@]}" 2>&1 | tee "$RUNNER_TEMP/macos-lldb.txt"
 
       - name: Upload macOS native crash diagnostics
         if: ${{ failure() && runner.os == 'macOS' }}
@@ -197,7 +220,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: 'pip'
       - name: Build the installable wheel
         run: python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/openfocus-wheel" .
@@ -253,7 +276,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: 'pip'
       - name: Install Qt system libraries
         run: |
@@ -432,7 +455,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: 'pip'
       - name: Install Qt system libraries
         run: |

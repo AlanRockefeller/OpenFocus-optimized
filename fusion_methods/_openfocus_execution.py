@@ -92,22 +92,26 @@ def configure_rows(frames, img_resize, algorithm, thread_count, should_cancel):
     if h * w < _ROW_PARALLEL_PIXELS or thread_count == 1:
         return
     from core import resource_policy as policy
-    from core.source_frames import frame_resolution_bytes, source_cache_growth_bytes
-    from constants import FRAME_RAM_BUDGET_BYTES
-    # Accumulators, one producer, cache growth and decoder are job-wide, never
-    # multiplied by spatial workers. Mapped planes remain the serial fallback.
+    from core._native import native_available
+    from core.source_frames import frame_resolution_bytes
+    # Accumulators, one producer and decoder are job-wide, never multiplied
+    # by spatial workers. Mapped planes remain the serial fallback.
+    native = native_available()
     channels = frames[0].shape[2] if len(frames[0].shape) == 3 else 1
-    plane_bytes = min(h * w * (48 if algorithm == 'openfocus_c' else 24),
-                      FRAME_RAM_BUDGET_BYTES)
+    plane_cap = policy.frame_ram_budget(policy.probe_memory())
+    plane_bytes = min(h * w * (48 if algorithm == 'openfocus_c' else 24), plane_cap)
     fixed = (4 * 1024 * 1024 + plane_bytes
-             + source_cache_growth_bytes(frames)
              + max((frame_resolution_bytes(frame) for frame in frames), default=0))
     if img_resize is not None:
         fixed += max((frame.shape[0] * frame.shape[1] * channels * 8
                       for frame in frames), default=0) + h * w * channels * 8
-    per_worker = max(max(h, w) * 64 * 12,
-                     min(h, 128) * w * (64 if algorithm == 'openfocus_a'
-                                        else max(16, channels * 8)))
+    per_worker = max(
+        max(h, w) * 64 * 12,
+        min(h, 128) * w * (
+            (32 if native else 64) if algorithm == 'openfocus_a'
+            else max(12 if native else 16, channels * (6 if native else 8))
+        ),
+    )
     try:
         plan = job.plan(max(1, (max(h, w) + 63) // 64), per_worker, fixed)
     except policy.ResourceLimitError:
@@ -137,12 +141,15 @@ def cancellation_check(cancel):
     return check
 
 
-def run_bands(length, band, function, *, scratch_bytes=1, workspace=None):
+def run_bands(length, band, function, *, scratch_bytes=1, workspace=None, width=None):
     """Barrier after disjoint bands; optionally allocate scratch once per worker.
 
     The callback takes (start, stop), or (start, stop, workspace) when a factory
     is supplied. Every submitted worker finishes before this call returns or
     raises, so callers may immediately release source planes after the barrier.
+    ``width`` is the row width of the plane being processed. Planes smaller
+    than the row-parallel threshold run serially, where scheduling would cost
+    more than the rows themselves (coarse pyramid levels, for example).
     """
     job = _current.get()
     if job is None:
@@ -153,7 +160,7 @@ def run_bands(length, band, function, *, scratch_bytes=1, workspace=None):
             else:
                 function(start, min(length, start + band), local)
         return
-    job.run(length, band, function, scratch_bytes, workspace)
+    job.run(length, band, function, scratch_bytes, workspace, width)
 
 
 class _Execution:
@@ -166,6 +173,7 @@ class _Execution:
         self.height = self.width = 0
         self.algorithm = ''
         self.thread_count = 1
+        self._resources = None
 
     def check(self):
         from fusion_methods.openfocus_ab import _check_cancel
@@ -173,21 +181,50 @@ class _Execution:
             self.should_cancel is not None and self.should_cancel()))
 
     def plan(self, tasks, scratch_bytes, fixed=0):
+        from core import multi_focus_fusion as mff
         from core import resource_policy as policy
-        from core.multi_focus_fusion import memory_budget_bytes
+        snapshot = self._snapshot()
+        budget_fn = mff.memory_budget_bytes
+        if (getattr(budget_fn, '__module__', None) == 'core.multi_focus_fusion'
+                and getattr(budget_fn, '__qualname__', None) == 'memory_budget_bytes'):
+            ram_override = policy.ram_ceiling(snapshot)
+        else:
+            ram_override = budget_fn()
         return policy.plan_execution(policy.Workload(
             algorithm=self.algorithm, height=self.height, width=self.width,
             fixed_bytes=fixed, per_worker_bytes=max(1, int(scratch_bytes)),
             outer_tasks=tasks),
+            snapshot=snapshot,
             preference='maximum' if self.thread_count is not None else 'balanced',
             user_threads=self.thread_count,
-            ram_budget_override=memory_budget_bytes())
+            ram_budget_override=ram_override)
 
-    def run(self, length, band, function, scratch_bytes, workspace):
+    def _snapshot(self):
+        """Live memory with the CPU topology read once for this job.
+
+        Every row pass still admits its scratch against current free RAM; only
+        the core count and CPU limit, which cannot change mid-job, are reused.
+        """
+        from dataclasses import replace
+        from core import resource_policy as policy
+        if self._resources is None:
+            self._resources = policy.probe_resources()
+            return self._resources
+        memory = policy.probe_memory()
+        return replace(self._resources, available_ram=memory.available_ram,
+                       total_ram=memory.total_ram, process_rss=memory.process_rss,
+                       commit_headroom=memory.commit_headroom,
+                       process_commit_headroom=memory.process_commit_headroom)
+
+    def run(self, length, band, function, scratch_bytes, workspace, width=None):
         self.check()
         tasks = (length + band - 1) // band
         workers = 1
-        if self.row_mode and tasks > 1 and length * self.width >= 256 * 256:
+        if width is None:
+            parallel = length * self.width >= 256 * 256
+        else:
+            parallel = length * width >= _ROW_PARALLEL_PIXELS
+        if self.row_mode and tasks > 1 and parallel:
             # Current free RAM, including all already resident planes, governs
             # each pass. Admission never happens inside frame release locks.
             workers = min(self.workers, self.plan(tasks, scratch_bytes).workers)

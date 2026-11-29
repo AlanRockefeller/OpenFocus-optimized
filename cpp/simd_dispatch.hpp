@@ -45,6 +45,38 @@ void depth_axis_iir_y_guided_avx2(
     int64_t h, int64_t left, int64_t cols, int64_t cnt,
     uint32_t tm, uint32_t tl);
 
+void depth_axis_iir_x_unguided_avx2(
+    const uint16_t* src, int64_t src_sy,
+    uint16_t* out, int64_t out_sy,
+    int64_t start, int64_t stop, int64_t w, int64_t cnt,
+    uint32_t q, uint32_t t);
+
+void depth_axis_iir_x_guided_avx2(
+    const uint16_t* src, int64_t src_sy,
+    const uint16_t* guide, int64_t guide_sy,
+    uint16_t* out, int64_t out_sy,
+    int64_t start, int64_t stop, int64_t w, int64_t cnt,
+    uint32_t tm, uint32_t tl);
+
+void burt_laplacian_row_i32_avx2(
+    const int32_t* gray_row, const int32_t* r0, const int32_t* r1,
+    int32_t* out_row, int64_t width, int64_t fine_width, int32_t wy0, int32_t wy1);
+
+void select_a_blend_pair_i32_avx2(
+    const int32_t* r0, const int32_t* r1, uint32_t* dst,
+    int64_t count, uint32_t wy0, uint32_t wy1);
+
+int select_a_with_bg_packed_row_avx2(
+    int32_t* b_row, const int32_t* response, int64_t width,
+    const void* irow, bool src_u8, void* orow, bool dst_u16,
+    int64_t is1, int64_t is2, int64_t os1, int64_t os2,
+    float* bg_row, uint32_t* st_row,
+    int64_t scale, bool first, int state);
+
+void pyr_down_horiz_raw_3c_row_avx2(
+    const void* sr, bool raw_is_u8, float* h_row, int64_t ix_stop,
+    float factor, float d0, float d1);
+
 void select_a_combine_m2_to_m5_avx2(
     const uint32_t* da2, const uint32_t* db2, uint32_t* m2, uint32_t wy2, uint32_t fy2,
     const uint32_t* da3, const uint32_t* db3, uint32_t* m3, uint32_t wy3, uint32_t fy3,
@@ -64,6 +96,15 @@ void quantize_f32_to_u16_row_avx2(
 
 void quantize_f32_to_u8_row_avx2(
     const float* sr, uint8_t* dr, int64_t elems);
+
+// Exact integer sums of a packed row.
+uint64_t sum_u8_row_avx2(const uint8_t* p, int64_t n);
+uint64_t sum_u16_row_avx2(const uint16_t* p, int64_t n);
+
+// Sum of double(float(v) * (255 / 65535)) over a row. Returns true and writes
+// the sum when it is provably identical to adding the terms one by one;
+// returns false when the row must be summed in scalar order instead.
+bool sum_u16_normalized_row_avx2(const uint16_t* p, int64_t n, double* out);
 
 void exposure_gain_u16_row_avx2(
     const uint16_t* sr, uint16_t* dr, int64_t elems, float gain, float limit);
@@ -132,6 +173,26 @@ void pyr_up_horiz_3c_row_avx2(
 void pyr_down_horiz_f32_3c_row_avx2(
     const float* sr, float* h_row, int64_t ix_stop, float d0, float d1);
 
+// One row of a packed three-channel translation warp. row0/row1 are the two
+// source rows of src_w pixels; ix/jx/fx/inv_x are the per-column samples.
+void align_warp_translation_rgb_row_avx2(
+    const void* row0, const void* row1, bool is_u8, void* out_row, int64_t rw,
+    const int32_t* ix, const int32_t* jx, const uint32_t* fx, const uint8_t* inv_x,
+    uint32_t fy, bool bgr_rev, int64_t src_w);
+
+// The same for one-channel rows: out[x] blends row0/row1 at ix[x] and jx[x].
+void align_warp_translation_gray_row_avx2(
+    const void* row0, const void* row1, bool is_u8, void* out_row, int64_t rw,
+    const int32_t* ix, const int32_t* jx, const uint32_t* fx, const uint8_t* inv_x,
+    uint32_t fy);
+
+// Adds the sum and the sum of squares of a_row[k] - bilinear(b)[k] for `count`
+// columns (a multiple of eight, at most 262144) whose sources are consecutive:
+// column k blends b_row[k] and b_row[k + 1] with weights[k] = gx | fx << 16.
+void align_refine_dense_row_avx2(
+    const uint16_t* a_row, const uint16_t* b_row0, const uint16_t* b_row1,
+    const int32_t* weights, int64_t count, uint32_t fy, int64_t* sum, int64_t* sq);
+
 void align_valid_mask_row_avx2(
     uint8_t* mr, int64_t w,
     float cx, float p08, float p18, float tx, float ty, float v_dy, float u_dy,
@@ -151,9 +212,8 @@ void align_fast_downsize_u16_row_avx2(
     const uint16_t* r0, const uint16_t* r1, uint16_t* dst, int64_t ow, int64_t w);
 
 void align_warp_alignment_row_avx2(
-    const void* img_data, int64_t img_s0, int64_t img_s1, bool is_u8,
-    void* out_row, int64_t out_s1,
-    int64_t src_h, int64_t src_w, int64_t src_y0, int64_t x_off, int64_t rw,
+    const void* img_data, int64_t img_s0, int64_t img_w, bool is_u8,
+    void* out_row, int64_t src_h, int64_t src_w, int64_t src_y0, int64_t x_off, int64_t rw,
     int64_t channels, bool bgr_rev,
     float cx, float p08, float p18, float tx, float ty, float v_dy, float u_dy);
 

@@ -757,7 +757,10 @@ test("unknown kinds are 404 and non-read methods are 405", async () => {
 
 test("latest metadata is no-store for clients while the edge caches it", async () => {
   installCache();
-  const calls = installReleaseFetch();
+  const release = releaseBody();
+  const installer = release.assets.find((asset) => asset.name === NAMES["windows-setup"]);
+  installer.digest = `sha256:${"A".repeat(64)}`;
+  const calls = installReleaseFetch({ release });
   const env = makeEnv();
 
   let response = await run("https://openfocus.top/api/latest", { env });
@@ -766,11 +769,14 @@ test("latest metadata is no-store for clients while the edge caches it", async (
   const data = await response.json();
   assert.equal(data.tag, TAG);
   assert.equal(data.assets["windows-setup"].name, NAMES["windows-setup"]);
+  assert.equal(data.assets["windows-setup"].digest, installer.digest);
   assert.equal(calls(), 1);
 
   response = await run("https://openfocus.top/api/latest", { env });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).tag, TAG);
+  const cached = await response.json();
+  assert.equal(cached.tag, TAG);
+  assert.equal(cached.assets["windows-setup"].digest, installer.digest);
   assert.equal(calls(), 1, "the second request should come from the edge cache");
 });
 
@@ -1020,6 +1026,105 @@ test("negotiation selects the highest-priority supported language", async () => 
   }
 });
 
+test("contributors pages negotiate English/Chinese consistently with homepages", async () => {
+  const env = makeEnv();
+  let response = await run("https://openfocus.top/contributors/", {
+    headers: { "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" },
+    env,
+  });
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get("Location"), "/zh/contributors/");
+
+  response = await run("https://openfocus.top/contributors", {
+    headers: { "Accept-Language": "en-US" },
+    env,
+  });
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get("Location"), "/contributors/");
+
+  response = await run("https://openfocus.top/contributors/?lang=en", {
+    headers: { "Accept-Language": "zh-CN", Cookie: "lang=zh" },
+    env,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "asset:/contributors/");
+  assert.equal(response.headers.get("Vary"), "Accept-Language, Cookie");
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.match(response.headers.get("Set-Cookie"), /^lang=en; Path=\/; Max-Age=31536000; SameSite=Lax; Secure$/);
+
+  response = await run("https://openfocus.top/zh/contributors/?lang=en&ref=gh", { env });
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get("Location"), "/contributors/?lang=en&ref=gh");
+  assert.match(response.headers.get("Set-Cookie"), /^lang=en;/);
+
+  response = await run("https://openfocus.top/zh/contributors/", { env });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "asset:/zh/contributors/");
+});
+
+test("contributors API serves sanitized JSON from R2, caches at edge, and excludes maintainer accounts", async () => {
+  installCache();
+  const payload = {
+    excluded_authors: ["Xinzhe99"],
+    opt_out_authors: ["optedOutUser"],
+    excluded_issues: [999],
+    contributors: [
+      {
+        handle: "Xinzhe99",
+        platform: "GitHub",
+        url: "https://github.com/Xinzhe99",
+        contributions: [{ issue: 1, version: "v1.0", date: "2026-01-01", en: "self", zh: "自提" }],
+      },
+      {
+        handle: "optedOutUser",
+        platform: "GitHub",
+        url: "https://github.com/optedOutUser",
+        contributions: [{ issue: 2, version: "v1.0", date: "2026-01-01", en: "optout", zh: "退出" }],
+      },
+      {
+        handle: "dependabot[bot]",
+        platform: "GitHub",
+        url: "https://github.com/dependabot",
+        contributions: [{ issue: 3, version: "v1.0", date: "2026-01-01", en: "bot", zh: "bot" }],
+      },
+      {
+        handle: "AlanRockefeller",
+        platform: "GitHub",
+        url: "https://github.com/AlanRockefeller",
+        contributions: [
+          { issue: 329, version: "next", date: "2026-11-28", en: "Fix regression", zh: "修复回归" },
+          { issue: 999, version: "next", date: "2026-11-28", en: "Hidden issue", zh: "隐藏" },
+        ],
+      },
+    ],
+  };
+  const key = "openfocus-meta/contributors.json";
+  const env = makeEnv({ [key]: new TextEncoder().encode(JSON.stringify(payload)) });
+
+  let response = await run("https://openfocus.top/api/contributors", { env });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(response.headers.get("X-OpenFocus-Contributors-Source"), "r2");
+  const data = await response.json();
+  assert.equal(data.contributors.length, 1);
+  assert.equal(data.contributors[0].handle, "AlanRockefeller");
+  assert.deepEqual(data.contributors[0].contributions.map((c) => c.issue), [329]);
+
+  const head = await run("https://openfocus.top/api/contributors", { method: "HEAD", env: makeEnv() });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+
+  installCache();
+  assert.equal((await run("https://openfocus.top/api/contributors", { env: makeEnv() })).status, 404);
+  assert.equal((await run("https://openfocus.top/api/contributors", {
+    env: makeEnv({ [key]: new TextEncoder().encode("{not-json") }),
+  })).status, 503);
+  const denied = await run("https://openfocus.top/api/contributors", { method: "POST", env });
+  assert.equal(denied.status, 405);
+  assert.equal(denied.headers.get("Allow"), "GET, HEAD");
+});
+
 
 function analyticsDb() {
   const writes = [];
@@ -1040,11 +1145,39 @@ function analyticsDb() {
   };
 }
 
+test("website traffic counts served homepages without redirects, prefetches or previews", async () => {
+  const stats = analyticsDb();
+  const env = { SITE_ANALYTICS: stats, ASSETS: {
+    async fetch(request) {
+      if (request.headers.has("If-None-Match")) return new Response(null, { status: 304 });
+      const url = new URL(request.url);
+      return new Response("page", { status: url.searchParams.has("missing") ? 404 : 200, headers: { "Content-Type": "text/html" } });
+    },
+  } };
+  const origin = "https://openfocus.top";
+  for (const [url, options, status] of [
+    [`${origin}/?lang=en`, {}, 200],
+    [`${origin}/?lang=zh`, {}, 302],
+    [`${origin}/zh/?lang=zh`, {}, 200],
+    [`${origin}/zh/`, { headers: { "If-None-Match": ETAG } }, 304],
+    [`${origin}/`, { method: "HEAD" }, 200],
+    [`${origin}/`, { headers: { "Sec-Purpose": "prefetch;prerender" } }, 200],
+    [`${origin}/zh/?missing`, {}, 404],
+    [`${origin}/404.html`, {}, 200],
+    ["https://preview.example.test/", {}, 200],
+    ["https://www.openfocus.top/", {}, 301],
+  ]) assert.equal((await run(url, { ...options, env })).status, status);
+  assert.deepEqual(stats.writes.map(({ values }) => values.slice(1)), [[1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0]]);
+  env.SITE_ANALYTICS = { prepare() { throw new Error("database down"); } };
+  assert.equal(await (await run(`${origin}/`, { env })).text(), "page");
+});
+
 test("download analytics counts only successful starts with resolved version, route and source", async () => {
   installCache();
   installReleaseFetch();
   const db = analyticsDb();
-  const env = { ...makeEnv({ [NAMES["windows-zip"]]: PAYLOAD }), ANALYTICS: db };
+  const stats = analyticsDb();
+  const env = { ...makeEnv({ [NAMES["windows-zip"]]: PAYLOAD }), ANALYTICS: db, SITE_ANALYTICS: stats };
   const latest = "https://openfocus.top/download/latest/windows-zip";
   const pinned = `https://openfocus.top/download/releases/${TAG}/windows-zip`;
   assert.equal((await run(latest, { env })).status, 200);
@@ -1062,11 +1195,41 @@ test("download analytics counts only successful starts with resolved version, ro
     [TAG, "windows-zip", "in-app", "r2"],
     [TAG, "macos-dmg", "website", "github"],
   ]);
+  assert.deepEqual(stats.writes.map(({ values }) => values.slice(1)), [[0, 1, 1, 0, 0], [0, 1, 1, 0, 0], [0, 1, 0, 1, 0]]);
   assert.match(db.writes[0].sql, /ON CONFLICT.*count = count \+ 1/);
   env.ANALYTICS = { prepare() { throw new Error("database down"); } };
   assert.equal((await run(latest, { env })).status, 200);
   delete env.ANALYTICS;
   assert.equal((await run(latest, { env })).status, 200);
+  assert.equal(stats.writes.length, 5);
+  assert.equal((await run(latest, { env, headers: { Purpose: "prefetch" } })).status, 200);
+  assert.equal((await run("https://preview.example.test/download/latest/windows-zip", { env })).status, 200);
+  assert.equal(stats.writes.length, 5);
+  assert.equal((await run("https://openfocus.top/api/admin/stats", { env })).status, 503);
+});
+
+test("website download totals group Windows and macOS packages and Linux archives", async () => {
+  installCache();
+  const linux = `OpenFocus-${TAG}-linux-x86_64.tar.gz`;
+  const release = releaseBody();
+  release.assets.push({
+    name: linux, size: PAYLOAD.length,
+    browser_download_url: `https://github.com/Xinzhe99/OpenFocus/releases/download/${TAG}/${linux}`,
+  });
+  installReleaseFetch({ release });
+  const stats = analyticsDb();
+  const env = { ...makeEnv({ [linux]: PAYLOAD }), SITE_ANALYTICS: stats };
+  for (const [kind, status] of [["windows-setup", 302], ["windows-zip", 302], ["macos-dmg", 302], ["macos-zip", 302], ["linux-desktop", 206]]) {
+    const headers = kind === "linux-desktop" ? { Range: "bytes=0-1", "User-Agent": "Windows" } : {};
+    assert.equal((await run(`https://openfocus.top/download/latest/${kind}`, { env, headers })).status, status);
+  }
+  assert.deepEqual(stats.writes.map(({ values }) => values.slice(1)), [
+    [0, 1, 1, 0, 0], [0, 1, 1, 0, 0], [0, 1, 0, 1, 0], [0, 1, 0, 1, 0], [0, 1, 0, 0, 1],
+  ]);
+  env.SITE_ANALYTICS = { prepare() { throw new Error("database down"); } };
+  const response = await run("https://openfocus.top/download/latest/linux-desktop", { env, headers: { Range: "bytes=0-1" } });
+  assert.equal(response.status, 206);
+  assert.equal(await response.text(), "01");
 });
 
 test("usage accepts only bounded reports and stores no request metadata", async () => {

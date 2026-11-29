@@ -622,7 +622,7 @@ def test_settings_tab_inventory_and_navigation(server):
         controls = inventory()
         tabs = controls["advanced_settings_tabs"]
         assert tabs["class"] == "QTabWidget" and tabs["value"] == 0
-        assert len(tabs["tabs"]) == 4
+        assert len(tabs["tabs"]) == 5
         assert all(tab["text"] and tab["visible"] and tab["enabled"] for tab in tabs["tabs"])
         assert {"combo_align_failure", "chk_align_cache", "btn_clear_align_cache",
                 "chk_collect_alignment_report", "btn_alignment_report", "chk_profile_performance",
@@ -630,15 +630,16 @@ def test_settings_tab_inventory_and_navigation(server):
                 "spin_ai_batch", "spin_threads"}.isdisjoint(controls)
 
         page_controls = ("chk_experimental_features", "sensor_cleanup_disclosure",
-                         "registration_options_disclosure", "chk_include_beta")
-        for index in (1, 2, 3, 0):
+                         "registration_options_disclosure", "chk_include_beta",
+                         "edit_developer_key")
+        for index in (1, 2, 3, 4, 0):
             reply = call(server, "ui.set", path=tabs["path"], value=index)
             assert reply["result"]["value"] == index
             controls = inventory()
             assert controls["advanced_settings_tabs"]["value"] == index
             assert [i for i, name in enumerate(page_controls) if controls[name]["visible"]] == [index]
 
-        for invalid in (-1, 4, 1.5, True):
+        for invalid in (-1, 5, 1.5, True):
             reply = call(server, "ui.set", path=tabs["path"], value=invalid)
             assert reply["error"]["code"] == "invalid_argument"
         assert inventory()["advanced_settings_tabs"]["value"] == 0
@@ -660,6 +661,9 @@ def test_settings_disclosures_via_control(server, index, disclosure, panel):
             return node
 
         tabs = find(control_id="advanced_settings_tabs")
+        if disclosure == "registration_options_disclosure":
+            exp = find(control_id="chk_experimental_features")
+            assert call(server, "ui.set", path=exp["path"], value=True)["ok"]
         assert call(server, "ui.set", path=tabs["path"], value=index)["ok"]
         button = find(control_id=disclosure)
         assert button["class"] == "QToolButton" and button["visible"] and button["enabled"]
@@ -1207,7 +1211,7 @@ def test_gpu_action_allows_retry_when_memory_becomes_readable(qapp, tmp_path, mo
     monkeypatch.setattr(neural_runtime, "_session", session)
     window = _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=False)
     try:
-        window.combo_fusion.setCurrentIndex(window.combo_fusion.findData('stackmff'))
+        window.combo_fusion.setCurrentIndex(window.combo_fusion.findData('stackmffv4'))
         window._update_dynamic_status()
         assert window.use_gpu is False
         settings = settings_store._settings_singleton
@@ -1248,7 +1252,7 @@ def test_gpu_action_allows_retry_when_memory_becomes_readable(qapp, tmp_path, mo
         _destroy_main_window(qapp, window)
 
 
-@pytest.mark.parametrize('method', ['openfocus_a', 'openfocus_b', 'openfocus_c', 'stackmff', 'stackmffv3'])
+@pytest.mark.parametrize('method', ['openfocus_a', 'openfocus_b', 'openfocus_c', 'stackmffv4', 'stackmff', 'stackmffv3'])
 def test_device_label_separates_available_adapter_and_completed_job(
         qapp, tmp_path, monkeypatch, method):
     from core import multi_focus_fusion as mff
@@ -1265,6 +1269,9 @@ def test_device_label_separates_available_adapter_and_completed_job(
     monkeypatch.setattr(neural_runtime, '_ACTUAL_DEVICE', 'CPU')
     window = _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=True)
     try:
+        if method in ('stackmff', 'stackmffv3'):
+            window.legacy_features = True
+            window.apply_legacy_features()
         window.combo_fusion.setCurrentIndex(window.combo_fusion.findData(method))
         status = window.lbl_status_gpu
         manager = window.render_manager
@@ -1519,6 +1526,113 @@ def test_batch_accept_validates_before_starting(server, monkeypatch):
         call(server, "dialog.close")
 
 
+@pytest.mark.parametrize('entry', ['desktop', 'control'])
+def test_batch_accept_drops_late_thumbnail_and_releases_finished_thread(
+        entry, server, control_window, stack_frames, monkeypatch):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QDialog, QMessageBox
+    from controllers.batch_manager import _ORPHAN_WORKERS
+    from core.workers import BatchImportWorker, BatchWorker
+    from dialogs.batch import BatchProcessingDialog
+
+    manager = control_window.batch_manager
+    thumbnail_queued, release = threading.Event(), threading.Event()
+    launches, thumbnails, errors = [], [], []
+    run_batch = BatchWorker.run
+
+    def queue_thumbnail(worker):
+        worker.folder_loaded.emit(str(stack_frames), np.zeros((8, 8, 3), np.uint8))
+        thumbnail_queued.set()
+
+    def hold_batch(worker):
+        launches.append(worker)
+        if release.wait(10):
+            run_batch(worker)
+
+    def configure(dialog):
+        dialog.rb_multiple_folders.setChecked(True)
+        dialog.fusion_combo.setCurrentIndex(dialog.fusion_combo.findData('none'))
+        dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('none'))
+        dialog.add_folders_to_list([str(stack_frames)])
+        assert thumbnail_queued.wait(5)
+
+    monkeypatch.setattr(BatchImportWorker, 'run', queue_thumbnail)
+    monkeypatch.setattr(BatchWorker, 'run', hold_batch)
+    monkeypatch.setattr(BatchProcessingDialog, '_apply_thumbnails',
+                        lambda _dialog, results: thumbnails.extend(results))
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: errors.append(args))
+    monkeypatch.setattr(manager, '_show_message', lambda **_kwargs: None)
+
+    try:
+        if entry == 'desktop':
+            execute = BatchProcessingDialog.exec
+
+            def launch_modal(dialog):
+                def accept():
+                    try:
+                        configure(dialog)
+                        dialog.start_batch_processing()
+                    except Exception as exc:
+                        errors.append(exc)
+                    if dialog.result() != QDialog.DialogCode.Accepted:
+                        dialog.reject()
+
+                QTimer.singleShot(0, accept)
+                return execute(dialog)
+
+            monkeypatch.setattr(BatchProcessingDialog, 'exec', launch_modal)
+            control_window.show_batch_processing_dialog()
+        else:
+            assert call(server, 'dialog.open', name='batch')['ok']
+            configure(server._dialogs['batch'])
+            assert call(server, 'dialog.accept')['ok']
+
+        assert not errors
+        assert wait_until(lambda: bool(launches))
+        thread, worker = manager._thread, manager._worker
+        assert launches == [worker]
+        progress = manager._progress_dialog
+        assert progress.isVisible()
+        running = thread.isRunning
+
+        def finish_during_teardown():
+            was_running = running()
+            release.set()
+            assert thread.wait(5000)
+            return was_running
+
+        with monkeypatch.context() as teardown:
+            teardown.setattr(thread, 'isRunning', finish_during_teardown)
+            manager._teardown_worker()
+        assert not progress.isVisible()
+        assert wait_until(lambda: manager._thread is None)
+        assert (thread, worker) not in _ORPHAN_WORKERS
+        assert launches == [worker] and not thumbnails
+    finally:
+        release.set()
+        if manager._thread is not None:
+            manager._teardown_worker()
+            assert wait_until(lambda: manager._thread is None)
+
+
+def test_wipe_clears_after_deleting_last_fusion_result(control_window, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    from controllers.output_manager import OutputRecord
+
+    image = np.full((8, 12, 3), 73, dtype=np.uint8)
+    manager = control_window.output_manager
+    record = OutputRecord.create(image, 'Wipe result')
+    manager._insert_output(image, record.label, record)
+    manager.display_specific_fusion_result(image)
+    control_window.set_wipe_mode(True)
+    assert control_window.wipe_widget._right_pixmap is not None
+
+    monkeypatch.setattr(QMessageBox, 'exec', lambda _box: QMessageBox.StandardButton.Yes)
+    manager.delete_selected_output_images()
+    assert control_window.output_list.count() == 0
+    assert control_window.wipe_widget._right_pixmap is None
+
+
 def test_dialog_accept_reports_pending_mask_inspection(server):
     assert call(server, "dialog.open", name="settings")["ok"]
     dialog = server._dialogs["settings"]
@@ -1738,13 +1852,17 @@ def test_stack_load_reports_a_failed_decode(server, tmp_path):
     assert frames["count"] == 0
 
 
-def _decode_video_with_controlled_reader(path, scale, pixels_path, result_path):
+def _decode_video_with_controlled_reader(path, scale, pixels_path, result_path, progress=None):
     """Spawn target that runs the real decoder around a controllable read()."""
     import cv2
     from core.video_import import _decode_video_child
 
     class Capture:
+        instances = 0
+
         def __init__(self, path):
+            Capture.instances += 1
+            assert Capture.instances == 1, 'progress must use the decoder already reading frames'
             self.path = Path(path)
             self.index = 0
 
@@ -1769,7 +1887,7 @@ def _decode_video_with_controlled_reader(path, scale, pixels_path, result_path):
             pass
 
     cv2.VideoCapture = Capture  # This replacement is confined to the spawned process.
-    _decode_video_child(path, scale, pixels_path, result_path)
+    _decode_video_child(path, scale, pixels_path, result_path, progress)
 
 
 def test_cancel_blocked_video_import_allows_retry(server, stack_frames, tmp_path, monkeypatch):
@@ -2094,7 +2212,7 @@ def test_render_start_refuses_an_roi_outside_the_image(server, control_window, m
 
 def test_render_start_reports_confirmation_without_a_modal(server, control_window,
                                                            monkeypatch):
-    monkeypatch.setattr(control_window, "current_fusion_method", lambda: "stackmffv3")
+    monkeypatch.setattr(control_window, "current_fusion_method", lambda: "stackmffv4")
     monkeypatch.setattr(control_window, "current_alignment_method", lambda: "none")
     monkeypatch.setattr(control_window.render_manager, "_ai_confirmation_needed",
                         lambda *args, **kwargs: True)
@@ -2171,6 +2289,64 @@ def test_dialog_open_reuses_the_managed_instance(server):
                if dialog["managed"]]
     assert len(managed) == 1, managed
     call(server, "dialog.reject")
+
+
+def test_control_converter_keeps_thumbnail_worker_owned_until_close(server, qapp, tmp_path):
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
+
+    source = tmp_path / 'source.png'
+    assert imwrite_auto(str(source), np.zeros((8, 8, 3), np.uint8))
+    assert call(server, 'dialog.open', name='converter')['ok']
+    dialog = server._dialogs['converter']
+    dialog._append([source])
+    worker = dialog.thumbnail_worker
+    try:
+        assert worker.isRunning()
+        reply = call(server, 'dialog.accept', title=dialog.windowTitle())
+        assert reply['error']['code'] == 'unsupported'
+        assert dialog.isVisible() and worker.isRunning()
+    finally:
+        dialog.reject()
+        assert worker.wait(5000)
+        qapp.processEvents()
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert 'converter' not in server._dialogs
+    assert sip.isdeleted(dialog)
+
+
+def test_control_watermark_accepts_while_preview_stops(server):
+    from types import SimpleNamespace
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    from utils import watermark
+
+    assert call(server, 'dialog.open', name='watermark')['ok']
+    dialog = server._dialogs['watermark']
+    dialog.text_edit.setText('OpenFocus')
+    dialog.target_checks['output'].setChecked(True)
+    assert wait_until(dialog._ok_button.isEnabled)
+    stopped = []
+    dialog._pixel_worker = SimpleNamespace(
+        requestInterruption=lambda: stopped.append(True), deleteLater=lambda: None)
+    try:
+        title = dialog.windowTitle()
+        reply = call(server, 'dialog.accept', title=title)
+        assert reply['ok'] and reply['result']['accepted'], reply
+        assert watermark.config_for_target(server.window, 'output').text == 'OpenFocus'
+        assert stopped == [True] and dialog.isVisible()
+        entries = call(server, 'dialog.list')['result']['dialogs']
+        assert next(entry for entry in entries if entry['title'] == title)['busy']
+        assert call(server, 'dialog.accept', title=title)['error']['code'] == 'busy'
+    finally:
+        if not dialog._closing:
+            dialog.reject()
+        dialog._fit_finished()
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert 'watermark' not in server._dialogs
+    assert sip.isdeleted(dialog)
 
 
 def test_option_set_keeps_checkboxes_in_sync(server, control_window, monkeypatch):
@@ -2409,17 +2585,21 @@ def test_control_channel_guards_experimental_fusion_and_alignment(server, contro
     from core.algorithms import fusion_algorithms
     from locales import trans
 
-    assert call(server, 'method.set', id='guided_filter')['result']['id'] == 'guided_filter'
+    assert call(server, 'method.set', id='stackmffv4')['result']['id'] == 'stackmffv4'
     control_window.experimental_features = False
     control_window.apply_experimental_features()
     locked_render = call(server, 'render.start')
     assert locked_render['error']['code'] == 'invalid_argument'
     assert trans.t('experimental_locked_hint') in locked_render['error']['message']
-    assert control_window.current_fusion_method() == 'guided_filter'
+    assert control_window.current_fusion_method() == 'stackmffv4'
     for spec in fusion_algorithms():
         before = control_window.current_fusion_method()
         reply = call(server, 'method.set', id=spec.id)
-        if spec.experimental:
+        if spec.legacy:
+            assert reply['error']['code'] == 'invalid_argument'
+            assert trans.t('legacy_locked_hint') in reply['error']['message']
+            assert control_window.current_fusion_method() == before
+        elif spec.experimental:
             assert reply['error']['code'] == 'invalid_argument'
             assert trans.t('experimental_locked_hint') in reply['error']['message']
             assert control_window.current_fusion_method() == before
@@ -2433,6 +2613,9 @@ def test_control_channel_guards_experimental_fusion_and_alignment(server, contro
 
 def test_alignment_only_selection_is_accepted(server, control_window):
     assert call(server, "method.set", id="none")["result"]["id"] == "none"
+    assert call(server, "method.parameters")["result"] == {
+        "id": "none", "parameters": {}, "specs": [], "depth": False,
+    }
     # With neither fusion nor alignment there is no work to start.
     response = call(server, "render.start")
     assert response["error"]["code"] == "invalid_argument"
@@ -2582,7 +2765,7 @@ def test_reset_stack_menu_clears_real_wipe_and_restores_import(qapp, control_win
     assert window.output_list.count() == 0 and not window.fusion_results
     assert not list(window.label_manager.labels) and not window.scale_bar_enabled
     assert window.scale_um_per_px_manual == 0.5
-    assert not window.wipe_active and window.view_stack.currentIndex() == 0
+    assert not window.wipe_active and window.view_stack.currentIndex() in (0, 3)
     assert not window._undo_stack and not window._redo_stack
 
 
@@ -2836,6 +3019,50 @@ def test_control_socket_close_preserves_replacement(qapp, unix_socket_dir, monke
     assert path.read_bytes() == b'new owner'
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Unix socket paths only')
+@pytest.mark.parametrize('failure', [None, 'socket chmod failed', 'user-owned socket directory'])
+def test_direct_control_socket_setup_preserves_directory_ownership(
+        qapp, unix_socket_dir, monkeypatch, failure):
+    from PyQt6.QtNetwork import QLocalSocket
+    from core.control import server as module
+
+    # The endpoint fits while the longer private staging path does not.
+    padding = module._UNIX_SOCKET_PATH_MAX - len(os.fsencode(unix_socket_dir)) - 3
+    parent = unix_socket_dir / ('d' * padding)
+    parent.mkdir(mode=0o700)
+    if failure == 'user-owned socket directory':
+        parent.chmod(0o770)
+    endpoint = parent / 's'
+    chmod = os.chmod
+
+    def fail_chmod(path, mode, **kwargs):
+        if os.fspath(path) == str(endpoint):
+            raise PermissionError('socket chmod failed')
+        return chmod(path, mode, **kwargs)
+
+    if failure == 'socket chmod failed':
+        monkeypatch.setattr(module.os, 'chmod', fail_chmod)
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            ControlServer(None, socket_name=str(endpoint))
+    else:
+        monkeypatch.setattr(module, 'write_discovery', lambda *args: {'socket': args[0]})
+        monkeypatch.setattr(module, 'clear_discovery', lambda *args: None)
+        instance = ControlServer(None, socket_name=str(endpoint))
+        try:
+            assert instance._unix_stage is None
+            assert endpoint.stat().st_mode & 0o777 == 0o700
+            client = QLocalSocket()
+            client.connectToServer(str(endpoint))
+            assert client.waitForConnected(5000), client.errorString()
+            client.abort()
+        finally:
+            instance.close()
+
+    assert parent.is_dir()
+    assert not os.path.lexists(endpoint)
+
+
 def test_stack_load_rejects_invalid_linear_raw_mode(server, tmp_path):
     assert call(server, 'stack.load', files=[str(tmp_path / 'frame.dng')],
                 linear_raw='true')['error']['code'] == 'invalid_argument'
@@ -3051,3 +3278,28 @@ def test_bounded_drag_delivers_press_and_release(server, control_window, monkeyp
     assert response['result']['steps'] == steps
     assert (probe.presses, probe.moves, probe.releases) == (1, steps, 1)
     probe.deleteLater()
+
+
+def test_stack_load_mixed_sizes_fails_cleanly_without_modal_hang(server, tmp_path):
+    import cv2
+
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    paths = []
+    for idx, height in enumerate((40, 50, 60)):
+        path = mixed_dir / f"frame_{idx}.tif"
+        assert cv2.imwrite(str(path), np.full((height, 60, 3), 100 + idx * 10, dtype=np.uint8))
+        paths.append(str(path))
+
+    for req in ({"files": paths}, {"folder": str(mixed_dir)}):
+        started = call(server, "stack.load", **req)["result"]
+        assert wait_until(
+            lambda: call(server, "stack.frames")["result"]["load"]["id"] == started["load_id"]
+            and call(server, "stack.frames")["result"]["load"]["finished"],
+            timeout=10,
+        )
+        frames = call(server, "stack.frames")["result"]
+        assert frames["load"]["active"] is False
+        assert frames["load"]["finished"] is True
+        assert frames["load"]["error"]
+        assert frames["count"] == 0

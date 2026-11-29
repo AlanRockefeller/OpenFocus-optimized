@@ -54,7 +54,7 @@ LAST_IMAGE_SAVE_DIR_KEY = "ui/last_image_save_dir"
 LAST_IMAGE_SAVE_TYPE_KEY = "ui/last_image_save_type"
 LAST_IMAGE_SAVE_FILTER_KEY = "ui/last_image_save_filter"
 IMAGE_SAVE_TYPES = frozenset({
-    ".png", ".tif", ".tiff", ".jpg", ".jpeg", ".jpe", ".jfif", ".bmp", ".webp", ".dng",
+    ".png", ".tif", ".tiff", ".jpg", ".jpeg", ".jpe", ".jfif", ".bmp", ".webp", ".dng", ".jp2", ".psd",
 })
 # The "AI runs on the CPU" warning is informational and repeat-per-launch
 # annoying; once the user says "don't show again" it must stay gone.
@@ -92,8 +92,13 @@ _PERSISTED_FIELDS = {
     "use_gpu": ("rendering/use_gpu", True, "bool"),
     "align_cache_enabled": ("rendering/align_cache_enabled", True, "bool"),
     "output_name_prefix": ("export/name_prefix", "", "str"),
+    "strip_exif_on_export": ("export/strip_exif_on_export", False, "bool"),
+    "enable_ui_icc_preview": ("ui/enable_ui_icc_preview", True, "bool"),
+    "output_filename_template": ("export/filename_template", "", "str"),
+    "render_complete_sound": ("ui/render_complete_sound", True, "bool"),
     "restore_last_stack": ("ui/restore_last_stack", False, "bool"),
     "experimental_features": ("ui/experimental_features", False, "bool"),
+    "legacy_features": ("ui/legacy_features", False, "bool"),
     "auto_error_reports": (REPORTS_AUTO_SEND_KEY, True, "bool"),
     "theme_mode": ("ui/theme", DEFAULT_THEME, "str"),
     "font_size_mode": ("ui/font_size_mode", "medium", "str"),
@@ -551,7 +556,12 @@ def restore_default_settings(window) -> None:
                  'retouch/auto_bg_mode', 'retouch/auto_bg_clean',
                  'retouch/auto_bg_soft_parts', 'compare/preview_size',
                  'depthmap/colormap', 'depthmap/gamma', 'depthmap/smooth',
-                 'depthmap/invert', 'depthmap/relief'))
+                 'depthmap/invert', 'depthmap/relief',
+                 'raw_develop/wb_mode', 'raw_develop/wb_temp_shift',
+                 'raw_develop/wb_tint_shift', 'raw_develop/highlight_mode',
+                 'raw_develop/demosaic', 'raw_develop/exposure_ev',
+                 'raw_develop/auto_bright', 'raw_develop/output_color',
+                 'raw_develop/external_dng_converter_path'))
     previous = {key: settings.value(key) for key in keys if settings.contains(key)}
     attributes = {attr: getattr(window, attr, default)
                   for attr, (_key, default, _kind) in _PERSISTED_FIELDS.items()}
@@ -587,28 +597,17 @@ def restore_default_settings(window) -> None:
 
 
 
-def _supported_languages():
-    """Codes the running build can actually render.
-
-    Read from the translation manager rather than a literal tuple: the old
-    hardcoded list silently dropped any newly added pack, so picking a new
-    language was saved but ignored on the next launch (that is exactly what
-    happened to ja/es in v1.50).
-    """
-    try:
-        from locales import trans
-        return tuple(trans.translations)
-    except Exception:  # pragma: no cover - settings must never import-fail
-        return ("en", "zh", "ja", "es")
-
-
 def get_saved_language():
     """Return the persisted language code or None for auto-detect."""
     settings = get_settings()
     if not settings.contains(LANGUAGE_KEY):
         return None
     lang = str(settings.value(LANGUAGE_KEY, "")).lower()
-    return lang if lang in _supported_languages() else None
+    try:
+        from locales import trans
+        return lang if trans.has_language(lang) else None
+    except Exception:  # pragma: no cover - settings must never import-fail
+        return lang if lang in ('en', 'zh', 'ja', 'es') else None
 
 
 def save_window_layout(window) -> None:

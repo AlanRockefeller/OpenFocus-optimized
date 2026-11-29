@@ -5,9 +5,23 @@ from core.source_frames import PreviewPixels, SourceFrame, display_image, previe
 
 from PyQt6.QtGui import QFont
 
-from dialogs import DownsampleDialog
 from utils import show_error_box, show_success_box, show_warning_box, get_default_font
+from utils.frame_pixels import block_signals
 from locales import trans
+
+
+def _get_downsample_dialog():
+    dialog_cls = globals().get('DownsampleDialog')
+    if dialog_cls is None:
+        from dialogs import DownsampleDialog as dialog_cls
+        globals()['DownsampleDialog'] = dialog_cls
+    return dialog_cls
+
+
+def __getattr__(name: str):
+    if name == 'DownsampleDialog':
+        return _get_downsample_dialog()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class TransformManager:
@@ -74,7 +88,7 @@ class TransformManager:
         base_scale = min(1.0, max(0.01, base_scale))
         current_scale = min(base_scale, float(getattr(window, "current_scale_factor", 1.0) or 1.0))
         base_height, base_width = window.base_images[0].shape[:2]
-        dialog = DownsampleDialog(window, initial_scale=current_scale, max_scale=base_scale,
+        dialog = _get_downsample_dialog()(window, initial_scale=current_scale, max_scale=base_scale,
                                   base_dimensions=(base_width, base_height))
         if not dialog.exec():
             return
@@ -138,9 +152,8 @@ class TransformManager:
                 window.stack_images = []
                 window.source_manager.update_file_list([], [])
                 window.source_manager.update_slider_range()
-                window.stack_slider.blockSignals(True)
-                window.stack_slider.setValue(0)
-                window.stack_slider.blockSignals(False)
+                with block_signals(window.stack_slider):
+                    window.stack_slider.setValue(0)
                 window.source_control_bar.setVisible(False)
                 window.lbl_stack_info.setText("-- / --")
                 window.add_label_action.setEnabled(False)
@@ -290,6 +303,14 @@ class TransformManager:
         called on every stack mutation and on clear."""
         window = self.window
 
+        key = getattr(window, "_roi_display_key", None)
+        if key is not None:
+            release = getattr(window, "_release_roi_regions", None)
+            if callable(release):
+                release(key)
+            else:
+                window._roi_display_key = None
+
         window.roi_aligned_images = []
         window.roi_aligned_raw_count = 0
         window.roi_mode_active = False
@@ -308,9 +329,8 @@ class TransformManager:
         if roi_button is not None:
             # Signals blocked: toggling it would re-enter the main window's
             # ROI-mode handler from the middle of a reset.
-            roi_button.blockSignals(True)
-            roi_button.setChecked(False)
-            roi_button.blockSignals(False)
+            with block_signals(roi_button):
+                roi_button.setChecked(False)
 
     def invalidate_processing_results(self, clear_output_view: bool = False, preserve_outputs: bool = False) -> None:
         """Expose processing reset so other controllers can reuse it."""
@@ -349,6 +369,12 @@ class TransformManager:
 
         # 清空ROI对齐缓存（含结果视图上的选区与按钮状态）
         self.reset_roi_selection()
+        clear_align_roi = getattr(window, "clear_alignment_roi", None)
+        if callable(clear_align_roi):
+            clear_align_roi(refresh=False)
+        invalidate_aligned = getattr(window, "_invalidate_aligned_preview", None)
+        if callable(invalidate_aligned):
+            invalidate_aligned(refresh=True)
 
         output = getattr(window, 'output_manager', None)
         cancel = getattr(output, 'cancel_registration_preview', None)
@@ -363,10 +389,9 @@ class TransformManager:
         window.add_label_action.setEnabled(False)
         window.resize_action.setEnabled(False)
 
-        window.result_slider.blockSignals(True)
-        window.result_slider.setRange(0, 0)
-        window.result_slider.setValue(0)
-        window.result_slider.blockSignals(False)
+        with block_signals(window.result_slider):
+            window.result_slider.setRange(0, 0)
+            window.result_slider.setValue(0)
         window.result_slider.setEnabled(False)
         window.result_control_bar.setVisible(False)
         window.lbl_result_info.setText("-- / --")

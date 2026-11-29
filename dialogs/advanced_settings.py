@@ -1,10 +1,11 @@
 """Application preferences, grouped by task and applied together on OK."""
-from PyQt6.QtCore import Qt
+import threading
+from PyQt6.QtCore import Qt, pyqtSignal
 from utils.file_dialogs import FileDialog
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QTabWidget, QToolButton,
-    QVBoxLayout, QWidget,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
+    QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from constants import (
@@ -13,11 +14,13 @@ from constants import (
 )
 from core.algorithms import (FUSION_DEFAULT, get_fusion, get_registration, registration_parameter_specs,
                              resolve_registration_parameters)
+from core.experimental import alignment_is_experimental
 from core.multi_focus_fusion import _DEFAULT_TILE_THRESHOLD
 from core.frame_storage import configure_storage_directory, restore_storage_directory
 from locales import trans
 from utils.export_paths import prefix_output_name, valid_output_prefix
 from ui.algorithm_parameters import AlgorithmParameterPanel
+from ui.context_help import register_help_target
 from ui.parameter_help import add_help_row
 from widgets.stepper import StepperSpinBox
 
@@ -72,22 +75,42 @@ def _disclosure(layout, title, control_id, content):
 
 
 class AdvancedSettingsDialog(QDialog):
-    """Edit a single draft across four independently scrollable pages."""
+    """Edit a single draft across independently scrollable preference pages."""
+
+    _gallery_cache_usage_ready = pyqtSignal(int, int)
+    _gallery_cache_cleared = pyqtSignal(int, int, int)
+    _dev_key_verify_finished = pyqtSignal(int, object)
 
     def __init__(self, window, parent=None):
         super().__init__(parent or window)
         self.window_main = window
+        self._gallery_cache_usage_bytes: int | None = None
+        self._gallery_cache_scanned = False
+        self._gallery_cache_scan_seq = 0
+        self._gallery_tab_index: int | None = None
+        self._gallery_scroll_page: QScrollArea | None = None
+        self._developer_scroll_page: QScrollArea | None = None
+        self._dev_verify_seq = 0
+        self._dev_verifying = False
+        self._dev_key_verifier = None
+        self._gallery_cache_usage_ready.connect(
+            self._on_gallery_cache_usage_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._gallery_cache_cleared.connect(
+            self._on_gallery_cache_cleared, Qt.ConnectionType.QueuedConnection
+        )
+        self._dev_key_verify_finished.connect(
+            self._on_dev_key_verify_finished, Qt.ConnectionType.QueuedConnection
+        )
         self.setWindowTitle(trans.t("advanced_settings_title"))
-        self.resize(min(640, self.screen().availableGeometry().width()), 400)
+        self.resize(min(700, self.screen().availableGeometry().width()), 400)
 
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         self.tabs.setProperty('controlId', 'advanced_settings_tabs')
         root.addWidget(self.tabs, 1)
-        for key, build in (("advanced_tab_general", self._build_general),
-                           ("group_fusion", self._build_fusion),
-                           ("advanced_tab_registration", self._build_registration),
-                           ("advanced_tab_other", self._build_startup)):
+
+        def _make_scroll_page(build_fn):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -95,10 +118,29 @@ class AdvancedSettingsDialog(QDialog):
             layout = QVBoxLayout(page)
             layout.setContentsMargins(14, 10, 14, 10)
             layout.setSpacing(10)
-            build(layout)
+            build_fn(layout)
             layout.addStretch()
             scroll.setWidget(page)
-            self.tabs.addTab(scroll, trans.t(key))
+            return scroll
+
+        for key, build in (("advanced_tab_general", self._build_general),
+                           ("group_fusion", self._build_fusion),
+                           ("advanced_tab_registration", self._build_registration),
+                           ("advanced_tab_other", self._build_startup)):
+            self.tabs.addTab(_make_scroll_page(build), trans.t(key))
+
+        from core.developer_options import is_community_enabled
+        self._gallery_scroll_page = _make_scroll_page(self._build_gallery)
+        if is_community_enabled():
+            self._gallery_tab_index = self.tabs.addTab(
+                self._gallery_scroll_page, trans.t("gallery_settings_tab")
+            )
+        else:
+            self._gallery_scroll_page.setParent(self)
+            self._gallery_scroll_page.hide()
+
+        self._developer_scroll_page = _make_scroll_page(self._build_developer_options)
+        self.tabs.addTab(self._developer_scroll_page, trans.t("developer_options_tab"))
         self._initial_fields = self._field_values()
 
         self.status = QLabel()
@@ -108,12 +150,19 @@ class AdvancedSettingsDialog(QDialog):
         self.status.hide()
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(trans.t("btn_ok"))
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText(trans.t("btn_ok"))
+        ok_btn.setObjectName("primaryButton")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(trans.t("btn_cancel"))
         buttons.accepted.connect(self._apply)
         buttons.rejected.connect(self.reject)
+        if self._gallery_scroll_page is not None:
+            register_help_target(self._gallery_scroll_page, "adv_gallery")
+        if hasattr(self, "_developer_scroll_page") and self._developer_scroll_page is not None:
+            register_help_target(self._developer_scroll_page, "adv_developer")
         root.addWidget(buttons)
-        self.tabs.currentChanged.connect(self._fit_page)
+        ok_btn.setDefault(True)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.manual_tile_disclosure.toggled.connect(self._fit_page)
         self.sensor_cleanup_disclosure.toggled.connect(self._fit_page)
         self.registration_options_disclosure.toggled.connect(self._fit_page)
@@ -122,6 +171,21 @@ class AdvancedSettingsDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self._fit_page()
+        if (
+            self._gallery_tab_index is not None
+            and self.tabs.currentIndex() == self._gallery_tab_index
+            and not self._gallery_cache_scanned
+        ):
+            self._refresh_gallery_cache_usage()
+
+    def _on_tab_changed(self, index: int) -> None:
+        self._fit_page()
+        if (
+            self._gallery_tab_index is not None
+            and index == self._gallery_tab_index
+            and not self._gallery_cache_scanned
+        ):
+            self._refresh_gallery_cache_usage()
 
     def _fit_page(self):
         if not self.isVisible():
@@ -146,8 +210,15 @@ class AdvancedSettingsDialog(QDialog):
         self.chk_experimental_features.setProperty("controlId", "chk_experimental_features")
         self.chk_experimental_features.setChecked(bool(getattr(w, "experimental_features", False)))
         self.chk_experimental_features.setToolTip(trans.t("experimental_features_hint"))
+        register_help_target(self.chk_experimental_features, "adv_experimental")
         page_lay.addWidget(self.chk_experimental_features)
-        _note(page_lay, trans.t("experimental_features_hint"))
+
+        self.chk_legacy_features = QCheckBox(trans.t("legacy_features"))
+        self.chk_legacy_features.setProperty("controlId", "chk_legacy_features")
+        self.chk_legacy_features.setChecked(bool(getattr(w, "legacy_features", False)))
+        self.chk_legacy_features.setToolTip(trans.t("legacy_features_hint"))
+        register_help_target(self.chk_legacy_features, "adv_legacy")
+        page_lay.addWidget(self.chk_legacy_features)
 
         privacy = _section(page_lay, trans.t('advanced_privacy'))
         self.chk_auto_error_reports = QCheckBox(trans.t('report_auto_setting'))
@@ -157,12 +228,14 @@ class AdvancedSettingsDialog(QDialog):
         self.chk_auto_error_reports.toggled.connect(
             lambda _checked: setattr(self, '_reports_choice_touched', True))
         self.chk_auto_error_reports.setToolTip(trans.t('report_auto_hint'))
+        register_help_target(self.chk_auto_error_reports, "adv_privacy")
         privacy.addRow(self.chk_auto_error_reports)
         self.chk_usage = QCheckBox(trans.t('usage_enabled'))
         self.chk_usage.setProperty('controlId', 'chk_usage')
         analytics = getattr(w, 'usage_analytics', None)
         self.chk_usage.setChecked(analytics.enabled() if analytics is not None else True)
         self.chk_usage.setToolTip(trans.t('usage_disclosure'))
+        register_help_target(self.chk_usage, "adv_privacy")
         privacy.addRow(self.chk_usage)
 
         storage = _section(page_lay, trans.t('advanced_working_storage'))
@@ -175,18 +248,113 @@ class AdvancedSettingsDialog(QDialog):
         browse = QPushButton(trans.t("advanced_storage_browse"))
         browse.clicked.connect(self._browse_storage_directory)
         storage_layout.addWidget(browse)
+        register_help_target(storage_row, "adv_storage")
         storage.addRow(trans.t("advanced_storage_directory"), storage_row)
 
         output = _section(page_lay, trans.t("output_prefix_section"))
         self.output_prefix = QLineEdit(getattr(w, "output_name_prefix", "") or "")
         self.output_prefix.setMaxLength(40)
         self.output_prefix.setToolTip(trans.t("output_prefix_hint"))
+        register_help_target(self.output_prefix, "adv_naming")
         output.addRow(trans.t("output_prefix_label"), self.output_prefix)
+
+        from core.filename_template import DEFAULT_FILENAME_TEMPLATE, TEMPLATE_TOKENS
+        template_row = QWidget()
+        template_row_lay = QHBoxLayout(template_row)
+        template_row_lay.setContentsMargins(0, 0, 0, 0)
+        template_row_lay.setSpacing(6)
+        self.output_template = QLineEdit(getattr(w, "output_filename_template", "") or "")
+        self.output_template.setProperty("controlId", "edit_output_template")
+        self.output_template.setMaxLength(160)
+        self.output_template.setPlaceholderText(DEFAULT_FILENAME_TEMPLATE)
+        self.output_template.setToolTip(trans.t("output_template_hint"))
+        template_row_lay.addWidget(self.output_template, 1)
+        self.btn_reset_template = QPushButton(trans.t("output_template_clear"))
+        self.btn_reset_template.clicked.connect(self.output_template.clear)
+        template_row_lay.addWidget(self.btn_reset_template)
+        register_help_target(template_row, "adv_naming")
+        output.addRow(trans.t("output_template_label"), template_row)
+
+        chips_host = QWidget()
+        chips_grid = QGridLayout(chips_host)
+        chips_grid.setContentsMargins(0, 0, 0, 0)
+        chips_grid.setHorizontalSpacing(4)
+        chips_grid.setVerticalSpacing(4)
+        self.template_token_buttons: dict[str, QPushButton] = {}
+        cols = 4
+        for idx, token in enumerate(TEMPLATE_TOKENS):
+            chip = QPushButton(token)
+            chip.setProperty("controlId", f"token_chip_{token.strip('[]').lower()}")
+            chip.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            chip.setToolTip(token)
+            chip.setStyleSheet("padding: 2px 6px; font-size: 9pt;")
+            chip.clicked.connect(lambda _checked=False, tok=token: self._insert_template_token(tok))
+            chips_grid.addWidget(chip, idx // cols, idx % cols)
+            self.template_token_buttons[token] = chip
+        register_help_target(chips_host, "adv_naming")
+        output.addRow(trans.t("output_template_tokens_label"), chips_host)
+
         self.output_prefix_preview = QLabel()
         self.output_prefix_preview.setWordWrap(True)
+        register_help_target(self.output_prefix_preview, "adv_naming")
         output.addRow(trans.t("output_prefix_preview"), self.output_prefix_preview)
         self.output_prefix.textChanged.connect(self._update_output_prefix_preview)
+        self.output_template.textChanged.connect(self._update_output_prefix_preview)
         self._update_output_prefix_preview()
+
+        self.chk_render_complete_sound = QCheckBox(trans.t("render_complete_sound_label"))
+        self.chk_render_complete_sound.setProperty("controlId", "chk_render_complete_sound")
+        self.chk_render_complete_sound.setChecked(bool(getattr(w, "render_complete_sound", True)))
+        self.chk_render_complete_sound.setToolTip(trans.t("render_complete_sound_hint"))
+        register_help_target(self.chk_render_complete_sound, "adv_naming")
+        output.addRow(self.chk_render_complete_sound)
+
+        export_color = _section(page_lay, trans.t("advanced_export_color_section"))
+        self.chk_strip_exif_on_export = QCheckBox(trans.t("export_strip_exif"))
+        self.chk_strip_exif_on_export.setProperty("controlId", "chk_strip_exif_on_export")
+        self.chk_strip_exif_on_export.setChecked(bool(getattr(w, "strip_exif_on_export", False)))
+        self.chk_strip_exif_on_export.setToolTip(trans.t("export_strip_exif_hint"))
+        register_help_target(self.chk_strip_exif_on_export, "adv_export_color")
+        export_color.addRow(self.chk_strip_exif_on_export)
+
+        self.chk_ui_icc_preview = QCheckBox(trans.t("ui_icc_preview_setting"))
+        self.chk_ui_icc_preview.setProperty("controlId", "chk_ui_icc_preview")
+        self.chk_ui_icc_preview.setChecked(bool(getattr(w, "enable_ui_icc_preview", True)))
+        self.chk_ui_icc_preview.setToolTip(trans.t("ui_icc_preview_setting_hint"))
+        register_help_target(self.chk_ui_icc_preview, "adv_export_color")
+        export_color.addRow(self.chk_ui_icc_preview)
+
+        from core.raw_develop import load_raw_develop_settings
+        raw_cfg = load_raw_develop_settings()
+        raw_section = _section(page_lay, trans.t("raw_develop_section"))
+        dng_row = QWidget()
+        dng_lay = QHBoxLayout(dng_row)
+        dng_lay.setContentsMargins(0, 0, 0, 0)
+        dng_hint = trans.t("raw_develop_dng_hint")
+        self.raw_dng_converter_path = QLineEdit(raw_cfg.external_dng_converter_path)
+        self.raw_dng_converter_path.setProperty("controlId", "edit_advanced_dng_path")
+        self.raw_dng_converter_path.setPlaceholderText(trans.t("raw_develop_dng_placeholder"))
+        self.raw_dng_converter_path.setToolTip(dng_hint)
+        dng_lay.addWidget(self.raw_dng_converter_path, 1)
+        btn_dng_browse = QPushButton(trans.t("raw_develop_dng_browse"))
+        btn_dng_browse.setProperty("controlId", "btn_advanced_dng_browse")
+        btn_dng_browse.setToolTip(dng_hint)
+        btn_dng_browse.clicked.connect(self._browse_dng_converter)
+        dng_lay.addWidget(btn_dng_browse)
+        btn_dng_detect = QPushButton(trans.t("raw_develop_dng_detect"))
+        btn_dng_detect.setProperty("controlId", "btn_advanced_dng_detect")
+        btn_dng_detect.setToolTip(dng_hint)
+        btn_dng_detect.clicked.connect(self._detect_dng_converter)
+        dng_lay.addWidget(btn_dng_detect)
+        register_help_target(dng_row, "adv_raw_decode")
+        raw_section.addRow(trans.t("raw_develop_dng_path"), dng_row)
+
+        self.btn_open_raw_develop = QPushButton(trans.t("raw_develop_open_button"))
+        self.btn_open_raw_develop.setProperty("controlId", "btn_advanced_open_raw_develop")
+        self.btn_open_raw_develop.setToolTip(dng_hint)
+        self.btn_open_raw_develop.clicked.connect(self._open_raw_develop_dialog)
+        register_help_target(self.btn_open_raw_develop, "adv_raw_decode")
+        raw_section.addRow("", self.btn_open_raw_develop)
 
     def _build_fusion(self, page_lay):
         w = self.window_main
@@ -200,21 +368,28 @@ class AdvancedSettingsDialog(QDialog):
         self.combo_resources.setCurrentIndex(max(0, index))
         self.combo_resources.setToolTip(
             trans.t("advanced_resource_hint"))
+        register_help_target(self.combo_resources, "adv_resources")
         perf.addRow(trans.t("advanced_resource_mode"), self.combo_resources)
         self.tile_status = _note(page_lay, '')
         self.tile_status.setProperty('controlId', 'effective_tiling_status')
+        register_help_target(self.tile_status, "tiles")
         self.manual_tile_panel = QWidget()
+        register_help_target(self.manual_tile_panel, "tiles")
         tile_layout = QVBoxLayout(self.manual_tile_panel)
         tile_layout.setContentsMargins(0, 0, 0, 0)
         self.manual_tile_disclosure = _disclosure(
             page_lay, trans.t('advanced_tile_manual'), 'manual_tile_disclosure', self.manual_tile_panel)
+        register_help_target(self.manual_tile_disclosure, "tiles")
+        self.manual_tile_scope_note = _note(tile_layout, trans.t('advanced_tile_experimental_only_note'))
         tiles = _section(tile_layout)
         self.chk_tile = QCheckBox(trans.t('advanced_tile_enabled'))
         self.chk_tile.setChecked(bool(getattr(w, 'tile_enabled', True)))
+        register_help_target(self.chk_tile, "tiles")
         tiles.addRow(self.chk_tile)
         self.spin_block = StepperSpinBox(
             minimum=TILE_BLOCK_MIN, maximum=TILE_BLOCK_MAX, step=128,
             decimals=0, value=int(getattr(w, 'tile_block_size', 1024)))
+        register_help_target(self.spin_block, "tiles")
         tiles.addRow(trans.t('advanced_tile_block'), self.spin_block)
         self.spin_overlap = StepperSpinBox(
             minimum=0, maximum=TILE_OVERLAP_MAX, step=32, decimals=0,
@@ -226,6 +401,7 @@ class AdvancedSettingsDialog(QDialog):
         self.spin_threshold = StepperSpinBox(
             minimum=TILE_THRESHOLD_MIN, maximum=TILE_THRESHOLD_MAX, step=256,
             decimals=0, value=int(getattr(w, 'tile_threshold', _DEFAULT_TILE_THRESHOLD)))
+        register_help_target(self.spin_threshold, "tiles")
         tiles.addRow(trans.t('advanced_tile_threshold'), self.spin_threshold)
         # Display effective bounds, but never write a clamped legacy value back
         # when the user only visits this dialog or changes another preference.
@@ -239,6 +415,8 @@ class AdvancedSettingsDialog(QDialog):
         supported = (spec is not None and spec.external_tiling_supported and
                      method not in ('openfocus_a', 'openfocus_b', 'openfocus_c'))
 
+        self.manual_tile_scope_note.setVisible(not supported)
+
         def update_tile_controls(*_args):
             enabled = self.chk_tile.isChecked()
             threshold = int(self.spin_threshold.value())
@@ -249,7 +427,7 @@ class AdvancedSettingsDialog(QDialog):
             self.spin_overlap.setEnabled(enabled)
             if spec is None:
                 key = 'advanced_tile_alignment_only'
-            elif spatial and method == 'dtcwt':
+            elif enabled and supported and method == 'dtcwt':
                 key = 'advanced_tile_memory_status'
             elif spatial and spec.neural:
                 key = 'advanced_tile_neural_status'
@@ -271,6 +449,7 @@ class AdvancedSettingsDialog(QDialog):
             getattr(w, 'defect_mask_path', ''), getattr(w, 'sensor_denoise', False))
         self.sensor_cleanup_disclosure = _disclosure(
             page_lay, trans.t('sensor_section'), 'sensor_cleanup_disclosure', self.sensor_cleanup)
+        register_help_target(self.sensor_cleanup_disclosure, "sensor_cleanup")
         self.finished.connect(lambda _result: self.sensor_cleanup.stop_inspection())
 
     def _build_registration(self, page_lay):
@@ -279,6 +458,8 @@ class AdvancedSettingsDialog(QDialog):
         self.spin_reg_width = StepperSpinBox(
             minimum=REG_WIDTH_MIN, maximum=REG_WIDTH_MAX, step=64, decimals=0,
             value=int(getattr(w, "reg_downscale_width", 1024)))
+        self.spin_reg_width.setMinimumWidth(max(126, self.spin_reg_width.minimumSizeHint().width()))
+        self.spin_reg_width.setMaximumWidth(180)
         self.spin_reg_width.setToolTip(trans.t("parameter_help_registration_width"))
         add_help_row(reg, trans.t("advanced_reg_width"), self.spin_reg_width,
                      "registration_width", "parameter_help_registration_width")
@@ -291,23 +472,42 @@ class AdvancedSettingsDialog(QDialog):
         self.openfocus_registration_panel.setProperty("controlId", "openfocus_registration_panel")
         self.openfocus_registration_panel.set_parameters(
             registration_parameter_specs('openfocus'), self._initial_openfocus)
+        reg_title = trans.t(get_registration('openfocus').label_key)
+        if alignment_is_experimental('openfocus'):
+            reg_title = f"{reg_title} ({trans.t('experimental_label')})"
         self.registration_options_disclosure = _disclosure(
-            page_lay, trans.t(get_registration('openfocus').label_key),
+            page_lay, reg_title,
             'registration_options_disclosure', self.openfocus_registration_panel)
+        register_help_target(self.registration_options_disclosure, "registration")
+        register_help_target(self.openfocus_registration_panel, "registration")
         self._initial_registration_fields = self.openfocus_registration_panel.values()
+        self._sync_experimental_controls()
+        self.chk_experimental_features.toggled.connect(self._sync_experimental_controls)
+
+    def _sync_experimental_controls(self, *_args):
+        enabled = self.chk_experimental_features.isChecked()
+        self.registration_options_disclosure.setEnabled(enabled)
+        self.openfocus_registration_panel.setEnabled(enabled)
+        hint = '' if enabled else trans.t('experimental_locked_hint')
+        self.registration_options_disclosure.setToolTip(hint)
+        if not enabled and self.registration_options_disclosure.isChecked():
+            self.registration_options_disclosure.setChecked(False)
 
     def _build_startup(self, page_lay):
         w = self.window_main
         other = _section(page_lay)
         self.chk_restore = QCheckBox(trans.t('action_restore_last_stack'))
         self.chk_restore.setChecked(bool(getattr(w, "restore_last_stack", False)))
+        register_help_target(self.chk_restore, "adv_startup")
         other.addRow(self.chk_restore)
         self.chk_ask_scale = QCheckBox(trans.t('action_ask_load_scale'))
         self.chk_ask_scale.setChecked(bool(getattr(w, "ask_load_scale", True)))
         self.chk_ask_scale.setToolTip(trans.t("action_ask_load_scale_hint"))
+        register_help_target(self.chk_ask_scale, "adv_startup")
         other.addRow(self.chk_ask_scale)
         self.lbl_load_scale = QLabel(
             f"{float(getattr(w, 'load_scale_default', 1.0)) * 100:g}%")
+        register_help_target(self.lbl_load_scale, "adv_startup")
         other.addRow(trans.t("ds_title"), self.lbl_load_scale)
         self.chk_ask_scale.toggled.connect(
             lambda checked: other.setRowVisible(self.lbl_load_scale, not checked))
@@ -315,18 +515,591 @@ class AdvancedSettingsDialog(QDialog):
         manager = getattr(w, 'update_manager', None)
         self.chk_auto_update = QCheckBox(trans.t('action_auto_download'))
         self.chk_auto_update.setChecked(bool(getattr(manager, 'auto_download', True)))
+        register_help_target(self.chk_auto_update, "adv_startup")
         other.addRow(self.chk_auto_update)
         self.chk_auto_update.setToolTip(trans.t("action_auto_download_hint"))
         self.chk_include_beta = QCheckBox(trans.t('action_include_beta_with_hint'))
         self.chk_include_beta.setProperty("controlId", "chk_include_beta")
         self.chk_include_beta.setChecked(bool(getattr(manager, 'include_beta', False)))
+        register_help_target(self.chk_include_beta, "adv_startup")
         other.addRow(self.chk_include_beta)
+
+    def _build_gallery(self, page_lay):
+        from controllers.gallery_controller import load_danmaku_settings, read_cache_max_mb
+        from core.gallery_cache import (
+            GALLERY_CACHE_DIR_KEY,
+            GALLERY_DOWNLOAD_DIR_KEY,
+            default_gallery_cache_dir,
+            default_gallery_download_dir,
+        )
+        from utils.settings_store import get_settings
+
+        w = self.window_main
+        gallery = getattr(w, "gallery_controller", None)
+        store = get_settings()
+        danmaku_cfg = (
+            gallery.danmaku_settings()
+            if gallery is not None
+            else load_danmaku_settings(store)
+        )
+
+        # --- Danmaku Settings ---
+        danmaku = _section(page_lay, trans.t("gallery_danmaku_settings"))
+        self.chk_danmaku_enabled = QCheckBox(trans.t("gallery_danmaku_enable"))
+        self.chk_danmaku_enabled.setProperty("controlId", "chk_danmaku_enabled")
+        self.chk_danmaku_enabled.setChecked(bool(danmaku_cfg.enabled))
+        danmaku.addRow(self.chk_danmaku_enabled)
+
+        self.combo_danmaku_position = QComboBox()
+        self.combo_danmaku_position.setProperty("controlId", "combo_danmaku_position")
+        for pos_key in ("top", "middle", "bottom", "full"):
+            self.combo_danmaku_position.addItem(trans.t(f"gallery_danmaku_pos_{pos_key}"), pos_key)
+        pos_idx = self.combo_danmaku_position.findData(danmaku_cfg.position)
+        self.combo_danmaku_position.setCurrentIndex(max(0, pos_idx))
+        danmaku.addRow(trans.t("gallery_danmaku_position"), self.combo_danmaku_position)
+
+        self.spin_danmaku_font_size = StepperSpinBox(
+            minimum=12, maximum=32, step=1, decimals=0, value=int(danmaku_cfg.font_size)
+        )
+        self.spin_danmaku_font_size.setProperty("controlId", "spin_danmaku_font_size")
+        danmaku.addRow(trans.t("gallery_danmaku_font_size"), self.spin_danmaku_font_size)
+
+        self.spin_danmaku_opacity = StepperSpinBox(
+            minimum=10, maximum=100, step=5, decimals=0,
+            value=int(round(float(danmaku_cfg.opacity) * 100)),
+        )
+        self.spin_danmaku_opacity.setProperty("controlId", "spin_danmaku_opacity")
+        danmaku.addRow(trans.t("gallery_danmaku_opacity"), self.spin_danmaku_opacity)
+
+        self.combo_danmaku_density = QComboBox()
+        self.combo_danmaku_density.setProperty("controlId", "combo_danmaku_density")
+        for dens_key in ("low", "medium", "high"):
+            self.combo_danmaku_density.addItem(trans.t(f"gallery_danmaku_density_{dens_key}"), dens_key)
+        dens_idx = self.combo_danmaku_density.findData(danmaku_cfg.density)
+        self.combo_danmaku_density.setCurrentIndex(max(0, dens_idx))
+        danmaku.addRow(trans.t("gallery_danmaku_density"), self.combo_danmaku_density)
+
+        self.combo_danmaku_translation = QComboBox()
+        self.combo_danmaku_translation.setProperty("controlId", "combo_danmaku_translation")
+        for mode_key, i18n_key in (
+            ("auto", "gallery_danmaku_translate_auto"),
+            ("original", "gallery_danmaku_translate_original"),
+            ("same_language", "gallery_danmaku_translate_same_lang"),
+        ):
+            self.combo_danmaku_translation.addItem(trans.t(i18n_key), mode_key)
+        trans_idx = self.combo_danmaku_translation.findData(
+            getattr(danmaku_cfg, "translation_mode", "auto")
+        )
+        self.combo_danmaku_translation.setCurrentIndex(max(0, trans_idx))
+        danmaku.addRow(trans.t("gallery_danmaku_translation"), self.combo_danmaku_translation)
+
+        # --- Gallery Storage & Cache ---
+        storage = _section(page_lay, trans.t("gallery_settings_storage_section"))
+
+        dl_override = str(store.value(GALLERY_DOWNLOAD_DIR_KEY, "") or "").strip()
+        dl_row = QWidget()
+        dl_lay = QHBoxLayout(dl_row)
+        dl_lay.setContentsMargins(0, 0, 0, 0)
+        self.gallery_download_dir = QLineEdit(dl_override)
+        self.gallery_download_dir.setProperty("controlId", "edit_gallery_download_dir")
+        self.gallery_download_dir.setPlaceholderText(str(default_gallery_download_dir()))
+        dl_lay.addWidget(self.gallery_download_dir, 1)
+        self.btn_browse_gallery_download_dir = QPushButton(trans.t("advanced_storage_browse"))
+        self.btn_browse_gallery_download_dir.setProperty("controlId", "btn_browse_gallery_download_dir")
+        self.btn_browse_gallery_download_dir.clicked.connect(self._browse_gallery_download_dir)
+        dl_lay.addWidget(self.btn_browse_gallery_download_dir)
+        storage.addRow(trans.t("gallery_settings_download_dir"), dl_row)
+
+        cache_override = str(store.value(GALLERY_CACHE_DIR_KEY, "") or "").strip()
+        cache_row = QWidget()
+        cache_lay = QHBoxLayout(cache_row)
+        cache_lay.setContentsMargins(0, 0, 0, 0)
+        self.gallery_cache_dir = QLineEdit(cache_override)
+        self.gallery_cache_dir.setProperty("controlId", "edit_gallery_cache_dir")
+        self.gallery_cache_dir.setPlaceholderText(str(default_gallery_cache_dir()))
+        cache_lay.addWidget(self.gallery_cache_dir, 1)
+        self.btn_browse_gallery_cache_dir = QPushButton(trans.t("advanced_storage_browse"))
+        self.btn_browse_gallery_cache_dir.setProperty("controlId", "btn_browse_gallery_cache_dir")
+        self.btn_browse_gallery_cache_dir.clicked.connect(self._browse_gallery_cache_dir)
+        cache_lay.addWidget(self.btn_browse_gallery_cache_dir)
+        storage.addRow(trans.t("gallery_settings_cache_dir"), cache_row)
+
+        initial_limit_mb = (
+            gallery.cache_max_mb()
+            if gallery is not None
+            else read_cache_max_mb(store)
+        )
+        self.spin_gallery_cache_limit = StepperSpinBox(
+            minimum=10, maximum=2048, step=10, decimals=0, value=int(initial_limit_mb)
+        )
+        self.spin_gallery_cache_limit.setProperty("controlId", "spin_gallery_cache_limit")
+        self.spin_gallery_cache_limit.valueChanged.connect(self._update_gallery_cache_usage_label)
+        storage.addRow(trans.t("gallery_settings_cache_limit"), self.spin_gallery_cache_limit)
+
+        usage_row = QWidget()
+        usage_lay = QHBoxLayout(usage_row)
+        usage_lay.setContentsMargins(0, 0, 0, 0)
+        self.lbl_gallery_cache_usage = QLabel()
+        self.lbl_gallery_cache_usage.setProperty("controlId", "lbl_gallery_cache_usage")
+        self.lbl_gallery_cache_usage.setObjectName("mutedLabel")
+        usage_lay.addWidget(self.lbl_gallery_cache_usage, 1)
+        self.btn_clear_gallery_cache = QPushButton(trans.t("gallery_settings_clear_cache"))
+        self.btn_clear_gallery_cache.setProperty("controlId", "btn_clear_gallery_cache")
+        self.btn_clear_gallery_cache.clicked.connect(self._clear_gallery_cache)
+        usage_lay.addWidget(self.btn_clear_gallery_cache)
+        storage.addRow("", usage_row)
+        self._update_gallery_cache_usage_label()
+
+    def _build_developer_options(self, page_lay):
+        self.dev_status_card = QFrame()
+        self.dev_status_card.setToolTip(trans.t("dev_options_intro"))
+        self.dev_status_card.setObjectName("devStatusCard")
+        self.dev_status_card.setProperty("controlId", "dev_status_card")
+        card_lay = QVBoxLayout(self.dev_status_card)
+        card_lay.setContentsMargins(12, 10, 12, 10)
+        card_lay.setSpacing(6)
+
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 0, 0, 0)
+        badge_row.setSpacing(8)
+        self.lbl_dev_status_badge = QLabel()
+        self.lbl_dev_status_badge.setObjectName("devStatusBadge")
+        self.lbl_dev_status_badge.setProperty("controlId", "lbl_developer_status_badge")
+        badge_row.addWidget(self.lbl_dev_status_badge, 0, Qt.AlignmentFlag.AlignLeft)
+        badge_row.addStretch(1)
+        card_lay.addLayout(badge_row)
+
+        self.lbl_dev_status_detail = QLabel()
+        self.lbl_dev_status_detail.setObjectName("devStatusDetail")
+        self.lbl_dev_status_detail.setProperty("controlId", "lbl_developer_status_detail")
+        self.lbl_dev_status_detail.setWordWrap(True)
+        card_lay.addWidget(self.lbl_dev_status_detail)
+        page_lay.addWidget(self.dev_status_card)
+
+        key_form = _section(page_lay, trans.t("dev_key_section"))
+        key_row = QWidget()
+        key_lay = QHBoxLayout(key_row)
+        key_lay.setContentsMargins(0, 0, 0, 0)
+        key_lay.setSpacing(6)
+        self.edit_dev_key = QLineEdit()
+        self.edit_dev_key.setObjectName("edit_developer_key")
+        self.edit_dev_key.setProperty("controlId", "edit_developer_key")
+        self.edit_dev_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_dev_key.setPlaceholderText(trans.t("dev_key_placeholder"))
+        self.edit_dev_key.returnPressed.connect(self._start_dev_key_verify)
+        key_lay.addWidget(self.edit_dev_key, 1)
+
+        self.btn_dev_key_toggle = QPushButton(trans.t("dev_key_show"))
+        self.btn_dev_key_toggle.setObjectName("btn_developer_key_toggle")
+        self.btn_dev_key_toggle.setProperty("controlId", "btn_developer_key_toggle")
+        self.btn_dev_key_toggle.setCheckable(True)
+        self.btn_dev_key_toggle.toggled.connect(self._toggle_dev_key_visibility)
+        key_lay.addWidget(self.btn_dev_key_toggle)
+        key_form.addRow(trans.t("dev_key_label"), key_row)
+
+        actions_row = QWidget()
+        actions_lay = QHBoxLayout(actions_row)
+        actions_lay.setContentsMargins(0, 0, 0, 0)
+        actions_lay.setSpacing(8)
+        self.btn_dev_verify = QPushButton(trans.t("dev_key_verify_btn"))
+        self.btn_dev_verify.setObjectName("primaryButton")
+        self.btn_dev_verify.setProperty("controlId", "btn_developer_verify")
+        self.btn_dev_verify.clicked.connect(self._start_dev_key_verify)
+        actions_lay.addWidget(self.btn_dev_verify)
+
+        self.btn_dev_lock = QPushButton(trans.t("dev_key_lock_btn"))
+        self.btn_dev_lock.setObjectName("btn_developer_lock")
+        self.btn_dev_lock.setProperty("controlId", "btn_developer_lock")
+        self.btn_dev_lock.clicked.connect(self._lock_and_clear_dev_key)
+        actions_lay.addWidget(self.btn_dev_lock)
+        actions_lay.addStretch(1)
+        key_form.addRow("", actions_row)
+
+        self.lbl_dev_feedback = QLabel()
+        self.lbl_dev_feedback.setObjectName("lbl_developer_feedback")
+        self.lbl_dev_feedback.setProperty("controlId", "lbl_developer_feedback")
+        self.lbl_dev_feedback.setWordWrap(True)
+        self.lbl_dev_feedback.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_dev_feedback.hide()
+        page_lay.addWidget(self.lbl_dev_feedback)
+
+        features = _section(page_lay, trans.t("dev_features_section"))
+        self.chk_dev_community = QCheckBox(trans.t("dev_feature_community"))
+        self.chk_dev_community.setObjectName("chk_developer_community")
+        self.chk_dev_community.setProperty("controlId", "chk_developer_community")
+        self.chk_dev_community.setToolTip(trans.t("dev_feature_community_hint"))
+        self.chk_dev_community.toggled.connect(self._on_dev_community_toggled)
+        features.addRow(self.chk_dev_community)
+
+        self._refresh_developer_ui(sync_checkbox=True)
+
+    def _current_theme_palette(self) -> dict[str, str]:
+        from ui import styles
+        from utils.design_tokens import palette
+        theme = getattr(self.window_main, "ui_theme", None) or styles.CURRENT_THEME or "light"
+        return palette(str(theme))
+
+    def _toggle_dev_key_visibility(self, visible: bool) -> None:
+        self.edit_dev_key.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        )
+        self.btn_dev_key_toggle.setText(trans.t("dev_key_hide") if visible else trans.t("dev_key_show"))
+
+    def _set_dev_feedback(self, text: str, *, tone: str = "muted") -> None:
+        if not text:
+            self.lbl_dev_feedback.clear()
+            self.lbl_dev_feedback.hide()
+            return
+        p = self._current_theme_palette()
+        color_map = {
+            "success": p["success"],
+            "danger": p["danger"],
+            "muted": p["textMuted"],
+        }
+        color = color_map.get(tone, p["textMuted"])
+        self.lbl_dev_feedback.setStyleSheet(f"color: {color};")
+        self.lbl_dev_feedback.setText(text)
+        self.lbl_dev_feedback.show()
+
+    def _is_gallery_tab_visible(self) -> bool:
+        return (
+            self._gallery_scroll_page is not None
+            and self.tabs.indexOf(self._gallery_scroll_page) >= 0
+        )
+
+    def _sync_gallery_tab_visibility(self, visible: bool) -> None:
+        if self._gallery_scroll_page is None:
+            return
+        current_widget = self.tabs.currentWidget()
+        existing_idx = self.tabs.indexOf(self._gallery_scroll_page)
+        if visible:
+            if existing_idx < 0:
+                dev_idx = (
+                    self.tabs.indexOf(self._developer_scroll_page)
+                    if self._developer_scroll_page is not None
+                    else self.tabs.count()
+                )
+                insert_idx = dev_idx if dev_idx >= 0 else self.tabs.count()
+                self._gallery_tab_index = self.tabs.insertTab(
+                    insert_idx, self._gallery_scroll_page, trans.t("gallery_settings_tab")
+                )
+                if current_widget is not None and self.tabs.indexOf(current_widget) >= 0:
+                    self.tabs.setCurrentWidget(current_widget)
+            else:
+                self._gallery_tab_index = existing_idx
+        else:
+            if existing_idx >= 0:
+                self.tabs.removeTab(existing_idx)
+                self._gallery_scroll_page.setParent(self)
+                self._gallery_scroll_page.hide()
+                if current_widget is not None and self.tabs.indexOf(current_widget) >= 0:
+                    self.tabs.setCurrentWidget(current_widget)
+            self._gallery_tab_index = None
+
+    def _refresh_developer_ui(self, *, sync_checkbox: bool = False) -> None:
+        from core.developer_options import (
+            FEATURE_COMMUNITY,
+            is_community_enabled,
+            load_developer_grant,
+        )
+
+        grant = load_developer_grant()
+        unlocked = grant is not None and grant.is_active()
+        has_community = grant is not None and grant.has_feature(FEATURE_COMMUNITY)
+        p = self._current_theme_palette()
+
+        self.dev_status_card.setStyleSheet(
+            f"QFrame#devStatusCard {{ background-color: {p['surfaceSunken']}; "
+            f"border: 1px solid {p['border']}; border-radius: 8px; }}"
+        )
+        if unlocked:
+            self.lbl_dev_status_badge.setText(trans.t("dev_status_unlocked"))
+            self.lbl_dev_status_badge.setStyleSheet(
+                f"QLabel#devStatusBadge {{ background-color: {p['successSoft']}; "
+                f"color: {p['success']}; border: 1px solid {p['success']}; "
+                f"border-radius: 6px; padding: 2px 10px; font-weight: 600; }}"
+            )
+            prefix = grant.key_prefix or "—"
+            label = grant.label or "Developer"
+            features_str = ", ".join(grant.features)
+            if grant.expires_at:
+                detail = trans.t("dev_status_unlocked_expires").format(
+                    prefix=prefix,
+                    label=label,
+                    features=features_str,
+                    expires=grant.expires_at,
+                )
+            else:
+                detail = trans.t("dev_status_unlocked_detail").format(
+                    prefix=prefix,
+                    label=label,
+                    features=features_str,
+                )
+            self.lbl_dev_status_detail.setText(detail)
+            self.lbl_dev_status_detail.setStyleSheet(f"color: {p['text']};")
+        else:
+            self.lbl_dev_status_badge.setText(trans.t("dev_status_locked"))
+            self.lbl_dev_status_badge.setStyleSheet(
+                f"QLabel#devStatusBadge {{ background-color: {p['surfaceHover']}; "
+                f"color: {p['textMuted']}; border: 1px solid {p['borderStrong']}; "
+                f"border-radius: 6px; padding: 2px 10px; font-weight: 600; }}"
+            )
+            self.lbl_dev_status_detail.setText(trans.t("dev_status_locked_detail"))
+            self.lbl_dev_status_detail.setStyleSheet(f"color: {p['textMuted']};")
+
+        self.btn_dev_verify.setEnabled(not self._dev_verifying)
+        self.edit_dev_key.setEnabled(not self._dev_verifying)
+        self.btn_dev_key_toggle.setEnabled(not self._dev_verifying)
+        self.btn_dev_lock.setEnabled(unlocked and not self._dev_verifying)
+        self.chk_dev_community.setEnabled(has_community and not self._dev_verifying)
+        self.chk_dev_community.setToolTip(
+            "" if has_community else trans.t("dev_feature_requires_unlock")
+        )
+        if sync_checkbox:
+            self.chk_dev_community.blockSignals(True)
+            self.chk_dev_community.setChecked(bool(has_community and is_community_enabled()))
+            self.chk_dev_community.blockSignals(False)
+        elif not has_community and self.chk_dev_community.isChecked():
+            self.chk_dev_community.blockSignals(True)
+            self.chk_dev_community.setChecked(False)
+            self.chk_dev_community.blockSignals(False)
+
+        self._sync_gallery_tab_visibility(has_community and self.chk_dev_community.isChecked())
+
+    def _on_dev_community_toggled(self, checked: bool) -> None:
+        from core.developer_options import FEATURE_COMMUNITY, has_developer_grant
+
+        allowed = bool(checked) and has_developer_grant(FEATURE_COMMUNITY)
+        self._sync_gallery_tab_visibility(allowed)
+        self._fit_page()
+
+    def _start_dev_key_verify(self) -> None:
+        if self._dev_verifying:
+            return
+        raw_key = self.edit_dev_key.text().strip()
+        if not raw_key:
+            self._set_dev_feedback(trans.t("dev_key_err_empty"), tone="danger")
+            self.edit_dev_key.setFocus()
+            self._fit_page()
+            return
+
+        self._dev_verify_seq += 1
+        seq = self._dev_verify_seq
+        self._dev_verifying = True
+        self._set_dev_feedback(trans.t("dev_key_verifying"), tone="muted")
+        self._refresh_developer_ui(sync_checkbox=False)
+        self._fit_page()
+
+        bearer = None
+        client = getattr(self.window_main, "_account_client", None)
+        if client is not None and hasattr(client, "is_signed_in"):
+            try:
+                if client.is_signed_in() and hasattr(client, "token"):
+                    bearer = client.token()
+            except Exception:
+                bearer = None
+
+        verifier = self._dev_key_verifier
+
+        def _worker() -> None:
+            from core import developer_options as _dev_opts
+            fn = verifier or _dev_opts.verify_developer_key_remote
+            try:
+                result = fn(raw_key, bearer_token=bearer)
+            except TypeError:
+                result = fn(raw_key)
+            except Exception:
+                result = _dev_opts.DeveloperKeyVerificationResult(
+                    ok=False,
+                    valid=False,
+                    status="unreachable",
+                    error_code="network_error",
+                    network_error=True,
+                )
+            try:
+                self._dev_key_verify_finished.emit(seq, (raw_key, result))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="openfocus-dev-verify").start()
+
+    def _on_dev_key_verify_finished(self, seq: int, payload: object) -> None:
+        if seq != self._dev_verify_seq:
+            return
+        self._dev_verifying = False
+        raw_key, result = payload
+        if getattr(result, "valid", False) and getattr(result, "grant", None) is not None:
+            from core.developer_options import save_developer_grant
+            save_developer_grant(result.grant, key=raw_key)
+            self.edit_dev_key.clear()
+            self._set_dev_feedback(trans.t("dev_key_verified_ok"), tone="success")
+        else:
+            status_name = str(getattr(result, "status", "") or "").lower()
+            err_code = str(getattr(result, "error_code", "") or "").lower()
+            if status_name == "expired" or "expired" in err_code:
+                msg = trans.t("dev_key_err_expired")
+            elif status_name == "rate_limited" or err_code == "rate_limited":
+                msg = trans.t("dev_key_err_rate_limited")
+            elif status_name == "unreachable" or getattr(result, "network_error", False):
+                msg = trans.t("dev_key_err_network")
+            else:
+                msg = trans.t("dev_key_err_invalid")
+            self._set_dev_feedback(msg, tone="danger")
+        self._refresh_developer_ui(sync_checkbox=False)
+        self._fit_page()
+
+    def _lock_and_clear_dev_key(self) -> None:
+        if self._dev_verifying:
+            return
+        from core.developer_options import clear_developer_grant
+
+        clear_developer_grant()
+        self.edit_dev_key.clear()
+        self._set_dev_feedback(trans.t("dev_key_locked_msg"), tone="muted")
+        self._refresh_developer_ui(sync_checkbox=True)
+        if hasattr(self, "_initial_fields") and isinstance(self._initial_fields, dict):
+            self._initial_fields["dev_community_enabled"] = False
+        apply_community = getattr(self.window_main, "apply_community_feature_state", None)
+        if callable(apply_community):
+            apply_community(start_remote=False)
+        self._fit_page()
+
+    def _browse_gallery_download_dir(self):
+        start_dir = self.gallery_download_dir.text().strip() or self.gallery_download_dir.placeholderText()
+        path = FileDialog.getExistingDirectory(self, trans.t("gallery_settings_download_dir"), start_dir)
+        if path:
+            self.gallery_download_dir.setText(path)
+
+    def _browse_gallery_cache_dir(self):
+        start_dir = self.gallery_cache_dir.text().strip() or self.gallery_cache_dir.placeholderText()
+        path = FileDialog.getExistingDirectory(self, trans.t("gallery_settings_cache_dir"), start_dir)
+        if path:
+            self.gallery_cache_dir.setText(path)
+
+    def _update_gallery_cache_usage_label(self, *_args):
+        used_mb = (
+            f"{self._gallery_cache_usage_bytes / (1024 * 1024):.1f}"
+            if self._gallery_cache_usage_bytes is not None
+            else "..."
+        )
+        limit_mb = int(self.spin_gallery_cache_limit.value())
+        self.lbl_gallery_cache_usage.setText(
+            trans.t("gallery_settings_cache_usage").format(used_mb=used_mb, limit_mb=limit_mb)
+        )
+
+    def _refresh_gallery_cache_usage(self, *_args):
+        self._gallery_cache_scan_seq += 1
+        seq = self._gallery_cache_scan_seq
+        gallery = getattr(self.window_main, "gallery_controller", None)
+
+        def _scan():
+            used_bytes = 0
+            if gallery is not None:
+                try:
+                    used_bytes = int(gallery.cache_usage_bytes() or 0)
+                except Exception:
+                    used_bytes = 0
+            else:
+                from core.gallery_cache import GalleryDiskCache
+                from utils.settings_store import get_settings
+                try:
+                    used_bytes = int(GalleryDiskCache(settings=get_settings()).usage_bytes() or 0)
+                except Exception:
+                    used_bytes = 0
+            try:
+                self._gallery_cache_usage_ready.emit(seq, used_bytes)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _on_gallery_cache_usage_ready(self, seq: int, used_bytes: int) -> None:
+        if seq != self._gallery_cache_scan_seq:
+            return
+        self._gallery_cache_usage_bytes = max(0, int(used_bytes))
+        self._gallery_cache_scanned = True
+        self._update_gallery_cache_usage_label()
+
+    def _clear_gallery_cache(self):
+        self.btn_clear_gallery_cache.setEnabled(False)
+        self._gallery_cache_scan_seq += 1
+        seq = self._gallery_cache_scan_seq
+        gallery = getattr(self.window_main, "gallery_controller", None)
+
+        def _clear():
+            removed_files, freed_bytes = 0, 0
+            try:
+                if gallery is not None:
+                    removed_files, freed_bytes = gallery.clear_disk_cache()
+                else:
+                    from core.gallery_cache import GalleryDiskCache
+                    from utils.settings_store import get_settings
+                    removed_files, freed_bytes = GalleryDiskCache(settings=get_settings()).clear()
+            except Exception:
+                removed_files, freed_bytes = 0, 0
+            try:
+                self._gallery_cache_cleared.emit(seq, int(removed_files), int(freed_bytes))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_clear, daemon=True).start()
+
+    def _on_gallery_cache_cleared(self, seq: int, removed_files: int, freed_bytes: int) -> None:
+        self.btn_clear_gallery_cache.setEnabled(True)
+        if seq != self._gallery_cache_scan_seq:
+            return
+        self._gallery_cache_usage_bytes = 0
+        self._gallery_cache_scanned = True
+        self._update_gallery_cache_usage_label()
+        self.status.setText(
+            trans.t("gallery_settings_cache_cleared").format(
+                files=removed_files,
+                size_mb=freed_bytes / (1024 * 1024),
+            )
+        )
+        self.status.show()
 
     def _browse_storage_directory(self):
         path = FileDialog.getExistingDirectory(
             self, trans.t("advanced_storage_browse"), self.storage_directory.text())
         if path:
             self.storage_directory.setText(path)
+
+    def _browse_dng_converter(self):
+        import os
+        current = self.raw_dng_converter_path.text().strip()
+        start_dir = os.path.dirname(current) if current else ""
+        flt = "Executable (*.exe);;All Files (*)" if os.name == "nt" else "All Files (*)"
+        chosen, _ = FileDialog.getOpenFileName(
+            self, trans.t("raw_develop_dng_browse_title"), start_dir, flt)
+        if chosen:
+            self.raw_dng_converter_path.setText(chosen)
+
+    def _detect_dng_converter(self):
+        from core.raw_develop import detect_external_dng_converter
+        detected = detect_external_dng_converter()
+        if detected:
+            self.raw_dng_converter_path.setText(detected)
+            self.status.setText(trans.t("raw_develop_dng_detected").format(path=detected))
+            self.status.show()
+        else:
+            self.status.setText(trans.t("raw_develop_dng_not_found"))
+            self.status.show()
+
+    def _open_raw_develop_dialog(self):
+        from core.raw_develop import load_raw_develop_settings
+        from dialogs.raw_develop import RawDevelopDialog
+        current = load_raw_develop_settings()
+        current.external_dng_converter_path = self.raw_dng_converter_path.text().strip()
+        theme = getattr(self.window_main, "ui_theme", None)
+        dialog = RawDevelopDialog(
+            self.window_main,
+            initial_settings=current,
+            theme=theme,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.applied_settings is not None:
+            self.raw_dng_converter_path.setText(dialog.applied_settings.external_dng_converter_path)
+            self._initial_fields['raw_dng_converter_path'] = dialog.applied_settings.external_dng_converter_path
 
     def _sync_overlap_limit(self, block: float) -> None:
         """Keep the dialog's overlap cap in step with the chosen tile size.
@@ -338,13 +1111,35 @@ class AdvancedSettingsDialog(QDialog):
         self.spin_overlap.setMaximum(
             min(TILE_OVERLAP_MAX, max(0, int(block)) // 2))
 
+    def _insert_template_token(self, token: str) -> None:
+        """Insert a template token at the cursor position with a clean separator."""
+        current = self.output_template.text()
+        pos = self.output_template.cursorPosition()
+        before = current[:pos]
+        after = current[pos:]
+        insert_text = token
+        if before and not before.endswith(("_", "-", " ", "/")):
+            insert_text = "_" + insert_text
+        if after and not after.startswith(("_", "-", " ", "/")):
+            insert_text = insert_text + "_"
+        updated = before + insert_text + after
+        self.output_template.setText(updated)
+        self.output_template.setCursorPosition(len(before + insert_text))
+        self.output_template.setFocus()
+
     def _update_output_prefix_preview(self):
         prefix = self.output_prefix.text()
         if not valid_output_prefix(prefix):
             self.output_prefix_preview.setText(trans.t("output_prefix_hint"))
             return
-        self.output_prefix_preview.setText(prefix_output_name(
-            prefix, "OpenFocus_20261015_120000_Method_Align.png"))
+        template = self.output_template.text().strip() if hasattr(self, "output_template") else ""
+        if template:
+            from core.filename_template import example_template_context, format_output_filename
+            rendered = format_output_filename(template, example_template_context())
+            self.output_prefix_preview.setText(prefix_output_name(prefix, f"{rendered}.png"))
+        else:
+            self.output_prefix_preview.setText(prefix_output_name(
+                prefix, "OpenFocus_20261015_120000_Method_Align.png"))
 
     def _show_error(self, message, field):
         for panel, disclosure in ((self.manual_tile_panel, self.manual_tile_disclosure),
@@ -367,11 +1162,16 @@ class AdvancedSettingsDialog(QDialog):
     def _field_values(self):
         return {
             'experimental_features': self.chk_experimental_features.isChecked(),
+            'legacy_features': self.chk_legacy_features.isChecked(),
             'auto_error_reports': self.chk_auto_error_reports.isChecked(),
             'tile_enabled': self.chk_tile.isChecked(),
             'resource_preference': self.combo_resources.currentData(),
             'reg_downscale_width': int(self.spin_reg_width.value()),
             'output_name_prefix': self.output_prefix.text(),
+            'strip_exif_on_export': self.chk_strip_exif_on_export.isChecked(),
+            'enable_ui_icc_preview': self.chk_ui_icc_preview.isChecked(),
+            'output_filename_template': self.output_template.text().strip(),
+            'render_complete_sound': self.chk_render_complete_sound.isChecked(),
             'restore_last_stack': self.chk_restore.isChecked(),
             'ask_load_scale': self.chk_ask_scale.isChecked(),
             'defect_mask_path': self.sensor_cleanup.path.text().strip(),
@@ -380,14 +1180,32 @@ class AdvancedSettingsDialog(QDialog):
             'auto_download': self.chk_auto_update.isChecked(),
             'include_beta': self.chk_include_beta.isChecked(),
             'share_usage': self.chk_usage.isChecked(),
+            'danmaku_enabled': self.chk_danmaku_enabled.isChecked(),
+            'danmaku_position': self.combo_danmaku_position.currentData(),
+            'danmaku_font_size': int(self.spin_danmaku_font_size.value()),
+            'danmaku_opacity_pct': int(self.spin_danmaku_opacity.value()),
+            'danmaku_density': self.combo_danmaku_density.currentData(),
+            'danmaku_translation_mode': self.combo_danmaku_translation.currentData(),
+            'gallery_download_dir': self.gallery_download_dir.text().strip(),
+            'gallery_cache_dir': self.gallery_cache_dir.text().strip(),
+            'gallery_cache_max_mb': int(self.spin_gallery_cache_limit.value()),
+            'dev_community_enabled': self.chk_dev_community.isChecked(),
+            'raw_dng_converter_path': self.raw_dng_converter_path.text().strip(),
         }
 
     def _apply(self):
         w = self.window_main
         spins = [editor for editor, _ in self._tile_fields.values() if editor.isEnabled()]
         spins.append(self.spin_reg_width)
-        spins.extend(editor for editor in self.openfocus_registration_panel.editors.values()
-                     if isinstance(editor, StepperSpinBox))
+        if self._is_gallery_tab_visible():
+            spins.extend([
+                self.spin_danmaku_font_size,
+                self.spin_danmaku_opacity,
+                self.spin_gallery_cache_limit,
+            ])
+        if self.chk_experimental_features.isChecked():
+            spins.extend(editor for editor in self.openfocus_registration_panel.editors.values()
+                         if isinstance(editor, StepperSpinBox))
         for spin in spins:
             if not spin.lineEdit().hasAcceptableInput():
                 self._show_error(trans.t('msg_error'), spin.lineEdit())
@@ -401,28 +1219,53 @@ class AdvancedSettingsDialog(QDialog):
         if sensor_error:
             self._show_error(sensor_error, self.sensor_cleanup.path)
             return
+        raw_dng_text = self.raw_dng_converter_path.text().strip()
+        if raw_dng_text:
+            from core.raw_develop import validate_dng_converter_path
+            dng_ok, _dng_info = validate_dng_converter_path(raw_dng_text)
+            if not dng_ok:
+                self._show_error(trans.t("raw_develop_dng_invalid"), self.raw_dng_converter_path)
+                return
         draft = {key: value for key, value in self._field_values().items()
                  if value != self._initial_fields[key]}
         for key, (editor, initial) in self._tile_fields.items():
             if editor.isEnabled() and editor.value() != initial:
                 draft[key] = int(editor.value())
-        try:
-            openfocus_values = self.openfocus_registration_panel.values()
-        except (TypeError, ValueError) as exc:
-            self._show_error(str(exc), self.openfocus_registration_panel)
-            return
-        reg_edits = {key: value for key, value in openfocus_values.items()
-                     if value != self._initial_registration_fields[key]}
-        if reg_edits:
-            draft['_registration_parameters_by_method'] = {
-                **getattr(w, '_registration_parameters_by_method', {}),
-                'openfocus': {**self._initial_openfocus, **reg_edits}}
+        if self.chk_experimental_features.isChecked():
+            try:
+                openfocus_values = self.openfocus_registration_panel.values()
+            except (TypeError, ValueError) as exc:
+                self._show_error(str(exc), self.openfocus_registration_panel)
+                return
+            reg_edits = {key: value for key, value in openfocus_values.items()
+                         if value != self._initial_registration_fields[key]}
+            if reg_edits:
+                draft['_registration_parameters_by_method'] = {
+                    **getattr(w, '_registration_parameters_by_method', {}),
+                    'openfocus': {**self._initial_openfocus, **reg_edits}}
         if not draft and not self._reports_choice_touched:
             self.accept()
             return
         auto_download = draft.pop('auto_download', None)
         include_beta = draft.pop('include_beta', None)
         share_usage = draft.pop('share_usage', None)
+        dev_community_enabled = draft.pop('dev_community_enabled', None)
+        danmaku_keys = (
+            'danmaku_enabled', 'danmaku_position', 'danmaku_font_size',
+            'danmaku_opacity_pct', 'danmaku_density', 'danmaku_translation_mode',
+        )
+        danmaku_changed = any(k in draft for k in danmaku_keys)
+        for k in danmaku_keys:
+            draft.pop(k, None)
+        gallery_download_dir = draft.pop('gallery_download_dir', None)
+        gallery_cache_dir = draft.pop('gallery_cache_dir', None)
+        gallery_cache_max_mb = draft.pop('gallery_cache_max_mb', None)
+        raw_dng_converter_path = draft.pop('raw_dng_converter_path', None)
+        gallery_storage_changed = (
+            gallery_download_dir is not None
+            or gallery_cache_dir is not None
+            or gallery_cache_max_mb is not None
+        )
         missing = object()
         previous = {key: getattr(w, key, missing) for key in draft}
         manager = getattr(w, "update_manager", None)
@@ -469,6 +1312,10 @@ class AdvancedSettingsDialog(QDialog):
                 settings.setValue(REPORTS_CHOICE_KEY, 'chosen')
             for key, value in draft.items():
                 setattr(w, key, value)
+            if "enable_ui_icc_preview" in draft:
+                setter = getattr(w, "set_ui_icc_preview", None)
+                if callable(setter):
+                    setter(draft["enable_ui_icc_preview"])
             if "_registration_parameters_by_method" in draft:
                 refresh = getattr(w, "refresh_registration_parameters", None)
                 if callable(refresh):
@@ -516,19 +1363,67 @@ class AdvancedSettingsDialog(QDialog):
             return
         apply_experimental = getattr(w, "apply_experimental_features", None)
         if 'experimental_features' in draft and callable(apply_experimental):
-            apply_experimental()
+            turned_off = self._initial_fields['experimental_features'] and not draft['experimental_features']
+            apply_experimental(fallback_to_stable=turned_off)
+        apply_legacy = getattr(w, "apply_legacy_features", None)
+        if 'legacy_features' in draft and callable(apply_legacy):
+            legacy_turned_off = self._initial_fields['legacy_features'] and not draft['legacy_features']
+            apply_legacy(fallback_to_modern=legacy_turned_off)
         if draft.get('auto_error_reports') is False:
             from ui.report_retry import discard_automatic_reports
             discard_automatic_reports()
         analytics = getattr(w, "usage_analytics", None)
         if analytics is not None and share_usage is not None:
             analytics.set_enabled(share_usage)
+        if dev_community_enabled is not None:
+            from core.developer_options import FEATURE_COMMUNITY, set_developer_feature_enabled
+            set_developer_feature_enabled(FEATURE_COMMUNITY, bool(dev_community_enabled))
+            apply_community = getattr(w, "apply_community_feature_state", None)
+            if callable(apply_community):
+                apply_community()
+        gallery = getattr(w, "gallery_controller", None)
+        if danmaku_changed:
+            from controllers.gallery_controller import persist_danmaku_settings
+            from widgets.danmaku_overlay import DanmakuSettings
+            new_danmaku = DanmakuSettings(
+                enabled=self.chk_danmaku_enabled.isChecked(),
+                position=str(self.combo_danmaku_position.currentData() or "top"),
+                font_size=int(self.spin_danmaku_font_size.value()),
+                opacity=int(self.spin_danmaku_opacity.value()) / 100.0,
+                density=str(self.combo_danmaku_density.currentData() or "medium"),
+                translation_mode=str(self.combo_danmaku_translation.currentData() or "auto"),
+            ).normalized()
+            if gallery is not None:
+                gallery.apply_danmaku_settings(new_danmaku, persist=True)
+            else:
+                persist_danmaku_settings(new_danmaku)
+        if raw_dng_converter_path is not None:
+            from core.raw_develop import load_raw_develop_settings, save_raw_develop_settings
+            updated_raw = load_raw_develop_settings()
+            updated_raw.external_dng_converter_path = raw_dng_converter_path
+            saved_raw = save_raw_develop_settings(updated_raw)
+            w.raw_develop_settings = saved_raw
+        if gallery_storage_changed:
+            if gallery is not None:
+                gallery.apply_storage_settings(
+                    download_dir=gallery_download_dir,
+                    cache_dir=gallery_cache_dir,
+                    cache_max_mb=gallery_cache_max_mb,
+                )
+            else:
+                from controllers.gallery_controller import persist_gallery_storage_settings
+                persist_gallery_storage_settings(
+                    download_dir=gallery_download_dir,
+                    cache_dir=gallery_cache_dir,
+                    cache_max_mb=gallery_cache_max_mb,
+                )
         from utils.logging_setup import log_action
         log_action("settings.applied", changed=sorted(
             key for key in draft if previous[key] != draft[key]),
             usage_enabled=self.chk_usage.isChecked())
-        processing = set(draft) - {'experimental_features', 'auto_error_reports', 'restore_last_stack',
-                                   'ask_load_scale', 'output_name_prefix', 'storage_directory'}
+        processing = set(draft) - {'experimental_features', 'legacy_features', 'auto_error_reports', 'restore_last_stack',
+                                   'ask_load_scale', 'output_name_prefix', 'output_filename_template',
+                                   'render_complete_sound', 'storage_directory'}
         if any(previous[key] != draft[key] for key in processing):
             mark_dirty = getattr(w, "_mark_project_dirty", None)
             if mark_dirty is not None:

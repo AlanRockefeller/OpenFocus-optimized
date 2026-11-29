@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -266,8 +267,10 @@ void of_fill_linear_axis_cpp(
 
 namespace {
 
-template <typename SampleT, typename Convert>
-double exposure_mean(const ArrayView& image, int num_threads, Convert convert) {
+// `fast_row(pixels, elems, &sum)` may sum a packed row with SIMD; it returns
+// false to request the element-by-element loop.
+template <typename SampleT, typename Convert, typename FastRow>
+double exposure_mean(const ArrayView& image, int num_threads, Convert convert, FastRow fast_row) {
     const int64_t height = image.shape[0];
     const int64_t width = image.shape[1];
     const int64_t channels = (image.ndim == 2) ? 1 : image.shape[2];
@@ -285,6 +288,7 @@ double exposure_mean(const ArrayView& image, int num_threads, Convert convert) {
     const bool packed_color = channels == 3 && image.stride[1] == 3
                               && (channel_stride == 1 || channel_stride == -1);
     using SumT = decltype(convert(SampleT{}));
+    const bool use_simd = simd::use_avx2() && width * take_c >= 32;
     auto sum_band = [&](int64_t start, int64_t stop) {
         SumT local = 0;
         for (int64_t y = start; y < stop; ++y) {
@@ -293,8 +297,11 @@ double exposure_mean(const ArrayView& image, int num_threads, Convert convert) {
             if (packed_gray || packed_color) {
                 const SampleT* pixels = (channel_stride == -1) ? row - 2 : row;
                 const int64_t elems = width * take_c;
-                for (int64_t i = 0; i < elems; ++i) {
-                    row_sum += convert(pixels[i]);
+                if (!(use_simd && fast_row(pixels, elems, &row_sum))) {
+                    row_sum = 0;
+                    for (int64_t i = 0; i < elems; ++i) {
+                        row_sum += convert(pixels[i]);
+                    }
                 }
             } else {
                 for (int64_t x = 0; x < width; ++x) {
@@ -337,6 +344,9 @@ double of_exposure_mean_cpp(
     if (image.itemsize == 1) {
         return exposure_mean<uint8_t>(image, num_threads, [](uint8_t value) {
             return static_cast<uint64_t>(value);
+        }, [](const uint8_t* pixels, int64_t elems, uint64_t* sum) {
+            *sum = simd::sum_u8_row_avx2(pixels, elems);
+            return true;
         });
     }
     if (normalize_uint16) {
@@ -345,10 +355,15 @@ double of_exposure_mean_cpp(
             constexpr float scale = 255.0f / 65535.0f;
             const float normalized = static_cast<float>(value) * scale;
             return static_cast<double>(normalized);
+        }, [](const uint16_t* pixels, int64_t elems, double* sum) {
+            return simd::sum_u16_normalized_row_avx2(pixels, elems, sum);
         });
     }
     return exposure_mean<uint16_t>(image, num_threads, [](uint16_t value) {
         return static_cast<uint64_t>(value);
+    }, [](const uint16_t* pixels, int64_t elems, uint64_t* sum) {
+        *sum = simd::sum_u16_row_avx2(pixels, elems);
+        return true;
     });
 }
 
@@ -846,6 +861,297 @@ void of_tile_finalize_cpp(
             }
         }
     }
+}
+
+void pack_png_scanlines_cpp(
+    const ArrayView& src,
+    const ArrayView& dst,
+    int num_threads
+) {
+    if (src.is_float || dst.is_float || dst.itemsize != 1
+            || (src.itemsize != 1 && src.itemsize != 2)
+            || (src.ndim != 2 && src.ndim != 3) || dst.ndim != 2) {
+        throw std::invalid_argument("Unsupported array layout for pack_png_scanlines");
+    }
+    const int64_t height = src.shape[0];
+    const int64_t width = src.shape[1];
+    const int64_t channels = (src.ndim == 2) ? 1 : src.shape[2];
+    if (channels != 1 && channels != 3 && channels != 4) {
+        throw std::invalid_argument("pack_png_scanlines supports 1, 3, or 4 channels");
+    }
+    const int64_t row_bytes = width * channels * src.itemsize;
+    if (dst.shape[0] != height || dst.shape[1] != row_bytes + 1) {
+        throw std::invalid_argument("Destination shape mismatch for pack_png_scanlines");
+    }
+    if (height <= 0 || width <= 0) {
+        return;
+    }
+    const int64_t src_stride = width * channels;
+    const int64_t dst_stride = row_bytes + 1;
+    const bool src_packed = (height == 1 || src.stride[0] == src_stride)
+        && (width == 1 || src.stride[1] == channels)
+        && (channels == 1 || src.stride[2] == 1);
+    const bool dst_packed = (height == 1 || dst.stride[0] == dst_stride) && dst.stride[1] == 1;
+    if (!src_packed || !dst_packed) {
+        throw std::invalid_argument("pack_png_scanlines requires C-contiguous arrays");
+    }
+    if (src.itemsize == 2 && reinterpret_cast<std::uintptr_t>(src.data) % alignof(uint16_t) != 0) {
+        throw std::invalid_argument("16-bit PNG samples require aligned storage");
+    }
+
+    const int threads = (height * row_bytes >= 262144) ? std::max(1, num_threads) : 1;
+    uint8_t* dst_base = static_cast<uint8_t*>(dst.data);
+
+    if (src.itemsize == 1) {
+        const uint8_t* src_base = static_cast<const uint8_t*>(src.data);
+        parallel_bands(height, 64, threads, [&](int64_t start, int64_t stop) {
+            for (int64_t y = start; y < stop; ++y) {
+                const uint8_t* sr = src_base + y * src_stride;
+                uint8_t* dr = dst_base + y * dst_stride;
+                dr[0] = 0;
+                uint8_t* out = dr + 1;
+                if (channels == 1) {
+                    std::memcpy(out, sr, static_cast<size_t>(width));
+                } else if (channels == 3) {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const uint8_t b = sr[x * 3];
+                        const uint8_t g = sr[x * 3 + 1];
+                        const uint8_t r = sr[x * 3 + 2];
+                        out[x * 3] = r;
+                        out[x * 3 + 1] = g;
+                        out[x * 3 + 2] = b;
+                    }
+                } else {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const uint8_t b = sr[x * 4];
+                        const uint8_t g = sr[x * 4 + 1];
+                        const uint8_t r = sr[x * 4 + 2];
+                        const uint8_t a = sr[x * 4 + 3];
+                        out[x * 4] = r;
+                        out[x * 4 + 1] = g;
+                        out[x * 4 + 2] = b;
+                        out[x * 4 + 3] = a;
+                    }
+                }
+            }
+        });
+    } else {
+        const uint16_t* src_base = static_cast<const uint16_t*>(src.data);
+        parallel_bands(height, 64, threads, [&](int64_t start, int64_t stop) {
+            for (int64_t y = start; y < stop; ++y) {
+                const uint16_t* sr = src_base + y * src_stride;
+                uint8_t* dr = dst_base + y * dst_stride;
+                dr[0] = 0;
+                uint8_t* out = dr + 1;
+                if (channels == 1) {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const uint16_t v = sr[x];
+                        out[x * 2] = static_cast<uint8_t>(v >> 8);
+                        out[x * 2 + 1] = static_cast<uint8_t>(v & 0xFF);
+                    }
+                } else if (channels == 3) {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const uint16_t b = sr[x * 3];
+                        const uint16_t g = sr[x * 3 + 1];
+                        const uint16_t r = sr[x * 3 + 2];
+                        out[x * 6] = static_cast<uint8_t>(r >> 8);
+                        out[x * 6 + 1] = static_cast<uint8_t>(r & 0xFF);
+                        out[x * 6 + 2] = static_cast<uint8_t>(g >> 8);
+                        out[x * 6 + 3] = static_cast<uint8_t>(g & 0xFF);
+                        out[x * 6 + 4] = static_cast<uint8_t>(b >> 8);
+                        out[x * 6 + 5] = static_cast<uint8_t>(b & 0xFF);
+                    }
+                } else {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const uint16_t b = sr[x * 4];
+                        const uint16_t g = sr[x * 4 + 1];
+                        const uint16_t r = sr[x * 4 + 2];
+                        const uint16_t a = sr[x * 4 + 3];
+                        out[x * 8] = static_cast<uint8_t>(r >> 8);
+                        out[x * 8 + 1] = static_cast<uint8_t>(r & 0xFF);
+                        out[x * 8 + 2] = static_cast<uint8_t>(g >> 8);
+                        out[x * 8 + 3] = static_cast<uint8_t>(g & 0xFF);
+                        out[x * 8 + 4] = static_cast<uint8_t>(b >> 8);
+                        out[x * 8 + 5] = static_cast<uint8_t>(b & 0xFF);
+                        out[x * 8 + 6] = static_cast<uint8_t>(a >> 8);
+                        out[x * 8 + 7] = static_cast<uint8_t>(a & 0xFF);
+                    }
+                }
+            }
+        });
+    }
+}
+
+void of_u16_to_display_u8_cpp(
+    const ArrayView& src,
+    const ArrayView& dst,
+    bool bgr_rev,
+    int num_threads
+) {
+    if (src.is_float || dst.is_float || src.is_signed || dst.is_signed
+            || src.itemsize != 2 || dst.itemsize != 1
+            || (src.ndim != 2 && src.ndim != 3) || dst.ndim != src.ndim
+            || reinterpret_cast<uintptr_t>(src.data) % alignof(uint16_t) != 0) {
+        throw std::invalid_argument("Unsupported array layout for of_u16_to_display_u8");
+    }
+    const int64_t height = src.shape[0];
+    const int64_t width = src.shape[1];
+    const int64_t channels = (src.ndim == 2) ? 1 : src.shape[2];
+    if (dst.shape[0] != height || dst.shape[1] != width
+            || (dst.ndim == 3 && dst.shape[2] != channels)) {
+        throw std::invalid_argument("Destination shape mismatch for of_u16_to_display_u8");
+    }
+    if (bgr_rev && (src.ndim != 3 || channels != 3)) {
+        throw std::invalid_argument("bgr_rev requires 3-channel 3D arrays");
+    }
+    if (height <= 0 || width <= 0 || channels <= 0) {
+        return;
+    }
+    const int64_t count = height * width * channels;
+    const int threads = (count >= 65536) ? std::max(1, num_threads) : 1;
+    const bool packed = ((src.ndim == 2 && src.stride[1] == 1 && dst.stride[1] == 1)
+                         || (src.ndim == 3 && src.stride[2] == 1 && src.stride[1] == channels
+                             && dst.stride[2] == 1 && dst.stride[1] == channels));
+    const int64_t row_elems = width * channels;
+
+    // Exact identity for all v in [0, 65535]: (v + 128) / 257 == ((v + 128) * 65281) >> 24
+    // because 257 * 65281 = 16777217 = 2^24 + 1.
+    parallel_bands(height, 128, threads, [&](int64_t start, int64_t stop) {
+        for (int64_t y = start; y < stop; ++y) {
+            if (packed && !bgr_rev) {
+                const uint16_t* sr = static_cast<const uint16_t*>(src.data) + y * src.stride[0];
+                uint8_t* dr = static_cast<uint8_t*>(dst.data) + y * dst.stride[0];
+                int64_t i = 0;
+#ifdef OPENFOCUS_HAS_SSE2
+                const __m128i v_128 = _mm_set1_epi32(128);
+                const __m128i v_mul = _mm_set1_epi32(65281);
+                const __m128i v_zero = _mm_setzero_si128();
+                for (; i + 8 <= row_elems; i += 8) {
+                    __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + i));
+                    __m128i lo = _mm_add_epi32(_mm_unpacklo_epi16(x, v_zero), v_128);
+                    __m128i hi = _mm_add_epi32(_mm_unpackhi_epi16(x, v_zero), v_128);
+                    // Unsigned 32-bit multiply via mullo/mul_epu32 (all values < 65664).
+                    // Use SSE2-only _mm_mul_epu32 on even/odd lanes for maximum portability.
+                    __m128i lo_e = _mm_srli_epi64(_mm_mul_epu32(lo, v_mul), 24);
+                    __m128i lo_o = _mm_srli_epi64(_mm_mul_epu32(_mm_srli_si128(lo, 4), v_mul), 24);
+                    __m128i lo_q = _mm_or_si128(
+                        _mm_and_si128(lo_e, _mm_set1_epi64x(0x00000000FFFFFFFFLL)),
+                        _mm_slli_si128(_mm_and_si128(lo_o, _mm_set1_epi64x(0x00000000FFFFFFFFLL)), 4));
+                    __m128i hi_e = _mm_srli_epi64(_mm_mul_epu32(hi, v_mul), 24);
+                    __m128i hi_o = _mm_srli_epi64(_mm_mul_epu32(_mm_srli_si128(hi, 4), v_mul), 24);
+                    __m128i hi_q = _mm_or_si128(
+                        _mm_and_si128(hi_e, _mm_set1_epi64x(0x00000000FFFFFFFFLL)),
+                        _mm_slli_si128(_mm_and_si128(hi_o, _mm_set1_epi64x(0x00000000FFFFFFFFLL)), 4));
+                    __m128i p16 = _mm_packs_epi32(lo_q, hi_q);
+                    __m128i p8 = _mm_packus_epi16(p16, p16);
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(dr + i), p8);
+                }
+#endif
+                for (; i < row_elems; ++i) {
+                    dr[i] = static_cast<uint8_t>(((static_cast<uint32_t>(sr[i]) + 128u) * 65281u) >> 24);
+                }
+            } else if (packed && bgr_rev) {
+                const uint16_t* sr = static_cast<const uint16_t*>(src.data) + y * src.stride[0];
+                uint8_t* dr = static_cast<uint8_t*>(dst.data) + y * dst.stride[0];
+                for (int64_t x = 0; x < width; ++x) {
+                    const int64_t o = x * 3;
+                    dr[o] = static_cast<uint8_t>(((static_cast<uint32_t>(sr[o + 2]) + 128u) * 65281u) >> 24);
+                    dr[o + 1] = static_cast<uint8_t>(((static_cast<uint32_t>(sr[o + 1]) + 128u) * 65281u) >> 24);
+                    dr[o + 2] = static_cast<uint8_t>(((static_cast<uint32_t>(sr[o]) + 128u) * 65281u) >> 24);
+                }
+            } else {
+                for (int64_t x = 0; x < width; ++x) {
+                    if (bgr_rev) {
+                        for (int64_t c = 0; c < 3; ++c) {
+                            const uint32_t v = static_cast<uint32_t>(read_u_idx(src, y, x, 2 - c));
+                            write_sample(dst, y, x, c, static_cast<int64_t>(((v + 128u) * 65281u) >> 24));
+                        }
+                    } else {
+                        for (int64_t c = 0; c < channels; ++c) {
+                            const uint32_t v = static_cast<uint32_t>(read_u_idx(src, y, x, c));
+                            write_sample(dst, y, x, c, static_cast<int64_t>(((v + 128u) * 65281u) >> 24));
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+void of_bgr_to_rgb_cpp(
+    const ArrayView& src,
+    const ArrayView& dst,
+    int num_threads
+) {
+    if (src.is_float || dst.is_float || src.is_signed || dst.is_signed
+            || src.itemsize != dst.itemsize || (src.itemsize != 1 && src.itemsize != 2)
+            || src.ndim != 3 || dst.ndim != 3 || src.shape[2] != 3 || dst.shape[2] != 3
+            || (src.itemsize == 2 && (reinterpret_cast<uintptr_t>(src.data) % alignof(uint16_t) != 0
+                                     || reinterpret_cast<uintptr_t>(dst.data) % alignof(uint16_t) != 0))) {
+        throw std::invalid_argument("Unsupported array layout for of_bgr_to_rgb");
+    }
+    const int64_t height = src.shape[0];
+    const int64_t width = src.shape[1];
+    if (dst.shape[0] != height || dst.shape[1] != width) {
+        throw std::invalid_argument("Destination shape mismatch for of_bgr_to_rgb");
+    }
+    if (height <= 0 || width <= 0) {
+        return;
+    }
+    const int threads = (height * width >= 65536) ? std::max(1, num_threads) : 1;
+    const bool packed = (src.stride[2] == 1 && src.stride[1] == 3
+                         && dst.stride[2] == 1 && dst.stride[1] == 3);
+    parallel_bands(height, 128, threads, [&](int64_t start, int64_t stop) {
+        for (int64_t y = start; y < stop; ++y) {
+            if (src.itemsize == 1) {
+                if (packed) {
+                    const uint8_t* sr = static_cast<const uint8_t*>(src.data) + y * src.stride[0];
+                    uint8_t* dr = static_cast<uint8_t*>(dst.data) + y * dst.stride[0];
+                    for (int64_t x = 0; x < width; ++x) {
+                        const int64_t o = x * 3;
+                        const uint8_t b = sr[o];
+                        const uint8_t g = sr[o + 1];
+                        const uint8_t r = sr[o + 2];
+                        dr[o] = r;
+                        dr[o + 1] = g;
+                        dr[o + 2] = b;
+                    }
+                } else {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const int64_t b = read_u_idx(src, y, x, 0);
+                        const int64_t g = read_u_idx(src, y, x, 1);
+                        const int64_t r = read_u_idx(src, y, x, 2);
+                        write_sample(dst, y, x, 0, r);
+                        write_sample(dst, y, x, 1, g);
+                        write_sample(dst, y, x, 2, b);
+                    }
+                }
+            } else {
+                if (packed) {
+                    const uint16_t* sr = static_cast<const uint16_t*>(src.data) + y * src.stride[0];
+                    uint16_t* dr = static_cast<uint16_t*>(dst.data) + y * dst.stride[0];
+                    for (int64_t x = 0; x < width; ++x) {
+                        const int64_t o = x * 3;
+                        const uint16_t b = sr[o];
+                        const uint16_t g = sr[o + 1];
+                        const uint16_t r = sr[o + 2];
+                        dr[o] = r;
+                        dr[o + 1] = g;
+                        dr[o + 2] = b;
+                    }
+                } else {
+                    for (int64_t x = 0; x < width; ++x) {
+                        const int64_t b = read_u_idx(src, y, x, 0);
+                        const int64_t g = read_u_idx(src, y, x, 1);
+                        const int64_t r = read_u_idx(src, y, x, 2);
+                        write_sample(dst, y, x, 0, r);
+                        write_sample(dst, y, x, 1, g);
+                        write_sample(dst, y, x, 2, b);
+                    }
+                }
+            }
+        }
+    });
 }
 
 }  // namespace openfocus

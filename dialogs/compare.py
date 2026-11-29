@@ -15,6 +15,7 @@ from core.compare_worker import AlignmentWorker, PreviewWorker, DisplayWorker
 from core.source_previews import DISPLAY_REGION_MAX_SIDE, SourcePreviewWorker, SourceRegionWorker
 from core.source_frames import PREVIEW_EDGE, ProcessedFrame, SourceFrame, display_image, preview_ready
 from locales import trans
+from ui.context_help import register_help_target
 from utils.frame_pixels import BoundedPreviewWorker
 from utils.image_utils import cv2_to_pixmap
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH
@@ -128,6 +129,7 @@ class CompareDialog(QDialog):
         # Original (unquantised for display) arrays, keyed by method, so a
         # candidate can be adopted without reading pixels back from a pixmap.
         self._full_results = {}
+        self._reused_full = {}
         self._selected_method = ""
         self._published = False
         self._publishing = False
@@ -143,12 +145,18 @@ class CompareDialog(QDialog):
             "compare/preview_size", DEFAULT_DETAIL_SIZE, type=int)))
         self._auto_enabled = False
         self._closing = False
+        self._finalized = False
         self._close_code = QDialog.DialogCode.Rejected
         self._ref_index = 0
         self._shared = self._collect_shared_settings()
         self._source_revision = int(getattr(window_main, "source_revision", 0))
+        self._source_content_revision = int(getattr(window_main, "source_content_revision", 0))
         self._workspace_outputs = [record for record in workspace_fusions(window_main)
-            if record.context.matches_stack(self._source_revision, self._source_indices)]
+            if record.context.matches_stack(
+                self._source_revision,
+                self._source_indices,
+                content_revision=self._source_content_revision,
+            )]
         manager = getattr(window_main, "label_manager", None)
         frame_ids = manager.frame_ids("input") if manager is not None else []
         self._frame_ids = [frame_ids[i] for i in self._source_indices] if frame_ids else None
@@ -183,16 +191,19 @@ class CompareDialog(QDialog):
                   if hasattr(window_main, 'current_fusion_method') else FUSION_DEFAULT)
         if method == 'none':
             method = self._first_available_method()
-        box = self._checks[method]
+        box = self._checks.get(method)
         self._reuse_workspace_outputs()
         self._show_frame(0)
         if self._selected_methods():
-            self._methods_changed(True)
+            self._sync_method_panels()
+            self._refresh_panes()
+            self.btn_run.setEnabled(len(self._raw_frames) >= 2)
+            self._update_adopt_actions()
             self._preview_timer.stop()
             self._set_idle()
-        elif box.isEnabled():
+        elif box is not None and box.isEnabled():
             box.setChecked(True)
-        else:
+        elif box is not None:
             self.param_scroll.setVisible(False)
             self.btn_run.setEnabled(False)
             self.status_label.setText(box.property('unavailableReason'))
@@ -238,13 +249,14 @@ class CompareDialog(QDialog):
 
     def _collect_shared_settings(self):
         window = self.window_main
+        reg_width = getattr(window, "reg_downscale_width", 1024)
         settings = {
             "use_gpu": bool(getattr(window, "use_gpu", False)),
             "tile_enabled": bool(getattr(window, "tile_enabled", True)),
             "ai_batch_size": max(1, int(getattr(window, "ai_batch_size", 2))),
             "thread_count": max(0, int(getattr(window, "thread_count", 0))),
             "resource_preference": getattr(window, "resource_preference", "balanced"),
-            "reg_downscale_width": int(getattr(window, "reg_downscale_width", 1024)),
+            "reg_downscale_width": int(reg_width) if reg_width is not None else None,
             "exposure_match": bool(getattr(window, "exposure_match", False)),
             "sharpen_output": bool(getattr(window, "sharpen_output", False)),
             "sharpen_strength": getattr(window, "sharpen_strength", DEFAULT_SHARPEN_STRENGTH),
@@ -257,10 +269,16 @@ class CompareDialog(QDialog):
         settings['method_options'] = {}
         getter = getattr(window, 'brightness_option_for', None)
         for spec in fusion_algorithms():
-            base_correct = (bool(getter('base_correct', spec.id)) if callable(getter)
-                            else spec.default_base_correct)
+            if callable(getter):
+                exp_match = bool(getter('exposure_match', spec.id))
+                base_correct = bool(getter('base_correct', spec.id))
+            else:
+                exp_match = (bool(window.exposure_match) if hasattr(window, 'exposure_match')
+                             else spec.default_exposure_match)
+                base_correct = (bool(window.base_frame_correct) if hasattr(window, 'base_frame_correct')
+                                else spec.default_base_correct)
             settings['method_options'][spec.id] = {
-                'exposure_match': bool(getter('exposure_match', spec.id)) if callable(getter) else spec.default_exposure_match,
+                'exposure_match': exp_match,
                 'base_frame': ('first' if spec.id in ('openfocus_a', 'openfocus_b', 'openfocus_c')
                                else 'last') if base_correct else 'none',
             }
@@ -290,8 +308,12 @@ class CompareDialog(QDialog):
         self._checks = {}
         # Same family order and captions as the main/batch/depth selectors, so
         # a method keeps its familiar neighbour and family.
-        from ui.algorithm_combo import fusion_method_groups
-        for label, members in fusion_method_groups():
+        from ui.algorithm_combo import fusion_method_groups, visible_fusion_algorithms
+        current_method = (self.window_main.current_fusion_method()
+                          if hasattr(self.window_main, 'current_fusion_method') else None)
+        for label, members in fusion_method_groups(
+            visible_fusion_algorithms(self.window_main, include_current=current_method)
+        ):
             header = QLabel(label)
             header.setObjectName("sectionLabel")
             methods_layout.addWidget(header)
@@ -523,6 +545,21 @@ class CompareDialog(QDialog):
         primary_actions.add(close_button)
         actions_row.addWidget(primary_actions)
         outer.addLayout(actions_row)
+        register_help_target(methods_host, "compare_methods")
+        register_help_target(self.btn_run, "compare_methods")
+        register_help_target(self.align_combo, "compare_methods")
+        register_help_target(self.registration_parameter_panel, "registration")
+        register_help_target(self.param_scroll, "compare_methods")
+        register_help_target(self.mode_combo, "compare_view")
+        register_help_target(self.view_combo, "compare_view")
+        register_help_target(self.ref_canvas, "compare_view")
+        register_help_target(self.preview_size_slider, "compare_view")
+        register_help_target(self.preview_size_spin, "compare_view")
+        register_help_target(self.result_scroll, "compare_view")
+        register_help_target(self.btn_verify, "compare_adopt")
+        register_help_target(self.btn_retry, "compare_adopt")
+        register_help_target(self.btn_adopt_params, "compare_adopt")
+        register_help_target(self.btn_adopt_output, "compare_adopt")
         self._layout_timer.start(0)
 
     def _initial_params(self, method):
@@ -562,25 +599,44 @@ class CompareDialog(QDialog):
     def _selected_methods(self):
         return [m for m, check in self._checks.items() if check.isChecked()]
 
-    def _methods_changed(self, _checked):
-        selected = self._selected_methods()
-        for method in set(self._results) - set(selected):
-            self._results.pop(method, None)
-            self._full_results.pop(method, None)
-            self._errors.pop(method, None)
-            self._canvases[method].set_result(None, None)
-            worker = self._display_workers.get(method)
+    def _cancel_display_workers(self, methods=None):
+        targets = (self._display_workers.values() if methods is None
+                   else (self._display_workers.get(m) for m in methods))
+        for worker in tuple(targets):
             if worker is not None:
                 worker.cancel()
-        reverse = self._registration_is_reversed(selected)
-        if reverse != self._reverse_registration:
-            self._reverse_registration = reverse
-            self._invalidate_alignment()
+
+    def _clear_compare_results(self):
+        self._stale_methods.update(self._results)
+        self._cancel_display_workers()
+        self._results.clear()
+        self._full_results.clear()
+        self._reused_full.clear()
+        self._errors.clear()
+
+    def _sync_method_panels(self):
+        selected = self._selected_methods()
         for method, group in self._param_rows.items():
             group.setVisible(method in selected)
         self.param_scroll.setVisible(any(method in self._param_rows for method in selected))
         self.param_host.relayout()
         self._layout_timer.start(0)
+
+    def _methods_changed(self, _checked):
+        selected = self._selected_methods()
+        deselected = set(self._results) - set(selected)
+        for method in deselected:
+            self._results.pop(method, None)
+            self._full_results.pop(method, None)
+            self._reused_full.pop(method, None)
+            self._errors.pop(method, None)
+            self._canvases[method].set_result(None, None)
+        self._cancel_display_workers(deselected)
+        reverse = self._registration_is_reversed(selected)
+        if reverse != self._reverse_registration:
+            self._reverse_registration = reverse
+            self._invalidate_alignment()
+        self._sync_method_panels()
         self._request_changed()
 
     def _params_changed(self, method, values):
@@ -591,6 +647,7 @@ class CompareDialog(QDialog):
         self._results.pop(method, None)
         self._stale_methods.add(method)
         self._full_results.pop(method, None)
+        self._reused_full.pop(method, None)
         self._errors.pop(method, None)
         self._update_adopt_actions()
         self._request_changed()
@@ -614,7 +671,8 @@ class CompareDialog(QDialog):
                 else desktop_registration_parameters(method))
         self._editing_alignment = method
         specs = registration_parameter_specs(method)
-        self.registration_parameter_panel.set_parameters(specs, self._registration_drafts[method])
+        with QSignalBlocker(self.registration_parameter_panel):
+            self.registration_parameter_panel.set_parameters(specs, self._registration_drafts[method])
         self.registration_parameter_panel.setVisible(method != 'openfocus' and bool(self.registration_parameter_panel.editors))
         self._shared['registration_parameters'] = dict(self._registration_drafts[method])
 
@@ -629,25 +687,67 @@ class CompareDialog(QDialog):
         self._request_changed()
 
     def _invalidate_alignment(self):
-        self._stale_methods.update(self._results)
         self._epoch += 1
         self._aligned_frames = None
         self._frames = self._raw_frames
-        self._results.clear()
-        self._full_results.clear()
-        self._errors.clear()
+        self._reused_full.clear()
+        self._clear_compare_results()
         self._show_frame(self._ref_index)
         self._update_adopt_actions()
 
     def _mode_changed(self, _index):
         roi = bool(self.mode_combo.currentData())
         self.preview_note.setVisible(roi)
-        self._stale_methods.update(self._results)
-        self._results.clear()
-        self._full_results.clear()
+        if self._closing:
+            return
+        self._revision += 1
+        if self._worker is not None:
+            self._worker.cancel()
+        region = self.ref_canvas.region()
+        selected = self._selected_methods()
+        preserved = {}
+        for method in selected:
+            entry = self._results.get(method)
+            full_entry = self._full_result_entry(method)
+            if roi:
+                source = entry if (entry is not None and entry.get('full')) else full_entry
+                if (source is not None and region is not None
+                        and _contains(source['bounds'], region)
+                        and source['key'][:1] == (self._epoch,)
+                        and source['key'][2:4] == self._result_key(method)[2:4]):
+                    preserved[method] = {
+                        'key': self._result_key(method),
+                        'image': source['image'],
+                        'bounds': source['bounds'],
+                        'full': False,
+                        'record': source.get('record'),
+                        'display': None,
+                        'fusion_details': source.get('fusion_details'),
+                    }
+            elif full_entry is not None and full_entry['key'] == self._result_key(method):
+                preserved[method] = full_entry
+        for method in set(self._results) - set(preserved):
+            self._stale_methods.add(method)
+        self._cancel_display_workers()
+        self._results = preserved
         self._errors.clear()
+        if len(self._raw_frames) >= 2:
+            self._reuse_workspace_outputs(selected)
         self._update_adopt_actions()
-        self._request_changed()
+        if len(self._raw_frames) < 2:
+            self.status_label.setText(trans.t("depth_need_two_frames").format(n=len(self._raw_frames)))
+        pending = self._pending_methods(selected) if len(self._raw_frames) >= 2 else []
+        if pending:
+            self._auto_enabled = True
+            self._refresh_panes()
+            self.btn_run.setEnabled(True)
+            self._preview_timer.start(180)
+        else:
+            self._auto_enabled = False
+            self._preview_timer.stop()
+            self._refresh_panes()
+            self.btn_run.setEnabled(len(self._raw_frames) >= 2 and bool(selected))
+            self._set_idle()
 
     def _show_frame(self, index):
         self._cancel_source_previews()
@@ -707,7 +807,8 @@ class CompareDialog(QDialog):
         size = (frame.shape[1], frame.shape[0])
         with QSignalBlocker(self.ref_canvas):
             self.ref_canvas.set_pixmap(cv2_to_pixmap(image) if image is not None else None,
-                                       source_size=size, preview_only=isinstance(frame, (SourceFrame, ProcessedFrame)))
+                                       source_size=size, preview_only=isinstance(frame, (SourceFrame, ProcessedFrame)),
+                                       preserve_tiles=True)
         self._refresh_reference_viewport()
 
     def _source_preview_ready(self, request, index, identity, _thumbnail):
@@ -724,7 +825,7 @@ class CompareDialog(QDialog):
 
     def _reference_preview_published(self):
         self._refresh_panes()
-        if self._auto_enabled and self._worker is None:
+        if self._auto_enabled and self._worker is None and self._pending_methods():
             self._preview_timer.start(0)
 
     def _source_preview_failed(self, request, message):
@@ -734,9 +835,12 @@ class CompareDialog(QDialog):
 
     def _source_preview_finished(self):
         worker = self.sender()
+        if worker is None:
+            return
         self._source_preview_workers.pop(worker, None)
         if (isinstance(worker, BoundedPreviewWorker) and not self._closing
-                and worker.key == self._source_preview_generation):
+                and worker.key == self._source_preview_generation
+                and 0 <= self._ref_index < len(self._frames)):
             if worker.error:
                 self._source_preview_failed(worker.key, worker.error)
             else:
@@ -755,7 +859,10 @@ class CompareDialog(QDialog):
         self._viewport_tiles = tiles
         self._viewport_next = 0
         self._viewport_request = None
-        self.ref_canvas.clear_tiles()
+        if tiles:
+            self.ref_canvas.stash_tiles()
+        else:
+            self.ref_canvas.clear_tiles()
         self.ref_canvas.set_native_status(trans.t('native_detail_loading') if tiles else '')
         self.ref_canvas.setToolTip(trans.t('compare_hint'))
         if tiles:
@@ -765,6 +872,7 @@ class CompareDialog(QDialog):
 
     def _submit_reference_tile(self):
         if self._viewport_next >= len(self._viewport_tiles):
+            self.ref_canvas.clear_retained_tiles()
             self.ref_canvas.set_native_status('')
             return
         worker = self._reference_worker
@@ -800,6 +908,7 @@ class CompareDialog(QDialog):
         if (self._closing or generation != self._source_preview_generation
                 or self._reference_worker is None or self._reference_worker.cancelled):
             return
+        self.ref_canvas.clear_retained_tiles()
         self.ref_canvas.set_native_status(trans.t('msg_display_error_title'))
         self.ref_canvas.setToolTip(message)
         self._viewport_next = len(self._viewport_tiles)
@@ -842,101 +951,284 @@ class CompareDialog(QDialog):
     def _region_changed(self, _region):
         if self._closing:
             return
+        methods = self._selected_methods()
+        if self.mode_combo.currentData():
+            region = self.ref_canvas.region()
+            if region is not None:
+                for method in methods:
+                    entry = self._results.get(method)
+                    if entry is not None and _contains(entry['bounds'], region):
+                        expected = self._result_key(method)
+                        if entry['key'][:-1] == expected[:-1]:
+                            entry['key'] = expected
+                if len(self._raw_frames) >= 2 and self._pending_methods(methods):
+                    self._reuse_workspace_outputs(methods)
         self._refresh_panes()
         if not self.mode_combo.currentData() or self._worker_kind == 'alignment':
             return
         self._update_adopt_actions()
-        methods = self._selected_methods()
-        if len(self._raw_frames) >= 2 and any(not self._result_is_current(m) for m in methods):
+        if len(self._raw_frames) >= 2 and self._pending_methods(methods):
             self._auto_enabled = True
             # Let the running request finish and take the latest geometry at
             # the next start. Restarting on each mouse event starves the preview.
             if not self._preview_timer.isActive():
                 self._preview_timer.start()
+        elif self._worker is None:
+            self._auto_enabled = False
+            self._preview_timer.stop()
+            self._set_idle()
 
-    def _reuse_workspace_outputs(self, methods=None):
-        if (not self._workspace_outputs or len(self._raw_frames) < 2
-                or not selected_item_enabled(self.align_combo)
-                or (not experimental_enabled(self.window_main)
-                    and alignment_is_experimental(self.align_combo.currentData()))):
-            return
-        opening = methods is None
-        pending = ({m for m, box in self._checks.items() if box.isEnabled()} if opening
-                   else {m for m in methods if not self._result_is_current(m)})
-        had_alignment = self._aligned_frames is not None
-        alignment = self.align_combo.currentData()
-        roi = bool(self.mode_combo.currentData())
+    def _workspace_record_params(self, record):
+        context = record.context
+        method = context.algorithm
+        spec = get_fusion(method)
+        options = context.parameters
+        details_options = (dict(context.fusion_details.options)
+                           if context.fusion_details is not None else {})
+        brightness = self._shared['method_options'][method]
+        ctx_exp = bool(options['exposure_match'] if 'exposure_match' in options
+                       else details_options.get('exposure_match', False))
+        if 'base_frame' in options:
+            ctx_base = options.get('base_frame', 'none')
+        elif 'base_correct' in options:
+            ctx_base = (('first' if method in ('openfocus_a', 'openfocus_b', 'openfocus_c')
+                         else 'last') if options.get('base_correct') else 'none')
+        elif 'base_frame' in details_options:
+            ctx_base = details_options['base_frame']
+        else:
+            ctx_base = 'none'
         strength = self._shared['sharpen_strength'] if self._shared['sharpen_output'] else 0
-        records = self._workspace_outputs
+        ctx_sharpen = options.get('sharpen_output', details_options.get('sharpen_output', False))
+        saved_strength = (options.get('sharpen_strength',
+                                      details_options.get('sharpen_strength', DEFAULT_SHARPEN_STRENGTH))
+                          if ctx_sharpen else 0)
+        if (ctx_exp != brightness['exposure_match']
+                or ctx_base != brightness['base_frame']
+                or saved_strength != strength):
+            return None
+        if (options.get('defect_mask_path') or options.get('sensor_denoise')
+                or details_options.get('defect_mask') or details_options.get('sensor_denoise')):
+            return None
+        if 'sort_mode' in options:
+            ctx_sort = options.get('sort_mode', 'asc')
+        elif 'stack_reverse_order' in options:
+            ctx_sort = 'desc' if options.get('stack_reverse_order') else 'asc'
+        elif 'reverse_order' in details_options:
+            ctx_sort = 'desc' if details_options.get('reverse_order') else 'asc'
+        else:
+            ctx_sort = 'asc'
+        if spec.sort_frames and ctx_sort != self._shared['sort_mode']:
+            return None
+        saved = options.get('fusion_parameters')
+        if saved is None and context.fusion_details is not None:
+            saved = dict(context.fusion_details.parameters)
+        if saved is None:
+            saved = options
+        if not isinstance(saved, Mapping):
+            return None
+        try:
+            params = resolve_fusion_parameters(
+                method, {p.key: saved[p.key] for p in spec.parameters if p.key in saved})
+        except ValueError:
+            return None
+        if method in self._edited_parameters and self._method_params[method] != params:
+            return None
+        return params
+
+    def _registration_matches(self, context, alignment, reg_params, downscale, reverse):
+        steps = alignment_steps(alignment)
+        if steps != context.alignment_steps:
+            return False
+        if context.frames:
+            if (len(context.frames) != len(self._raw_frames)
+                    or any(frame.aligned != bool(steps) for frame in context.frames)):
+                return False
+        if not steps:
+            return True
+        from core.workers import _ordered_openfocus_registration
+        ctx_reg = desktop_registration_parameters(
+            alignment, context.parameters.get('registration_parameters'))
+        cur_reg = desktop_registration_parameters(alignment, reg_params)
+        if ctx_reg != cur_reg:
+            return False
+        if ('reg_downscale_width' in context.parameters
+                and context.parameters.get('reg_downscale_width') != downscale):
+            return False
+        return (_ordered_openfocus_registration(
+            steps, context.algorithm, context.parameters.get('sort_mode', 'asc')) == reverse)
+
+    def _adopt_workspace_alignment(self, pending, roi):
+        by_method = {}
+        for record in self._workspace_outputs:
+            context = record.context
+            method = context.algorithm
+            if method not in pending or method in by_method:
+                continue
+            if self._workspace_record_params(record) is None:
+                continue
+            if context.frames and (
+                    len(context.frames) != len(self._raw_frames)
+                    or any(frame.aligned != bool(context.alignment_steps)
+                           for frame in context.frames)):
+                continue
+            if self._workspace_geometry(record, roi, aligned=bool(context.alignment_steps)) is None:
+                continue
+            by_method[method] = record
+        if not by_method:
+            return None
+        steps_set = {rec.context.alignment_steps for rec in by_method.values()}
+        if len(steps_set) != 1:
+            return None
+        target_steps = next(iter(steps_set))
+        target_align = next(
+            (self.align_combo.itemData(i) for i in range(self.align_combo.count())
+             if alignment_steps(self.align_combo.itemData(i)) == target_steps),
+            None,
+        )
+        idx = self.align_combo.findData(target_align) if target_align is not None else -1
+        model_item = self.align_combo.model().item(idx) if idx >= 0 else None
+        can_select = (
+            target_align is not None and idx >= 0
+            and (model_item is None or model_item.isEnabled())
+            and (experimental_enabled(self.window_main)
+                 or not alignment_is_experimental(target_align))
+        )
+        newest_ctx = next(iter(by_method.values())).context
+        if can_select:
+            reg_params = desktop_registration_parameters(
+                target_align, newest_ctx.parameters.get('registration_parameters'))
+            downscale = newest_ctx.parameters.get(
+                'reg_downscale_width', self._shared['reg_downscale_width'])
+            with QSignalBlocker(self.align_combo):
+                self.align_combo.setCurrentIndex(idx)
+            self._registration_drafts[target_align] = dict(reg_params)
+            self._sync_registration_parameters()
+            self._shared['reg_downscale_width'] = downscale
+            return target_align, reg_params, downscale, True
+        return target_steps, None, None, False
+
+    def _apply_workspace_reuses(self, records, pending, roi, *, opening,
+                                alignment, reg_params, downscale, adopt_grid,
+                                check_registration=True):
+        matched = 0
+        had_alignment = self._aligned_frames is not None
         if alignment != 'none' and not had_alignment:
-            # Prefer a complete registration grid before considering a result
-            # whose fusion may have trimmed the edges of its aligned frames.
-            records = sorted(records, key=lambda record: record.context.algorithm == 'dct')
+            # Prefer a complete registration grid and reverse-ordered OpenFocus
+            # methods before considering a trimmed or forward-only result.
+            records = sorted(
+                records,
+                key=lambda record: (
+                    record.context.algorithm == 'dct',
+                    not self._registration_is_reversed([record.context.algorithm])
+                    if opening and not self._results else False,
+                ),
+            )
         for record in records:
             context = record.context
             method = context.algorithm
             if method not in pending:
                 continue
-            options = context.parameters
-            brightness = self._shared['method_options'][method]
-            saved_strength = (options.get('sharpen_strength', DEFAULT_SHARPEN_STRENGTH)
-                              if options.get('sharpen_output') else 0)
-            if (bool(options.get('exposure_match')) != brightness['exposure_match']
-                    or options.get('base_frame', 'none') != brightness['base_frame']
-                    or saved_strength != strength):
+            params = self._workspace_record_params(record)
+            if params is None:
                 continue
             reverse = (self._registration_is_reversed([method]) if opening and not self._results
                        else self._reverse_registration)
-            if not context.matches_registration(alignment, self._shared['registration_parameters'],
-                                                self._shared['reg_downscale_width'], reverse):
+            if check_registration and not self._registration_matches(
+                    context, alignment, reg_params, downscale, reverse):
                 continue
-            if context.parameters.get('defect_mask_path') or context.parameters.get('sensor_denoise'):
-                continue
-            spec = get_fusion(method)
-            if (spec.sort_frames and
-                    context.parameters.get('sort_mode', 'asc') != self._shared['sort_mode']):
-                continue
-            if (len(context.frames) != len(self._raw_frames)
-                    or any(frame.aligned != (alignment != 'none') for frame in context.frames)):
-                continue
-            candidate = self._workspace_geometry(record, roi)
+            candidate = self._workspace_geometry(
+                record, roi, aligned=bool(context.alignment_steps))
             if candidate is None:
                 continue
             image, bounds, aligned_grid = candidate
-            saved = context.parameters.get('fusion_parameters', context.parameters)
-            if not isinstance(saved, Mapping) or not all(p.key in saved for p in spec.parameters):
+            if not adopt_grid and context.roi_rect is not None:
                 continue
-            try:
-                params = resolve_fusion_parameters(method, {p.key: saved[p.key] for p in spec.parameters})
-            except ValueError:
-                continue
-            if method in self._edited_parameters and self._method_params[method] != params:
-                continue
-            if opening:
+            if opening and check_registration:
                 self._reverse_registration = reverse
+            if opening:
                 with QSignalBlocker(self._checks[method]):
                     self._checks[method].setChecked(True)
             if self._method_params[method] != params:
                 self._method_params[method] = params
-                self._parameter_panels[method].set_parameters(spec.parameters, params)
+                if method in self._parameter_panels:
+                    self._parameter_panels[method].set_parameters(
+                        get_fusion(method).parameters, params)
             previous = self._results.get(method)
-            self._results[method] = {
+            entry = {
                 'key': self._result_key(method), 'image': image, 'bounds': bounds,
                 'full': not roi, 'record': record,
                 'display': (previous.get('display') if previous and previous.get('record') is record
                             else None),
+                'fusion_details': getattr(record, 'fusion_details', None),
             }
+            self._results[method] = entry
+            if not roi:
+                self._reused_full[method] = entry
+            elif context.roi_rect is None:
+                full_key = (self._epoch, False, tuple(sorted(self._method_params[method].items())),
+                            self._shared['sharpen_strength'] if self._shared['sharpen_output'] else 0,
+                            None)
+                self._reused_full[method] = {**entry, 'key': full_key, 'full': True}
             self._errors.pop(method, None)
             pending.remove(method)
-            if aligned_grid:
+            matched += 1
+            if adopt_grid and aligned_grid:
                 self._aligned_frames = [frame.image for frame in context.frames]
                 self._frames = self._aligned_frames
             if not pending:
                 break
+        return matched
+
+    def _reuse_workspace_outputs(self, methods=None):
+        if not self._workspace_outputs or len(self._raw_frames) < 2:
+            return
+        opening = methods is None
+        pending = ({m for m, box in self._checks.items() if box.isEnabled()} if opening
+                   else {m for m in methods if not self._result_is_current(m)})
+        if not pending:
+            return
+        had_alignment = self._aligned_frames is not None
+        alignment = self.align_combo.currentData()
+        roi = bool(self.mode_combo.currentData())
+        align_allowed = (
+            selected_item_enabled(self.align_combo)
+            and (experimental_enabled(self.window_main)
+                 or not alignment_is_experimental(alignment))
+        )
+        matched = 0
+        if align_allowed:
+            matched = self._apply_workspace_reuses(
+                self._workspace_outputs, pending, roi, opening=opening,
+                alignment=alignment,
+                reg_params=self._shared['registration_parameters'],
+                downscale=self._shared['reg_downscale_width'],
+                adopt_grid=True,
+            )
+        if opening and not matched:
+            adopted = self._adopt_workspace_alignment(pending, roi)
+            if adopted is not None:
+                target_align, reg_params, downscale, can_select = adopted
+                if can_select:
+                    self._apply_workspace_reuses(
+                        self._workspace_outputs, pending, roi, opening=True,
+                        alignment=target_align, reg_params=reg_params,
+                        downscale=downscale, adopt_grid=True,
+                    )
+                else:
+                    compatible = [
+                        rec for rec in self._workspace_outputs
+                        if rec.context.alignment_steps == target_align
+                    ]
+                    self._apply_workspace_reuses(
+                        compatible, pending, roi, opening=True,
+                        alignment=alignment, reg_params=None,
+                        downscale=None, adopt_grid=False,
+                        check_registration=False,
+                    )
         if not opening and not had_alignment and self._aligned_frames is not None:
             self._show_frame(self._ref_index)
 
-    def _workspace_geometry(self, record, roi):
+    def _workspace_geometry(self, record, roi, *, aligned=None):
         context = record.context
         image = record.image
         height, width = image.shape[:2]
@@ -944,9 +1236,14 @@ class CompareDialog(QDialog):
             return None
         x = y = 0
         frame_offset = (0, 0)
-        aligned = self.align_combo.currentData() != 'none'
+        if aligned is None:
+            aligned = self.align_combo.currentData() != 'none'
         grid_h, grid_w = self._frames[0].shape[:2]
         grid_unknown = aligned and self._aligned_frames is None
+        has_context_frames = (
+            len(context.frames) == len(self._raw_frames)
+            and all(frame.image is not None for frame in context.frames)
+        )
         if context.roi_rect is not None:
             if not roi or grid_unknown or context.roi_mode not in ('crop', 'paste'):
                 return None
@@ -964,8 +1261,9 @@ class CompareDialog(QDialog):
         elif (not grid_unknown and (width, height) != (grid_w, grid_h)
               and context.algorithm != 'dct'):
             return None
-        if any((frame.offset_x, frame.offset_y) != frame_offset
-               or frame.image.shape[:2] != (height, width) for frame in context.frames):
+        if has_context_frames and any(
+                (frame.offset_x, frame.offset_y) != frame_offset
+                or frame.image.shape[:2] != (height, width) for frame in context.frames):
             return None
         bounds = (x, y, width, height)
         if not _contains((0, 0, grid_w, grid_h), bounds):
@@ -974,11 +1272,12 @@ class CompareDialog(QDialog):
             return None
         # Registration crops to common coverage. DCT can also trim after
         # registration; use it as a reference only if its input was intact.
-        if grid_unknown and context.algorithm == 'dct' and (width, height) != (grid_w, grid_h):
+        if (grid_unknown and has_context_frames and context.algorithm == 'dct'
+                and (width, height) != (grid_w, grid_h)):
             details = context.fusion_details
             if details is None or details.input_size != (width, height):
                 return None
-        return image, bounds, grid_unknown
+        return image, bounds, (grid_unknown and has_context_frames)
 
     def _result_key(self, method):
         roi = bool(self.mode_combo.currentData())
@@ -1104,19 +1403,37 @@ class CompareDialog(QDialog):
         else:
             self._refresh_panes()
 
+    def _pending_methods(self, methods=None):
+        methods = self._selected_methods() if methods is None else methods
+        pending = []
+        for method in methods:
+            key = self._result_key(method)
+            if not self._result_is_current(method) and self._errors.get(method, (None,))[0] != key:
+                pending.append(method)
+        return pending
+
     def _request_changed(self):
         if self._closing:
             return
         self._revision += 1  # Invalidate old work now, before the debounce expires.
         if len(self._raw_frames) < 2:
             self.status_label.setText(trans.t("depth_need_two_frames").format(n=len(self._raw_frames)))
-        self._auto_enabled = len(self._raw_frames) >= 2 and bool(self._selected_methods())
+        selected = self._selected_methods()
         if self._worker is not None:
             self._worker.cancel()
+        if len(self._raw_frames) >= 2 and selected:
+            self._reuse_workspace_outputs(selected)
+        pending = self._pending_methods(selected) if len(self._raw_frames) >= 2 else []
+        self._auto_enabled = bool(pending)
         self._refresh_panes()
-        self.btn_run.setEnabled(len(self._raw_frames) >= 2 and bool(self._selected_methods()))
+        self.btn_run.setEnabled(len(self._raw_frames) >= 2 and bool(selected))
         self._update_adopt_actions()
-        self._preview_timer.start(180)
+        if self._auto_enabled:
+            self._preview_timer.start(180)
+        else:
+            self._preview_timer.stop()
+            if self._worker is None:
+                self._set_idle()
 
     def run_comparison(self):
         if self._worker is not None:
@@ -1169,6 +1486,7 @@ class CompareDialog(QDialog):
                 pending.append(method)
         if not pending:
             self._refresh_panes()
+            self._update_adopt_actions()
             self._set_idle()
             return
         if self._aligned_frames is None:
@@ -1181,8 +1499,9 @@ class CompareDialog(QDialog):
                                          reverse_registration=self._reverse_registration)
                 worker.ready.connect(self._alignment_ready)
                 worker.failed.connect(self._alignment_failed)
+                from ui.progress import show_waiting
                 self.status_label.setText(trans.t("render_stage_align"))
-                self.progress.setRange(0, 0)
+                show_waiting(self.progress)
                 self._launch_worker(worker, "alignment")
                 return
         self._active_keys = {method: self._result_key(method) for method in pending}
@@ -1239,6 +1558,12 @@ class CompareDialog(QDialog):
             canvas.set_selected(name == method and bool(method))
         self._update_adopt_actions()
 
+    def _full_result_entry(self, method: str):
+        """Return the active full-frame result for method, including reused workspace outputs."""
+        if not method:
+            return None
+        return self._full_results.get(method) or self._reused_full.get(method)
+
     def _update_adopt_actions(self) -> None:
         method = self._selected_method
         available = bool(method) and self._worker is None and not self._closing
@@ -1262,7 +1587,7 @@ class CompareDialog(QDialog):
                     and self._worker is None and not self._closing
                     and not self._published and not self._publishing)
         self.btn_adopt_params.setEnabled(eligible and not direction_mismatch)
-        result = self._full_results.get(method) if method else None
+        result = self._full_result_entry(method)
         self.btn_adopt_output.setEnabled(eligible and bool(result)
                                         and result["key"] == self._result_key(method))
 
@@ -1339,7 +1664,7 @@ class CompareDialog(QDialog):
         method = self._selected_method
         if not method or self._published or self._publishing or self._worker is not None:
             return
-        entry = self._full_results.get(method)
+        entry = self._full_result_entry(method)
         if (not entry or entry["key"] != self._result_key(method)
                 or not self._result_is_current(method)):
             return
@@ -1357,7 +1682,9 @@ class CompareDialog(QDialog):
                 filenames=self._source_names, algorithm=method,
                 alignment_options=alignment_steps(alignment),
                 aligned=alignment != "none", source_indices=self._source_indices,
-                source_revision=self._source_revision, frame_ids=self._frame_ids,
+                source_revision=self._source_revision,
+                source_content_revision=self._source_content_revision,
+                frame_ids=self._frame_ids,
                 parameters={**{key: value for key, value in self._shared.items() if key != 'method_options'},
                     **self._shared['method_options'][method],
                     'fusion_parameters': self._method_params[method]},
@@ -1431,7 +1758,7 @@ class CompareDialog(QDialog):
                                            if not self._result_is_current(m))
             self._cancel_requested = False
             self.status_label.setText(trans.t("compare_cancelled"))
-            self._set_idle()
+            self._set_idle(preserve_status=True)
             self.btn_run.setEnabled(len(self._raw_frames) >= 2
                                     and bool(self._selected_methods()))
             self._update_adopt_actions()
@@ -1440,30 +1767,29 @@ class CompareDialog(QDialog):
         self.btn_run.setEnabled(len(self._raw_frames) >= 2
                                 and bool(self._selected_methods()))
         self._set_idle()
-        if self._auto_enabled and not self._preview_timer.isActive():
+        if self._auto_enabled and not self._preview_timer.isActive() and self._pending_methods():
             self._preview_timer.start(0)
 
-    def _set_idle(self):
+    def _set_idle(self, *, preserve_status: bool = False):
         self.btn_run.setText(trans.t("compare_run"))
         self.progress.hide()
-        if not self._auto_enabled:
-            return
         methods = self._selected_methods()
         failed = [m for m in methods
                   if self._errors.get(m, (None,))[0] == self._result_key(m)]
         done = [m for m in methods
                 if self._result_is_current(m)]
-        if failed:
-            self.status_label.setText(
-                trans.t("compare_done_summary").format(
-                    done=len(done), total=len(methods))
-                + " · " + trans.t("msg_error"))
-        elif done:
-            self.status_label.setText(
-                trans.t("compare_done_summary").format(
-                    done=len(done), total=len(methods)))
-        else:
-            self.status_label.setText("")
+        if not preserve_status:
+            if failed:
+                self.status_label.setText(
+                    trans.t("compare_done_summary").format(
+                        done=len(done), total=len(methods))
+                    + " · " + trans.t("msg_error"))
+            elif done:
+                self.status_label.setText(
+                    trans.t("compare_done_summary").format(
+                        done=len(done), total=len(methods)))
+            elif self._auto_enabled:
+                self.status_label.setText("")
         self._update_adopt_actions()
 
     def eventFilter(self, watched, event):
@@ -1562,8 +1888,7 @@ class CompareDialog(QDialog):
         self._revision += 1
         self._preview_timer.stop()
         self._layout_timer.stop()
-        for worker in self._display_workers.values():
-            worker.cancel()
+        self._cancel_display_workers()
         self._cancel_source_previews()
         if self._worker is not None:
             self._worker.cancel()
@@ -1583,10 +1908,12 @@ class CompareDialog(QDialog):
                     or self._source_preview_workers or self._display_workers)
 
     def _finalize_close(self):
-        if self._has_workers():
+        if self._finalized or self._has_workers():
             return
+        self._finalized = True
         self._results.clear()
         self._full_results.clear()
+        self._reused_full.clear()
         self._errors.clear()
         self._active_keys.clear()
         for canvas in self._canvases.values():

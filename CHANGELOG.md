@@ -6,6 +6,178 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Show the embedded camera preview for Olympus/OM System ORF and Canon CR3
+  files in thumbnails, Retouch navigation, compare and other preview views.
+  The preview is located by reading a few bounds-checked header fields, so
+  the sensor is not decoded. Before, every ORF showed a placeholder until a
+  reduced sensor decode (about 0.6 s per 20 MP frame) ran.
+- Add developer tooling for sample focus stacks published outside OpenFocus:
+  a versioned manifest, a verified download cache, a packer with a metadata
+  check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
+- Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
+
+### Changed
+- Retouch shows a selected input frame sooner. A frame without a captured
+  preview (a RAW file without an embedded preview, for example) first gets a
+  bounded display from a reduced RAW decode, then the full-resolution frame
+  replaces it; the dialog keeps these displays within its navigation budget, so
+  returning to a frame is immediate. The full-resolution alignment warp now
+  uses the render thread setting (physical cores when automatic) instead of one
+  thread. On a 20 MP linear ORF stack on a 4-core laptop, the first image
+  appears after about 0.7 s instead of 3.5–5.5 s, and full detail after about
+  2–3 s.
+- Develop camera-linear RAW pixels to display with fewer temporary buffers and
+  on parallel strips for large images; the output is unchanged (about 1.6 s to
+  0.22 s for a 20 MP frame on 4 cores).
+- Choose a desktop render's automatic temporary directory from everything the
+  render may store (source frames, its frame cache and staging) before any
+  stage starts. Before, the first small request (registration asks for a few
+  frames) chose the directory, and the frame cache, which uses the same
+  directory, was disabled when it did not fit there: a 110-frame Olympus ORF
+  render on Linux chose a 16 GB RAM-backed `/tmp` and decoded every frame four
+  times. On Linux, a RAM-backed temporary directory (tmpfs) is now used for a
+  job larger than a quarter of the computer's memory only after the disk
+  volumes. Automatic scratch on a disk goes to an `OpenFocus-scratch` folder at
+  the drive root, or to the per-user cache folder (`~/.cache/OpenFocus/scratch`
+  on Linux) when the root is not writable and that folder is on the same disk,
+  instead of a folder next to the source images. The setting's
+  empty choice is now labelled **Automatic**, and each render logs the
+  directory it chose (`render.scratch`).
+
+### Fixed
+- Write the messages of twelve processing modules to the session log. They
+  used loggers outside the `openfocus` namespace, whose file handler does not
+  pass records on, so OpenFocus B's GPU fallback warnings and full-GPU-depth
+  decisions, the ECC GPU resize device, OpenCL Lanczos4 warp diagnostics,
+  source preview and temporary-directory warnings, background fill and RAW
+  develop diagnostics never reached the log or a report bundle. Closing the
+  session log now also restores the logger's propagation, so embedding and
+  test handlers receive these records again.
+- Auto background no longer blurs out-of-focus foreground in front of the
+  subject (moss or leaves between the lens and the subject). When the source
+  files' EXIF focus steps tell which end of the stack is near, that direction
+  replaces the one guessed from the pixels, which a large foreground could turn
+  around: the soft preset then took the far-focus frame and hazed the
+  foreground, and the sharp preset took the nearest frame. Regions in front of
+  the focus range now stay as stacked and, once they are a sizeable share of
+  the background, no longer count toward choosing the soft frame. Retouch
+  checkpoints record the direction used so a replay does not depend on the
+  source files. Without focus metadata nothing changes.
+- Show work whose size is not known yet as a still, empty progress bar. Qt's
+  busy animation, used before by Auto background, stack loading, the render
+  status bar, exports and other waits, drew a block that scrolled and wrapped
+  around the bar and jumped about while a worker kept the window busy.
+- Auto background no longer flickers when the mouse moves over its dialog in
+  the first seconds of a run. **Replace background** shrank the dialog to the
+  progress card while the worker was starting and keeping the window busy; a
+  window manager that keeps a floating window's size (Hyprland) then showed
+  stale frames of both layouts until the window caught up. The dialog now keeps
+  its size, with the progress card at the top.
+- The Save dialog no longer keeps Layered TIFF as its default format after a
+  layered save fails or is cancelled: Layered TIFF becomes the default only when
+  a layered export succeeds, and plain TIFF is remembered otherwise.
+- When a stack is too large for layered TIFF export, the error now explains what
+  a layered TIFF holds, why it needs several times the image's size in memory,
+  the estimated and allowed amounts, and suggests plain TIFF or Layered PSD / PSB
+  instead of only reporting that the memory budget was exceeded.
+- Fuse each tile of a CPU tiled render once. When the image size made the
+  last tile origin repeat (for example 1600, 2400 or 4000 pixels at the
+  default 1024-pixel tile and 256-pixel overlap), that row or column of
+  tiles was fused twice and counted twice in the blend. Those renders now
+  fuse fewer tiles, and pixels in the overlap band can differ by about one
+  level. Neural renders and other image sizes are unchanged.
+- Apply a tile overlap of 1 pixel as no overlap. Adjacent tiles shared one
+  row or column where both feather weights were zero, which rendered black
+  seams on the CPU and neural tiled paths and shifted the depth range of
+  tiled StackMFF V2. Overlap 0 and every overlap of 2 or more are unchanged.
+- Finish tiled StackMFF V1 renders whose width or height is one pixel past
+  a multiple of a 64-pixel tile at overlap 0. The last tile was one pixel
+  wide and the second inference scale failed after all other tiles had run;
+  it now ends at the image edge with the full tile size.
+- Show the current Japanese and Spanish translation of the comparison
+  "Stopping…" status. Their locale tables listed the key twice, and the older
+  wording won. Other keys listed twice in one locale table were removed as
+  well, and a test now rejects a key listed twice.
+- Use the default tile size when a project, or a value saved in the
+  preferences, sets a tile smaller than the 64-pixel minimum, and reject such
+  a template. A 0- or 1-pixel tile split each frame into millions of tiles,
+  and opening the project saved the value for later sessions.
+- Report a project file that is not valid UTF-8 as unreadable instead of
+  raising an unhandled error from File > Open.
+- Resolve a relative source folder in a project file against the project's
+  own folder instead of the current working directory.
+- Refuse to save a project over one of the stack's source images.
+- Give saved images, projects, templates, recipes and other files OpenFocus
+  writes through a temporary file the permissions a direct write would give
+  them: an overwritten file keeps its mode, and a new file follows the umask
+  (for example 0644 instead of 0600). Crash-recovery snapshots, account data
+  and caches stay readable by the owner only.
+- Flush saved projects, templates and recipes to disk before they replace the
+  previous file, so a power loss cannot leave an empty or partial file in its
+  place. The crash-recovery snapshot is not synced, to keep the window
+  responsive after loads and renders.
+- Decode camera-linear RAW files with an odd sensor width or height at full
+  resolution when they are loaded at half scale or less. The incomplete
+  colour block on the odd edge tinted the last row or column. Even-sized
+  sensors decode as before.
+- Honour the transparency key of a grayscale PNG when it is loaded for a
+  render, as the preview already did. Such frames were fused as opaque.
+  Other PNG layouts and grayscale PNGs without a key decode as before.
+- Refuse grayscale TIFF pages whose alpha sample is not fully opaque, as
+  for color TIFF. Such a page lost its alpha as a later frame and failed
+  with an unsupported-layout error as the first. A fully opaque gray page
+  with alpha now loads as gray, keeping 16-bit samples.
+- Render only the part of an ROI that lies on the image when the selection
+  starts left of or above it. The origin was clamped but the width and height
+  kept, so the render, the pasted region and the provenance covered pixels
+  outside the selection. A selection entirely outside the image now starts
+  no render and says so in the status bar.
+- Stop a leftover update-restore marker from restoring a later session. An
+  update with an empty workspace no longer leaves a marker, and a marker
+  whose snapshot is gone is removed at startup instead of waiting for the
+  next session's snapshot.
+- Restore the stack folder when undo crosses a stack load, so exports and
+  folder-based names use the restored stack's folder.
+- Keep the displayed frame after applying a flat field instead of jumping
+  to the first frame (or to the frame last restored by undo).
+- Reopen the load-scale dialog at a remembered 29%, 57% or 58% instead of
+  one percent lower.
+- Refuse a batch whose fused result already exists among its input frames,
+  for example after an earlier run with "Same folder" output, instead of
+  fusing the earlier result into the new one as an extra frame. A result one
+  folder of a run writes into another source folder is no longer loaded as a
+  frame of that folder.
+- Give each aligned frame a batch saves its own EXIF. Every frame used to
+  carry the first frame's metadata.
+- Keep the first frame's EXIF in CLI batch results (`--output-dir`), as
+  single-stack output already does.
+- Keep a finished progress dialog from reappearing four seconds later during
+  an output drag, where it blocked all input and could not be closed.
+- Ignore results dragged from the output list and dropped back on the main
+  window instead of starting an import while the drag is still running.
+
+## [2.1.0] - 2026-11-28
+
+### Added
+- Integrate StackMFF V4 Flash neural focus stacking and depth estimation (`stackmffv4`, marked experimental while legacy V1-V3 remain selectable via Settings -> Advanced Settings -> Enable legacy features), with bundled V4 weights in desktop and release packages.
+- Add standalone interactive HTML5 WebGL 3D depth viewer export and upgrade the HTML5 focus-stack animation viewer with a desktop-parity magnifier loupe and offline 12-language UI switcher.
+- Add Linear DNG export support in Batch Processing and Watch Folders, and add PSB v2 (64-bit) alongside bounded-memory per-frame progress for large layered PSD exports.
+- Upgrade the Result panel zoom bar with 1:1 actual-pixels toggle, Fit-to-Window button, continuous logarithmic zoom slider, and clickable actual-pixel readout across themes and locales.
+- Introduce a compact right-hand control panel, refreshed Retouch layout with faster sharpness map estimation, FolderImportDialog image/subfolder counts, and full interactive context help (`H` / help beacon) across desktop dialogs.
+- Graduate DCT, DTCWT, Guided Filter, and GFG-FGF out of experimental gating, add OpenFocusAlign parameter parity with optimized region warping, and enable render completion sound by default.
+- Avoid blocking modals on mixed-size stack loads in headless/control-channel mode and enable Adopt Output in Method Comparison when reusing compatible workspace full-frame outputs.
+- Add an interactive desktop tour from the welcome dialog and Help menu.
+  Follow the highlighted controls to browse source frames, choose methods,
+  render, and compare the result.
+- Add Gallery Hub, Account Center, and Honor Card dialogs in all supported
+  languages. Preserve public camera and exposure metadata in Gallery uploads.
+- Display Gallery comment and danmaku translations when the Gallery service
+  supplies them. Choose automatic, original, or same-language danmaku.
+- Open Gallery and Account Center from the main window. Browse bundled
+  showcase images when the Gallery service is unavailable, and finish active
+  Gallery publishing before the application closes.
+- Open the Gallery showcase in a standalone window during fusion, with
+  progress and a return button that preserves the workspace's live preview.
 - Download smaller desktop updates for matching installations on Windows,
   Apple Silicon macOS, and Linux x86-64. Publish a patch helper for the
   official 2.0.0 desktop builds when the patch is smaller than the full package.
@@ -15,6 +187,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use single-scale inference by default in StackMFF V3. Select dual-scale
   inference in fusion, batch, method comparison, and depth settings, or
   with the command-line inference scale option.
+- Add tiled text watermarks to command-line exports and recipes. Open the
+  Watermark and Batch Image Converter dialogs through desktop control.
 - Show live grayscale focus layers while OpenFocus A, B, and C render. The
   selected source row follows the frame in processing order, and OpenFocus B
   keeps the focus map readable during layer blending.
@@ -25,29 +199,78 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   while the browser is open.
 - Verify desktop email sign-in in your browser, then confirm the email link on
   your phone or computer to sign in automatically on the desktop.
-- Add developer tooling for sample focus stacks published outside OpenFocus:
-  a versioned manifest, a verified download cache, a packer with a metadata
-  check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
-- Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
 ### Changed
+- Start renders and tiles sooner on macOS: OpenFocus remembers which volumes
+  are internal until a volume is mounted or unmounted, and no longer asks
+  the system before every scratch choice.
+- Match exposure on the threads lent to each full-frame warp when OpenFocus B
+  prepares a large stack one frame at a time. Prepared frames are unchanged.
+- Run the full CI suite in parallel slices. Preserve pytest selection and
+  collection errors, isolate temporary directories, and replay a crashing
+  slice for native diagnostics.
+- Distribute OpenFocus source under Apache 2.0 and retain prior attribution
+  and model terms. View bundled licenses and any release EULA in Help.
 - Build desktop packages and platform wheels with C++17 CPU kernels for
   homography ECC and OpenFocus A, B, and C. Reuse per-frame ECC pyramids and
   estimate eligible JPEG stacks from reduced grayscale decodes. Preserve
   OpenFocus depth codes and pyramid rounding across platform builds.
 - Read stack previews and metadata in a single scan and reuse compatible
   isolated render workers between renders.
+- Sum exposure means with integer vector sums on AVX2 processors, with
+  identical values. On the laptop used for testing, the exposure mean of a
+  5-megapixel frame took about a quarter of the time for 8-bit frames and a
+  sixth for normalized 16-bit frames.
+- Load dialogs and language packs on demand. Generate eligible 4K PNG previews
+  and prepare alignment frames in parallel within CPU and memory budgets.
+  Read TIFF calibration during the stack metadata scan.
+- Accelerate eligible mapped alignment warps, TIFF decoding, and 16-bit display
+  conversion. Use shared memory for eligible render process transfers.
+- Speed up the OpenFocus alignment search, refinement, and warps on AVX2
+  processors with identical output. On the laptop used for testing, aligning
+  four 5-megapixel frames ran about 1.5 times as fast, and warps that read
+  consecutive source columns, as most do, took about half the cycles.
 - Use OpenCL for eligible large integer ECC reductions, including 8×8 area
   downsizing. Apply exact Lanczos4 warps for large 8-bit and 16-bit frames
   during ECC and homography registration and whenever a GPU render resolves
   deferred frames, in whole images or tiles. Report the device for each step
   of a combined registration.
+- Share the OpenCL context across fusion, registration, and background focus
+  while retaining separate command queues. Cache the remaining GPU kernels
+  across launches.
+- Use the optional correctly rounded FP32 build flag on OpenCL devices that
+  advertise it. Budget eligible unified-memory registration against shared RAM.
+  Preserve OpenFocus C's pyramid rounding on devices that lack the flag.
+- Read OpenCL device budgets through DXGI on Windows and use Linux DRM VRAM
+  counters when the driver exposes them and the adapter can be identified.
+- Scan retained logs and crash reports using directory entry metadata.
+- Prefetch OpenFocus frames within CPU and memory budgets, and reuse compiled
+  OpenCL binaries across launches. Keep exact pixel checks on alignment plans,
+  estimate registration memory from imported metadata, and retain enough
+  working memory for ECC's OpenCV fallback.
+- Speed up OpenFocus A and B on the CPU on AVX2 processors with identical
+  output. Activity and detail rows no longer use gather instructions, which
+  are slow on processors that mitigate gather data sampling, and packed RGB
+  rows convert to gray with byte shuffles. On the laptop used for testing,
+  CPU fusion of six 5-megapixel frames ran 1.1 to 1.2 times as fast with
+  OpenFocus B and up to 1.1 times as fast with OpenFocus A.
+- Adapt decoded-frame caches and transient RAM to available memory. Spill
+  OpenFocus alignment planes to scratch under pressure while reserving RAM
+  for source decoding. Keep OpenFocus B staging optional when streaming fits.
+- Copy the first frame into the OpenFocus B result as whole rows on the CPU,
+  with identical output. On the laptop used for testing, CPU fusion of six
+  5-megapixel frames with OpenFocus B ran 1.1 to 1.2 times as fast.
 - Write disk-backed frames, preview pixels and imported video frames to scratch
   in chunks up to 8 MiB, with bounded packing of strided images and exact pixel
   bytes in C order.
+- Speed up eligible 8-bit and 16-bit PNG reads and banded PNG writes. Read
+  orientation from the validated PNG or JPEG header and preserve lossless WebP
+  metadata in one pass. Encode eligible baseline JPEGs in memory when RAM fits.
 - Read eligible uncompressed 8-bit and 16-bit gray and RGB TIFF pages directly
   from the file, preserving pixel values. Keep decoder validation for incomplete
   strip tables, configured limits, and other TIFF layouts.
+- Stream large LZW TIFF previews within the decode budget. Overlap source
+  preparation with OpenFocus B and C CPU fusion when memory permits.
 - Reuse the open stack's import mode when appending a folder, skipping the
   mode-selection scan before the loader starts.
 - Compute deferred perspective, OpenFocus alignment, and OpenFocus translation
@@ -70,6 +293,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Accelerate OpenFocus A Burt selection and shared A/B integer row kernels.
   Use scalar selection on small images to limit first-render compilation
   and include the expanded-row workspace in the large-image memory budget.
+- Select OpenFocus A background pixels eight at a time on AVX2 processors,
+  with identical output. On the laptop used for testing, the row selection
+  took 1.3 to 1.5 times less time, and CPU fusion with OpenFocus A took 1.15
+  to 1.3 times fewer processor cycles.
 - Plan StackMFF V1 and V3 tiles before building the grid. Put the manual
   tile controls in a collapsible section.
 - Reuse OpenCL contexts and compiled kernels across OpenFocus A/B/C and ECC
@@ -169,10 +396,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   arena memory after each StackMFF inference.
 - Avoid repeated CPU topology queries while admitting each file in Batch Image
   Converter. Continue checking current memory and destination disk space.
+- Fit Wipe controls in narrow result panels and keep status text available on
+  hover. Refine dialog layouts, keyboard actions, and translated captions.
 - Reuse OpenFocus A response rows and limit GPU output readback size. Skip
   inactive OpenFocus B merge tiles and reuse OpenFocus C pyramid buffers.
 - Reduce the OpenFocus C OpenCL working set by processing the finest layer
   from packed source pixels. Log the device and admission limit on CPU fallback.
+- Run half-resolution OpenFocus C depth on supported OpenCL devices. Reduce
+  CPU pyramid memory and reuse OpenFocus A responses during soft and feather
+  blending. Decode eligible compressed TIFF strips in parallel and read JPEG
+  and PNG headers and pixels from the same file handle.
 - Count prepared frames and reuse OpenFocus B scratch data for matching renders
   in the same session, including the aligned depth validity mask.
 - Screen unsupported extensions before resolving paths in Batch Image
@@ -185,17 +418,71 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   normalization and OpenCV's reduction for normalized grayscale. Check for
   cancellation between exposure strips. Encode compressed TIFF strips in a
   bounded queue and preserve their output order.
+- Prewarm the first render process after loading a stack when memory permits,
+  and prepare the first display preview while remaining headers are scanned.
+  Reuse display buffers when panning or zooming and accelerate eligible 8-bit
+  PNG exports with the existing color and metadata handling.
+- Coalesce canvas, Wipe, and method comparison updates during interaction.
+  Refresh only affected retouch tiles during undo and redo.
 - Speed up packed OpenFocus A, B, and C fusion, exposure adjustment, tile
   reduction, and alignment with AVX2 on supported CPUs. Preserve scalar pixel
   arithmetic for strided views, wide integer sums, and float rounding.
+- Bound packed RGB alignment loads to the supplied input row width.
 - Use AVX2 for OpenFocus A/B depth selection, RGB tile accumulation, and ECC
   affine and homography refinement. Use fused multiply-add for depth
   resampling on supported CPUs. Retain scalar update order for overlapping
   image views and scalar variance decisions for nearly flat ECC samples.
+- Speed up OpenFocus A, B, and C with reusable OpenCL upload buffers,
+  persistent native workers, and SIMD depth and pyramid kernels.
 - Check repeated original paths once when validating a desktop export
   destination, including exports from large image stacks.
+- Count physical CPU cores from Linux sysfs when processor records omit
+  topology. Preserve caller-relative files when launching the desktop app.
+  Finish conversion work safely during shutdown and support private Unix
+  control sockets up to the platform path limit.
 
 ### Fixed
+- Match scalar and AVX2 rounding in OpenFocus A background accumulation.
+- Initialize OpenFocus A's first selection band safely when no background
+  accumulator is present.
+- Reduce Windows memory pressure during large OpenFocus A renders by flushing
+  mapped writes and reclaiming cached sources before retrying JPEG warp admission.
+- Verify all encoded file bytes when reusing file-backed alignment plans and
+  preserve decoded BGR fingerprints for directly mapped RGB TIFF frames.
+- Release Retouch pixel buffers as soon as the dialog closes while background
+  workers finish cooperatively.
+- Preserve available camera, exposure, and other export-safe EXIF when
+  exporting camera RAW sources, including supported RAF and RW2 previews.
+- Preserve saved result metadata and protect original stack files during
+  desktop exports. Release ROI previews and finish export and batch cleanup
+  safely when closing the window. Resolve Qt UI font fallback families and
+  find uppercase multi-page TIFF containers when reopening projects.
+- Preserve spaces in batch output subfolder names and retain the failing
+  decode or transfer location in isolated-render diagnostic reports.
+- Discard superseded render results before opening them, release batch workers
+  that finish during teardown, and refresh Wipe after removing an output.
+- Allow desktop control to start an eligible batch while folder thumbnails load.
+- Keep the guided tour usable through render completion and cancellation.
+  Improve video and batch progress and prepare drag-out files off the UI thread.
+- Bundle trusted CA roots with the desktop app so sign-in and other HTTPS
+  requests can verify server certificates on macOS.
+- Report a memory limit in the batch converter, mosaic and flat-field
+  previews, and the TensorRT backend without risking a crash while the error
+  is being handled.
+- Keep desktop sign-in responsive when the browser opens an idle connection,
+  handle unsupported system proxy schemes, and recover stale macOS Keychain
+  sessions after a confirmed write mismatch.
+- Restore embedded TIFF thumbnail previews in Batch Image Converter.
+- Reject Linux control socket paths that are too long for Qt clients and
+  preserve fixed-width text in the Environment Info dialog under application themes.
+- Keep desktop updates recoverable across channel changes, failed delta
+  downloads and interrupted installation. Verify the Windows website
+  installer against the release's published size and SHA-256 digest.
+- Use the Darwin C ABI for system memory and CPU topology probes, including
+  64-bit page sizes and validated system counter lengths.
+- Choose a discrete GPU whose free memory can be read when more than one is
+  installed. A larger GPU without that reading, such as an Intel discrete GPU
+  on Linux, was chosen before, and most GPU work then fell back to the CPU.
 - Admit large JPEG stacks for ECC using reduced grayscale decodes, including
   with GPU acceleration enabled. Keep registration warps at full resolution.
 - Budget sequential decode and processing peaks separately. Decode RGB JPEGs
@@ -204,12 +491,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use scratch-backed decode, perspective warps, and exposure matching for
   eligible full-size JPEGs that exceed the staging RAM budget. Map compressed
   input read-only and release temporary views after each source pass.
+- Keep OpenFocus B from reading ahead more frames than memory allows when it
+  blends on an integrated GPU with little free RAM.
 - Plan OpenFocus B's mapped integer-frame fusion using its bounded RAM
   working set and release source mappings after their depth and merge passes.
+- Upload frames in OpenFocus-owned scratch files to the GPU from a read-only
+  view. A non-blocking upload from the writable mapping could stall on
+  Linux with an Intel GPU while the system rewrote the file to disk over and
+  over: a 40-frame OpenFocus B render with its frame cache on disk wrote about
+  6 TB and took 100 minutes in power-saver mode.
 - Bound OpenFocus alignment memory for deep stacks by reusing cached source
   pixels during estimation and staging the resolved frames during fusion.
+- Stop retrying resized OpenFocus A, B and C renders requested through the
+  Python API with the low-memory plan. That plan did not count the RAM that
+  resizing needs, so a render rejected for memory could still start.
 - Release the isolated render worker after a memory error so the next render
   starts with fresh native memory and device contexts.
+- Free cached source frames and retry at reduced memory before refusing
+  OpenFocus alignment or OpenFocus A, B, or C fusion when free memory has
+  fallen to the amount kept for the rest of the system.
 - Default new watermarks to fusion results. Apply removes unchecked watermark
   scopes, scale bars on the selected target, and unchecked labels.
 - Retain OpenFocus B's prepared images when switching fusion methods with
@@ -219,6 +519,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Process large Auto Background stacks at full resolution by moving focus
   tables to scratch storage when RAM is limited and reading aligned frames and
   validity masks one at a time.
+- Plan Auto Background memory for CPU focus analysis when GPU acceleration is
+  enabled but no compatible OpenCL GPU is available. Large stacks that fit in
+  RAM no longer move focus tables to scratch storage or fail when temporary
+  storage is short.
 - Show live focus layers on new full renders started from an earlier output,
   including when output history is browsed during alignment or preparation.
 - Keep the source loupe visible during a render, then replace its preview
@@ -267,84 +571,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Let users cancel a stuck video import or close its scale dialog. Video
   decoding runs in a separate process so another import can start in the
   same session.
-- Fuse each tile of a CPU tiled render once. When the image size made the
-  last tile origin repeat (for example 1600, 2400 or 4000 pixels at the
-  default 1024-pixel tile and 256-pixel overlap), that row or column of
-  tiles was fused twice and counted twice in the blend. Those renders now
-  fuse fewer tiles, and pixels in the overlap band can differ by about one
-  level. Neural renders and other image sizes are unchanged.
-- Apply a tile overlap of 1 pixel as no overlap. Adjacent tiles shared one
-  row or column where both feather weights were zero, which rendered black
-  seams on the CPU and neural tiled paths and shifted the depth range of
-  tiled StackMFF V2. Overlap 0 and every overlap of 2 or more are unchanged.
-- Finish tiled StackMFF V1 renders whose width or height is one pixel past
-  a multiple of a 64-pixel tile at overlap 0. The last tile was one pixel
-  wide and the second inference scale failed after all other tiles had run;
-  it now ends at the image edge with the full tile size.
-- Show the current Japanese and Spanish translation of the comparison
-  "Stopping…" status. Their locale tables listed the key twice, and the older
-  wording won. Other keys listed twice in one locale table were removed as
-  well, and a test now rejects a key listed twice.
-- Use the default tile size when a project, or a value saved in the
-  preferences, sets a tile smaller than the 64-pixel minimum, and reject such
-  a template. A 0- or 1-pixel tile split each frame into millions of tiles,
-  and opening the project saved the value for later sessions.
-- Report a project file that is not valid UTF-8 as unreadable instead of
-  raising an unhandled error from File > Open.
-- Resolve a relative source folder in a project file against the project's
-  own folder instead of the current working directory.
-- Refuse to save a project over one of the stack's source images.
-- Give saved images, projects, templates, recipes and other files OpenFocus
-  writes through a temporary file the permissions a direct write would give
-  them: an overwritten file keeps its mode, and a new file follows the umask
-  (for example 0644 instead of 0600). Crash-recovery snapshots, account data
-  and caches stay readable by the owner only.
-- Flush saved projects, templates and recipes to disk before they replace the
-  previous file, so a power loss cannot leave an empty or partial file in its
-  place. The crash-recovery snapshot is not synced, to keep the window
-  responsive after loads and renders.
-- Decode camera-linear RAW files with an odd sensor width or height at full
-  resolution when they are loaded at half scale or less. The incomplete
-  colour block on the odd edge tinted the last row or column. Even-sized
-  sensors decode as before.
-- Honour the transparency key of a grayscale PNG when it is loaded for a
-  render, as the preview already did. Such frames were fused as opaque.
-  Other PNG layouts and grayscale PNGs without a key decode as before.
-- Refuse grayscale TIFF pages whose alpha sample is not fully opaque, as
-  for color TIFF. Such a page lost its alpha as a later frame and failed
-  with an unsupported-layout error as the first. A fully opaque gray page
-  with alpha now loads as gray, keeping 16-bit samples.
-- Render only the part of an ROI that lies on the image when the selection
-  starts left of or above it. The origin was clamped but the width and height
-  kept, so the render, the pasted region and the provenance covered pixels
-  outside the selection. A selection entirely outside the image now starts
-  no render and says so in the status bar.
-- Stop a leftover update-restore marker from restoring a later session. An
-  update with an empty workspace no longer leaves a marker, and a marker
-  whose snapshot is gone is removed at startup instead of waiting for the
-  next session's snapshot.
-- Restore the stack folder when undo crosses a stack load, so exports and
-  folder-based names use the restored stack's folder.
-- Keep the displayed frame after applying a flat field instead of jumping
-  to the first frame (or to the frame last restored by undo).
-- Reopen the load-scale dialog at a remembered 29%, 57% or 58% instead of
-  one percent lower.
-- Refuse a batch whose fused result already exists among its input frames,
-  for example after an earlier run with "Same folder" output, instead of
-  fusing the earlier result into the new one as an extra frame. A result one
-  folder of a run writes into another source folder is no longer loaded as a
-  frame of that folder.
-- Give each aligned frame a batch saves its own EXIF. Every frame used to
-  carry the first frame's metadata.
-- Keep the first frame's EXIF in CLI batch results (`--output-dir`), as
-  single-stack output already does.
-- Write the messages of eleven processing modules to the session log. They
-  used loggers outside the `openfocus` namespace, whose file handler does not
-  pass records on, so OpenFocus B's GPU fallback warnings and full-GPU-depth
-  decisions, the ECC GPU resize device, OpenCL Lanczos4 warp diagnostics,
-  source preview and temporary-directory warnings, and background fill
-  diagnostics never reached the log or a report bundle. Closing the session log now also restores the logger's propagation,
-  so embedding and test handlers receive these records again.
 
 ## [2.0.0]
 
