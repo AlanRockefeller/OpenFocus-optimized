@@ -16,6 +16,7 @@
 // with a float table for that phase. Inside the image, each row of 8 products is
 // summed left to right and added to the total. A neighbourhood touching the
 // border adds its in-image products one at a time, starting from the border value.
+// This arithmetic follows OpenCV's imgwarp.cpp (Apache-2.0); see docs/THIRD_PARTY_NOTICES.md.
 
 namespace openfocus {
 namespace {

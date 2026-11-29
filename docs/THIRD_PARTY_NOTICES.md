@@ -175,6 +175,40 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## OpenCV — image processing, and the Lanczos4 warp arithmetic
+
+- **Upstream**: https://github.com/opencv/opencv
+- **Version**: 4.11 or later (the `opencv-python` / `opencv-python-headless`
+  wheels).
+- **License**: Apache License 2.0, the same text as this project's `LICENSE`.
+  The wheels are used without modification, and frozen builds keep their
+  distribution metadata and license files.
+- **Reimplemented arithmetic**: `cpp/lanczos_warp.cpp` and the
+  `lanczos4_interior_c3_u16_avx2` kernel in `cpp/simd_avx2.cpp` reproduce the
+  INTER_LANCZOS4 perspective warp in OpenCV's `modules/imgproc/src/imgwarp.cpp`.
+  They follow its block-wise source positions, its 1/32-pixel phases, and the
+  order in which it sums interior and border taps, so that they return the same
+  bytes as `cv2.warpPerspective`. The weight table is read from the installed
+  OpenCV at run time (`core/_lanczos_warp.py`), not copied. The AVX2
+  vectorisation, the gating and the self-check against OpenCV are OpenFocus
+  code.
+
+```
+Copyright (C) 2000-2022, Intel Corporation, all rights reserved.
+Copyright (C) 2009-2011, Willow Garage Inc., all rights reserved.
+Copyright (C) 2009-2016, NVIDIA Corporation, all rights reserved.
+Copyright (C) 2010-2013, Advanced Micro Devices, Inc., all rights reserved.
+Copyright (C) 2015-2023, OpenCV Foundation, all rights reserved.
+Copyright (C) 2008-2016, Itseez Inc., all rights reserved.
+Copyright (C) 2019-2023, Xperience AI, all rights reserved.
+Copyright (C) 2019-2022, Shenzhen Institute of Artificial Intelligence and Robotics for Society, all rights reserved.
+Copyright (C) 2022-2023, Southern University of Science And Technology, all rights reserved.
+
+Third party copyrights are property of their respective owners.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+```
+
 ## StackMFF V3 — neural fusion model
 
 - **Upstream**: https://github.com/Xinzhe99/StackMFF-V3
