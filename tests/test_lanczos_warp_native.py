@@ -1,4 +1,5 @@
 """The native Lanczos4 warp returns cv2.warpPerspective's exact bytes, and is gated."""
+import platform
 import zlib
 
 import numpy as np
@@ -8,6 +9,11 @@ import cv2
 from core import _lanczos_warp as lw
 
 native = pytest.mark.skipif(lw._native() is None, reason='native module not built')
+X86_64 = platform.machine().lower() in ('x86_64', 'amd64')
+# Byte parity is established against x86-64 OpenCV builds. On arm64 macOS, cv2's own
+# Lanczos4 sums round differently in a few values (up to 1 level), and the native path
+# is off there anyway (it needs AVX2).
+x86_parity = pytest.mark.skipif(not X86_64, reason='exact parity is checked on x86-64 OpenCV builds')
 
 
 def _avx2():
@@ -30,6 +36,7 @@ def _reference(src, M, dsize, flags):
     return cv2.warpPerspective(src, M, dsize, flags=flags, borderMode=cv2.BORDER_CONSTANT)
 
 
+@x86_parity
 @native
 @pytest.mark.parametrize('allow_simd', [True, False], ids=['simd', 'scalar'])
 @pytest.mark.parametrize('dtype', [np.float64, np.float32])
@@ -48,6 +55,7 @@ def test_kernel_matches_cv2_bytes(shape, name, dtype, allow_simd):
                                           _reference(src, M, dsize, flags))
 
 
+@x86_parity
 @native
 @pytest.mark.parametrize('rows', range(1, 17))
 def test_short_outputs_use_opencvs_block_widths(rows):
@@ -58,6 +66,7 @@ def test_short_outputs_use_opencvs_block_widths(rows):
                                   _reference(src, M, (290, rows), cv2.INTER_LANCZOS4))
 
 
+@x86_parity
 @native
 def test_every_phase_and_saturation():
     # A 33/32 scale visits all 32 phases on both axes; the extremes exercise clamping.
@@ -151,3 +160,10 @@ def test_cancellation_stops_between_bands():
     src = np.random.default_rng(11).integers(0, 65536, (1100, 1100, 3), dtype=np.uint16)
     with pytest.raises(RegistrationCancelled):
         lw.warp(src, MATRICES['near'], (1100, 1100), cv2.INTER_LANCZOS4, threads=2, should_cancel=lambda: True)
+
+
+@native
+@pytest.mark.skipif(X86_64, reason='checks platforms without the AVX2 kernel')
+def test_other_platforms_keep_cv2():
+    src = np.random.default_rng(12).integers(0, 65536, (100, 120, 3), dtype=np.uint16)
+    assert lw.warp(src, MATRICES['near'], (120, 100), cv2.INTER_LANCZOS4) is None
