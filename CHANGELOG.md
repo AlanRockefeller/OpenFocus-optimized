@@ -6,6 +6,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Show the embedded camera preview for Olympus/OM System ORF and Canon CR3
+  files in thumbnails, Retouch navigation, compare and other preview views.
+  The preview is located by reading a few bounds-checked header fields, so
+  the sensor is not decoded. Before, every ORF showed a placeholder until a
+  reduced sensor decode (about 0.6 s per 20 MP frame) ran.
 - Add developer tooling for sample focus stacks published outside OpenFocus:
   a versioned manifest, a verified download cache, a packer with a metadata
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
@@ -13,13 +18,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Retouch shows a selected input frame sooner. A frame without a captured
-  preview (Olympus ORF files, for example) first gets a bounded display from a
-  reduced RAW decode, then the full-resolution frame replaces it; the dialog
-  keeps these displays within its navigation budget, so returning to a frame is
-  immediate. The full-resolution alignment warp now uses the render thread
-  setting (physical cores when automatic) instead of one thread. On a 20 MP
-  linear ORF stack on a 4-core laptop, the first image appears after about
-  0.7 s instead of 3.5–5.5 s, and full detail after about 2–3 s.
+  preview (a RAW file without an embedded preview, for example) first gets a
+  bounded display from a reduced RAW decode, then the full-resolution frame
+  replaces it; the dialog keeps these displays within its navigation budget, so
+  returning to a frame is immediate. The full-resolution alignment warp now
+  uses the render thread setting (physical cores when automatic) instead of one
+  thread. On a 20 MP linear ORF stack on a 4-core laptop, the first image
+  appears after about 0.7 s instead of 3.5–5.5 s, and full detail after about
+  2–3 s.
 - Develop camera-linear RAW pixels to display with fewer temporary buffers and
   on parallel strips for large images; the output is unchanged (about 1.6 s to
   0.22 s for a 20 MP frame on 4 cores).
