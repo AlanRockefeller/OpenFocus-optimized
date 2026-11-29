@@ -77,6 +77,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   still detected.
 
 ### Fixed
+- Replace the application style sheet in place when a window applies its
+  appearance. Clearing it first rebuilt Qt's style sheet machinery for every new
+  window, and a later style sheet change (switching theme, for example) could
+  then crash on an object that was already gone.
 - Reuse ECC registration when changing fusion methods with compatible alignment
   settings and automatic defect repair. Render details report preparation,
   registration, deferred warps, fusion, finalization and dispatch/display time.
