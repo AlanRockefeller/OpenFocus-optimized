@@ -175,6 +175,86 @@ def test_develop_uses_srgb_transfer_at_toe_and_midtones():
     np.testing.assert_allclose(result[0, :, 0], np.rint(expected * 65535), atol=1)
 
 
+def _develop_reference(linear_bgr, metadata, gain=1.0):
+    """The original single-threaded strip formula, kept as the output contract."""
+    import cv2
+    matrix, neutral = linear_dng._validate_metadata(metadata)
+    conversion = matrix @ linear_dng._RGB_TO_XYZ
+    conversion /= conversion.sum(axis=1)[:, None]
+    conversion = np.linalg.inv(conversion)
+    wb = 1.0 / neutral
+    wb /= wb.min()
+    result = np.empty_like(linear_bgr)
+    scale = (wb * (gain / 65535.0)).astype(np.float32)
+    for start in range(0, linear_bgr.shape[0], 128):
+        stop = min(start + 128, linear_bgr.shape[0])
+        rgb = linear_bgr[start:stop, :, ::-1].astype(np.float32)
+        rgb *= scale
+        rgb = cv2.transform(rgb, conversion.astype(np.float32))
+        np.maximum(rgb, 0, out=rgb)
+        rgb = np.where(rgb <= 0.0031308, 12.92 * rgb,
+                       1.055 * np.power(rgb, 1.0 / 2.4) - 0.055)
+        result[start:stop] = np.rint(np.clip(rgb[:, :, ::-1], 0, 1) * 65535).astype(np.uint16)
+    return result
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize("exposure_ev", [0.0, 1.5])
+def test_develop_matches_reference_formula_exactly(monkeypatch, camera_metadata, workers, exposure_ev):
+    from core.raw_develop import RawDevelopSettings
+    monkeypatch.setattr(linear_dng, "_develop_workers", lambda strips: min(workers, strips))
+    rng = np.random.default_rng(7)
+    # Odd height spans a partial final strip; codes cover black, the toe,
+    # midtones and clipped highlights.
+    image = rng.integers(0, 65536, size=(128 * 5 + 37, 61, 3), dtype=np.uint16)
+    image[:40] = rng.integers(0, 400, size=(40, 61, 3), dtype=np.uint16)
+    image[40, :, :] = 0
+    image[41, :, :] = 65535
+    settings = RawDevelopSettings(exposure_ev=exposure_ev)
+    expected = _develop_reference(image, camera_metadata, gain=2.0 ** exposure_ev)
+    actual = linear_dng.develop_linear(image, camera_metadata, develop_settings=settings)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_develop_keeps_small_images_on_the_calling_thread(monkeypatch, camera_metadata):
+    import concurrent.futures
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("small developments must not start a thread pool")
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", refuse)
+    image = np.full((128 * 3, 8, 3), 12000, dtype=np.uint16)
+    np.testing.assert_array_equal(linear_dng.develop_linear(image, camera_metadata),
+                                  _develop_reference(image, camera_metadata))
+
+
+@pytest.mark.parametrize("spare_strips,expected_workers", [(1, 1), (2, 2), (100, 4)])
+def test_develop_workers_fit_the_admitted_budget(monkeypatch, camera_metadata, spare_strips, expected_workers):
+    import concurrent.futures
+    image = np.full((128 * 6, 16, 3), 12000, dtype=np.uint16)
+    strip_bytes = 128 * image.shape[1] * 80
+    requests, pools = [], []
+
+    def admit(required):
+        requests.append(required)
+        # A tight budget returns exactly the request; a comfortable one more.
+        return image.nbytes + strip_bytes * spare_strips
+
+    real_pool = concurrent.futures.ThreadPoolExecutor
+
+    def pool(*args, **kwargs):
+        pools.append(kwargs.get("max_workers"))
+        return real_pool(*args, **kwargs)
+
+    monkeypatch.setattr(linear_dng, "require_memory", admit)
+    monkeypatch.setattr(linear_dng, "_develop_workers", lambda strips: min(4, strips))
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", pool)
+    np.testing.assert_array_equal(linear_dng.develop_linear(image, camera_metadata),
+                                  _develop_reference(image, camera_metadata))
+    assert requests == [image.nbytes + strip_bytes]
+    assert pools == ([] if expected_workers == 1 else [expected_workers])
+
+
 @pytest.mark.parametrize("metadata", [
     linear_dng.LinearDNGMetadata(((0, 0, 0),) * 3, (1, 1, 1)),
     linear_dng.LinearDNGMetadata(np.eye(3), (1, 0, 1)),
