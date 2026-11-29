@@ -101,7 +101,10 @@ def test_learned_matrix_is_keyed_by_calibration():
 def test_bundled_libraw_loads_and_rejects_a_non_raw_file(tmp_path):
     lib = libraw_color._get_library()
     if lib is None:
-        pytest.skip("rawpy's LibRaw library is not bundled where it can be loaded")
+        # rawpy wheels bundle LibRaw (libraw_r.so*, libraw_r.dylib, raw_r.dll).
+        # A rawpy built against a system LibRaw has none to find.
+        assert not list(libraw_color._library_candidates()), 'bundled LibRaw found but not loadable'
+        pytest.skip("this rawpy has no bundled LibRaw library")
     for name in ('libraw_init', 'libraw_open_file', 'libraw_close', 'libraw_get_cam_mul',
                  'libraw_get_pre_mul', 'libraw_get_rgb_cam'):
         assert hasattr(lib, name)
