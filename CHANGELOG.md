@@ -51,6 +51,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory it chose (`render.scratch`).
 
 ### Fixed
+- Give HTML animation exports and 3D turntable GIF and video exports the
+  permissions a direct write would give them. They were staged through a
+  temporary file and kept its owner-only mode (0600), unlike the other exports.
 - Write the messages of twelve processing modules to the session log. They
   used loggers outside the `openfocus` namespace, whose file handler does not
   pass records on, so OpenFocus B's GPU fallback warnings and full-GPU-depth
