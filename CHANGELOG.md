@@ -51,6 +51,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   thread for an idle render child to exit.
 
 ### Fixed
+- Use only the part of an alignment area that lies on the image when the
+  selection starts left of or above it. The origin was clamped but the width
+  and height kept, so alignment looked at pixels outside the selection, and an
+  area entirely off the image became one on it. Such an area is now cleared.
 - Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
   in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
   signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.
