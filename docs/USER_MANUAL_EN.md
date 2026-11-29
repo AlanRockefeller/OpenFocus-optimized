@@ -814,6 +814,10 @@ from the session or cache.
 - Suitable for subtle misalignments
 - Provides sub-pixel accuracy
 - Slower than Homography but more precise
+- During desktop fusion, ECC can relax the scale limit when a larger
+  transform has strong correlation and enough image overlap. If ECC cannot
+  use a transform, fusion keeps the frame at the previous frame's cumulative
+  transform. The result details show the fallback and its reason.
 
 #### Homography
 
@@ -964,15 +968,16 @@ registration. Existing method selections are preserved.
 
 For large stacks, leave space in the temporary directory for source frames and
 any additional aligned or corrected frames. With the directory left on
-**Automatic**, a render first estimates everything it may store (source frames,
-its frame cache and staging) and chooses a volume with room for that before any
-stage starts: the system temporary directory, otherwise a writable fixed local
-disk, starting with the disk that holds the images. On a disk it uses an
-`OpenFocus-scratch` folder at the drive root. When the user cannot write the
-drive root, it uses the per-user cache folder instead (`~/.cache/OpenFocus/scratch`
-on Linux) if that folder is on the same disk. It never uses the folder that
-holds the images. On Linux, a RAM-backed temporary directory (tmpfs) is used for a render
-larger than a quarter of the computer's memory only when no disk has room,
+**Automatic**, a render looks for a temporary directory with room for its
+estimated frame cache and staging before any stage starts. It considers the
+system temporary directory and writable fixed local disks, with the source disk
+first among those disks. If no directory fits the full estimate, later stages
+can choose a directory based on their own needs. On a disk, OpenFocus uses an
+`OpenFocus-scratch` folder at the drive root. If that folder is unwritable or
+leads to another filesystem, OpenFocus tries the per-user cache folder
+(`~/.cache/OpenFocus/scratch` on Linux) on the same disk. On Linux, a RAM-backed
+temporary directory (tmpfs) is used for a render larger than a quarter of the
+computer's memory only when no disk has room
 because its files occupy memory. The log records the chosen folder. An
 explicitly selected directory stays in the settings. If it becomes unavailable,
 OpenFocus warns and temporarily uses the system temporary directory; each new
@@ -1028,15 +1033,26 @@ Each method remembers its own settings. For example, use `--method openfocus_b
 --param radius=8 --param smoothing=4 --param feather=3` in the CLI. Existing
 saved values are converted to the new units when read.
 
-**Brightness options are per method.** *Match exposure before fusion* defaults
-off for every desktop fusion method. OpenFocus A/B/C match the first frame in processing
-order; other methods use the last frame. *Remove brightness drift* is optional
-and defaults off. It adjusts the fused result's low frequencies toward the first
-processed frame for OpenFocus A/B/C, or the last for other methods. Reversing
-the stack changes processing order and therefore the reference frame. Explicit
-saved choices remain in use. **Reset** clears remembered choices and restores
-the method defaults. The CLI defaults exposure matching on and accepts
-`--no-exposure-match` to disable it.
+**Match exposure before fusion** remembers its on/off setting for each method.
+All methods use the first included frame in processing order by default. Move
+the input slider to a different frame and right-click the preview or its source
+list entry to set the reference. The preview shows an **Exposure matching
+reference** badge on the active frame. Projects save an explicit selection. If
+the selected frame is outside the current render, the first processed frame
+is used. Use the same menu to return to automatic selection.
+
+**Inter-frame RGB balancing** in Render Settings is off by default. When
+exposure matching is on, this option matches each color channel's mean to the
+same reference. The default uses one gain per frame and maintains the channel
+ratios. The optional **Remove brightness drift** option adjusts the result's
+low frequencies after fusion. OpenFocus A/B/C use the first processed frame
+for that correction. Other methods use the last.
+
+**Automatic defect repair** in Render Settings is off by default. It looks
+for isolated bright or dark pixels that recur at fixed coordinates and replaces
+them with each input frame's neighborhood median before alignment. It uses the
+loaded frames and needs no calibration image. Inspect the result if the stack
+contains fixed, isolated image detail.
 
 **Render settings → Output → Sharpen fused output** applies an unsharp mask
 after fusion and before conversion to the output bit depth. Sharpening is off
@@ -2022,7 +2038,9 @@ an input or another output. Batch, grouped and dry-run modes reject this option.
 | `--align-param KEY=JSON_VALUE` | Set any registration parameter; repeatable |
 | `--align-shift-limit` | `openfocus` alignment search range as a fraction of the frame size (default 0.03) |
 | `--alignment-report PATH` | Save per-frame alignment outcomes as JSON for a single, non-grouped render with alignment enabled; batch and grouped renders are not supported |
-| `--exposure-match` | Match mean brightness to the first processed frame for OpenFocus A/B/C, or the last for other methods (default: on; `--no-exposure-match` disables). Gains are computed before tiling. |
+| `--exposure-match` | Match mean brightness to the first processed frame before tiling. On by default. Use `--no-exposure-match` to disable. |
+| `--exposure-match-rgb` | Match each RGB channel independently when exposure matching is on. Off by default. |
+| `--auto-defect-repair` | Repair persistent isolated hot and dead pixels before alignment in ungrouped stacks. Off by default. |
 | `--base-frame` | Optional post-fusion step: match the output's low frequencies to the `last`/`first` frame (`none` default) |
 | `--sort` | Frame order for `openfocus_a/b/c`: `asc` (default, file order), `desc` (reverse a far-to-near sweep), `off` |
 | `--frame-order` | Folder input: `auto` (default) orders frames near to far by EXIF focus steps when every frame has them (OM SYSTEM focus bracketing starts mid-depth), otherwise by name; `name` always sorts by filename. Explicit file lists keep their order |

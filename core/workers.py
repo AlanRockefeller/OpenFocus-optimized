@@ -21,6 +21,7 @@ from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, validate_sharpen_stre
 from copy import deepcopy
 from utils.export_paths import create_stack_directory, frame_export_name
 from utils.logging_setup import frame_details, get_logger, log_action, log_operation
+from utils.path_identity import PathIdentitySet
 from utils import performance_profile
 from core.storage_preflight import defers_warps
 from utils.platform_utils import configure_native_worker_stack
@@ -410,7 +411,7 @@ class ROIAlignmentWorker(QThread):
     def __init__(self, raw_images, reg_downscale_width=None, thread_count: int = DEFAULT_THREAD_COUNT,
                  resource_preference="balanced", alignment="ecc",
                  registration_parameters=None, exposure_match=False, reverse_registration=False,
-                 use_gpu=True, alignment_roi=None):
+                 use_gpu=True, alignment_roi=None, *, auto_defect_repair=False):
         super().__init__()
         configure_native_worker_stack(self)
         self.raw_images = raw_images
@@ -420,6 +421,7 @@ class ROIAlignmentWorker(QThread):
         self.alignment = alignment
         self.registration_parameters = desktop_registration_parameters(alignment, registration_parameters)
         self.exposure_match = bool(exposure_match)
+        self.auto_defect_repair = bool(auto_defect_repair)
         self.reverse_registration = bool(reverse_registration)
         self.use_gpu = bool(use_gpu)
         self.alignment_roi = tuple(int(v) for v in alignment_roi) if alignment_roi is not None else None
@@ -455,6 +457,16 @@ class ROIAlignmentWorker(QThread):
     def _run_admitted(self):
         """Run the same registration settings as the subsequent render."""
         alignment_start_time = time.time()
+        inputs = self.raw_images
+        if self.auto_defect_repair:
+            from utils.sensor_cleanup import repair_persistent_defects
+            inputs = repair_persistent_defects(inputs, lambda: self._cancelled)
+        if not alignment_steps(self.alignment):
+            if self._cancelled:
+                raise RegistrationCancelled()
+            self.registration_details = RegistrationDetails()
+            self.finished_signal.emit(inputs, time.time() - alignment_start_time)
+            return
         registration = ImageRegistration(
             method=self.alignment, parameters=self.registration_parameters,
             downscale_width=self.reg_downscale_width,
@@ -462,7 +474,8 @@ class ROIAlignmentWorker(QThread):
             accelerate_ecc=self.use_gpu, defer_warps=True,
             alignment_roi=self.alignment_roi)
 
-        inputs = list(reversed(self.raw_images)) if self.reverse_registration else self.raw_images
+        if self.reverse_registration:
+            inputs = list(reversed(inputs))
         aligned_images = _registration_process(
             registration, inputs, self.reverse_registration, output_path=None, thread_count=self.thread_count,
             resource_preference=self.resource_preference,
@@ -598,9 +611,11 @@ class RenderWorker(QThread):
                  thread_count=DEFAULT_THREAD_COUNT, ai_batch_size=2,
                  roi_rect=None, roi_mode='crop', roi_base_index=0, use_gpu=True,
                  base_frame='none', sort_mode='asc', exposure_match=False,
+                 exposure_reference_index=None, exposure_match_rgb=False,
                  disk_cache=None, resource_preference='balanced', preview=False,
                  sharpen_output=False, sharpen_strength=DEFAULT_SHARPEN_STRENGTH,
-                 defect_mask_path='', sensor_denoise=False,
+                 defect_mask_path='', sensor_denoise=False, auto_defect_repair=False,
+                 roi_preprocessed=False,
                  load_scale_factor=1.0, source_paths=None,
                  collect_alignment_report=False, prepared_cache=None,
                  retain_preparation=False, profile_performance=False,
@@ -640,15 +655,19 @@ class RenderWorker(QThread):
         self.sort_mode = sort_mode
         self._reverse_registration = _ordered_openfocus_registration(self.alignment, algorithm, sort_mode)
         self.exposure_match = bool(exposure_match)
+        self.exposure_reference_index = exposure_reference_index
+        self.exposure_match_rgb = bool(exposure_match_rgb)
         self.sharpen_output = bool(sharpen_output)
         self.sharpen_strength = validate_sharpen_strength(sharpen_strength)
         self.defect_mask_path = defect_mask_path or ''
         self.sensor_denoise = bool(sensor_denoise)
+        self.auto_defect_repair = bool(auto_defect_repair)
+        self.roi_preprocessed = bool(roi_preprocessed)
         self.load_scale_factor = float(load_scale_factor)
         self.source_paths = list(source_paths or [])
         self._cache_source_images = self.raw_images
         self.is_cancelled = False
-        self.disk_cache = deepcopy(disk_cache) if disk_cache else None
+        self.disk_cache = deepcopy(disk_cache) if disk_cache and not self.auto_defect_repair else None
         if self.disk_cache is not None and (self.registration_parameters or self.defect_mask_path or self.sensor_denoise or self._reverse_registration):
             self.disk_cache['identity'] = dict(self.disk_cache.get('identity') or {})
         self._cache_identity_prepared = False
@@ -659,6 +678,7 @@ class RenderWorker(QThread):
         self.alignment_reused = False
         self.alignment_computed = False
         self.registration_details = None
+        self._ecc_recovery_applied = False
         self.alignment_report = [] if collect_alignment_report else None
         self.prepared_cache = prepared_cache
         self.retain_preparation = bool(retain_preparation)
@@ -770,14 +790,14 @@ class RenderWorker(QThread):
             exposure_match=self.exposure_match, deferred=bool(self._defer_warps))
         # What ScopedCache will admit against the bound directory: its plan
         # plus the pipeline's mandatory staging. RAM-only renders plan nothing.
-        planned, _ = planned_cache_bytes(self.raw_images)
-        self._bind_job_scratch(planned + mandatory if planned else 0)
+        planned, source_paths = planned_cache_bytes(self.raw_images)
+        self._bind_job_scratch(planned + mandatory if planned else 0, source_paths)
         with render_scope(self.raw_images, mandatory_bytes=mandatory,
                           should_cancel=lambda: self.is_cancelled), \
                 performance_profile.current().stage('render', resources=True):
             return self._run_admitted_body()
 
-    def _bind_job_scratch(self, goal):
+    def _bind_job_scratch(self, goal, source_paths):
         """Choose this render's scratch volume from the whole job's estimate.
 
         Otherwise the first stage that needs scratch (registration asks for a
@@ -787,14 +807,17 @@ class RenderWorker(QThread):
         """
         if not goal:
             return
-        from core.frame_storage import ScratchSpaceError, capture_scratch
-        from core.source_frames import select_frame_scratch
+        from core.frame_storage import ScratchSpaceError, capture_scratch, select_scratch
         state = capture_scratch()
         if state is None or state.directory is not None:
             return
+        if self.is_cancelled:
+            raise RegistrationCancelled()
+        # An explicit folder stays binding. Automatic placement binds early
+        # only when the full estimate fits, so stages can still select later.
+        required = 0 if state.explicit_directory is not None else goal
         try:
-            directory = select_frame_scratch(self.raw_images, preferred_size=goal,
-                                             should_cancel=lambda: self.is_cancelled)
+            directory = select_scratch(required, source_paths)
         except (ScratchSpaceError, OSError):
             # Later stages select for their own allocations, as before.
             logger.warning('could not choose a scratch volume for the whole render', exc_info=True)
@@ -807,7 +830,8 @@ class RenderWorker(QThread):
         if self.is_cancelled:
             raise RegistrationCancelled()
         profile = performance_profile.current()
-        cleanup = bool(self.defect_mask_path or self.sensor_denoise)
+        manual_cleanup = bool(self.defect_mask_path or self.sensor_denoise)
+        cleanup = manual_cleanup or self.auto_defect_repair
         if self.defect_mask_path and self.load_scale_factor != 1.0:
             raise ValueError('A sensor defect mask requires images loaded at 100% scale')
         if self.defect_mask_path:
@@ -859,12 +883,17 @@ class RenderWorker(QThread):
             self.alignment_reused = True
             self.registration_details = RegistrationDetails(reuse='session')
         else:
+            sources = self.raw_images
+            if self.auto_defect_repair and not self.roi_preprocessed:
+                from utils.sensor_cleanup import repair_persistent_defects
+                with profile.stage('auto_defect_repair'):
+                    sources = repair_persistent_defects(sources, lambda: self.is_cancelled)
             if self.preview:
                 from core.frame_storage import select_scratch
                 from core.source_frames import SourceFrame
                 preview_bytes = 0
                 source_paths = []
-                for frame in self.raw_images:
+                for frame in sources:
                     if self.is_cancelled:
                         raise RegistrationCancelled()
                     if isinstance(frame, SourceFrame):
@@ -885,26 +914,26 @@ class RenderWorker(QThread):
                 select_scratch(preview_bytes, source_paths,
                                preferred_size=preview_bytes * (1 + min(2, len(self.alignment))))
                 processed_images = []
-                for frame in self.raw_images:
+                for frame in sources:
                     if self.is_cancelled:
                         raise RegistrationCancelled()
                     processed_images.append(store_frame(_downscale_for_preview(processing_preview(frame))))
                     self.progress_signal.emit(len(processed_images), len(self.raw_images))
             elif self._defer_warps or (lazy_fusion and not need_registration):
-                processed_images = list(self.raw_images)
+                processed_images = list(sources)
             else:
-                staging = _processing_space(self.raw_images) if cleanup else 0
+                staging = _processing_space(sources) if manual_cleanup else 0
                 preferred = (_processing_space(self.raw_images, len(self.alignment))
                              if need_registration else 0)
                 if self.need_fusion:
                     preferred += estimate_fusion_space(self.raw_images, self.exposure_match)
                 with profile.stage('materialize', resources=True):
                     processed_images = materialize_frames(
-                        self.raw_images, lambda: self.is_cancelled, staging_bytes=staging,
+                        sources, lambda: self.is_cancelled, staging_bytes=staging,
                         preferred_staging_bytes=preferred, thread_count=self.thread_count,
                         resource_preference=self.resource_preference,
                         progress_callback=self.progress_signal.emit)
-            if cleanup:
+            if manual_cleanup:
                 from utils.sensor_cleanup import (load_sensor_defect_mask, cleanup_sensor_image,
                                                   require_sensor_cleanup_stack)
                 require_sensor_cleanup_stack(processed_images, self.defect_mask_path,
@@ -1069,7 +1098,7 @@ class RenderWorker(QThread):
         # not another alignment stage.
         if self.is_cancelled:
             raise RegistrationCancelled()
-        if self.alignment_computed:
+        if self.alignment_computed and not self._ecc_recovery_applied:
             with profile.stage('alignment_cache_save'):
                 self._save_cached_alignment(list(reversed(processed_images))
                                             if self._reverse_registration else processed_images)
@@ -1290,7 +1319,7 @@ class RenderWorker(QThread):
             downscale_width=self.reg_downscale_width,
             brightness_reference='last' if self.exposure_match else 'first',
             accelerate_ecc=self.use_gpu, defer_warps=self._defer_warps,
-            alignment_roi=effective_roi)
+            alignment_roi=effective_roi, recover_ecc=self.need_fusion and 'ecc' in self.alignment)
         try:
             images = _registration_process(registration, images, self._reverse_registration,
                 thread_count=self.thread_count, resource_preference=self.resource_preference,
@@ -1301,6 +1330,16 @@ class RenderWorker(QThread):
                 self.alignment_report = [{'method': error.method.lower(), 'status': 'failed',
                     'frame_index': error.frame_index, 'reason': error.reason}]
             raise
+        recovery = registration.ecc_recovery_report
+        if recovery:
+            self._ecc_recovery_applied = True
+            if self.alignment_report is None:
+                if self._reverse_registration:
+                    for entry in recovery:
+                        for key in ('frame_index', 'reference_index'):
+                            entry[key] = len(images) - 1 - entry[key]
+                self.alignment_report = recovery
+                self.alignment_report_provenance = 'fresh'
         self._alignment_plan = registration.alignment_plan if self._defer_warps else None
         self.registration_details = RegistrationDetails(getattr(registration, 'dispatch', ()))
         return images, time.monotonic() - started
@@ -1383,17 +1422,20 @@ class RenderWorker(QThread):
                 tile_threshold=self.tile_threshold if self.tile_threshold is not None else TILE_THRESHOLD,
                 ai_batch_size=self.ai_batch_size, base_frame=self.base_frame,
                 sort_mode=self.sort_mode, exposure_match=self.exposure_match,
+                exposure_reference_index=self.exposure_reference_index,
+                exposure_match_rgb=self.exposure_match_rgb,
                 resource_preference=self.resource_preference)
             log_effective_fusion(fusion, images, origin='render', thread_count=self.thread_count,
                                   sharpen_output=self.sharpen_output,
                                   sharpen_strength=self.sharpen_strength,
+                                  auto_defect_repair=self.auto_defect_repair,
                                   registration=self.alignment, registration_parameters=self.registration_parameters,
                                   registration_brightness_reference='last' if self.exposure_match else 'first',
                                   reverse_registration=self._reverse_registration)
             fusion.prepared_cache = self.prepared_cache
             fusion.retain_preparation = self.retain_preparation
             if (self.retain_aligned_pixels and not self.preview and self.roi_rect is None
-                    and not self.defect_mask_path and not self.sensor_denoise
+                    and not self.defect_mask_path and not self.sensor_denoise and not self.auto_defect_repair
                     and self.alignment_report is None):
                 from core.frame_resolution_cache import within_retention_limit
                 from core.source_frames import ProcessedFrame
@@ -1468,6 +1510,7 @@ class RenderWorker(QThread):
                 ('sharpen_output', self.sharpen_output),
                 ('sensor_denoise', self.sensor_denoise),
                 ('defect_mask', bool(self.defect_mask_path)),
+                ('auto_defect_repair', self.auto_defect_repair),
             )
             if self.sharpen_output:
                 options += (('sharpen_strength', self.sharpen_strength),)
@@ -1605,20 +1648,16 @@ class BatchImportWorker(QThread):
         return first
 
     def _load_thumbnails(self):
-        from utils.path_identity import same_path
         from utils.sorting import natural_sort_key
         loader = self._loader()
+        excluded = PathIdentitySet(self.exclude_paths)
         results = []
         failed = False
         for folder in self.folder_paths:
             if self.is_cancelled:
                 break
             try:
-                files = [(name, os.path.join(folder, name)) for name in os.listdir(folder)
-                         if os.path.splitext(name)[1].lower() in loader.SUPPORTED_FORMATS]
-                files = [(name, path) for name, path in files if not any(
-                    same_path(path, excluded) for excluded in self.exclude_paths)]
-                files = loader._drop_derived_aligned_copies(files)
+                files = loader.folder_image_files(folder, excluded)
                 files.sort(key=lambda item: natural_sort_key(item[0]))
                 first = None
                 for _, path in files:
@@ -1734,12 +1773,16 @@ class BatchWorker(QThread):
                                              if key != 'frozen_stacks'})
         self._frozen_stacks = ([list(stack) for stack in (settings['frozen_stacks'] or ())]
                                if 'frozen_stacks' in settings else None)
+        self._excluded_frame_paths = PathIdentitySet((
+            self.processing_settings.get('flat_field_path', ''),
+            self.processing_settings.get('defect_mask_path', ''),
+        ))
+        self._strip_exif = bool(self.processing_settings.get('strip_exif', False))
         self.written_paths = []
         self.aligned_stacks = []
         self.task_results = []
         self._task_artifacts = []
         self._task_failures = []
-        self._source_exif = b""
         self._source_icc_profile = b""
         self._linear_dng_metadata = None
         self.is_cancelled = False
@@ -1756,6 +1799,7 @@ class BatchWorker(QThread):
             registration_parameters if registration_parameters is not None
             else self.processing_settings.get('registration_parameters'))
         self.exposure_match = bool(self.runtime_settings.get('exposure_match', exposure_match))
+        self.exposure_match_rgb = bool(self.runtime_settings.get('exposure_match_rgb', False))
         self.sharpen_strength = validate_sharpen_strength(
             self.runtime_settings.get('sharpen_strength', DEFAULT_SHARPEN_STRENGTH))
 
@@ -1790,14 +1834,18 @@ class BatchWorker(QThread):
             return self.reg_downscale_width
         return max(64, int(round(widest * int(ratio) / 100.0)))
 
-    def _save_image(self, path: str, image, extension: str, scale_cfg=None,
-                    watermark_cfg=None, exif=None) -> bool:
-        """Commit a file and record only real, successful artifacts.
+    def _frame_exif(self, path, cached=None):
+        """Use the frame snapshot, even if the page had no exportable tags."""
+        if self._strip_exif:
+            return b''
+        if cached is not None:
+            return cached
+        from core.image_loader import _read_exif_bytes
+        return _read_exif_bytes(path) if path else b''
 
-        `exif` defaults to the stack's first frame, which the fused result
-        carries; an aligned frame passes its own.
-        """
-        exif = self._source_exif if exif is None else exif
+    def _save_image(self, path: str, image, extension: str, scale_cfg=None,
+                    watermark_cfg=None, exif=b'') -> bool:
+        """Commit a file and record only real, successful artifacts."""
         if self.is_cancelled:
             raise RegistrationCancelled()
         params = []
@@ -1832,7 +1880,7 @@ class BatchWorker(QThread):
                         staging, image, params, exif=exif,
                         icc_profile=(b"" if is_dng else self._source_icc_profile),
                         linear_dng_metadata=linear_meta,
-                        linear_dng_px_size_um=linear_px),
+                        linear_dng_px_size_um=linear_px, strip_exif=self._strip_exif),
                     should_cancel=lambda: self.is_cancelled)
                 ok = True
             except RegistrationCancelled:
@@ -1848,6 +1896,7 @@ class BatchWorker(QThread):
                 return False
             if ok:
                 self._task_artifacts.append(path)
+                self._excluded_frame_paths.add(path)
             else:
                 operation.fail()
                 from locales import trans
@@ -1882,7 +1931,8 @@ class BatchWorker(QThread):
                 else:
                     tasks = [(os.path.basename(os.path.normpath(path)), path)
                              for path in self.folder_paths]
-                self._refuse_earlier_result_as_input(stacks if split else None)
+                listing_errors = {}
+                self._refuse_earlier_result_as_input(stacks if split else None, listing_errors)
                 total = len(tasks)
                 for index, (name, data) in enumerate(tasks):
                     task = {'name': name, 'status': 'not_started', 'artifacts': [], 'failures': []}
@@ -1897,13 +1947,13 @@ class BatchWorker(QThread):
                     with log_operation("batch_folder", task_name=name, folder=source if split else data,
                                        index=index, total=total) as folder_operation:
                         try:
+                            if not split and data in listing_errors:
+                                raise listing_errors[data]
                             with heavy_job(lambda: self.is_cancelled), scratch_directory(separate=True):
                                 if split:
-                                    from core.image_loader import (_read_exif_bytes, common_icc_profile,
-                                                                   _consistent_px_size_um)
+                                    from core.image_loader import common_icc_profile, _consistent_px_size_um
                                     from utils.scalebar import detect_px_size_um
                                     paths = list(dict.fromkeys(item[0] for item in data))
-                                    self._source_exif = _read_exif_bytes(paths[0]) if paths else b''
                                     self._source_icc_profile = common_icc_profile(paths)
                                     self.image_loader.px_size_um = _consistent_px_size_um(
                                         [detect_px_size_um(path) for path in paths])
@@ -1940,7 +1990,7 @@ class BatchWorker(QThread):
                 operation.fail()
                 self.error.emit(str(exc))
 
-    def _refuse_earlier_result_as_input(self, stacks):
+    def _refuse_earlier_result_as_input(self, stacks, listing_errors):
         """Stop before any work when a planned result is already an input frame.
 
         An earlier run's result in a source folder would otherwise be fused
@@ -1954,8 +2004,10 @@ class BatchWorker(QThread):
             () if stacks is not None else self.folder_paths,
             [[item[0] for item in stack] for stack in stacks] if stacks is not None else None,
             self.output_type, self.output_path, self.processing_settings.get('format', 'png'),
-            exclude_paths=(self.processing_settings.get('flat_field_path', ''),
-                           self.processing_settings.get('defect_mask_path', '')))
+            exclude_paths=self._excluded_frame_paths,
+            prefix=self.processing_settings.get('output_name_prefix') or '',
+            template=self.processing_settings.get('output_filename_template') or '',
+            listing_errors=listing_errors)
         if existing:
             from locales import trans
             raise ValueError(trans.t('batch_result_is_input').format(path=existing))
@@ -2088,7 +2140,6 @@ class BatchWorker(QThread):
                     if linear_names and len(linear_names) == len(export_names):
                         export_names = linear_names
                     self._linear_dng_metadata = self.image_loader.linear_dng_metadata
-                    self._source_exif = getattr(self.image_loader, 'source_exif', b'') or b''
                     self._source_icc_profile = b''
         
                 alignment = self.processing_settings.get('alignment', self.processing_settings.get('reg_methods', ()))
@@ -2207,7 +2258,8 @@ class BatchWorker(QThread):
                         resource_preference=self.resource_preference,
                         base_frame=runtime.get('base_frame', 'none'),
                         sort_mode=runtime.get('sort_mode', 'asc'),
-                        exposure_match=self.exposure_match, **tile_kwargs)
+                        exposure_match=self.exposure_match, exposure_match_rgb=self.exposure_match_rgb,
+                        **tile_kwargs)
                     log_effective_fusion(fusion, color_frames, origin='batch',
                         thread_count=self.thread_count, registration=steps,
                         registration_parameters=self.registration_parameters,
@@ -2247,7 +2299,8 @@ class BatchWorker(QThread):
                     )
                     output_path = os.path.join(output_dir, f'{stem}.{output_format}')
                     ok = self._save_image(output_path, result, output_format,
-                                          scale_cfg=stack_cfg, watermark_cfg=stack_wm)
+                                          scale_cfg=stack_cfg, watermark_cfg=stack_wm,
+                                          exif=self._frame_exif(original_paths[0], frame_exifs[0]))
                     saved.append(ok)
                     if ok:
                         self.written_paths.append(self._task_artifacts[-1])
@@ -2262,10 +2315,7 @@ class BatchWorker(QThread):
                     self.aligned_stacks.append(artifact)
                     for index, image in enumerate(aligned_for_export):
                         filename = frame_export_name(export_names[index], index, output_format)
-                        exif = frame_exifs[index]
-                        if exif is None:
-                            from core.image_loader import _read_exif_bytes
-                            exif = _read_exif_bytes(original_paths[index]) if original_paths[index] else b''
+                        exif = self._frame_exif(original_paths[index], frame_exifs[index])
                         ok = self._save_image(os.path.join(directory, filename), image,
                                               output_format, scale_cfg=stack_cfg,
                                               watermark_cfg=stack_wm, exif=exif)
@@ -2293,22 +2343,11 @@ class BatchWorker(QThread):
             thread_count=self.thread_count, should_cancel=lambda: self.is_cancelled)
 
     def _collect_folder_image_paths(self, folder_path):
-        from utils.path_identity import same_path
         from utils.sorting import natural_sort_key
 
         if not os.path.isdir(folder_path):
             raise ValueError("Selected path is not a valid directory")
-        excluded = [self.processing_settings.get('flat_field_path', ''),
-                    self.processing_settings.get('defect_mask_path', ''),
-                    *self.written_paths]
-        image_files = []
-        for filename in os.listdir(folder_path):
-            ext = os.path.splitext(filename)[1].lower()
-            full_path = os.path.join(folder_path, filename)
-            if ext in self.image_loader.SUPPORTED_FORMATS and not any(
-                    same_path(full_path, item) for item in excluded if item):
-                image_files.append((filename, full_path))
-        image_files = self.image_loader._drop_derived_aligned_copies(image_files)
+        image_files = self.image_loader.folder_image_files(folder_path, self._excluded_frame_paths)
         if not image_files:
             raise ValueError("No supported image files found in the folder")
         image_files.sort(key=lambda x: natural_sort_key(x[0]))
@@ -2332,7 +2371,6 @@ class BatchWorker(QThread):
             if not success or not images or getattr(self.image_loader, 'linear_dng_metadata', None) is None:
                 raise ValueError(message or 'Linear DNG export requires matching camera RAW frames')
             self._linear_dng_metadata = self.image_loader.linear_dng_metadata
-            self._source_exif = getattr(self.image_loader, 'source_exif', b'') or b''
             self._source_icc_profile = b''
             source_paths = raw_paths
         else:
@@ -2341,16 +2379,13 @@ class BatchWorker(QThread):
                 folder_path, scale_factor=scale,
                 thread_count=self.thread_count,
                 resource_preference=getattr(self, 'resource_preference', 'balanced'),
-                exclude_paths=[self.processing_settings.get('flat_field_path', ''),
-                               self.processing_settings.get('defect_mask_path', ''),
-                               *self.written_paths])
+                exclude_paths=self._excluded_frame_paths)
             if self.is_cancelled:
                 raise RegistrationCancelled()
             if getattr(self.image_loader, 'failed_count', 0):
                 raise ValueError(message)
             if not success or not images:
                 raise ValueError(message)
-            self._source_exif = getattr(self.image_loader, 'source_exif', b'') or b''
             self._source_icc_profile = getattr(self.image_loader, 'source_icc_profile', b'')
             source_paths = getattr(self.image_loader, 'image_paths', None) or []
         if len(source_paths) != len(images):
@@ -2366,8 +2401,7 @@ class BatchWorker(QThread):
 
     def _process_grouped_folder(self, folder_path):
         from core.grouped_fusion import grouped_fuse
-        from core.image_loader import (_read_exif_bytes, common_icc_profile,
-                                       _consistent_px_size_um)
+        from core.image_loader import common_icc_profile, _consistent_px_size_um
         from utils.image_utils import normalize_fuse_input, quantize_fuse_output
         from utils.scalebar import detect_px_size_um
         from utils.sorting import natural_sort_key
@@ -2391,21 +2425,14 @@ class BatchWorker(QThread):
         runtime = self.runtime_settings
         if not os.path.isdir(folder_path):
             raise ValueError('Selected path is not a valid directory')
-        files = [(name, os.path.join(folder_path, name)) for name in os.listdir(folder_path)
-                 if os.path.splitext(name)[1].lower() in self.image_loader.SUPPORTED_FORMATS]
-        files = self.image_loader._drop_derived_aligned_copies(files)
-        # Results this batch wrote into a source folder are not frames of a later group.
-        from utils.path_identity import same_path
-        files = [(name, path) for name, path in files
-                 if not self._is_correction_reference(path)
-                 and not any(same_path(path, written) for written in self.written_paths)]
+        files = self.image_loader.folder_image_files(folder_path, self._excluded_frame_paths)
         files.sort(key=lambda item: natural_sort_key(item[0]))
         paths = [path for _, path in files]
         if len(paths) < 2:
             raise ValueError('Fusion requires at least two frames')
         if settings.get('defect_mask_path', ''):
             _validate_sensor_sources_for_gui(paths, lambda: self.is_cancelled)
-        self._source_exif = _read_exif_bytes(paths[0])
+        source_exif = self._frame_exif(paths[0])
         self._source_icc_profile = common_icc_profile(paths)
         self.image_loader.px_size_um = _consistent_px_size_um(
             [detect_px_size_um(path) for path in paths])
@@ -2421,7 +2448,8 @@ class BatchWorker(QThread):
         tile_kwargs = self._resolve_tile_kwargs(method)
         fusion = MultiFocusFusion(algorithm=method, fusion_parameters=params, use_gpu=self.use_gpu,
             resource_preference=self.resource_preference, base_frame=runtime.get('base_frame', 'none'),
-            sort_mode=sort_mode, exposure_match=self.exposure_match, **tile_kwargs)
+            sort_mode=sort_mode, exposure_match=self.exposure_match,
+            exposure_match_rgb=self.exposure_match_rgb, **tile_kwargs)
 
         mask_path = settings.get('defect_mask_path', '')
         denoise = bool(settings.get('sensor_denoise', False))
@@ -2505,7 +2533,7 @@ class BatchWorker(QThread):
         output = os.path.join(self._get_output_path_for_single_folder(folder_path), f'{stem}.{output_format}')
         if not self._save_image(output, result, output_format,
                                 scale_cfg=self._stack_scale_cfg(),
-                                watermark_cfg=self._stack_watermark('output')):
+                                watermark_cfg=self._stack_watermark('output'), exif=source_exif):
             raise OSError(f'No files were written for {name}')
         self.written_paths.append(self._task_artifacts[-1])
 

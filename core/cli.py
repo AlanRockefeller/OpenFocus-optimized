@@ -37,7 +37,7 @@ from core.frame_storage import scratch_directory
 from core.algorithms import (FUSION_DEFAULT, fusion_algorithms, registration_algorithms, get_fusion,
                              get_registration, resolve_fusion_parameters,
                              resolve_registration_parameters, alignment_steps)
-from constants import app_display_version
+from constants import CLI_SUBCOMMANDS, app_display_version
 from utils.logging_setup import (setup_logging, log_session_start, log_operation,
                                  log_action, get_logger, frame_details)
 
@@ -50,8 +50,6 @@ VALID_FORMATS = [".png", ".jpg", ".webp", ".bmp", ".tif", ".tiff"]
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
-
-SUBCOMMANDS = {"ctl", "gui", "describe", "version", "recipe", "retouch"}
 
 # With --json-progress, stdout belongs to NDJSON: engine and progress prose is
 # redirected to stderr, while events are written to this saved stream.
@@ -138,9 +136,13 @@ def build_parser() -> argparse.ArgumentParser:
                              "frequencies to the last/first frame (default: none).")
     parser.add_argument("--exposure-match", dest="exposure_match",
                         action=argparse.BooleanOptionalAction, default=True,
-                        help="Match exposure before fusion: OpenFocus A/B/C use the first "
-                             "processed frame, other methods use the last (default: on; "
-                             "--no-exposure-match disables it). Applied before tiling.")
+                        help="Match exposure to the first processed frame before fusion and tiling "
+                             "(default: on; --no-exposure-match disables it).")
+    parser.add_argument("--exposure-match-rgb", action="store_true",
+                        help="Use separate RGB gains when exposure matching is enabled.")
+    parser.add_argument("--auto-defect-repair", action="store_true",
+                        help="Repair persistent isolated hot/dead pixels before registration "
+                             "(requires an ungrouped stack).")
     parser.add_argument("--sharpen-output", action="store_true",
                         help="Apply unsharp masking to the fused output (off by default).")
     parser.add_argument("--sharpen-strength", type=_parse_sharpen_strength,
@@ -296,6 +298,9 @@ def _validate_execution_args(args):
     for name in ('exposure_match', 'sharpen_output', 'cpu', 'keep_soft_parts'):
         if type(getattr(args, name)) is not bool:
             raise ValueError(f"{name} must be boolean")
+    for name in ('exposure_match_rgb', 'auto_defect_repair'):
+        if type(getattr(args, name, False)) is not bool:
+            raise ValueError(f"{name} must be boolean")
     validate_sharpen_strength(getattr(args, 'sharpen_strength', DEFAULT_SHARPEN_STRENGTH))
     actions = {action.dest: action for action in build_parser()._actions}
     for name in ('method', 'align', 'base_frame', 'sort', 'frame_order', 'ai_mode',
@@ -316,6 +321,8 @@ def _validate_execution_args(args):
         raise ValueError('invalid group_size or group_overlap')
     if args.group_size and args.depth_map:
         raise ValueError('depth_map is unavailable with grouped fusion')
+    if args.group_size and getattr(args, 'auto_defect_repair', False):
+        raise ValueError('auto_defect_repair is unavailable with grouped fusion')
     if args.tile_overlap is not None and args.tile_size is not None and args.tile_overlap >= args.tile_size:
         raise ValueError('tile_overlap must be smaller than tile_size')
     if args.native_batch_format and (not args.native_raw or not args.output_dir):
@@ -400,14 +407,15 @@ def _list_folder_images(folder: str, loader) -> List[str]:
     )
 
 
-def _folder_stack_paths(folder: str, loader, args) -> List[str]:
+def _folder_stack_paths(folder: str, loader, args, paths=None) -> List[str]:
     """A folder's frames: by name, or near to far by EXIF focus steps.
 
     Calibration files selected from the same folder (dust map, defect mask)
     are not stack frames.  Remove them before reading EXIF, otherwise their
     missing focus metadata silently disables the ordering for every frame.
     """
-    paths = _list_folder_images(folder, loader)
+    if paths is None:
+        paths = _list_folder_images(folder, loader)
     for reference in (getattr(args, "dust_map", None),
                       getattr(args, "defect_mask_path", None)):
         paths = _filter_stack_paths(paths, reference)
@@ -525,14 +533,17 @@ def _resolve_stack(args, video_temp_root: str) -> Tuple[str, List[str]]:
 
 def _load_images(paths: List[str], thread_count: int = 0,
                  resource_preference: str = "balanced",
-                 should_cancel=None, registration_steps=0, exposure_match=False, lazy=False):
+                 should_cancel=None, registration_steps=0, exposure_match=False, lazy=False,
+                 loaded_paths=None):
     with scratch_directory():
         return _load_images_admitted(paths, thread_count, resource_preference,
-                                     should_cancel, registration_steps, exposure_match, lazy)
+                                     should_cancel, registration_steps, exposure_match,
+                                     lazy, loaded_paths)
 
 
 def _load_images_admitted(paths, thread_count, resource_preference,
-                          should_cancel, registration_steps, exposure_match, lazy=False):
+                          should_cancel, registration_steps, exposure_match, lazy=False,
+                          loaded_paths=None):
     from core.image_loader import iter_decoded_sources, _DecodeCancelled
     from core.frame_storage import is_mapped_frame, store_frame
     from core.frame_storage import select_scratch, estimate_registration_space, estimate_fusion_space
@@ -552,6 +563,8 @@ def _load_images_admitted(paths, thread_count, resource_preference,
                 raise
             continue
     if lazy:
+        if loaded_paths is not None:
+            loaded_paths.extend(frame.path for frame in manifest)
         return manifest
     size = sum(frame.nbytes for frame in manifest)
     staging = estimate_registration_space(manifest, registration_steps) if registration_steps else 0
@@ -572,6 +585,8 @@ def _load_images_admitted(paths, thread_count, resource_preference,
                     raise RuntimeError(f"Failed to decode image: {item.path}: {item.error}")
                 images.extend(page if is_mapped_frame(page) else store_frame(page)
                               for page in item.pages)
+                if loaded_paths is not None:
+                    loaded_paths.extend([item.path] * len(item.pages))
                 del item
         finally:
             decoded.close()
@@ -783,6 +798,9 @@ def _fuse_stack_admitted_body(images, args):
     _resolve_algorithm_arguments(args)
     streaming_sources = get_fusion(args.method).streaming_sources
     should_cancel = getattr(args, '_should_cancel', None)
+    if getattr(args, 'auto_defect_repair', False):
+        from utils.sensor_cleanup import repair_persistent_defects
+        images = repair_persistent_defects(images, should_cancel)
     if not streaming_sources:
         images = materialize_frames(images, should_cancel)
     images, transparent = _transparent_region(images, args)
@@ -841,6 +859,7 @@ def _fuse_stack_admitted_body(images, args):
                          base_frame=getattr(args, "base_frame", "none"),
                          sort_mode=fusion_order,
                          exposure_match=getattr(args, "exposure_match", True),
+                         exposure_match_rgb=getattr(args, "exposure_match_rgb", False),
                          ai_batch_size=args.batch_size)
     if args.tile_size:
         fusion_kwargs["tile_block_size"] = args.tile_size
@@ -861,6 +880,7 @@ def _fuse_stack_admitted_body(images, args):
         sharpen_strength=sharpen_strength,
         sensor_denoise=bool(getattr(args, 'sensor_denoise', False)),
         defect_mask=bool(getattr(args, 'defect_mask_path', None)),
+        auto_defect_repair=bool(getattr(args, 'auto_defect_repair', False)),
         flat_field=bool(getattr(args, 'dust_map', None)), grouped=bool(getattr(args, '_grouped', False)))
     profile = performance_profile.current()
     with profile.stage('prepare_input'):
@@ -1249,7 +1269,7 @@ def _output_over_inputs(args, fused_out: str, paths):
 
 
 def _batch_inputs(args, folders, loader):
-    """Collect all batch sources without decoding or inspecting frame counts."""
+    """Snapshot batch sources before any result can enter a later folder."""
     import stat
 
     candidates = [getattr(args, "config", None)]
@@ -1257,14 +1277,16 @@ def _batch_inputs(args, folders, loader):
         info = os.stat(entry)
         if not stat.S_ISDIR(info.st_mode):
             candidates.append(entry)
+    folder_paths = {}
     for folder in folders:
         name = os.path.basename(folder.rstrip("/\\")) or "stack"
         folder_args, _override = _folder_run_args(args, folder, name)
-        candidates.extend(_list_folder_images(folder, loader))
+        folder_paths[folder] = _list_folder_images(folder, loader)
+        candidates.extend(folder_paths[folder])
         candidates.append(getattr(folder_args, "dust_map", None))
         candidates.append(getattr(folder_args, "defect_mask_path", None))
         candidates.append(getattr(folder_args, "config", None))
-    return candidates, _admitted_input_keys(candidates)
+    return folder_paths, candidates, _admitted_input_keys(candidates)
 
 
 def _folder_run_args(args, folder: str, name: str):
@@ -1308,7 +1330,7 @@ def _auto_background(args, fused):
     paths = getattr(args, "_depth_paths", None)
     if paths and len(paths) == len(frames):
         from core.focus_order import focus_near_end
-        near_end = focus_near_end(paths)
+        near_end = focus_near_end(paths, cancelled=cancelled)
     result = replace_background(
         frames, fused, preset=args.auto_background,
         clean=args.background_mode == "clean",
@@ -1487,7 +1509,7 @@ def _run_batch(args, _emit_json=None, _allow_summary=None) -> int:
     # until this holds; if the inputs cannot be listed, refuse the run rather
     # than write without the guarantee.
     try:
-        candidates, (input_keys, input_files) = _batch_inputs(args, folders, loader)
+        folder_paths, candidates, (input_keys, input_files) = _batch_inputs(args, folders, loader)
     except Exception as exc:  # noqa: BLE001 - refuse rather than write blind
         print(f"error: cannot list the batch inputs: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -1549,8 +1571,7 @@ def _run_batch(args, _emit_json=None, _allow_summary=None) -> int:
 
         if args.dry_run:
             try:
-                paths = _filter_stack_paths(_folder_stack_paths(folder, loader, folder_args), folder_args.dust_map)
-                paths = _filter_stack_paths(paths, getattr(folder_args, "defect_mask_path", None))
+                paths = _folder_stack_paths(folder, loader, folder_args, folder_paths[folder])
                 _validate_sensor_sources(paths, folder_args)
                 from core.image_loader import count_frames
                 frames = len(paths) if args.native_raw else sum(count_frames(p) for p in paths)
@@ -1575,8 +1596,7 @@ def _run_batch(args, _emit_json=None, _allow_summary=None) -> int:
         scratch_scope = scratch_directory(separate=True)
         scratch_scope.__enter__()
         try:
-            paths = _filter_stack_paths(_folder_stack_paths(folder, loader, folder_args), folder_args.dust_map)
-            paths = _filter_stack_paths(paths, getattr(folder_args, "defect_mask_path", None))
+            paths = _folder_stack_paths(folder, loader, folder_args, folder_paths[folder])
             _validate_sensor_sources(paths, folder_args)
             if not folder_args.group_size:
                 _warn_low_storage(folder_args, paths, folder=folder)
@@ -1593,13 +1613,14 @@ def _run_batch(args, _emit_json=None, _allow_summary=None) -> int:
             elif folder_args.group_size:
                 fused = _fuse_grouped(paths, folder_args)
             else:
-                folder_args._stack_paths = list(paths)
+                folder_args._stack_paths = [] if folder_args.auto_background else None
                 images = _load_images(
                     paths, thread_count=folder_args.threads,
                     resource_preference=folder_args.resource_preference,
                     registration_steps=int(folder_args.align != 'none'),
                     exposure_match=getattr(folder_args, 'exposure_match', False),
-                    lazy=get_fusion(folder_args.method).streaming_sources)
+                    lazy=get_fusion(folder_args.method).streaming_sources,
+                    loaded_paths=folder_args._stack_paths)
                 fused = _fuse_stack(images, folder_args)
                 images = None
             background = stacked = None
@@ -1936,7 +1957,7 @@ def _warn_low_storage(args, paths, *, folder=None):
         minimum, expected, optional, sources = render_storage_estimate(
             frames, algorithm=args.method, alignment=args.align,
             exposure_match=bool(getattr(args, "exposure_match", False)),
-            cleanup=bool(args.defect_mask_path or args.sensor_denoise))
+            cleanup=bool(args.defect_mask_path or args.sensor_denoise or args.auto_defect_repair))
         assessment = assess_scratch(minimum, expected, optional, sources)
     except Exception:
         _log.info("storage preflight unavailable", exc_info=True)
@@ -2035,7 +2056,7 @@ def _run_cli_parsed(args) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return EXIT_USAGE
     if args.suggest_duplicates:
-        if args.defect_mask_path or args.sensor_denoise:
+        if args.defect_mask_path or args.sensor_denoise or args.auto_defect_repair:
             print("error: sensor cleanup is unavailable with --suggest-duplicates", file=sys.stderr)
             return EXIT_USAGE
         return _suggest_duplicates(args)
@@ -2163,6 +2184,7 @@ def _run_cli_parsed(args) -> int:
             unknown = set(override) - {
                 "method", "align", "kernel",
                 "ai_mode", "base_frame", "sort", "frame_order", "exposure_match",
+                "exposure_match_rgb", "auto_defect_repair",
                 "sharpen_output", "sharpen_strength", "cpu", "threads",
                 "batch_size", "downscale", "tile_size", "tile_overlap", "align_shift_limit",
                 "resource_preference", "fusion_parameters", "registration_parameters",
@@ -2379,14 +2401,15 @@ def _run_cli_parsed(args) -> int:
             if args.native_raw:
                 images, native_metadata = _load_native_stack(paths, args)
             elif not args.group_size:
-                args._stack_paths = list(paths)
+                args._stack_paths = [] if args.auto_background else None
                 with performance_profile.current().stage('load', resources=True):
                     images = _load_images(
                         paths, thread_count=getattr(args, "threads", 0) or 0,
                         resource_preference=getattr(args, "resource_preference", "balanced"),
                         registration_steps=int(args.align != 'none'),
                         exposure_match=getattr(args, 'exposure_match', False),
-                        lazy=get_fusion(args.method).streaming_sources)
+                        lazy=get_fusion(args.method).streaming_sources,
+                        loaded_paths=args._stack_paths)
             if paths:
                 from utils.image_utils import set_source_exif
                 from core.image_loader import _read_exif_bytes
@@ -2539,7 +2562,7 @@ def describe_payload() -> dict:
             "order": ["--sort", "--frame-order"],
             "parameters": ["--kernel", "--ai-mode", "--align-shift-limit",
                            "--param", "--align-param"],
-            "subcommands": sorted(SUBCOMMANDS),
+            "subcommands": sorted(CLI_SUBCOMMANDS),
             "options": sorted(option for action in build_parser()._actions
                               if action.help != argparse.SUPPRESS
                               for option in action.option_strings if option.startswith("--")),

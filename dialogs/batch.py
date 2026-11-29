@@ -103,7 +103,7 @@ class BatchProcessingDialog(QDialog):
                 ('tile_block_size', None), ('tile_overlap', None),
                 ('tile_threshold', None), ('thread_count', 4),
                 ('resource_preference', 'balanced'),
-                ('ai_batch_size', 2), ('use_gpu', True))}
+                ('ai_batch_size', 2), ('use_gpu', True), ('exposure_match_rgb', False))}
         # Folder decoding runs on BatchImportWorker; these track the live
         # request so a late result cannot mutate a replaced preview.
         self._import_worker = None
@@ -1774,6 +1774,7 @@ class BatchProcessingDialog(QDialog):
             'group_overlap': self.group_overlap_spin.value(),
             "save_aligned": save_aligned,  # 是否保存对齐后的图像栈
             "scale_bar": scale_cfg,
+            'strip_exif': bool(getattr(self.parent_window, 'strip_exif_on_export', False)),
             "watermark": wm_settings,
             'defect_mask_path': self.sensor_cleanup.path.text().strip(),
             'sensor_denoise': self.sensor_cleanup.denoise.isChecked(),
@@ -1937,11 +1938,17 @@ class BatchProcessingDialog(QDialog):
             return None
         from utils.export_paths import batch_result_among_inputs
         split = self.get_import_mode() == 'single_folder'
-        existing = batch_result_among_inputs(
-            () if split else self.folder_paths,
-            [[entry[0] for entry in stack] for stack in self.single_folder_stacks] if split else None,
-            output_type, output_path, self.format_combo.currentText(),
-            exclude_paths=(self.sensor_cleanup.path.text().strip(),))
+        window = getattr(self, 'parent_window', None)
+        try:
+            existing = batch_result_among_inputs(
+                () if split else self.folder_paths,
+                [[entry[0] for entry in stack] for stack in self.single_folder_stacks] if split else None,
+                output_type, output_path, self.format_combo.currentText(),
+                exclude_paths=(self.sensor_cleanup.path.text().strip(),),
+                prefix=str(getattr(window, 'output_name_prefix', '') or ''),
+                template=str(getattr(window, 'output_filename_template', '') or ''))
+        except OSError as exc:
+            return str(exc)
         return trans.t('batch_result_is_input').format(path=existing) if existing else None
 
 
