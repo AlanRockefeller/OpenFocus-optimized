@@ -205,6 +205,25 @@ def test_flip_review_records_use_default_mode(tmp_path, umask_022):
     assert _mode(path) == 0o644
 
 
+def test_html_animation_uses_default_mode(tmp_path, umask_022):
+    from core.html_animation_export import HtmlAnimationOptions, export_html_animation
+    path = tmp_path / "viewer.html"
+    options = HtmlAnimationOptions(max_width=24, include_fused_frame=False)
+    written = export_html_animation(str(path), [_image(), _image()], options=options)
+    assert _mode(written) == 0o644
+
+
+@pytest.mark.parametrize("output_format", ["gif", "mp4"])
+def test_turntable_export_uses_default_mode(tmp_path, umask_022, output_format):
+    from core.stereo_3d_export import TurntableOptions, export_turntable_video
+    height = np.tile(np.linspace(0, 1, 24, dtype=np.float32), (16, 1))
+    options = TurntableOptions(output_format=output_format, width=64, height=48,
+                               frame_count=4, fps=10)
+    written = export_turntable_video(str(tmp_path / f"turntable.{output_format}"), height,
+                                     _image(), options=options)
+    assert _mode(written) == 0o644
+
+
 def test_feedback_package_uses_default_mode(tmp_path, umask_022):
     from utils.logging_setup import export_feedback_package
     path = export_feedback_package(tmp_path / "feedback.zip", "note", include_all_logs=False)
