@@ -77,6 +77,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   still detected.
 
 ### Fixed
+- Show files with upper-case extensions, such as `IMG_0001.JPG` and
+  `P1010001.ORF`, in the Linux system file picker. GTK matched the picker's
+  extension patterns case-sensitively, so Open frames and the other open
+  pickers hid them. Folder loading and drag and drop were not affected.
 - Replace the application style sheet in place when a window applies its
   appearance. Clearing it first rebuilt Qt's style sheet machinery for every new
   window, and a later style sheet change (switching theme, for example) could
