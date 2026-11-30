@@ -114,6 +114,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
   signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.
   A truncated TIFF header is now reported as not a DNG instead of raising.
+- On Linux, remove frame scratch left in the temp folder by a killed or
+  crashed render at the next startup. The check that no process still uses a
+  frame gave up whenever it could not inspect another user's process, which
+  every desktop has, so on a tmpfs temp folder those frames held memory until
+  the next reboot.
 
 ## [2.1.0] - 2026-11-29
 
