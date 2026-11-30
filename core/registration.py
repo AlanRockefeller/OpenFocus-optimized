@@ -546,15 +546,16 @@ def normalize_alignment_roi(alignment_roi, img_shape):
         return None
     if len(alignment_roi) != 4:
         raise ValueError('alignment_roi must be a 4-tuple (x, y, w, h)')
+    from utils.validators import intersect_roi
     h, w = int(img_shape[0]), int(img_shape[1])
     rx, ry, rw, rh = (int(round(float(v))) for v in alignment_roi)
-    rx = max(0, min(rx, max(0, w - 1)))
-    ry = max(0, min(ry, max(0, h - 1)))
-    rw = max(0, min(rw, w - rx))
-    rh = max(0, min(rh, h - ry))
-    if rw < 8 or rh < 8:
+    # Keep only the part of the selection on the image: clamping the origin
+    # alone kept the width and height, so an area starting left of or above
+    # the image covered pixels outside the selection.
+    area = intersect_roi(rx, ry, rw, rh, w, h)
+    if area is None or area[2] < 8 or area[3] < 8:
         raise ValueError('alignment_roi must be at least 8x8 pixels within the source image')
-    return (rx, ry, rw, rh)
+    return area
 
 
 def conjugate_roi_matrix(matrix, rx: int, ry: int):
@@ -919,7 +920,9 @@ def _perspective_source_file(frame, should_cancel, *, sha256=None):
     dtype_str = np.dtype(frame.dtype).str
     shape = tuple(frame.shape)
     if sha256 is None:
-        sha256 = _file_digest(path, should_cancel)
+        from core import frame_resolution_cache
+        sha256 = frame_resolution_cache.file_digest(
+            frame, lambda: _file_digest(path, should_cancel))
     source = SourceFingerprint(shape, dtype_str, sha256, path, page,
                                stamp, _source_context(frame), digest_kind='file')
     source.validate_file()
@@ -1101,7 +1104,14 @@ class PerspectiveWarp:
             and int(tx) == tx and int(ty) == ty
         )
 
-    def _run_cv_warp(self, src, M, dsize, flags, threads, *, destination=None):
+    def _run_cv_warp(self, src, M, dsize, flags, threads, *, destination=None, should_cancel=None):
+        # 16-bit RGB Lanczos4 has a native kernel that returns cv2's exact bytes faster;
+        # it declines (None) for anything else, and cv2 runs as before.
+        from core import _lanczos_warp
+        warped = _lanczos_warp.warp(src, M, dsize, flags, threads=threads,
+                                    destination=destination, should_cancel=should_cancel)
+        if warped is not None:
+            return warped
         args = (src, M, dsize) if destination is None else (src, M, dsize, destination)
         if threads <= 1:
             return cv2.warpPerspective(*args, flags=flags, borderMode=cv2.BORDER_CONSTANT)
@@ -1165,7 +1175,7 @@ class PerspectiveWarp:
         src = image[..., ::-1] if bgr_rev else image
         threads = _warp_thread_budget()
         warped = self._run_cv_warp(src, matrix, self.dsize, interpolation_flag(self.interpolation), threads,
-                                   destination=destination)
+                                   destination=destination, should_cancel=cancel_fn)
         _check_cancel(cancel_fn)
         if bgr_rev:
             swap_fn = (_native_kernels.swap_bgr_inplace_rows_u8 if warped.dtype == np.uint8

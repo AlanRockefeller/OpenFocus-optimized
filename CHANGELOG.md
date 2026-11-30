@@ -20,8 +20,31 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   uses the source stack's pixel coordinates before alignment.
 - Export stored depth from a fusion result as a color PNG or a 32-bit float TIFF
   that preserves normalized focus positions and marks invalid pixels with NaN.
+- Paint per-frame fusion exclusion masks from the source header. Brush, erase,
+  undo and redo work in the source view. Projects restore masks, and full,
+  regional, comparison and queued renders apply them to eligible frames.
+- Open microscopy OME-TIFF files from the image picker or by dropping them into
+  the workspace. Preview series, channel and time groups, then fuse each group's
+  Z planes. TIFF outputs retain channel, timing and calibration metadata.
+- Review stable arrivals in Watch Folder Monitor for possible duplicate frames,
+  large shifts and gaps in explicitly numbered focus steps.
+- Save a resumable retouch project and reopen its exact fused result, sources,
+  and brush undo/redo history.
+- Measure calibrated physical line profiles and step heights in the depth
+  viewer. Show valid sample coverage and export measurements to CSV.
+- Color-manage desktop previews with the active monitor profile and fuse
+  mixed-profile 16-bit RGB stacks in a shared wide-gamut working space with a
+  matching export ICC tag.
+- Export developed images from darktable through the OpenFocus CLI and import
+  the finished 16-bit TIFF back into the library.
+- Import a calibrated microscope scan in Stitch Images, fuse each XY view's Z
+  stack, and stream a TIFF or BigTIFF with physical spacing and origin.
 
 ### Changed
+- Warp 16-bit RGB frames with Lanczos4 about twice as fast on x86-64 CPUs
+  with AVX2, as in OpenFocus B frame preparation. The native warp produces the
+  same bytes as OpenCV, checks that against OpenCV once per run, and leaves
+  every other case to OpenCV.
 - Prepare aligned source frames for Auto Background in parallel when the RAM
   budget covers the extra decodes. CLI and Retouch respect the render thread limit.
 - Measure background spill and edge occlusion with one set of distance labels
@@ -30,7 +53,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   edge cleaning with the native area-reduction kernel when available.
 - Nest RGB balancing under exposure matching and disable it when matching is
   off. Both modes use the reference selected in the source stack. The source
-  preview marks the reference with a translucent label that adapts to the image.
+  preview marks the reference with a rounded, translucent label and regular-weight text.
 - Reduce preprocessing time and memory for RGB exposure balancing. Accumulate
   channel means without converting full row strips to float32, and normalize
   directly into the destination frame.
@@ -46,13 +69,47 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Default fusion overlap to 128 pixels and retain the 1024-pixel requested tile.
   Under memory pressure neural fusion searches the model's aligned tile sizes
   for the largest tile that fits.
+- Warp the frames that OpenFocusAlign defers to fusion with the exact OpenCL
+  Lanczos4 path that ECC and Homography already share, instead of one CPU core
+  per frame. Outputs are unchanged pixel for pixel, and the render report names
+  the device that ran OpenFocusAlign's warps. Without an admitted OpenCL device,
+  a row-mode fusion job lends its idle workers to the warp, as it does for ECC.
+- Decode TIFF pages stored as many LZW, Deflate, ZSTD or PackBits strips in
+  parallel runs of strips instead of one pool task per strip. The decoded
+  samples are the same.
+- Hash each source file once per render when it validates aligned frames. The
+  digest is reused only while the file keeps its size, write time, identity and
+  change time, so a rewrite or replacement that preserves the timestamp is
+  still detected.
 
 ### Fixed
+- Replace the application style sheet in place when a window applies its
+  appearance. Clearing it first rebuilt Qt's style sheet machinery for every new
+  window, and a later style sheet change (switching theme, for example) could
+  then crash on an object that was already gone.
+- Reuse ECC registration when changing fusion methods with compatible alignment
+  settings and automatic defect repair. Render details report preparation,
+  registration, deferred warps, fusion, finalization and dispatch/display time.
 - Match illustrated help text and diagrams to the owning window's theme.
 - Close the workspace without importing unopened tools or waiting on the UI
   thread for an idle render child to exit.
+- Release StackMFF accelerator sessions when a render ends so the next render
+  can use the freed GPU memory. Retry with smaller tiles if a GPU allocation
+  fails. Show the actual fusion device and any CPU fallback reason in render
+  and comparison results.
+- Size StackMFF V4 tiles using separate CPU inference RAM and Windows DirectML
+  device memory estimates. Tile even below the size threshold when the current
+  budget requires it, and replan smaller tiles if CPU memory drops during a run.
+- Stop a render from failing with `partially initialized module
+  'fusion_methods._openfocus_execution' has no attribute '_current'`. A worker
+  could size a band job while another thread was still importing that module
+  for the first time; it now proceeds as it does outside an execution job.
 
 ### Fixed
+- Use only the part of an alignment area that lies on the image when the
+  selection starts left of or above it. The origin was clamped but the width
+  and height kept, so alignment looked at pixels outside the selection, and an
+  area entirely off the image became one on it. Such an area is now cleared.
 - Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
   in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
   signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.

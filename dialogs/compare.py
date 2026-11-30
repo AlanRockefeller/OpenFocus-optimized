@@ -150,6 +150,10 @@ class CompareDialog(QDialog):
         self._close_code = QDialog.DialogCode.Rejected
         self._ref_index = 0
         self._shared = self._collect_shared_settings()
+        masks = getattr(window_main, 'fusion_masks', {})
+        if masks:
+            self._shared['fusion_masks'] = {index: masks[row] for index, row in enumerate(self._source_indices)
+                                            if row in masks}
         self._source_revision = int(getattr(window_main, "source_revision", 0))
         self._source_content_revision = int(getattr(window_main, "source_content_revision", 0))
         self._workspace_outputs = [record for record in workspace_fusions(window_main)
@@ -178,6 +182,12 @@ class CompareDialog(QDialog):
                                    for i in self._source_indices]
                 if len(getattr(window_main, "image_icc_profiles", ())) == self._total_frames else [],
         }
+        from core.fusion_color import plan_fusion_colors
+
+        self._fusion_color = plan_fusion_colors(self._raw_frames, self._calibration['frame_icc_profiles'])
+        self._working_inputs = False
+        if self._fusion_color is not None:
+            self._calibration['icc_profile'] = self._fusion_color.output_profile
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -698,6 +708,7 @@ class CompareDialog(QDialog):
         self._aligned_frames = None
         self._defect_repair = None
         self._frames = self._raw_frames
+        self._working_inputs = False
         self._reused_full.clear()
         self._clear_compare_results()
         self._show_frame(self._ref_index)
@@ -807,16 +818,39 @@ class CompareDialog(QDialog):
         self.ref_canvas.clear_tiles()
         self.ref_canvas.set_native_status('')
 
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        from core.display_profiles import watch_display_profile
+
+        watch_display_profile(self, self._screen_profile_changed)
+
+    def _screen_profile_changed(self):
+        if self._closing or not getattr(self.window_main, 'enable_ui_icc_preview', True):
+            return
+        self._cancel_display_workers()
+        self._show_frame(self._ref_index)
+
+    def _reference_profile(self):
+        profiles = self._calibration['frame_icc_profiles']
+        if self._working_inputs:
+            return self._fusion_color.output_profile
+        return profiles[self._ref_index] if self._ref_index < len(profiles) else b''
+
     def _set_reference_image(self, frame, image, is_display):
         metadata = self._calibration['linear_dng_metadata']
         if image is not None and metadata is not None and not is_display:
             from utils.linear_dng import develop_linear
             image = develop_linear(image, metadata)
         size = (frame.shape[1], frame.shape[0])
+        from core.display_profiles import display_profile_for
+
         with QSignalBlocker(self.ref_canvas):
-            self.ref_canvas.set_pixmap(cv2_to_pixmap(image) if image is not None else None,
-                                       source_size=size, preview_only=isinstance(frame, (SourceFrame, ProcessedFrame)),
-                                       preserve_tiles=True)
+            self.ref_canvas.set_pixmap(cv2_to_pixmap(
+                image, icc_profile=self._reference_profile() if metadata is None else b'',
+                display_profile=display_profile_for(self),
+                apply_icc=getattr(self.window_main, 'enable_ui_icc_preview', True),
+            ) if image is not None else None, source_size=size,
+                preview_only=isinstance(frame, (SourceFrame, ProcessedFrame)), preserve_tiles=True)
         self._refresh_reference_viewport()
 
     def _source_preview_ready(self, request, index, identity, _thumbnail):
@@ -885,8 +919,13 @@ class CompareDialog(QDialog):
             return
         worker = self._reference_worker
         if worker is None:
+            from core.display_profiles import display_profile_for
+
+            metadata = self._calibration['linear_dng_metadata']
+            managed = getattr(self.window_main, 'enable_ui_icc_preview', True)
             worker = SourceRegionWorker(self._frames[self._ref_index], self._source_preview_generation,
-                                        metadata=self._calibration['linear_dng_metadata'])
+                metadata=metadata, icc_profile=self._reference_profile() if managed and metadata is None else b'',
+                display_profile=display_profile_for(self) if managed else b'')
             worker.ready.connect(self._reference_tile_ready)
             worker.failed.connect(self._reference_tile_failed)
             worker.finished.connect(self._reference_worker_finished)
@@ -991,6 +1030,8 @@ class CompareDialog(QDialog):
         method = context.algorithm
         spec = get_fusion(method)
         options = context.parameters
+        if options.get('fusion_masks', {}) != self._shared.get('fusion_masks', {}):
+            return None
         details_options = (dict(context.fusion_details.options)
                            if context.fusion_details is not None else {})
         brightness = self._shared['method_options'][method]
@@ -1018,6 +1059,8 @@ class CompareDialog(QDialog):
                 or details_options.get('defect_mask') or details_options.get('sensor_denoise')):
             return None
         if bool(options.get('auto_defect_repair', False)) != self._shared['auto_defect_repair']:
+            return None
+        if self._fusion_color is not None and context.icc_profile != self._fusion_color.output_profile:
             return None
         if 'sort_mode' in options:
             ctx_sort = options.get('sort_mode', 'asc')
@@ -1201,6 +1244,7 @@ class CompareDialog(QDialog):
                 if not self._shared['auto_defect_repair'] or defect_repair is not None:
                     self._aligned_frames = [frame.image for frame in context.frames]
                     self._frames = self._aligned_frames
+                    self._working_inputs = self._fusion_color is not None
                     self._defect_repair = defect_repair
             if not pending:
                 break
@@ -1313,16 +1357,24 @@ class CompareDialog(QDialog):
                 strength, self.ref_canvas.region() if roi else None)
 
     def _refresh_panes(self):
+        from core.multi_focus_fusion import short_render_device_name
+        from controllers.output_manager import fusion_device_lines
+
         region = self.ref_canvas.region()
         for method in self._selected_methods():
             canvas = self._canvases[method]
             key = self._result_key(method)
             entry = self._results.get(method)
             current = entry is not None and entry['key'] == key
+            device_lines = []
             if current:
                 record = entry.get('record')
                 status = (trans.t('compare_workspace_result').format(name=record.label)
                           if record is not None else trans.t('compare_state_current'))
+                details = entry.get('fusion_details')
+                device_lines = fusion_device_lines(details)
+                if device_lines:
+                    status += ' · ' + short_render_device_name(details.device)
             elif self._errors.get(method, (None,))[0] == key:
                 status = trans.t("msg_error") + ": " + self._errors[method][1]
             elif self._worker is not None and self._active_revision != self._revision:
@@ -1338,7 +1390,7 @@ class CompareDialog(QDialog):
             else:
                 status = trans.t("compare_no_image")
             self._card_status[method].setText(status)
-            self._card_status[method].setToolTip(status)
+            self._card_status[method].setToolTip('\n'.join([status, *device_lines]))
             canvas.set_region(region)
             canvas.set_view_mode(self.view_combo.currentData())
             same_fusion = entry is not None and entry['key'][:-1] == key[:-1]
@@ -1368,7 +1420,11 @@ class CompareDialog(QDialog):
         if not full and not _contains(entry['bounds'], region):
             return False, ''
         size = max(1, round(canvas.width() * canvas.devicePixelRatioF()))
-        display_key = (entry['key'], full, None if full else region, size)
+        from core.display_profiles import display_profile_for
+
+        managed = getattr(self.window_main, 'enable_ui_icc_preview', True)
+        display_profile = display_profile_for(self) if managed else b''
+        display_key = (entry['key'], full, None if full else region, size, managed, display_profile)
         entry['display_target'] = display_key
         cached = entry.get('display')
         if cached is not None and cached[0] == display_key:
@@ -1385,8 +1441,12 @@ class CompareDialog(QDialog):
         retained = sum(cache['display'][1].width() * cache['display'][1].height() * 4
                        for cache in self._results.values() if cache.get('display'))
         retained += max(0, len(self._selected_methods()) - 1) * size * size * 4
-        worker = DisplayWorker(entry['image'], entry['bounds'], region, full, size,
-                               self._calibration.get('linear_dng_metadata'), retained)
+        record = entry.get('record')
+        metadata = self._calibration.get('linear_dng_metadata')
+        profile = (record.context.icc_profile if record is not None else self._calibration['icc_profile'])
+        worker = DisplayWorker(entry['image'], entry['bounds'], region, full, size, metadata, retained,
+                               source_profile=profile if metadata is None else b'',
+                               display_profile=display_profile, apply_icc=managed)
         worker.entry = entry
         worker.display_key = display_key
         self._display_workers[method] = worker
@@ -1533,13 +1593,15 @@ class CompareDialog(QDialog):
                 self._launch_worker(worker, "alignment")
                 return
         self._active_keys = {method: self._result_key(method) for method in pending}
+        shared = dict(self._shared, fusion_color=None if self._working_inputs else self._fusion_color)
         worker = PreviewWorker(self._aligned_frames, pending, self._method_params,
-                               self._shared, region, bool(self.mode_combo.currentData()), self,
+                               shared, region, bool(self.mode_combo.currentData()), self,
                                defect_repair=self._defect_repair,
                                aligned=self.align_combo.currentData() != 'none')
         worker.result_ready.connect(self._preview_ready)
         worker.method_failed.connect(self._preview_failed)
         worker.progress.connect(self._progress_changed)
+        worker.cpu_fallback.connect(self._preview_cpu_fallback)
         self.status_label.setText(trans.t("render_stage_fuse"))
         self.progress.setRange(0, len(pending))
         self.progress.setValue(0)
@@ -1567,6 +1629,7 @@ class CompareDialog(QDialog):
         self._aligned_frames = list(frames)
         self._defect_repair = self._worker.defect_repair
         self._frames = self._aligned_frames
+        self._working_inputs = False
         self._show_frame(self._ref_index)
         self._refresh_panes()
 
@@ -1711,16 +1774,23 @@ class CompareDialog(QDialog):
             frames = self._aligned_frames or self._raw_frames
             depth = entry.get('rendered_depth')
             reused = entry.get('record')
-            if reused is not None and reused.context.rendered_depth is not None:
+            already_converted = self._working_inputs
+            calibration = dict(self._calibration)
+            if reused is not None:
                 source = reused.context
-                retained = source.rendered_depth
                 frames = [frame.image for frame in source.frames]
-                depth = {
-                    'index': retained.index, 'valid_rect': retained.valid_rect,
-                    'valid_mask': retained.valid_mask, 'reverse_order': retained.reverse_order,
-                    'parameters': retained.parameters, 'frame_count': len(source.frames),
-                    'method': source.algorithm, 'roi_rect': source.roi_rect,
-                }
+                calibration['frame_icc_profiles'] = source.frame_icc_profiles
+                already_converted = self._fusion_color is not None
+                retained = source.rendered_depth
+                if retained is not None:
+                    depth = {
+                        'index': retained.index, 'valid_rect': retained.valid_rect,
+                        'valid_mask': retained.valid_mask, 'reverse_order': retained.reverse_order,
+                        'parameters': retained.parameters, 'frame_count': len(source.frames),
+                        'method': source.algorithm, 'roi_rect': source.roi_rect,
+                    }
+            if already_converted:
+                calibration['frame_icc_profiles'] = (calibration['icc_profile'],) * len(frames)
             context = build_render_context(
                 frames, image,
                 filenames=self._source_names, algorithm=method,
@@ -1734,7 +1804,8 @@ class CompareDialog(QDialog):
                     'fusion_parameters': self._method_params[method]},
                 fusion_details=entry.get('fusion_details'),
                 rendered_depth=depth,
-                **self._calibration)
+                fusion_color=None if already_converted else self._fusion_color,
+                **calibration)
             record = OutputRecord.create(
                 image, label, context=context, kind="compare", exported=False,
                 fusion_details=entry.get('fusion_details'))
@@ -1787,7 +1858,14 @@ class CompareDialog(QDialog):
         self.progress.setRange(0, max(1, total))
         self.progress.setValue(done)
         if method:
+            self.status_label.setToolTip('')
             self.status_label.setText(f"{trans.t('render_stage_fuse')} {_method_label(method)}")
+
+    def _preview_cpu_fallback(self, method, reasons):
+        if self._current_worker() and not self._cancel_requested:
+            text = f"{_method_label(method)} · {trans.t('render_gpu_cpu_fallback')}"
+            self.status_label.setText(text)
+            self.status_label.setToolTip('\n'.join([text, *reasons]))
 
     def _worker_finished(self):
         worker = self.sender()
@@ -1819,6 +1897,7 @@ class CompareDialog(QDialog):
     def _set_idle(self, *, preserve_status: bool = False):
         self.btn_run.setText(trans.t("compare_run"))
         self.progress.hide()
+        self.status_label.setToolTip('')
         methods = self._selected_methods()
         failed = [m for m in methods
                   if self._errors.get(m, (None,))[0] == self._result_key(m)]

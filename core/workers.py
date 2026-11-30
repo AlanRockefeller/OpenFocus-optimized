@@ -603,6 +603,7 @@ class RenderWorker(QThread):
     finished_signal = pyqtSignal(object, object, bool, float, float, str)
     progress_signal = pyqtSignal(int, int)  # done, total (tiled fusion)
     stage_signal = pyqtSignal(str)  # waiting | prepare | align | fuse | finalize | publish
+    cpu_fallback_signal = pyqtSignal(tuple)
     error_signal = pyqtSignal(str)
 
     def __init__(self, raw_images, aligned_images=None, is_images_aligned=False,
@@ -617,11 +618,12 @@ class RenderWorker(QThread):
                  disk_cache=None, resource_preference='balanced', preview=False,
                  sharpen_output=False, sharpen_strength=DEFAULT_SHARPEN_STRENGTH,
                  defect_mask_path='', sensor_denoise=False, auto_defect_repair=False,
-                 roi_preprocessed=False, roi_defect_repair=None,
+                 roi_preprocessed=False, roi_defect_repair=None, aligned_defect_repair=None,
                  load_scale_factor=1.0, source_paths=None,
                  collect_alignment_report=False, prepared_cache=None,
                  retain_preparation=False, profile_performance=False,
-                 retain_aligned_pixels=False, alignment_roi=None):
+                 retain_aligned_pixels=False, alignment_roi=None, fusion_masks=None,
+                 fusion_color=None):
         super().__init__()
         configure_native_worker_stack(self)
         if algorithm is None:
@@ -667,6 +669,8 @@ class RenderWorker(QThread):
         self.roi_preprocessed = bool(roi_preprocessed)
         self.roi_defect_repair = (roi_defect_repair
                                   if self.roi_preprocessed and self.auto_defect_repair else None)
+        self.aligned_defect_repair = aligned_defect_repair if self.auto_defect_repair else None
+        self.defect_repair = None
         self.load_scale_factor = float(load_scale_factor)
         self.source_paths = list(source_paths or [])
         self._cache_source_images = self.raw_images
@@ -675,8 +679,10 @@ class RenderWorker(QThread):
         if self.disk_cache is not None and (self.registration_parameters or self.defect_mask_path or self.sensor_denoise or self._reverse_registration):
             self.disk_cache['identity'] = dict(self.disk_cache.get('identity') or {})
         self._cache_identity_prepared = False
+        self.fusion_masks = dict(fusion_masks or {}) if self.need_fusion else {}
+        self.fusion_color = fusion_color if self.need_fusion else None
         self._defer_warps = defers_warps(self.alignment, self.preview, self.need_fusion,
-                                         self.algorithm)
+                                         self.algorithm, preserve_geometry=bool(self.fusion_masks))
         self._alignment_plan = None
         self.resource_preference = resource_preference
         self.alignment_reused = False
@@ -691,9 +697,11 @@ class RenderWorker(QThread):
         self.profile_performance = bool(profile_performance)
         self.performance_report = None
         self.rendered_depth = None
+        self.render_timings = {}
         self.fusion_details = None
         self._pending_fusion_details = None
         self._deferred_alignment_time = 0.0
+        self._fusion_preparation_time = 0.0
         self._render_error_category = None
 
     def cancel(self):
@@ -706,6 +714,8 @@ class RenderWorker(QThread):
     def run(self):
         self._render_error_category = None
         self.fusion_details = None
+        self.defect_repair = None
+        self.render_timings = {}
         self.registration_details = None
         self._pending_fusion_details = None
         with log_operation("render", method=self.algorithm, parameters=self.fusion_parameters,
@@ -833,9 +843,9 @@ class RenderWorker(QThread):
         """在线程中执行图像处理流程"""
         if self.is_cancelled:
             raise RegistrationCancelled()
+        started = time.monotonic()
         profile = performance_profile.current()
         manual_cleanup = bool(self.defect_mask_path or self.sensor_denoise)
-        cleanup = manual_cleanup or self.auto_defect_repair
         defect_repair = self.roi_defect_repair
         if self.defect_mask_path and self.load_scale_factor != 1.0:
             raise ValueError('A sensor defect mask requires images loaded at 100% scale')
@@ -844,7 +854,7 @@ class RenderWorker(QThread):
                 from locales import trans
                 raise ValueError(trans.t('sensor_source_missing'))
             _validate_sensor_sources_for_gui(self.source_paths, lambda: self.is_cancelled)
-        alignment_time = 0
+        alignment_time = registration_time = 0.0
         fusion_time = 0
         device_name = "CPU"
         has_alpha = any(image.ndim == 3 and image.shape[2] == 4 for image in self.raw_images)
@@ -862,14 +872,21 @@ class RenderWorker(QThread):
             and self.is_images_aligned
             and bool(self.aligned_images)
             and self.last_alignment_options == current_alignment_options
-            and not cleanup and not self.preview
+            and not manual_cleanup and not self.preview
+            and (not self.auto_defect_repair or self.aligned_defect_repair is not None)
         )
+        if can_reuse_aligned_images and self.fusion_masks:
+            from core.fusion_masks import has_alignment_geometry
+
+            can_reuse_aligned_images = all(has_alignment_geometry(self.aligned_images[index])
+                                           for index in self.fusion_masks)
         lazy_fusion = (self.need_fusion and not self.preview
                        and get_fusion(self.algorithm).streaming_sources)
     
         retained_alignment = None
         # 1. 配准阶段
         if need_registration and can_reuse_aligned_images:
+            defect_repair = self.aligned_defect_repair
             if lazy_fusion or self._defer_warps:
                 processed_images = list(self.aligned_images)
             else:
@@ -889,10 +906,12 @@ class RenderWorker(QThread):
             self.registration_details = RegistrationDetails(reuse='session')
         else:
             sources = self.raw_images
-            if self.auto_defect_repair and not self.roi_preprocessed:
+            if self.preview and self.is_images_aligned and not need_registration:
+                defect_repair = self.aligned_defect_repair
+            if self.auto_defect_repair and defect_repair is None and not self.roi_preprocessed:
                 from utils.sensor_cleanup import repair_persistent_defects
                 with profile.stage('auto_defect_repair'):
-                    if self.need_fusion and not self.preview:
+                    if not self.preview:
                         sources, defect_repair = repair_persistent_defects(
                             sources, lambda: self.is_cancelled, return_report=True)
                     else:
@@ -1017,6 +1036,7 @@ class RenderWorker(QThread):
                             self.alignment_report_provenance = 'fresh'
                     registration_performed = True
                     self.alignment_computed = True
+                    registration_time = alignment_time
                 if self._reverse_registration:
                     processed_images = list(reversed(processed_images))
     
@@ -1026,6 +1046,7 @@ class RenderWorker(QThread):
         with deferred_alignment_timer() as roi_align_timer:
             cropped_images, base_full_image, roi_rect_int = self._apply_roi_cropping(processed_images)
         alignment_time += roi_align_timer.elapsed
+        preparation_time = max(0.0, time.monotonic() - started - alignment_time)
     
         # 3. 融合阶段
         fusion_result = None
@@ -1059,10 +1080,12 @@ class RenderWorker(QThread):
                                                lambda: self.is_cancelled)
                 observer = observe_resolved_frames(validity.capture)
             self._deferred_alignment_time = 0.0
+            self._fusion_preparation_time = 0.0
             with observer:
                 fusion_result, device_name, fusion_time = self._run_fusion(
                     fusion_images, should_cancel=lambda: self.is_cancelled,
                     progress_callback=self._fusion_progress(), **focus_region)
+            preparation_time += self._fusion_preparation_time
             alignment_time += self._deferred_alignment_time
             if self.is_cancelled:
                 raise RegistrationCancelled()
@@ -1134,7 +1157,7 @@ class RenderWorker(QThread):
             self.prepared_cache = None
             prepared_bytes = 0
         if (self.retain_aligned_pixels and registration_performed and self.need_fusion
-                and not self.preview and self.roi_rect is None and not cleanup
+                and not self.preview and self.roi_rect is None and not manual_cleanup
                 and self.alignment_report is None):
             from core.frame_resolution_cache import retain_aligned_frames
             processed_images = retain_aligned_frames(
@@ -1145,6 +1168,14 @@ class RenderWorker(QThread):
         self.fusion_details = self._pending_fusion_details if fusion_result is not None else None
         if self.fusion_details is not None and defect_repair is not None:
             self.fusion_details = replace(self.fusion_details, defect_repair=defect_repair)
+        self.defect_repair = defect_repair
+        self.render_timings = {
+            'preparation_seconds': preparation_time,
+            'registration_stage_seconds': registration_time,
+            'deferred_warp_seconds': max(0.0, alignment_time - registration_time),
+            'finalization_seconds': max(
+                0.0, time.monotonic() - started - preparation_time - alignment_time - fusion_time),
+        }
         self.finished_signal.emit(
             processed_images,
             fusion_result,
@@ -1366,7 +1397,8 @@ class RenderWorker(QThread):
 
             if self.roi_mode == "paste":
                 idx = max(0, min(self.roi_base_index, len(images) - 1))
-                base_full_image = store_frame(resolve_frame(images[idx]))
+                base = images[idx] if self.fusion_color is None else self.fusion_color.frame(images[idx], idx)
+                base_full_image = store_frame(resolve_frame(base, should_cancel=lambda: self.is_cancelled))
 
             from core.source_frames import crop_frame
             cropped_stack = [crop_frame(image, rx, ry, rw, rh,
@@ -1410,6 +1442,12 @@ class RenderWorker(QThread):
                 self.stage_signal.emit('prepare')
             self.progress_signal.emit(done, total)
 
+        def mask(done, total):
+            if done == 0:
+                self.stage_signal.emit('mask')
+            self.progress_signal.emit(done, total)
+
+        tiles.mask = mask
         tiles.preparation = preparation
         return tiles
 
@@ -1422,6 +1460,9 @@ class RenderWorker(QThread):
         domain_shape = images[0].shape[:2]
         with deferred_alignment_timer() as align_timer:
             images, transparent = _crop_transparent_for_gui(images, should_cancel)
+            geometry = images
+            if self.fusion_color is not None:
+                images = self.fusion_color.apply(images)
             from utils.image_utils import quantize_fuse_output
             fusion = MultiFocusFusion(algorithm=self.algorithm,
                 fusion_parameters=self.fusion_parameters, use_gpu=self.use_gpu,
@@ -1445,7 +1486,7 @@ class RenderWorker(QThread):
             fusion.prepared_cache = self.prepared_cache
             fusion.retain_preparation = self.retain_preparation
             if (self.retain_aligned_pixels and not self.preview and self.roi_rect is None
-                    and not self.defect_mask_path and not self.sensor_denoise and not self.auto_defect_repair
+                    and not self.defect_mask_path and not self.sensor_denoise
                     and self.alignment_report is None):
                 from core.frame_resolution_cache import within_retention_limit
                 from core.source_frames import ProcessedFrame
@@ -1475,17 +1516,28 @@ class RenderWorker(QThread):
                         }
 
                 callbacks['focus_callback'] = capture
-            if (self.live_preview_sink is not None and not self.preview
+            if self.fusion_masks:
+                from core.fusion_masks import mask_regions
+
+                with profile.stage('fusion_mask_projection'):
+                    callbacks['mask_regions'] = mask_regions(geometry, self.fusion_masks, should_cancel)
+            if (self.live_preview_sink is not None and not self.preview and not self.fusion_masks
                     and self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')):
                 from core.fusion_live_preview import LiveFusionPreview
                 callbacks['live_preview'] = LiveFusionPreview(self.live_preview_sink)
+            fusion_started = time.monotonic()
+            warp_before_fusion = align_timer.elapsed
             with profile.stage('fusion', resources=True), profile.stage('fuse'):
                 result = fusion.fuse(images, thread_count=self.thread_count,
-                    should_cancel=should_cancel, progress_callback=progress_callback, **callbacks)
-        raw_fusion_time = time.monotonic() - started
-        deferred_alignment_time = min(align_timer.elapsed, raw_fusion_time)
-        self._deferred_alignment_time = deferred_alignment_time
-        fusion_time = max(0.0, raw_fusion_time - deferred_alignment_time)
+                    should_cancel=should_cancel, progress_callback=progress_callback,
+                    cpu_fallback_callback=self.cpu_fallback_signal.emit, **callbacks)
+        preparation_wall = fusion_started - started
+        preparation_warp = min(warp_before_fusion, preparation_wall)
+        self._fusion_preparation_time = preparation_wall - preparation_warp
+        raw_fusion_time = time.monotonic() - fusion_started
+        fusion_warp = min(max(0.0, align_timer.elapsed - warp_before_fusion), raw_fusion_time)
+        self._deferred_alignment_time = preparation_warp + fusion_warp
+        fusion_time = raw_fusion_time - fusion_warp
         if should_cancel is not None and should_cancel():
             raise RegistrationCancelled()
         self.stage_signal.emit('finalize')
@@ -1498,7 +1550,7 @@ class RenderWorker(QThread):
                                  if stage.method in devices else stage
                                  for stage in details.dispatch)
                 self.registration_details = replace(details, dispatch=dispatch)
-            elif details.reuse == 'disk_plan':
+            elif details.reuse in ('session', 'disk_plan'):
                 self.registration_details = replace(details, applied_warp=fusion.ecc_warp_device)
         if self.sharpen_output and result is not None:
             from utils.output_sharpen import sharpen_output
@@ -1522,6 +1574,8 @@ class RenderWorker(QThread):
                 ('defect_mask', bool(self.defect_mask_path)),
                 ('auto_defect_repair', self.auto_defect_repair),
             )
+            if self.fusion_masks:
+                options += (('fusion_mask_frames', len(self.fusion_masks)),)
             if self.sharpen_output:
                 options += (('sharpen_strength', self.sharpen_strength),)
             self._pending_fusion_details = replace(details, options=options)
@@ -1854,7 +1908,7 @@ class BatchWorker(QThread):
         return _read_exif_bytes(path) if path else b''
 
     def _save_image(self, path: str, image, extension: str, scale_cfg=None,
-                    watermark_cfg=None, exif=b'') -> bool:
+                    watermark_cfg=None, exif=b'', ome_metadata=None, icc_profile=None) -> bool:
         """Commit a file and record only real, successful artifacts."""
         if self.is_cancelled:
             raise RegistrationCancelled()
@@ -1882,17 +1936,31 @@ class BatchWorker(QThread):
                     except watermark.WatermarkCancelled as exc:
                         raise RegistrationCancelled() from exc
                 is_dng = extension.lower().lstrip('.') == 'dng'
+                profile = b'' if is_dng else (self._source_icc_profile if icc_profile is None else icc_profile)
                 linear_meta = self._linear_dng_metadata if is_dng else None
                 linear_px = getattr(self.image_loader, 'px_size_um', None) if is_dng else None
-                path = publish_unique(
-                    path,
-                    lambda staging: imwrite_auto(
+
+                def write_image(staging):
+                    return imwrite_auto(
                         staging, image, params, exif=exif,
-                        icc_profile=(b"" if is_dng else self._source_icc_profile),
+                        icc_profile=profile,
                         linear_dng_metadata=linear_meta,
-                        linear_dng_px_size_um=linear_px, strip_exif=self._strip_exif),
-                    should_cancel=lambda: self.is_cancelled)
-                ok = True
+                        linear_dng_px_size_um=linear_px, strip_exif=self._strip_exif)
+
+                should_cancel = lambda: self.is_cancelled
+                if ome_metadata is None:
+                    path = publish_unique(path, write_image, should_cancel=should_cancel)
+                elif extension.lower().lstrip('.') in ('tif', 'tiff'):
+                    from core.ome_tiff import write_ome_image
+                    path = publish_unique(
+                        path, lambda staging: write_ome_image(
+                            staging, image, ome_metadata, profile),
+                        should_cancel=should_cancel)
+                else:
+                    from core.ome_tiff import publish_ome_image_with_sidecar
+                    path, sidecar = publish_ome_image_with_sidecar(
+                        path, write_image, ome_metadata, should_cancel)
+                    self._task_artifacts.append(sidecar)
             except RegistrationCancelled:
                 operation.cancel()
                 raise
@@ -1904,18 +1972,17 @@ class BatchWorker(QThread):
                 self._task_failures.append({'path': path,
                                             'error': _image_write_failure_text(exc)})
                 return False
-            if ok:
-                self._task_artifacts.append(path)
-                self._excluded_frame_paths.add(path)
-            else:
-                operation.fail()
-                from locales import trans
-                self._task_failures.append(
-                    {'path': path, 'error': trans.t('msg_save_failed_info_write')})
-            return ok
+            self._task_artifacts.append(path)
+            self._excluded_frame_paths.add(path)
+            return True
 
     def run(self):
-        """Run both input modes with identical terminal-state accounting."""
+        """Run all input modes with identical terminal-state accounting."""
+        from contextlib import ExitStack
+
+        ome = self.import_mode == 'ome_tiff'
+        ome_reader_path = None
+        listing_errors = {}
         with log_operation("batch", method=self.processing_settings.get('fusion_method'),
                            parameters=self.processing_settings.get('fusion_params'),
                            registration=self.processing_settings.get('alignment', self.processing_settings.get('reg_methods', ())),
@@ -1928,12 +1995,29 @@ class BatchWorker(QThread):
                            use_gpu=self.use_gpu, reg_downscale_width=self.reg_downscale_width,
                            tile_enabled=self.tile_enabled, tile_block_size=self.tile_block_size,
                            tile_overlap=self.tile_overlap, tile_threshold=self.tile_threshold,
-                           ai_batch_size=self.ai_batch_size, exposure_match=self.exposure_match) as operation:
+                           ai_batch_size=self.ai_batch_size, exposure_match=self.exposure_match) as operation, ExitStack() as ome_readers:
             try:
                 if self.processing_settings.get('group_size', 0) and self.import_mode != 'multiple_folders':
                     raise ValueError('Grouped fusion supports multiple folder mode only; split mode preloads frames')
                 split = self.import_mode == 'single_folder'
-                if split:
+                if ome:
+                    from core.ome_tiff import inspect_ome_tiff, OmeGroup
+                    from tifffile import TiffFile
+                    from locales import trans
+                    output_format = self.processing_settings.get('format', 'png').lstrip('.').lower()
+                    if output_format not in ('png', 'jpg', 'jpeg', 'bmp', 'tif', 'tiff'):
+                        raise ValueError(trans.t('batch_ome_format_error'))
+                    tasks = []
+                    for path in self.folder_paths:
+                        try:
+                            series = inspect_ome_tiff(path, lambda: self.is_cancelled)
+                            tasks.extend((group.name, group) for item in series for group in item.groups())
+                        except RegistrationCancelled:
+                            break
+                        except Exception as exc:
+                            listing_errors[path] = exc
+                            tasks.append((os.path.basename(path), path))
+                elif split:
                     stacks = self._split_images_for_processing()
                     source = os.path.dirname(stacks[0][0][0]) if stacks and stacks[0] else ''
                     tasks = [(f'{os.path.basename(source)}_{i + 1:03d}', stack)
@@ -1941,8 +2025,8 @@ class BatchWorker(QThread):
                 else:
                     tasks = [(os.path.basename(os.path.normpath(path)), path)
                              for path in self.folder_paths]
-                listing_errors = {}
-                self._refuse_earlier_result_as_input(stacks if split else None, listing_errors)
+                if not ome:
+                    self._refuse_earlier_result_as_input(stacks if split else None, listing_errors)
                 total = len(tasks)
                 for index, (name, data) in enumerate(tasks):
                     task = {'name': name, 'status': 'not_started', 'artifacts': [], 'failures': []}
@@ -1954,11 +2038,13 @@ class BatchWorker(QThread):
                     self._linear_dng_metadata = None
                     self._task_progress = (index, total)
                     self.progress_updated.emit(index, total, trans_batch_progress(index + 1, total, name))
-                    with log_operation("batch_folder", task_name=name, folder=source if split else data,
+                    group = data if ome and isinstance(data, OmeGroup) else None
+                    source_path = group.series.source if group else (source if split else data)
+                    with log_operation("batch_folder", task_name=name, folder=source_path,
                                        index=index, total=total) as folder_operation:
                         try:
-                            if not split and data in listing_errors:
-                                raise listing_errors[data]
+                            if not split and group is None and source_path in listing_errors:
+                                raise listing_errors[source_path]
                             with heavy_job(lambda: self.is_cancelled), scratch_directory(separate=True):
                                 if split:
                                     from core.image_loader import common_icc_profile, _consistent_px_size_um
@@ -1968,6 +2054,13 @@ class BatchWorker(QThread):
                                     self.image_loader.px_size_um = _consistent_px_size_um(
                                         [detect_px_size_um(path) for path in paths])
                                     self._process_single_stack(data, self._get_output_path_for_single_folder(source), name, index)
+                                elif group is not None:
+                                    if source_path != ome_reader_path:
+                                        ome_readers.close()
+                                        ome_reader_path = None
+                                        ome_reader = ome_readers.enter_context(TiffFile(source_path))
+                                        ome_reader_path = source_path
+                                    self._process_ome_group(ome_reader, group, name, index)
                                 else:
                                     self.process_single_folder(data)
                                 if self.is_cancelled:
@@ -1999,6 +2092,21 @@ class BatchWorker(QThread):
             except Exception as exc:
                 operation.fail()
                 self.error.emit(str(exc))
+
+    def _process_ome_group(self, tif, group, name, index):
+        from core.ome_tiff import load_ome_group
+
+        scale = float(self.processing_settings.get('load_scale_factor', 1.0))
+        entries, self._source_icc_profile, x_scale, y_scale, transposed = load_ome_group(
+            tif, group, scale, lambda: self.is_cancelled)
+        physical_x = group.series.physical_sizes.get('Y' if transposed else 'X')
+        micrometres = physical_x.as_micrometres() if physical_x else None
+        # The shared scale-bar configuration divides the detected spacing by
+        # the requested scale. Account for rounding to the actual output size.
+        self.image_loader.px_size_um = micrometres * scale / x_scale if micrometres else None
+        output_dir = self._get_output_path_for_single_folder(os.path.dirname(group.series.source))
+        self._process_single_stack(entries, output_dir, name, index, ome_group=group,
+                                   ome_transform=(x_scale, y_scale, transposed))
 
     def _refuse_earlier_result_as_input(self, stacks, listing_errors):
         """Stop before any work when a planned result is already an input frame.
@@ -2105,7 +2213,7 @@ class BatchWorker(QThread):
         return cfg.to_dict() if cfg is not None else None
 
     def _process_single_stack(self, stack_images_with_times, output_dir,
-                              stack_name, stack_index):
+                              stack_name, stack_index, *, ome_group=None, ome_transform=None):
         """Process one stack produced by splitting a folder.
     
         Alignment, optional fusion and the exports are separate steps: the
@@ -2125,12 +2233,15 @@ class BatchWorker(QThread):
                 original_paths = [item[0] for item in stack_images_with_times]
                 export_names = [item[3] if len(item) > 3 else item[0] for item in stack_images_with_times]
                 frame_exifs = [item[4] if len(item) > 4 else None for item in stack_images_with_times]
+                frame_profiles = [item[5] if len(item) > 5 else None for item in stack_images_with_times]
+                result_profile = self._source_icc_profile
                 if self.is_cancelled:
                     raise RegistrationCancelled()
                 if not images:
                     raise ValueError('No frames to process')
                 method = self.processing_settings.get('fusion_method')
-                if method and method != 'none' and len(images) < 2:
+                single_ome_plane = ome_group is not None and len(images) == 1
+                if method and method != 'none' and len(images) < 2 and not single_ome_plane:
                     raise ValueError('Fusion requires at least two frames')
                 output_format = self.processing_settings.get('format', 'png').lstrip('.').lower()
                 if output_format == 'dng' and self._linear_dng_metadata is None:
@@ -2151,9 +2262,13 @@ class BatchWorker(QThread):
                         export_names = linear_names
                     self._linear_dng_metadata = self.image_loader.linear_dng_metadata
                     self._source_icc_profile = b''
+                    frame_profiles = [b''] * len(images)
+                    result_profile = b''
         
                 alignment = self.processing_settings.get('alignment', self.processing_settings.get('reg_methods', ()))
                 steps = alignment_steps(alignment)
+                if single_ome_plane:
+                    steps = ()
                 cleanup = any(self.processing_settings.get(key) for key in
                               ('defect_mask_path', 'sensor_denoise', 'flat_field_path'))
                 lazy_fusion = ((not method or method == 'none' or get_fusion(method).streaming_sources)
@@ -2249,7 +2364,14 @@ class BatchWorker(QThread):
                 # The align-only mode exports these frames too; assigning the list
                 # inside the fusion branch left it None and wrote no files at all.
                 aligned_for_export = list(aligned_images)
-                if fusion_method:
+                if fusion_method and single_ome_plane:
+                    save_aligned = bool(self.processing_settings.get('save_aligned', False))
+                    result = resolve_frame(aligned_images[0])
+                    if self.runtime_settings.get('sharpen_output', False):
+                        from utils.output_sharpen import sharpen_output
+                        result = sharpen_output(result, lambda: self.is_cancelled,
+                                                strength=self.sharpen_strength, thread_count=self.thread_count)
+                elif fusion_method:
                     fusion_params = resolve_fusion_parameters(fusion_method,
                         self.processing_settings.get('fusion_params'))
                     runtime = self.runtime_settings
@@ -2262,6 +2384,24 @@ class BatchWorker(QThread):
                     from core.transparency import restore_transparent_canvas
                     color_frames, transparent = _crop_transparent_for_gui(
                         aligned_images, lambda: self.is_cancelled)
+                    if any(frame.dtype == np.uint16 for frame in color_frames) and ome_group is None:
+                        from core.fusion_color import plan_fusion_colors
+                        from core.image_loader import _read_icc_profile
+
+                        read_profiles = {}
+                        for index, (path, source) in enumerate(zip(original_paths, images)):
+                            if frame_profiles[index] is not None or not path:
+                                continue
+                            if self.is_cancelled:
+                                raise RegistrationCancelled()
+                            key = path, getattr(source, 'page', None)
+                            if key not in read_profiles:
+                                read_profiles[key] = _read_icc_profile(*key)
+                            frame_profiles[index] = read_profiles[key]
+                        color = plan_fusion_colors(color_frames, frame_profiles)
+                        if color is not None:
+                            color_frames = color.apply(color_frames)
+                            result_profile = color.output_profile
         
                     fusion = MultiFocusFusion(
                         algorithm=fusion_method, fusion_parameters=fusion_params, use_gpu=self.use_gpu,
@@ -2298,6 +2438,11 @@ class BatchWorker(QThread):
                 stack_wm = self._stack_watermark('output')
                 saved = []
                 if result is not None:
+                    if ome_group is not None and ome_group.series.samples == 1 and result.ndim == 3:
+                        from core.frame_storage import create_transient_frame
+                        monochrome = create_transient_frame(result.shape[:2], result.dtype)
+                        cv2.cvtColor(result, cv2.COLOR_BGR2GRAY, dst=monochrome)
+                        result = monochrome
                     stem = self._format_batch_output_stem(
                         stack_name,
                         filenames=export_names,
@@ -2308,9 +2453,13 @@ class BatchWorker(QThread):
                         alignment=alignment,
                     )
                     output_path = os.path.join(output_dir, f'{stem}.{output_format}')
+                    metadata = ({'ome_metadata': ome_group.metadata(*ome_transform)}
+                                if ome_group is not None else {})
                     ok = self._save_image(output_path, result, output_format,
                                           scale_cfg=stack_cfg, watermark_cfg=stack_wm,
-                                          exif=self._frame_exif(original_paths[0], frame_exifs[0]))
+                                          exif=self._frame_exif(original_paths[0], frame_exifs[0]),
+                                          icc_profile=result_profile,
+                                          **metadata)
                     saved.append(ok)
                     if ok:
                         self.written_paths.append(self._task_artifacts[-1])
@@ -2326,9 +2475,12 @@ class BatchWorker(QThread):
                     for index, image in enumerate(aligned_for_export):
                         filename = frame_export_name(export_names[index], index, output_format)
                         exif = self._frame_exif(original_paths[index], frame_exifs[index])
+                        metadata = ({'ome_metadata': ome_group.metadata(*ome_transform, z=index)}
+                                    if ome_group is not None else {})
                         ok = self._save_image(os.path.join(directory, filename), image,
                                               output_format, scale_cfg=stack_cfg,
-                                              watermark_cfg=stack_wm, exif=exif)
+                                              watermark_cfg=stack_wm, exif=exif,
+                                              icc_profile=frame_profiles[index], **metadata)
                         saved.append(ok)
                         if ok:
                             artifact['files'].append(self._task_artifacts[-1])
@@ -2404,8 +2556,12 @@ class BatchWorker(QThread):
         exifs = tuple(getattr(self.image_loader, 'source_exifs', ()) or ())
         if len(exifs) != len(images):
             exifs = (None,) * len(images)
-        entries = [(source_path, image, None, name, exif)
-                   for name, image, source_path, exif in zip(filenames, images, source_paths, exifs)]
+        profiles = tuple(getattr(self.image_loader, 'source_icc_profiles', ()) or ())
+        if len(profiles) != len(images):
+            profiles = (None,) * len(images)
+        entries = [(source_path, image, None, name, exif, icc)
+                   for name, image, source_path, exif, icc
+                   in zip(filenames, images, source_paths, exifs, profiles)]
         self._process_single_stack(entries, self._get_output_path_for_single_folder(folder_path),
                                    os.path.basename(os.path.normpath(folder_path)), 0)
 
@@ -2519,10 +2675,13 @@ class BatchWorker(QThread):
             self.progress_updated.emit(task_index, task_total, trans.t('batch_group_progress').format(
                 stage=stage, completed=completed, total=total))
 
+        from core.grouped_fusion import prepare_grouped_colors
+
+        color_preparation = prepare_grouped_colors(paths, should_cancel=lambda: self.is_cancelled)
         result = grouped_fuse(paths, size, overlap, fuse_group,
             scale_factor=float(settings.get('load_scale_factor', 1.0)), thread_count=self.thread_count,
             resource_preference=self.resource_preference, should_cancel=lambda: self.is_cancelled,
-            progress=progress, preprocess=preprocess)
+            progress=progress, preprocess=preprocess, color_preparation=color_preparation)
         if runtime.get('sharpen_output', False) and self.sharpen_strength:
             from utils.output_sharpen import sharpen_output
             frames, is_16bit = normalize_fuse_input([result])
@@ -2543,7 +2702,8 @@ class BatchWorker(QThread):
         output = os.path.join(self._get_output_path_for_single_folder(folder_path), f'{stem}.{output_format}')
         if not self._save_image(output, result, output_format,
                                 scale_cfg=self._stack_scale_cfg(),
-                                watermark_cfg=self._stack_watermark('output'), exif=source_exif):
+                                watermark_cfg=self._stack_watermark('output'), exif=source_exif,
+                                icc_profile=color_preparation.output_profile):
             raise OSError(f'No files were written for {name}')
         self.written_paths.append(self._task_artifacts[-1])
 

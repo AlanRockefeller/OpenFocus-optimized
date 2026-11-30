@@ -215,6 +215,20 @@ def cmyk_to_bgr(image, path, profile=b''):
     return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
 
 
+def _pil_source_dtype(image):
+    """Return the decoder's sample dtype from a still-open Pillow header."""
+    if image.format == 'PNG':
+        # Pillow reports RGB16 PNG as RGB8. Read IHDR on this same handle.
+        stream = image.fp
+        position = stream.tell()
+        try:
+            stream.seek(24)
+            return np.dtype(np.uint16 if stream.read(1) == b'\x10' else np.uint8)
+        finally:
+            stream.seek(position)
+    return np.dtype(np.uint16 if image.mode in ('I', 'I;16', 'I;16B', 'I;16L') else np.uint8)
+
+
 def validate_pil_header(path, image, *, stream=None):
     """Reject unsupported display sample types and CMYK profiles without decoding."""
     if image.mode == 'F':
@@ -396,6 +410,71 @@ def validate_tiff_page(path, page):
     return True
 
 
+def _decode_strips_parallel(page, maxworkers):
+    """Decode a page's contiguous lossless strips in parallel, exactly as tifffile would.
+
+    tifffile schedules every strip as one pool task, which costs more than a
+    short strip decodes. Fewer tasks that each own a run of strips keep the
+    imagecodecs decoders busy instead. Returns None for anything this does not
+    cover, leaving the page to tifffile.
+    """
+    try:
+        return _decode_strip_runs(page, maxworkers)
+    except Exception:
+        # Anything unexpected, including a damaged strip, belongs to the
+        # reference decoders, which decide what the caller is told.
+        return None
+
+
+def _decode_strip_runs(page, maxworkers):
+    from concurrent.futures import ThreadPoolExecutor
+    import tifffile
+
+    predictor = int(page.predictor)
+    dtype = page.dtype
+    if predictor not in (1, 2) or dtype not in (np.uint8, np.uint16):
+        return None
+    try:
+        decompress = tifffile.TIFF.DECOMPRESSORS[int(page.compression)]
+        unpredict = None if predictor == 1 else tifffile.TIFF.UNPREDICTORS[predictor]
+    except (KeyError, ImportError, NotImplementedError):
+        return None
+    rows, width, samples = int(page.imagelength), int(page.imagewidth), int(page.samplesperpixel)
+    per_strip = int(page.rowsperstrip)
+    strips = len(page.dataoffsets)
+    workers = max(1, min(int(maxworkers or 1), strips, os.cpu_count() or 1))
+    if workers < 2:
+        return None
+    handle = page.parent.filehandle
+    segments = [data for data, _ in handle.read_segments(
+        page.dataoffsets, page.databytecounts, lock=handle.lock, flat=True)]
+    image = np.empty((rows, width, samples), dtype)
+    stored = dtype.newbyteorder(page.parent.byteorder)
+    itemsize = dtype.itemsize
+
+    def decode(first, last):
+        top = first * per_strip
+        block = image[top:min(rows, last * per_strip)]
+        flat = block.reshape(-1)
+        for index in range(first, last):
+            count = min(per_strip, rows - index * per_strip) * width * samples
+            decoded = np.frombuffer(decompress(segments[index], out=count * itemsize), stored)
+            if decoded.size < count:
+                raise ValueError(f'strip {index} is shorter than its rows')
+            flat[:count] = decoded[:count]
+            flat = flat[count:]
+        if unpredict is not None:
+            # Horizontal differencing is independent per row, so one run of
+            # strips is undone exactly as each strip would be on its own.
+            unpredict(block, axis=-2, out=block)
+
+    step = -(-strips // workers)
+    starts = range(0, strips, step)
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(decode, starts, (min(start + step, strips) for start in starts)))
+    return image.reshape(rows, width) if samples == 1 else image
+
+
 def _decode_compressed_tiff_page(tif, page, maxworkers):
     """Decode complete, lossless grayscale or RGB strips with bounded workers."""
     photometric = int(page.photometric)
@@ -422,7 +501,9 @@ def _decode_compressed_tiff_page(tif, page, maxworkers):
         maxworkers = min(_MAX_DECODE_WORKERS, physical_core_count())
 
     try:
-        image = page.asarray(maxworkers=maxworkers)
+        image = _decode_strips_parallel(page, maxworkers)
+        if image is None:
+            image = page.asarray(maxworkers=maxworkers)
     except (KeyError, ImportError, OSError, RuntimeError, ValueError):
         return None
     shape = (rows, width, 3) if channels == 3 else (rows, width)
@@ -980,6 +1061,10 @@ def _safe_exif_bytes(path, raw):
 
 def _display_profile(path, profile, cmyk):
     """Validate an embedded profile against the output pixel representation."""
+    if not cmyk and not (isinstance(profile, bytes) and len(profile) >= 128
+                         and profile[16:20] == b'RGB ' and profile[36:40] == b'acsp'
+                         and int.from_bytes(profile[:4], 'big') == len(profile)):
+        return b''
     from io import BytesIO
     try:
         from PIL import ImageCms
@@ -990,10 +1075,6 @@ def _display_profile(path, profile, cmyk):
             from utils.image_utils import srgb_icc_profile
             _cmyk_profiles(path, profile)
             return srgb_icc_profile()
-        if not (isinstance(profile, bytes) and len(profile) >= 128
-                and profile[16:20] == b'RGB ' and profile[36:40] == b'acsp'
-                and int.from_bytes(profile[:4], 'big') == len(profile)):
-            return b''
         ImageCms.ImageCmsProfile(BytesIO(profile))
         return profile
     except UnsupportedColorSpace:
@@ -1002,9 +1083,22 @@ def _display_profile(path, profile, cmyk):
         return b''
 
 
-def _tiff_page_profile(path, page):
+def _tiff_page_profile(path, page, *, cache=None):
     tag = page.tags.get('InterColorProfile')
-    return _display_profile(path, tag.value if tag is not None else b'', int(page.photometric) == 5)
+    embedded = tag.value if tag is not None else b''
+    cmyk = int(page.photometric) == 5
+    if not embedded and not cmyk:
+        return b''
+    if cache is None or not isinstance(embedded, bytes):
+        return _display_profile(path, embedded, cmyk)
+    key = (embedded, cmyk)
+    if key not in cache:
+        cache[key] = _display_profile(path, embedded, cmyk)
+    return cache[key]
+
+
+def _pil_image_profile(path, image):
+    return _display_profile(path, image.info.get('icc_profile', b''), image.mode == 'CMYK')
 
 
 def _read_icc_profile(path: str, page: Optional[int] = None) -> bytes:
@@ -1023,7 +1117,7 @@ def _read_icc_profile(path: str, page: Optional[int] = None) -> bytes:
                 return common_profile_values(_tiff_page_profile(path, entry)
                                              for _, entry in tiff_source_pages(tif))
         with PILImage.open(path) as image:
-            return _display_profile(path, image.info.get('icc_profile', b''), image.mode == 'CMYK')
+            return _pil_image_profile(path, image)
     except UnsupportedColorSpace:
         raise
     except (OSError, ValueError, TypeError, EOFError):
@@ -1068,7 +1162,7 @@ def _pil_metadata_from_image(path: str, image, *, pre_exif=None) -> Tuple[bytes,
                 if ext in ('.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp') else b'')
     safe_exif = _safe_exif_bytes(path, raw_exif)
     try:
-        profile = _display_profile(path, image.info.get('icc_profile', b''), image.mode == 'CMYK')
+        profile = _pil_image_profile(path, image)
     except UnsupportedColorSpace:
         raise
     except (OSError, ValueError, TypeError, EOFError):

@@ -36,8 +36,8 @@ _LIVE_PREVIEW_EDGE = 512
 _ERROR_STATE_FIELDS = ('alignment_reused', 'alignment_computed', 'alignment_report',
                        'alignment_report_provenance', 'performance_report')
 _SUCCESS_STATE_FIELDS = (*_ERROR_STATE_FIELDS, 'prepared_cache', 'rendered_depth', 'fusion_details',
-                         'registration_details')
-_RENDER_STAGES = ('prepare', 'align', 'fuse', 'finish', 'finalize', 'publish')
+                         'registration_details', 'defect_repair', 'render_timings')
+_RENDER_STAGES = ('prepare', 'align', 'fuse', 'mask', 'finish', 'finalize', 'publish')
 _ERROR_CATEGORIES = ('resource_limit', 'memory', 'os', 'value', 'runtime', 'other')
 _ERROR_ORIGINS = ('child_worker', 'child_setup_or_transfer')
 _CHILD_EXIT_ORIGIN = 'child_exit'
@@ -247,6 +247,9 @@ class _Relay:
                 self.last_progress = None
                 self.send(('stage', stage))
 
+    def cpu_fallback(self, reasons):
+        self.send(('cpu_fallback', reasons))
+
     def shared_memory(self, name):
         self.send(('shm', name))
 
@@ -306,6 +309,7 @@ def _run_decoded_render_job(connection, cancel_event, relay, request, budget, di
             direct = Qt.ConnectionType.DirectConnection
             worker.progress_signal.connect(relay.progress, direct)
             worker.stage_signal.connect(relay.stage, direct)
+            worker.cpu_fallback_signal.connect(relay.cpu_fallback, direct)
             worker.finished_signal.connect(lambda *result: results.append(result), direct)
             worker.error_signal.connect(errors.append, direct)
             worker.run()
@@ -343,6 +347,7 @@ def _run_decoded_render_job(connection, cancel_event, relay, request, budget, di
             encoder = None
         if worker is not None:
             for sig in (worker.progress_signal, worker.stage_signal,
+                        worker.cpu_fallback_signal,
                         worker.finished_signal, worker.error_signal):
                 try:
                     sig.disconnect()
@@ -744,6 +749,8 @@ class _RenderExchange:
             stage = message[1]
             self.last_stage = stage if type(stage) is str and stage in _RENDER_STAGES else 'unknown'
             self.worker.stage_signal.emit(message[1])
+        elif kind == 'cpu_fallback':
+            self.worker.cpu_fallback_signal.emit(message[1])
         elif kind == 'error':
             self.error_metadata = None
             self.error = message[1]
@@ -816,6 +823,8 @@ class RenderProcessWorker(RenderWorker):
     def run(self):
         self.failure_category = None
         self.fusion_details = None
+        self.defect_repair = None
+        self.render_timings = {}
         self.registration_details = None
         self._child_error_evidence = None
         result = None

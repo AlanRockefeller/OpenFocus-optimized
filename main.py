@@ -387,8 +387,16 @@ def _wipe_fit_pixels(frame):
 
 
 def _wipe_fit_pixmap(host, frame, metadata, *, labels=None, target='input', index=0,
-                     scale_cfg=None, watermark_cfg=None, output_id=None, annotations_baked=False):
+                     scale_cfg=None, watermark_cfg=None, output_id=None, annotations_baked=False,
+                     icc_profile=b''):
     image = _wipe_fit_pixels(frame)
+    display_profile = b''
+    if getattr(host, 'enable_ui_icc_preview', True):
+        from core.display_profiles import display_profile_for
+
+        display_profile = display_profile_for(host)
+    else:
+        icc_profile = b''
     if image is None:
         pixmap = QPixmap(1, 1)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -402,11 +410,15 @@ def _wipe_fit_pixmap(host, frame, metadata, *, labels=None, target='input', inde
                 target, image, index, output_id=output_id, source_shape=frame.shape,
                 scale_cfg=scale_cfg, watermark_cfg=watermark_cfg,
                 annotations_baked=annotations_baked)
-        pixmap = host._bgr_to_pixmap(image)
+        if icc_profile or display_profile:
+            pixmap = cv2_to_pixmap(image, icc_profile=icc_profile, display_profile=display_profile)
+        else:
+            pixmap = host._bgr_to_pixmap(image)
     native = None
     if image is None or image.shape[:2] != frame.shape[:2]:
         native = (frame, dict(metadata=metadata, labels=labels, target=target, index=index,
-                              scale_cfg=scale_cfg, watermark_cfg=watermark_cfg))
+                              scale_cfg=scale_cfg, watermark_cfg=watermark_cfg,
+                              icc_profile=icc_profile, display_profile=display_profile))
     return pixmap, native
 
 
@@ -490,8 +502,11 @@ def _apply_application_appearance(theme, points):
     set_current_theme(theme, font_size=points)
     app = QApplication.instance()
     if app is not None:
-        if app.styleSheet():
-            app.setStyleSheet("")
+        # Replace the sheet in place. Clearing it first destroyed and rebuilt
+        # Qt's style sheet style and its object caches for every new window;
+        # a later style sheet change then repolished an object that was
+        # already gone and crashed. With a sheet active, app.style() is a
+        # QStyleSheetStyle whose standardPalette() is the base style's.
         app.setPalette(app.style().standardPalette())
         font = QFont()
         font.setFamilies(list(get_ui_font_families()))
@@ -571,6 +586,7 @@ class OpenFocus(QMainWindow):
         # Per-frame source EXIF, aligned with image_source_paths/image_filenames.
         self.image_source_exifs = []
         self.image_icc_profiles = []
+        self.fusion_masks = {}
         self.fusion_result = None  # 存储最新的融合结果
         self.fusion_results = []  # 存储所有融合结果的历史记录
         self.registration_results = []  # 存储配准后的图像栈
@@ -755,6 +771,9 @@ class OpenFocus(QMainWindow):
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
         self._enable_dark_title_bar(dark=self.ui_theme != "light")
+        from core.display_profiles import watch_display_profile
+
+        watch_display_profile(self, self._screen_profile_changed)
         if self._right_splitter_restored is not None:
             self.right_panel_components.fit_configuration(restored=self._right_splitter_restored)
             self._right_splitter_restored = None
@@ -835,6 +854,12 @@ class OpenFocus(QMainWindow):
         self.btn_align_area.toggled.connect(self.toggle_alignment_area_mode)
         self.btn_clear_align_area.clicked.connect(self.clear_alignment_roi)
         self.btn_show_aligned.toggled.connect(self.toggle_show_aligned)
+        self.btn_fusion_mask = source_panel.fusion_mask_btn
+        self.fusion_mask_editor = source_panel.fusion_mask_editor
+        self.btn_fusion_mask.toggled.connect(self._toggle_fusion_mask)
+        self.fusion_mask_editor.strokesChanged.connect(self._commit_fusion_mask)
+        self.fusion_mask_editor.undoRequested.connect(self.undo)
+        self.fusion_mask_editor.redoRequested.connect(self.redo)
         self.lbl_source_img.alignRoiChanged.connect(self._on_alignment_roi_changed)
         self.lbl_source_img.alignRoiCleared.connect(self.clear_alignment_roi)
         self.lbl_source_img.alignRoiModeExitRequested.connect(self._on_alignment_area_mode_exit_requested)
@@ -1187,6 +1212,7 @@ class OpenFocus(QMainWindow):
                 self.lbl_status_resolution.setText(trans.t('status_res').format('-'))
         else:
             self.lbl_status_loaded.setText(trans.t('status_loaded').format(0))
+            self._sync_fusion_mask_frame(-1)
             self.lbl_status_resolution.setText(trans.t('status_res').format('-'))
         sync_align = getattr(self, '_sync_alignment_preview_controls', None)
         if callable(sync_align):
@@ -1306,6 +1332,7 @@ class OpenFocus(QMainWindow):
             "icc_profiles": list(getattr(self, "image_icc_profiles", [])),
             "base": list(getattr(self, "base_images", [])),
             "excluded": set(getattr(self, "excluded_frames", set())),
+            "fusion_masks": dict(getattr(self, "fusion_masks", {})),
             "exposure_reference_index": getattr(self, "exposure_reference_index", None),
             "current": getattr(self, "current_display_index", getattr(self, "current_img_index", 0)),
             "scale": float(getattr(self, "current_scale_factor", 1.0) or 1.0),
@@ -1487,6 +1514,12 @@ class OpenFocus(QMainWindow):
         self._refresh_undo_actions()
 
     def _restore_stack_state(self, state: dict) -> None:
+        if "fusion_mask_edit" in state:
+            row, strokes = state["fusion_mask_edit"]
+            self._set_fusion_mask(row, strokes)
+            if self.btn_fusion_mask.isChecked() and 0 <= row < len(self.raw_images):
+                self.stack_slider.setValue(row)
+            return
         if state.get("parameters_only"):
             before = self._capture_parameter_state()
             self._restore_parameter_state(state["parameters"])
@@ -1519,6 +1552,7 @@ class OpenFocus(QMainWindow):
         self.image_icc_profiles = list(state.get("icc_profiles", []))
         self.base_images = list(state["base"])
         self.excluded_frames = set(state["excluded"])
+        self.fusion_masks = dict(state.get("fusion_masks", {}))
         self.exposure_reference_index = state.get("exposure_reference_index")
         self.current_img_index = state["current"]
         # Resize is undoable too; without the scale factors the Resize dialog
@@ -1543,16 +1577,22 @@ class OpenFocus(QMainWindow):
         if hasattr(self, "file_list"):
             self.source_manager.decorate_source_items()
 
+    def _undo_counterpart(self, state):
+        if "fusion_mask_edit" in state:
+            row, _ = state["fusion_mask_edit"]
+            return {"fusion_mask_edit": (row, self.fusion_masks.get(row, ()))}
+        current = self._capture_stack_state()
+        current["annotations_only"] = state.get("annotations_only", False)
+        current["parameters_only"] = state.get("parameters_only", False)
+        return current
+
     def undo(self) -> None:
         if not self._undo_stack:
             return
         self._undo_guard = True
         try:
             state = self._undo_stack.pop()
-            current = self._capture_stack_state()
-            current["annotations_only"] = state.get("annotations_only", False)
-            current["parameters_only"] = state.get("parameters_only", False)
-            self._redo_stack.append(current)
+            self._redo_stack.append(self._undo_counterpart(state))
             self._restore_stack_state(state)
         finally:
             self._undo_guard = False
@@ -1565,10 +1605,7 @@ class OpenFocus(QMainWindow):
         self._undo_guard = True
         try:
             state = self._redo_stack.pop()
-            current = self._capture_stack_state()
-            current["annotations_only"] = state.get("annotations_only", False)
-            current["parameters_only"] = state.get("parameters_only", False)
-            self._undo_stack.append(current)
+            self._undo_stack.append(self._undo_counterpart(state))
             self._restore_stack_state(state)
         finally:
             self._undo_guard = False
@@ -1583,6 +1620,10 @@ class OpenFocus(QMainWindow):
             undo_action.setEnabled(bool(self._undo_stack))
         if redo_action is not None:
             redo_action.setEnabled(bool(self._redo_stack))
+        editor = getattr(self, "fusion_mask_editor", None)
+        if editor is not None:
+            editor.set_undo_state(bool(self._undo_stack and "fusion_mask_edit" in self._undo_stack[-1]),
+                                  bool(self._redo_stack and "fusion_mask_edit" in self._redo_stack[-1]))
 
     # --- Per-frame exclusion (checkboxes in the source list) ---
 
@@ -2596,6 +2637,9 @@ class OpenFocus(QMainWindow):
         if remember_directory:
             from utils.settings_store import set_last_dialog_dir
             set_last_dialog_dir(path)
+        if "retouch_session" in state:
+            self._open_resumable_retouch_project(path, state)
+            return
 
         def loaded():
             self.project_path = path
@@ -2604,6 +2648,45 @@ class OpenFocus(QMainWindow):
                 self._mark_project_dirty()
             self.add_recent_project(path)
         apply_project(self, state, on_loaded=loaded)
+
+    def _open_resumable_retouch_project(self, path, state) -> None:
+        if getattr(self, '_standalone_retouch_load_dialog', None) is not None:
+            return
+        from controllers.output_manager import OutputRecord
+        from dialogs.retouch import RetouchDialog, RetouchProjectLoadDialog
+
+        loader = RetouchProjectLoadDialog(path, state, self)
+        self._standalone_retouch_load_dialog = loader
+        try:
+            loader.start()
+            error = loader.worker.error
+            cancelled = loader.cancel_requested or loader.worker.cancelled
+            loaded = loader.worker.result
+            loader.worker.result = None
+        finally:
+            self._standalone_retouch_load_dialog = None
+            loader.worker.deleteLater()
+            loader.deleteLater()
+        if cancelled or getattr(self, '_shutting_down', False):
+            return
+        if error:
+            show_message_box(self, trans.t("msg_error"), trans.t("retouch_project_open_failed"),
+                             error, QMessageBox.Icon.Critical)
+            return
+        if loaded is None:
+            return
+        document, context, label, displays = loaded
+        record = OutputRecord.create(document.base, label, context=context)
+        try:
+            dialog = RetouchDialog(self, record=record, document=document, project_path=path,
+                                   initial_displays=displays, apply_callback=self._apply_retouch_output)
+        except Exception as exc:  # noqa: BLE001 - workspace initialization error
+            show_message_box(self, trans.t("msg_error"), trans.t("retouch_project_open_failed"),
+                             str(exc), QMessageBox.Icon.Critical)
+            return
+        del document, context, record, displays, loaded
+        self.add_recent_project(path)
+        dialog.exec()
 
     def save_project_dialog(self, save_as: bool = False) -> None:
         from utils.file_dialogs import FileDialog
@@ -3482,12 +3565,13 @@ class OpenFocus(QMainWindow):
                 if self.linear_dng_metadata is not None and not getattr(frame, 'preview_is_display', False):
                     from utils.linear_dng import develop_linear
                     image = develop_linear(image, self.linear_dng_metadata)
-                elif bool(getattr(self, 'enable_ui_icc_preview', True)):
-                    iccs = getattr(self, 'image_icc_profiles', ()) or ()
-                    profile = iccs[index] if 0 <= index < len(iccs) else b""
-                    if profile:
-                        from core.color_management import convert_bgr_to_srgb_preview
-                        image = convert_bgr_to_srgb_preview(image, profile, enabled=True)
+                if self.enable_ui_icc_preview:
+                    from core.color_management import convert_bgr_for_display
+                    from core.display_profiles import display_profile_for
+
+                    profiles = self.image_icc_profiles
+                    profile = profiles[index] if self.linear_dng_metadata is None and index < len(profiles) else b''
+                    image = convert_bgr_for_display(image, profile, display_profile_for(self))
                 made = self.image_loader.create_pixmaps([image], max_size=(1024, 1024))
                 self.stack_images[index] = made[0]
                 # 惰性生成但不设上限等于无界缓存：只保留当前帧±1，
@@ -3596,18 +3680,21 @@ class OpenFocus(QMainWindow):
         if not 0 <= index < len(self.raw_images) or id(self.raw_images[index]) != key[1]:
             return
         from core.source_previews import SourceRegionWorker
+        from core.display_profiles import display_profile_for
         from utils import scalebar, watermark
         frame = self.raw_images[index]
         lin_meta = getattr(frame, 'linear_metadata', None) or self.linear_dng_metadata
         worker_icc = b""
-        if lin_meta is None and bool(getattr(self, 'enable_ui_icc_preview', True)):
+        managed = bool(getattr(self, 'enable_ui_icc_preview', True))
+        if lin_meta is None and managed:
             iccs = getattr(self, 'image_icc_profiles', ()) or ()
             worker_icc = iccs[index] if 0 <= index < len(iccs) else b""
         worker = SourceRegionWorker(frame, key, labels=self.label_manager.snapshot(), index=index,
                                     scale_cfg=scalebar.export_cfg(self, target='source'),
                                     watermark_cfg=watermark.export_cfg(self, target='source'),
                                     metadata=lin_meta,
-                                    icc_profile=worker_icc)
+                                    icc_profile=worker_icc,
+                                    display_profile=display_profile_for(self) if managed else b'')
         workers[key] = worker
         def accept(decoded_key, region_request, image, rect):
             if (decoded_key != getattr(self, '_source_display_key', None)
@@ -3643,6 +3730,7 @@ class OpenFocus(QMainWindow):
             
         if 0 <= index < len(self.stack_images):
             self.current_display_index = index
+            self._sync_fusion_mask_frame(index)
             self.source_manager.refresh_exposure_reference_badge()
             frame = self.raw_images[index]
             generation = getattr(self, '_source_display_generation', 0) + 1
@@ -3957,6 +4045,18 @@ class OpenFocus(QMainWindow):
         else:
             metadata = getattr(self, 'linear_dng_metadata', None)
         metadata = metadata or getattr(image, 'linear_metadata', None)
+        profile = b''
+        if metadata is None:
+            if target == 'input':
+                profiles = getattr(self, 'image_icc_profiles', ())
+                profile = profiles[index] if index < len(profiles) else b''
+            elif target == 'registered':
+                profiles = getattr(record, 'frame_icc_profiles', ())
+                profile = profiles[index] if index < len(profiles) else b''
+            else:
+                color_record = record or getattr(self, '_wipe_preview_record', None)
+                if color_record is not None and color_record.image is image:
+                    profile = color_record.icc_profile
         output_id = getattr(record, 'output_id', None)
         key = (target, index, baked, labeled, scale_key, label_revision, watermark_key, output_id, metadata)
         entry = cache.get(kind)
@@ -3973,7 +4073,7 @@ class OpenFocus(QMainWindow):
         pixmap, native = _wipe_fit_pixmap(self, image, metadata, labels=labels, target=target,
                                           index=index, scale_cfg=scale_cfg,
                                           watermark_cfg=watermark_cfg, output_id=output_id,
-                                          annotations_baked=baked)
+                                          annotations_baked=baked, icc_profile=profile)
         cache[kind] = (image, key, pixmap, native)
         return pixmap
 
@@ -4193,7 +4293,9 @@ class OpenFocus(QMainWindow):
         elif cached is not None and cached[0] is frame.image and cached[1] is metadata:
             left_pix, left_native = cached[2:]
         else:
-            left_pix, left_native = _wipe_fit_pixmap(self, frame.image, metadata)
+            profiles = getattr(context, 'frame_icc_profiles', ())
+            profile = profiles[left_idx] if metadata is None and left_idx < len(profiles) else b''
+            left_pix, left_native = _wipe_fit_pixmap(self, frame.image, metadata, icc_profile=profile)
             self._wipe_source_cache = (frame.image, metadata, left_pix, left_native)
         right_pix = self._wipe_pixmap("right", self._wipe_right_index(), right_image)
         entry = getattr(self, '_wipe_pix_cache', {}).get('right')
@@ -4493,6 +4595,7 @@ class OpenFocus(QMainWindow):
                 self.btn_preview_roi.setChecked(False)
                 self.btn_preview_roi.blockSignals(False)
                 return
+            self.btn_fusion_mask.setChecked(False)
             alignment_method = self.current_alignment_method()
             alignment_key = self.render_manager._alignment_key(indices)
 
@@ -4755,6 +4858,47 @@ class OpenFocus(QMainWindow):
 
     # --- Alignment Detection Area (#14) & Pre-Render Alignment Preview (#13) ---
 
+    def _sync_fusion_mask_frame(self, index):
+        editor = getattr(self, 'fusion_mask_editor', None)
+        if editor is None:
+            return
+        available = len(self.raw_images) > 1 and 0 <= index < len(self.raw_images)
+        self.btn_fusion_mask.setEnabled(available)
+        if available:
+            editor.set_frame(index, self.raw_images[index].shape[:2], self.fusion_masks.get(index, ()))
+            self._refresh_undo_actions()
+        else:
+            self.btn_fusion_mask.setChecked(False)
+            editor.set_frame(None, None, ())
+
+    def _toggle_fusion_mask(self, enabled):
+        if enabled:
+            self.toggle_alignment_area_mode(False)
+            self.btn_show_aligned.setChecked(False)
+            self._sync_fusion_mask_frame(self.current_display_index)
+        self.fusion_mask_editor.set_active(enabled and self.btn_fusion_mask.isEnabled())
+
+    def _set_fusion_mask(self, row, strokes):
+        if strokes:
+            self.fusion_masks[row] = strokes
+        else:
+            self.fusion_masks.pop(row, None)
+        self._sync_fusion_mask_frame(self.current_display_index)
+        self._mark_project_dirty()
+
+    def _commit_fusion_mask(self, row, strokes):
+        if row != self.current_display_index or not 0 <= row < len(self.raw_images):
+            return
+        previous = self.fusion_masks.get(row, ())
+        if previous == strokes:
+            return
+        self._undo_stack.append({'fusion_mask_edit': (row, previous)})
+        if len(self._undo_stack) > self.UNDO_LIMIT:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._set_fusion_mask(row, strokes)
+        self._refresh_undo_actions()
+
     def _sync_alignment_preview_controls(self) -> None:
         has_multi = len(getattr(self, 'raw_images', ()) or ()) >= 2
         has_roi = getattr(self, 'alignment_roi', None) is not None
@@ -4800,6 +4944,8 @@ class OpenFocus(QMainWindow):
         enabled = bool(enabled)
         if enabled and len(getattr(self, 'raw_images', ()) or ()) < 2:
             enabled = False
+        if enabled and hasattr(self, 'btn_fusion_mask'):
+            self.btn_fusion_mask.setChecked(False)
         for btn_name in ('btn_align_area', 'btn_reg_align_area'):
             btn = getattr(self, btn_name, None)
             if btn is not None and btn.isChecked() != enabled:
@@ -4818,11 +4964,11 @@ class OpenFocus(QMainWindow):
             return
         rx, ry, rw, rh = (int(round(v)) for v in roi)
         if self.raw_images:
+            from utils.validators import intersect_roi
             h, w = self.raw_images[0].shape[:2]
-            rx = max(0, min(rx, max(0, w - 1)))
-            ry = max(0, min(ry, max(0, h - 1)))
-            rw = max(0, min(rw, w - rx))
-            rh = max(0, min(rh, h - ry))
+            # Keep only the part on the image, as the render ROI does.
+            area = intersect_roi(rx, ry, rw, rh, w, h)
+            rx, ry, rw, rh = area if area is not None else (0, 0, 0, 0)
         if rw < 8 or rh < 8:
             self.clear_alignment_roi(refresh=True)
             return
@@ -4906,6 +5052,8 @@ class OpenFocus(QMainWindow):
             self._show_aligned_active = False
             self._update_source_title_text()
             return
+        if enabled and hasattr(self, 'btn_fusion_mask'):
+            self.btn_fusion_mask.setChecked(False)
         self._show_aligned_active = enabled
         self._update_source_title_text()
         if not enabled:
@@ -5013,6 +5161,13 @@ class OpenFocus(QMainWindow):
         if len(included) < 2:
             return None
         pixmaps = self.__dict__.setdefault('_aligned_preview_pixmaps', {})
+        apply_icc = getattr(self, 'enable_ui_icc_preview', True)
+        profiles = getattr(self, 'image_icc_profiles', ())
+        linear = getattr(self, 'linear_dng_metadata', None)
+        profile = profiles[index] if linear is None and 0 <= index < len(profiles) else b''
+        from core.display_profiles import display_profile_for
+
+        display_profile = display_profile_for(self) if apply_icc else b''
 
         if self._has_matching_cached_alignment(included) and index in included:
             alignment_key = self.render_manager._alignment_key(included)
@@ -5033,7 +5188,8 @@ class OpenFocus(QMainWindow):
             elif isinstance(frame, np.ndarray):
                 preview_img = display_image(_small(frame, PREVIEW_EDGE))
             if preview_img is not None:
-                pix = cv2_to_pixmap(preview_img)
+                pix = cv2_to_pixmap(preview_img, icc_profile=profile, apply_icc=apply_icc,
+                                    display_profile=display_profile)
                 pixmaps[pkey] = pix
                 return pix
 
@@ -5047,7 +5203,8 @@ class OpenFocus(QMainWindow):
                 cached_pix = pixmaps.get(pkey)
                 if cached_pix is not None:
                     return cached_pix
-                pix = cv2_to_pixmap(frames[pos])
+                pix = cv2_to_pixmap(frames[pos], icc_profile=profile, apply_icc=apply_icc,
+                                    display_profile=display_profile)
                 pixmaps[pkey] = pix
                 return pix
         return None
@@ -5281,6 +5438,9 @@ class OpenFocus(QMainWindow):
         }
         if options:
             resolved_options.update(deepcopy(options))
+        if self.fusion_masks:
+            resolved_options['fusion_masks'] = {row: self.fusion_masks[row] for row in resolved_indices
+                                                if row in self.fusion_masks}
 
         job_label = label or format_queue_job_label(
             resolved_method,
@@ -5904,11 +6064,19 @@ class OpenFocus(QMainWindow):
         self.persist_settings()
 
     def set_ui_icc_preview(self, enabled: bool) -> None:
-        """Toggle UI-level ICC-to-sRGB preview without modifying source or exported pixels."""
+        """Toggle color-managed desktop previews without changing image data."""
         self.enable_ui_icc_preview = bool(enabled)
         action = getattr(self, "ui_objs", {}).get("action_ui_icc_preview")
         if action is not None and action.isChecked() != self.enable_ui_icc_preview:
             action.setChecked(self.enable_ui_icc_preview)
+        self._refresh_color_previews()
+        self.persist_settings()
+
+    def _screen_profile_changed(self):
+        if self.enable_ui_icc_preview and not getattr(self, '_shutting_down', False):
+            self._refresh_color_previews()
+
+    def _refresh_color_previews(self):
         # Clear cached source pixmaps so the next paint reflects the new ICC preview setting.
         if getattr(self, "stack_images", None):
             self.stack_images = [None] * len(self.stack_images)
@@ -5916,12 +6084,12 @@ class OpenFocus(QMainWindow):
         if cache is not None:
             cache.clear()
         self._wipe_source_cache = None
+        self._aligned_preview_pixmaps = {}
         if hasattr(self, "refresh_annotation_views"):
             try:
                 self.refresh_annotation_views()
             except Exception:
                 pass
-        self.persist_settings()
 
     def set_restore_last_stack(self, enabled: bool) -> None:
         """Toggle auto-restoring the last opened stack on startup."""
@@ -6210,6 +6378,11 @@ class OpenFocus(QMainWindow):
             self.btn_show_aligned.setText(
                 trans.t('btn_show_aligned_computing' if computing else 'btn_show_aligned'))
             self.btn_show_aligned.setToolTip(trans.t('btn_show_aligned_hint'))
+        if hasattr(self, 'btn_fusion_mask'):
+            self.btn_fusion_mask.setText(trans.t('fusion_mask_tool'))
+            self.btn_fusion_mask.setAccessibleName(trans.t('fusion_mask_tool'))
+            self.btn_fusion_mask.setToolTip(trans.t('fusion_mask_tool_hint'))
+            self.fusion_mask_editor.retranslate()
         if getattr(c, 'lbl_reg_align_area', None) is not None:
             c.lbl_reg_align_area.setText(trans.t('label_align_area'))
             c.lbl_reg_align_area.setToolTip(trans.t('btn_align_area_hint'))
