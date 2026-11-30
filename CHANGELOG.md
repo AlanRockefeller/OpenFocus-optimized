@@ -81,6 +81,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   digest is reused only while the file keeps its size, write time, identity and
   change time, so a rewrite or replacement that preserves the timestamp is
   still detected.
+- Scale camera RAW sensor values and store them as BGR in one compiled pass
+  while decoding, about 0.2 s less CPU per 20-megapixel frame with identical
+  pixels.
 
 ### Fixed
 - Replace the application style sheet in place when a window applies its
