@@ -7,7 +7,7 @@ Lets batch users and CI pipelines run registration + fusion without the GUI:
 
 Exit codes: 0 success, 1 processing error, 2 usage error.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import argparse
 import json
 import math
@@ -931,7 +931,12 @@ def _fuse_stack_admitted_body(images, args):
     model_weights = _method_weights(spec)
     if model_weights:
         fuse_kwargs["model_path"] = model_weights
-    with profile.stage('fusion', resources=True):
+    background_sources = nullcontext(images)
+    if (getattr(args, 'auto_background', None) and args.background_mode == 'clean'
+            and not getattr(args, '_grouped', False)):
+        from core.frame_resolution_cache import capture_background_frames
+        background_sources = capture_background_frames(images, should_cancel)
+    with profile.stage('fusion', resources=True), background_sources as depth_sources:
         fused = fusion.fuse(**fuse_kwargs)
     if profile.enabled and fused is not None:
         profile.set('render', algorithm=args.method,
@@ -956,7 +961,7 @@ def _fuse_stack_admitted_body(images, args):
     # 融合内部一致：--sort desc 会在 fuse() 内反转帧序，深度图若仍按原序
     # 计算，0/N-1 标签就指向相反的一端。
     if not getattr(args, "_grouped", False):
-        depth_frames = list(images)
+        depth_frames = list(depth_sources)
         flipped = False
         if spec.sort_frames:
             from fusion_methods.openfocus_ab import sort_frames_for_openfocus
