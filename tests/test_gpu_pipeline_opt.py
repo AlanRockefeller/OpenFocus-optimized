@@ -267,6 +267,32 @@ def test_perspective_gpu_vram_ttl_refreshes_before_fallback(monkeypatch):
     assert gpu._vram_cache is None
 
 
+def test_perspective_gpu_retries_vram_admission_after_missing_read(monkeypatch):
+    from core import _perspective_gpu
+
+    clock = [10.0]
+    readings = iter([None, None, (2 << 30, 4 << 30)])
+    monkeypatch.setattr(_perspective_gpu.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(_perspective_gpu, '_MIN_PIXELS', 0)
+    monkeypatch.setattr(_perspective_gpu, '_free_vram', lambda device: next(readings))
+    monkeypatch.setattr(_perspective_gpu, '_verified_program',
+                        lambda *args: (None, None, {}, SimpleNamespace(size=0),
+                                       SimpleNamespace(size=0)))
+    gpu = _perspective_gpu.ExactPerspectiveGpu()
+    gpu._cl = object()
+    gpu._device = SimpleNamespace(max_mem_alloc_size=1 << 30)
+    gpu._round_mode = lambda: 0
+    image = np.zeros((32, 32), np.uint8)
+    matrix = np.eye(3, dtype=np.float64)
+
+    assert gpu.warp(image, matrix, (32, 32), None) is None
+    clock[0] += 1
+    assert gpu.warp(image, matrix, (32, 32), None) is None
+    clock[0] += 2
+    assert gpu.warp(image, matrix, (32, 32), None) is None
+    assert next(readings) == (2 << 30, 4 << 30)
+
+
 def test_openfocus_b_processed_disk_stack_stages_once(tmp_path):
     rng = np.random.default_rng(11)
     paths = []
@@ -334,12 +360,25 @@ def test_preflight_8k_300_frames_no_false_ram_warning(monkeypatch):
     assert est_300.fusion_ram == est_10.fusion_ram
     assert est_300.registration_ram < GiB
 
+    for width in (1024, 7680):
+        ecc, homography, both = (
+            estimate_render_memory([frame_8k] * 300, 'openfocus_b', {}, register=True,
+                                   alignment=alignment, downscale_width=width)
+            for alignment in ('ecc', 'homography', 'both')
+        )
+        assert both.registration_ram == max(ecc.registration_ram, homography.registration_ram)
+        if width == 1024:
+            assert ecc.registration_ram == est_300.registration_ram
+        else:
+            assert both.ram_short
+            assert both.registration_ram == ecc.registration_ram > 4 * GiB
+
     for algo in ('openfocus_a', 'openfocus_c'):
         est_algo = estimate_render_memory([frame_8k] * 300, algo, {}, register=True, alignment='openfocus')
         assert not est_algo.ram_short
 
 
-@pytest.mark.parametrize('alignment', ['ecc', 'openfocus'])
+@pytest.mark.parametrize('alignment', ['ecc', 'both', 'openfocus'])
 def test_preflight_uses_imported_jpeg_metadata(monkeypatch, tmp_path, alignment):
     from PIL import Image
 

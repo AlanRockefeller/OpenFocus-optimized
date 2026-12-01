@@ -805,6 +805,23 @@ class SourceManager(QObject):
         self._show_load_status()
         worker.start()
 
+    def _wants_v4_cuda(self):
+        combo = getattr(self.window, 'combo_fusion', None)
+        return (getattr(self.window, 'use_gpu', False) and combo is not None
+                and combo.currentData() == 'stackmffv4')
+
+    def schedule_v4_prewarm(self) -> None:
+        window = self.window
+        if not window_unavailable(window) and self._wants_v4_cuda() and len(window.raw_images) >= 2:
+            self._schedule_render_prewarm(window.raw_images, window.source_revision)
+
+    def _schedule_render_prewarm(self, stack, revision):
+        if (os.environ.get('QT_QPA_PLATFORM') == 'offscreen'
+                or os.environ.get('OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER')):
+            return
+        self._render_prewarm_stack = (getattr(self, '_load_generation', 0), id(stack), revision)
+        self._render_prewarm_timer.start()
+
     def _start_render_prewarm(self) -> None:
         window = self.window
         stack = self._render_prewarm_stack
@@ -822,7 +839,7 @@ class SourceManager(QObject):
                      getattr(window, "source_revision", 0)):
             return
         from core.render_process import prewarm_persistent_worker
-        prewarm_persistent_worker()
+        prewarm_persistent_worker(warm_v4_cuda=self._wants_v4_cuda())
 
     def _finish_load_worker(self, worker) -> None:
         if self._load_worker is worker:
@@ -832,12 +849,11 @@ class SourceManager(QObject):
                 if widget is not None:
                     widget.hide()
             self._start_queued_render(worker)
-            if (getattr(worker, "_load_applied", False)
-                    and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-                    and not os.environ.get("OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER")):
-                self._render_prewarm_stack = (getattr(self, "_load_generation", 0),
-                                              id(worker._load_stack), worker._load_revision)
-                self._render_prewarm_timer.start()
+            notify_queue = getattr(getattr(self.window, 'render_manager', None), '_notify_queue_idle', None)
+            if notify_queue is not None:
+                notify_queue()
+            if getattr(worker, '_load_applied', False):
+                self._schedule_render_prewarm(worker._load_stack, worker._load_revision)
         worker.deleteLater()
 
     def _start_queued_render(self, worker) -> None:
@@ -870,27 +886,33 @@ class SourceManager(QObject):
                 if render._render_after_load is not request:
                     return
                 render._render_after_load = None
-                if window_unavailable(self.window):
-                    return
-                render._hide_progress_bar()
-                render.refresh_action_labels()
-                current = (getattr(self, "_load_worker", None) is None
-                           and request["load_generation"] == getattr(self, "_load_generation", 0)
-                           and self.window.raw_images is source_ref
-                           and getattr(self.window, "source_revision", 0) == revision
-                           and list(self.window.effective_stack()[2]) == included)
-                compare = request.get("compare", False)
-                if compare:
-                    current = (current and render._compare_mode
-                               and request["compare_token"] is render._compare_token
-                               and not render._stack_changed_since(render._compare_context))
-                if not current:
-                    if compare and request["compare_token"] is render._compare_token:
-                        render._abort_compare_run()
-                    render.last_state = 'cancelled'
-                    self.window.statusBar().showMessage(trans.t("msg_render_queue_cancelled"), 5000)
-                    return
-                render.start_render(force_algorithm=request.get("force_algorithm"))
+                try:
+                    if window_unavailable(self.window):
+                        return
+                    render._hide_progress_bar()
+                    render.refresh_action_labels()
+                    current = (getattr(self, "_load_worker", None) is None
+                               and request["load_generation"] == getattr(self, "_load_generation", 0)
+                               and self.window.raw_images is source_ref
+                               and getattr(self.window, "source_revision", 0) == revision
+                               and list(self.window.effective_stack()[2]) == included)
+                    compare = request.get("compare", False)
+                    if compare:
+                        current = (current and render._compare_mode
+                                   and request["compare_token"] is render._compare_token
+                                   and not render._stack_changed_since(render._compare_context))
+                    if not current:
+                        if compare and request["compare_token"] is render._compare_token:
+                            render._abort_compare_run()
+                        render.last_state = 'cancelled'
+                        self.window.statusBar().showMessage(trans.t("msg_render_queue_cancelled"), 5000)
+                        return
+                    render.start_render(force_algorithm=request.get("force_algorithm"),
+                                        preview=request["preview"])
+                finally:
+                    notify_queue = getattr(render, '_notify_queue_idle', None)
+                    if notify_queue is not None:
+                        notify_queue()
 
             QTimer.singleShot(0, start)
             render.refresh_action_labels()
@@ -1230,9 +1252,18 @@ class SourceManager(QObject):
                 event.ignore()
             return
 
-        # If multiple directories were dropped, ask user how to import
-        elif all(os.path.isdir(p) for p in paths):
-            scale = self._ask_load_scale(folder=paths[0])
+        # If multiple directories and/or video files were dropped, open batch dialog
+        from core.video_import import is_video_file
+        if len(paths) > 1 and all(
+            os.path.isdir(p) or (os.path.isfile(p) and is_video_file(p))
+            for p in paths
+        ):
+            first = paths[0]
+            scale = (
+                self._ask_load_scale(video=first)
+                if os.path.isfile(first) and is_video_file(first)
+                else self._ask_load_scale(folder=first)
+            )
             if scale is None:
                 event.ignore()
                 return
@@ -1903,6 +1934,9 @@ class SourceManager(QObject):
         sync_substack = getattr(window, "_sync_substack_actions", None)
         if callable(sync_substack):
             sync_substack()
+        revision_changed = getattr(window, 'source_revision_changed', None)
+        if revision_changed is not None:
+            revision_changed.emit()
         # Inclusion changes the processing revision but leaves the source
         # frames in place. Replace any preview request invalidated by it.
         if getattr(window, '_source_preview_workers', None):

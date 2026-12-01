@@ -17,7 +17,6 @@ from core.algorithms import get_fusion, resolve_fusion_parameters, resolve_runne
 from core.frame_storage import create_frame, store_frame, scratch_directory
 
 _U8_NORM_LUT = np.arange(256, dtype=np.float32) / np.float32(255.0)
-_STREAMING_DEPTH_METHODS = frozenset(('openfocus_b', 'openfocus_c', 'dct', 'gfgfgf', 'dtcwt'))
 
 
 class DepthMapCancelled(Exception):
@@ -239,24 +238,15 @@ def _measure_gfgfgf(images, progress, should_cancel, kernel_size=7,
 
     if kernel_size % 2 == 0:
         kernel_size += 1
-    n = len(images)
-    max_workers = _worker_count(thread_count, n)
-    if max_workers > 1:
-        gfg_fgf.gfg_focus_map(np.zeros((8, 8), dtype=np.float32), kernel_size)
-    promote_f32 = any(image.dtype == np.uint16 for image in images)
-    # 与融合同一聚焦图与并列决策（Sobel 小区域度量），深度图才与融合一致
-    decision = gfg_fgf.GfgDecision()
-
-    def worker_fn(idx):
-        g = _resolve_depth_gray(images[idx], promote_f32, should_cancel, scale_01=True)
-        return gfg_fgf.gfg_focus_map(g, kernel_size)
-
-    def consume_fn(idx, afm):
-        decision.update(idx, afm)
-
-    _ordered_frame_map(n, max_workers, worker_fn, consume_fn, progress, should_cancel)
-    _tick(None, n, n, should_cancel)
-    return decision.idx
+    # Reuse the CPU fusion decision, including its guide channel, fast IA
+    # path and Sobel tie-break. Stop before decision refinement and blending.
+    from core.registration import RegistrationCancelled
+    try:
+        return gfg_fgf.gfgfgf_impl(
+            images, kernel_size=kernel_size, thread_count=thread_count,
+            should_cancel=should_cancel, progress_callback=progress, _focus_only=True)
+    except RegistrationCancelled as exc:
+        raise DepthMapCancelled() from exc
 
 
 # --------------------------------------------------------------------------
@@ -354,7 +344,8 @@ def _neural_depth_tiles(images, tile_size):
     return _effective_tile_overlap(TILE_OVERLAP, block), coords
 
 
-def _plan_depth_tiles(images, use_gpu, thread_count, resource_preference, *, linear_layers=False):
+def _plan_depth_tiles(images, use_gpu, thread_count, resource_preference, *,
+                      linear_layers=False, model_path=None):
     from dataclasses import replace
     from core.resource_policy import plan_neural_tiles
     from fusion_methods.neural_runtime import (
@@ -367,8 +358,9 @@ def _plan_depth_tiles(images, use_gpu, thread_count, resource_preference, *, lin
     requested = max(h, w) if len(images) * h * w <= _NEURAL_WHOLE_FRAME_PIXELS else TILE_BLOCK_SIZE
     estimator = estimate_linear_inference_bytes if linear_layers else estimate_inference_bytes
     device_estimator = estimate_linear_device_bytes if linear_layers else None
+    device = resolve_job_device(use_gpu, linear_layers=linear_layers, model_path=model_path)
     tile_size, plan = plan_neural_tiles(
-        len(images), h, w, channels, requested, resolve_job_device(use_gpu),
+        len(images), h, w, channels, requested, device,
         estimator, itemsize=max(image.dtype.itemsize for image in images),
         estimate_device=device_estimator,
         preference=resource_preference, user_threads=thread_count)
@@ -384,7 +376,7 @@ def _plan_stackmffv4_depth(images, model_path, use_gpu, thread_count,
     if model_path is None:
         model_path = resource_path("weights", os.path.basename(DEFAULT_WEIGHTS))
     return _plan_depth_tiles(images, use_gpu, thread_count, resource_preference,
-                             linear_layers=True), model_path
+                             linear_layers=True, model_path=model_path), model_path
 
 
 def _plan_neural_depth(images, model_path, use_gpu, thread_count,
@@ -556,7 +548,7 @@ def compute_focus_index(images: Sequence[np.ndarray], method: str, parameters=No
         inference = inference_job()
     try:
         with heavy_job(should_cancel), inference, scratch_directory():
-            if method not in _STREAMING_DEPTH_METHODS:
+            if not spec.depth.streaming_sources:
                 from core.source_frames import materialize_frames
                 images = materialize_frames(images, should_cancel,
                                             thread_count=thread_count,
@@ -599,7 +591,7 @@ def compute_focus_index(images: Sequence[np.ndarray], method: str, parameters=No
             _tick(None, 0, n, should_cancel)
             # Streaming depth methods normalize one grayscale frame/tile at a time,
             # avoiding O(N) full-resolution float32 conversion stacks for 16-bit inputs.
-            if method not in _STREAMING_DEPTH_METHODS and method not in ('stackmffv2', 'stackmffv3', 'stackmffv4'):
+            if not spec.depth.streaming_sources and not spec.neural:
                 if any(image.dtype == np.uint16 for image in images):
                     normalized = []
                     for image in images:

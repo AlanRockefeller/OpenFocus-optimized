@@ -29,7 +29,7 @@ OpenFocus 是一款面向科研人员、工程师和图像处理从业者的专�
 ### 核心功能
 
 - **多焦点图像融合**：将多张不同焦点的图像合成为一张全清晰图像
-- **十种融合算法**：StackMFF V1/V2/V3（深度学习）、OpenFocus A/B/C、引导滤波、DCT、DTCWT、GFG-FGF，并带"仅对齐"模式
+- **十一种融合算法**. OpenFocus A/B/C、引导滤波、DCT、DTCWT、GFG-FGF 为稳定方法，StackMFF V4 为实验性方法，V1/V2/V3 为遗留方法。另有仅配准模式。
 - **图像配准**：OpenFocus 快速配准、ECC、单应性或其组合，校正偏移、旋转、缩放与透视变化
 - **自动背景**：用一张真实的帧替换堆栈后杂乱的背景，并显示没有任何帧清晰拍到的位置
 - **Wipe 对比视图**：通过 A/B 分割线视图直观检查配准质量、对比不同结果
@@ -77,7 +77,7 @@ OME 元数据。PNG、JPG 和 BMP 会在旁边保存同名的 `.ome.json` 元数
 矩形外透明；矩形内允许统一的半透明。程序只融合可见矩形，输出 PNG 保持原画布和
 透明度，隐藏区域的颜色为零。桌面视图以棋盘格显示透明区域。
 
-请以原尺寸载入，关闭配准、快速预览和 ROI，选择融合算法后保存为 PNG。批处理同样
+请以原尺寸载入，关闭配准和 ROI，选择融合算法后保存为 PNG。批处理同样
 要求 PNG 输出，不能保存配准栈。改变矩形尺寸的融合方法会被拒绝。透明图不支持缩放、
 白场校正、深度图、比较、修饰或比例尺；对透明图实际生效的标签会阻止导出，属于其他
 输出或帧的标签不会。渐变透明、不同蒙版、透明 TIFF、GIF 和多页 TIFF 导出均不支持。
@@ -131,7 +131,7 @@ irm https://openfocus.top/install.ps1 | iex
 2. 在右侧面板选择融合算法
 3. 在"配准"下拉框中选择**一种**方式（默认为 ECC）
 4. 需要调整算法参数时，点击对应的 **参数** 按钮展开
-5. （可选）打开 **渲染设置**，勾选 **快速预览**，先用缩小的草稿试参数
+5. （可选）点击操作栏中的 **实时预览**，通过缩小的彩色预览调节 OpenFocus A/B/C
 6. 点击"开始渲染"开始处理
 7. 导出结果
 
@@ -158,7 +158,7 @@ OpenFocus 界面分为三个主要区域：
 
 1. **融合设置**：选择融合算法，点击 **参数** 展开当前算法的可调项
 2. **配准设置**：选择一种对齐方式（或不对齐）。有可调参数时，可点击 **参数** 展开。参数默认收起，收起后空间留给源图像和输出列表
-3. **操作按钮**：开始渲染，以及恢复默认、**渲染设置**和渲染所有方法；渲染设置对话框包含快速预览、帧顺序、曝光匹配、亮度漂移消除和输出锐化
+3. **操作按钮**：开始渲染，以及恢复默认、**渲染设置**和渲染所有方法；渲染设置对话框包含帧顺序、曝光匹配、亮度漂移消除和输出锐化
    这些选项在新的桌面配置和恢复默认时均不勾选；已保存的选择会保留。
 4. **源图像列表**：显示已加载的所有帧
 5. **输出列表**：显示已生成的结果
@@ -719,7 +719,9 @@ Wipe 模式与 ROI 模式共用结果面板，进入其一自动退出另一个�
 
 ## 8. 图像融合方法
 
-OpenFocus A、B、C 与引导滤波（Guided Filter）、GFG-FGF、DCT、DTCWT 是稳定融合方法。使用实验性融合方法（StackMFF V1/V2/V3）时，请在高级设置中启用**实验性功能**，或在命令行中加上 `--experimental`。桌面全新配置默认使用 **OpenFocus B** 融合和 **ECC** 配准，已有的方法选择会保留。
+桌面全新配置默认使用 **OpenFocus B** 融合和 **ECC** 配准。在 **设置 → 高级设置 → 常规**中，StackMFF V4 使用**启用实验性功能**，StackMFF V1/V2/V3 使用**启用遗留功能**。CLI 中，V4 用 `--experimental`，V1–V3 用 `--legacy`。
+
+StackMFF V4 使用流式推理，支持概率加权混合、逐像素选择源帧和生成焦点位置深度图。
 
 ### 引导滤波
 
@@ -886,9 +888,9 @@ OpenFocus 配准。已保存的明确选择会保留，但仍受实验性功能�
 完整渲染 OpenFocus A、B 或 C 时，结果区显示灰度焦层图，源图列表跟随当前参与处理的帧。拖动或使用放大镜时，源图区暂时保持当前帧。OpenFocus B 在混合过程中逐步呈现各焦层。实时焦层图显示后，选择历史结果可以继续查看该结果，直到本次渲染结束。完成后的成片会加入输出历史，可以导出。
 
 
-### 快速预览（草稿渲染）
+### 实时预览
 
-大图上反复调参很耗时。打开 **渲染设置** 并勾选 **快速预览** 后，OpenFocus 先按线性尺寸的一半渲染草稿（最长边不低于 320px）——通常快数倍，配准同样受益。完成消息（以及最新结果的工具提示）会标注 **质量：预览**，草稿**不会**加入输出历史。取消勾选再次渲染即得到全分辨率结果。预览模式不作用于 ROI 渲染，也不会污染全分辨率的对齐缓存。
+至少载入两张图像，然后点击操作栏中的 **实时预览**。在预览窗口中选择 OpenFocus A、B 或 C，调整算法参数或子栈帧范围。点击 **应用参数** 将设置同步到工作区，再点击 **开始渲染**，即可生成可保存的全分辨率结果。
 
 ---
 
@@ -1150,7 +1152,7 @@ GUI 图像栈做过旋转、翻转、平场校正或其他源修改后，不能�
 通过 **设置 → 高级设置 → 融合算法** 访问：
 
 - **分块大小**：每块的处理尺寸（默认 1024px）
-- **重叠**：块间重叠量，用于无缝拼接（默认 256px）
+- **重叠**：用于无缝拼接的块间重叠设定（默认 128 像素）
 - **阈值**：图像超过该尺寸时启用瓦片处理（默认 2048px）
 
 可设置的范围（像素）
@@ -1191,9 +1193,9 @@ GUI 图像栈做过旋转、翻转、平场校正或其他源修改后，不能�
 
 ### GPU 加速开关
 
-进入 **设置 → AI 推理加速组件**，可查看 StackMFF V1/V2/V3 在本机可用的加速包并安装。兼容的 Windows NVIDIA 电脑可使用 TensorRT 和 PyTorch CUDA，Linux NVIDIA 电脑可使用 PyTorch CUDA，Apple 芯片 Mac 可使用 PyTorch MPS。启用 GPU 加速后，OpenFocus 依次尝试兼容的原生引擎、可用的 ONNX Runtime 加速提供程序和 CPU。TensorRT 首次处理某个模型和图块尺寸时会编译引擎。可在「反馈问题」的环境信息中查看实际执行引擎和回退原因。详见 [GPU 支持](GPU_SUPPORT.md)。
+进入 **设置 → AI 推理加速组件**，可查看 StackMFF V1–V4 在本机可用的加速包并安装。兼容的 Windows NVIDIA 电脑可使用 TensorRT 和 PyTorch CUDA，Linux NVIDIA 电脑可使用 PyTorch CUDA，Apple 芯片 Mac 可使用 PyTorch MPS。启用 GPU 加速后，OpenFocus 依次尝试兼容的原生引擎、可用的 ONNX Runtime 加速提供程序和 CPU。TensorRT 首次处理某个模型和图块尺寸时会编译引擎。可在「反馈问题」的环境信息中查看实际执行引擎和回退原因。详见 [GPU 支持](GPU_SUPPORT.md)。
 
-OpenFocus B 可使用兼容的 OpenCL GPU 加速深度处理和源帧合并；根据内存预算，可使用有界 GPU 阶段或回退到 CPU。启用 GPU 加速后，OpenFocus A、OpenFocus C、引导滤波、GFG-FGF、DCT 和 DTCWT 可使用兼容的 OpenCL GPU 进行全图融合。内存不足或设备、驱动出现问题时会回退到 CPU。C 的深度图导出使用 CPU。ECC 配准可使用受支持的 GPU 缩小大图，再由 CPU 估计变换。平台要求参见 [GPU 支持](GPU_SUPPORT.md)。
+OpenFocus B 可使用兼容的 OpenCL GPU 加速深度处理和源帧合并；根据内存预算，可使用有界 GPU 阶段或回退到 CPU。启用 GPU 加速后，OpenFocus A、OpenFocus C、引导滤波、GFG-FGF、DCT 和 DTCWT 可使用兼容的 OpenCL GPU 进行全图融合。内存不足或设备、驱动出现问题时会回退到 CPU。OpenFocus C 的半分辨率深度计算也可使用兼容的 OpenCL GPU。ECC 配准可使用受支持的 GPU 缩小大图，再由 CPU 估计变换。平台要求参见 [GPU 支持](GPU_SUPPORT.md)。
 
 
 - 通过 **设置 → GPU 加速** 开关切换
@@ -1393,8 +1395,9 @@ TIFF 页、不支持的 TIFF 色彩布局及样本类型会报错。每项任务
 
 ## 13. 导出结果
 
-在输出列表中将鼠标停在结果上可查看处理详情。新结果会显示实际采用整幅融合还是空间分块，
-以及使用的块大小、网格重叠设定、处理块次和融合参数。
+在输出列表中将鼠标停在结果上，可查看融合采用整幅处理还是分块处理。分块结果会显示块大小、
+规划网格时采用的重叠值和实际处理的块数。对齐分块起点和覆盖图像边缘时，相邻块的实际重叠
+像素数可能不同。如果规划器调整了块大小或重叠值，详情还会显示两项原始设置。
 
 ### 保存单张结果
 
@@ -1488,7 +1491,7 @@ openfocus describe                      # JSON：方法、参数、能力与控�
 openfocus gui [--control] [--socket NAME] [路径…]   # 启动桌面应用
 openfocus ctl <command> [flags]          # 操作运行中的窗口（见 AGENT_CONTROL_SPEC.md）
 openfocus recipe create FILE --input … --output … [处理参数]
-openfocus recipe run FILE [--dry-run] [--experimental]
+openfocus recipe run FILE [--dry-run] [--experimental] [--legacy]
 openfocus retouch replay CHECKPOINT --base BASE --sources … --output RESULT
 ```
 
@@ -1510,7 +1513,7 @@ python main.py --input ./stack_folder --output ./result/fused.png
 python main.py -i ./stack_folder -o ./result/fused.png -m dtcwt -a ecc -t 8
 
 # StackMFF V3 强制 CPU + 自定义瓦片尺寸
-python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --experimental
+python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --legacy
 
 # 显式文件列表；也接受视频文件作为输入
 python main.py -i img1.jpg img2.jpg img3.jpg -o fused.png -m gfgfgf
@@ -1545,7 +1548,7 @@ openfocus recipe run workflow.json --dry-run
 openfocus recipe run workflow.json
 ```
 
-配方会保留选择的融合方法。每次运行使用实验性融合方法的配方时，请加上 `--experimental`。
+运行采用 StackMFF V4 的配方时加 `--experimental`，采用 V1/V2/V3 时加 `--legacy`。预检 `--dry-run` 也使用相同选项。
 
 配方 JSON 第 1 版包含 `version`、`input` 数组、`output` 或 `output_dir`，以及 `options`
 对象。路径相对于配方文件；移动配方时请连同输入一起移动。创建会记录 CLI 设置和解析后的
@@ -1598,8 +1601,12 @@ openfocus retouch replay edits.ofretouch --base fused.png --sources frame1.png f
 | `--input, -i` | 图像文件夹、视频文件、一个/多个图像文件，或单个多页 TIFF |
 | `--output, -o` | 单栈输出图像路径（扩展名决定格式）；没有 `--output-dir` 时必需 |
 | `--output-dir, -d` | 批处理模式：逐个处理输入文件夹，每个栈写入 `<文件夹名>.png` |
-| `--method, -m` | 稳定：`openfocus_a`、`openfocus_b`（默认）、`openfocus_c`、`guided_filter`、`dct`、`dtcwt`、`gfgfgf`；实验性：`stackmff`、`stackmffv2`、`stackmffv3` |
-| `--experimental` | 在本次命令行运行中启用实验性融合方法 |
+| `--method, -m` | 稳定 (`openfocus_a`, `openfocus_b`（默认）, `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`). 实验性 (`stackmffv4`). 遗留 (`stackmff`, `stackmffv2`, `stackmffv3`). |
+| `--experimental` | 在本次运行中启用实验性融合方法。 |
+| `--legacy` | 在本次运行中启用遗留融合方法。 |
+| `--native-raw`, `--native-batch-format` | 在相机线性色彩空间融合 RAW，可指定批量输出格式。 |
+| `--temp-dir DIR` | 指定已经存在且可写的临时数据目录。 |
+| `--watermark TEXT`, `--watermark-*` | 添加可见文字水印并设置样式。 |
 | `--param KEY=JSON_VALUE` | 算法参数，可重复；优先于旧式专用参数 |
 | `--align, -a` | `none`（默认）、`homography`、`ecc`、`openfocus`、`both` |
 | `--align-param KEY=JSON_VALUE` | 配准参数，可重复，例如 `failure_policy="fail"`、`reference_frame=3` |
@@ -1738,7 +1745,7 @@ macOS 上，以上源列表快捷键使用 `Command` 代替 `Ctrl`。
 #### 处理速度慢
 
 - 无人值守批处理可使用 **全速** 资源模式，或改用引导滤波 / GFG-FGF 代替 AI 方法
-- 降低图像分辨率，或在调参时使用 **快速预览**
+- 降低图像分辨率，或通过 **实时预览** 调节 OpenFocus A/B/C
 
 #### Windows 首次启动弹出 SmartScreen 警告
 

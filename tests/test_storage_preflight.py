@@ -344,6 +344,29 @@ def test_preflight_counts_only_unmapped_retained_pixels(tmp_path, monkeypatch):
     assert unmapped[1] - mapped[1] == retained.nbytes
 
 
+def test_desktop_preflight_includes_unmapped_request_transfer(tmp_path, monkeypatch):
+    from core import frame_transport
+    from core.storage_preflight import render_storage_estimate
+
+    monkeypatch.setattr(frame_transport, '_SHM_MIN_BYTES', 16)
+    monkeypatch.setattr(frame_transport, '_SHM_MAX_BYTES', 128)
+    frames = [np.zeros((4, 8, 3), np.uint8) for _ in range(3)]
+    tiny = np.zeros((1, 2, 3), np.uint8)
+    mapped = np.memmap(tmp_path / 'mapped.bin', mode='w+', shape=frames[0].shape, dtype=np.uint8)
+    frames = [*frames, frames[0], tiny, mapped]
+    required, possible = frame_transport.estimate_request_spill(frames)
+    assert possible == 3 * 96 + 6
+    assert required == possible - 128
+    options = dict(algorithm='openfocus_b', alignment='ecc', exposure_match=False)
+    baseline = render_storage_estimate(frames, **options)
+    estimate = render_storage_estimate(frames, transfer_request=True, **options)
+    assert estimate[:2] == (baseline[0] + required, baseline[1] + possible)
+
+    monkeypatch.setattr(frame_storage, '_space', _fake_space({str(tmp_path): 4 * GIB + baseline[1]}))
+    assert frame_storage.assess_scratch(*baseline, directory=str(tmp_path))['status'] == 'ok'
+    assert frame_storage.assess_scratch(*estimate, directory=str(tmp_path))['status'] == 'advisory'
+
+
 # ---- GUI and control channel -------------------------------------------------
 
 @pytest.fixture
@@ -366,7 +389,6 @@ def window(qapp, monkeypatch, tmp_path):
     instance.use_gpu = False
     instance.restore_last_stack = False
     instance.set_alignment_method('none')
-    instance.chk_quick_preview.setChecked(False)
     monkeypatch.setattr(instance, 'current_fusion_method', lambda: 'dct')
     instance.raw_images = [np.zeros((8, 8, 3), np.uint8)] * 2
     instance.image_filenames = ['a.tif', 'b.tif']
@@ -604,15 +626,17 @@ def test_gui_still_assesses_explicit_directory_on_slow_platform(window, monkeypa
 
 
 @pytest.mark.parametrize('setup', ['preview', 'roi', 'compare'])
-def test_drafts_roi_and_compare_are_not_assessed(window, monkeypatch, setup):
+def test_drafts_roi_and_compare_are_not_assessed(window, fake_worker, monkeypatch, setup):
     manager = window.render_manager
-    _assess_as(monkeypatch, 'critical')
+    calls = _assess_as(monkeypatch, 'critical')
     if setup == 'preview':
-        window.chk_quick_preview.setChecked(True)
-    elif setup == 'roi':
-        window.roi_mode_active = True
-    assert manager._storage_preflight('dct' if setup == 'compare' else None,
-                                      window.raw_images) is None
+        assert manager.start_render(interactive=False, preview=True) == 'started'
+        assert manager._preview_mode is True
+    else:
+        window.roi_mode_active = setup == 'roi'
+        assert manager._storage_preflight('dct' if setup == 'compare' else None,
+                                          window.raw_images) is None
+    assert calls == []
 
 
 def test_advisory_prompts_once_and_continue_starts_the_render(window, fake_worker, monkeypatch):

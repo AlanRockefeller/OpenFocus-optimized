@@ -28,7 +28,7 @@ OpenFocus è un'applicazione desktop professionale per la fusione di immagini mu
 ### Funzionalità principali
 
 - **Fusione di immagini multifocus**: combina più immagini con punti di fuoco diversi in un'unica immagine completamente a fuoco
-- **Dieci algoritmi di fusione**. OpenFocus A/B/C, filtro guidato, DCT, DTCWT e GFG-FGF sono stabili. StackMFF V1/V2/V3 sono sperimentali. È disponibile anche la modalità solo allineamento.
+- **Undici algoritmi di fusione**. OpenFocus A/B/C, filtro guidato, DCT, DTCWT e GFG-FGF sono stabili. StackMFF V4 è sperimentale e V1–V3 sono legacy. È disponibile anche la modalità solo allineamento.
 - **Registrazione delle immagini**: allinea sequenze disallineate con OpenFocus (veloce), ECC, omografia o la catena omografia → ECC
 - **Sfondo automatico**: sostituire uno sfondo impilato irregolare con un fotogramma reale e vedere dove nessun fotogramma ha ripreso chiaramente la scena
 - **Vista di confronto Wipe (a tendina)**: controlla l'allineamento e confronta i risultati con un divisore A/B
@@ -54,7 +54,7 @@ OpenFocus è un'applicazione desktop professionale per la fusione di immagini mu
 
 Gli stack PNG trasparenti possono essere fusi nell'app desktop, nell'elaborazione batch desktop o nell'interfaccia a riga di comando, senza fusione raggruppata. Ogni fotogramma deve essere un PNG a 8 o 16 bit con le stesse dimensioni e la stessa profondità di bit, con la stessa maschera alfa. La maschera deve essere zero fuori da un unico rettangolo non vuoto e avere un'opacità costante diversa da zero in tutto il rettangolo. È consentita un'opacità costante parzialmente trasparente. Il rettangolo visibile viene fuso in modo indipendente, quindi i colori nascosti non possono influire sulla misura di nitidezza né sui confini dei tasselli. L'output PNG conserva le dimensioni originali della tela e l'opacità; i colori nascosti dell'output sono zero. Le viste sorgente e risultato del desktop mostrano la trasparenza su una scacchiera.
 
-Carica a dimensione piena, scegli nessun allineamento, disattiva l'anteprima rapida e la ROI, quindi renderizza e salva come PNG. La modalità batch richiede un metodo di fusione e un output PNG senza salvare uno stack allineato. Allineamento, ridimensionamento o riduzione, correzione di campo piatto, mappe di profondità, confronto metodi, ritocco e barre di scala non sono supportati per i dati trasparenti, e le etichette non possono essere incise in un'esportazione. Un metodo di fusione che cambia le dimensioni del rettangolo viene rifiutato. Maschere variabili o con bordi sfumati, maschere diverse tra fotogrammi, input TIFF trasparente e output non PNG, inclusi GIF e TIFF multipagina, non sono supportati. La CLI rifiuta anche la pulizia del sensore e le mappe di profondità per input trasparenti.
+Carica a dimensione piena, scegli nessun allineamento, disattiva la ROI, quindi renderizza e salva come PNG. La modalità batch richiede un metodo di fusione e un output PNG senza salvare uno stack allineato. Allineamento, ridimensionamento o riduzione, correzione di campo piatto, mappe di profondità, confronto metodi, ritocco e barre di scala non sono supportati per i dati trasparenti, e le etichette non possono essere incise in un'esportazione. Un metodo di fusione che cambia le dimensioni del rettangolo viene rifiutato. Maschere variabili o con bordi sfumati, maschere diverse tra fotogrammi, input TIFF trasparente e output non PNG, inclusi GIF e TIFF multipagina, non sono supportati. La CLI rifiuta anche la pulizia del sensore e le mappe di profondità per input trasparenti.
 
 Ad esempio, l'equivalente CLI è `python main.py --input ./png-stack --output ./result.png --method guided_filter --align none`.
 
@@ -95,7 +95,7 @@ Il primo avvio apre la finestra di benvenuto, dove puoi scegliere il tema e cari
 2. Configura le impostazioni di fusione nel pannello destro
 3. La registrazione parte su **ECC**; scegli **Nessun allineamento** se i fotogrammi sono già allineati
 4. Regola la dimensione del kernel se necessario
-5. *(facoltativo)* Apri **Impostazioni di rendering** e seleziona **Anteprima rapida** per provare prima i parametri su una bozza ridotta
+5. *(facoltativo)* Apri **Anteprima live** nella barra delle azioni per regolare OpenFocus A/B/C su un’anteprima a colori ridotta
 6. Fai clic su **Avvia render** per iniziare l'elaborazione
 7. Esporta i risultati
 
@@ -122,7 +122,7 @@ Il pannello destro raccoglie tutte le opzioni di configurazione, dall'alto verso
 
 1. **Impostazioni di fusione**: selezione dell'algoritmo e dei relativi parametri
 2. **Impostazioni di registrazione**: attivazione o disattivazione dei metodi di allineamento
-3. I **pulsanti di azione** servono ad avviare il rendering, ripristinare le impostazioni, aprire le impostazioni di rendering o eseguire il rendering con tutti i metodi disponibili. La finestra delle impostazioni raccoglie anteprima rapida, ordine dei fotogrammi, abbinamento dell'esposizione, rimozione della deriva di luminosità e nitidezza dell'output
+3. I **pulsanti di azione** servono ad avviare il rendering, ripristinare le impostazioni, aprire le impostazioni di rendering o eseguire il rendering con tutti i metodi disponibili. La finestra delle impostazioni raccoglie ordine dei fotogrammi, abbinamento dell'esposizione, rimozione della deriva di luminosità e nitidezza dell'output
 4. **Elenco immagini sorgente**: tutte le immagini caricate con i nomi dei file
 5. **Elenco output**: i risultati generati
 
@@ -389,7 +389,9 @@ Le impostazioni aggiuntive si trovano in **Impostazioni → Impostazioni avanzat
 
 ## 8. Metodi di fusione delle immagini
 
-Un nuovo profilo desktop usa **OpenFocus B** con registrazione **ECC**. I metodi di fusione stabili sono OpenFocus A, B e C, filtro guidato, GFG-FGF, DCT e DTCWT. Per usare i metodi sperimentali (StackMFF V1/V2/V3) nell’app desktop, seleziona **Attiva funzioni sperimentali** in **Impostazioni → Impostazioni avanzate → Generali** e conferma. Nella CLI aggiungi `--experimental` a ogni comando che usa un metodo di fusione sperimentale.
+Un nuovo profilo desktop usa **OpenFocus B** con registrazione **ECC**. In **Impostazioni → Impostazioni avanzate → Generali**, seleziona **Attiva funzioni sperimentali** per StackMFF V4 o **Abilita funzionalità legacy** per StackMFF V1/V2/V3. Nella CLI usa `--experimental` per V4 e `--legacy` per V1–V3.
+
+StackMFF V4 usa inferenza in streaming e offre fusione ponderata, selezione di un fotogramma per pixel e mappe di profondità.
 
 ### Filtro guidato
 
@@ -504,9 +506,9 @@ Premi **F11** o il pulsante **Schermo intero (F11)** per usare tutto lo schermo;
 
 Trascina l'immagine sorgente con il tasto sinistro per spostare il quadrato bianco di ispezione; rilasciando il pulsante resta in posizione. I riquadri di destra mostrano esattamente quella regione dello stesso stack allineato. Usa la rotella per cambiare l'ingrandimento della regione, trascina con il tasto destro per spostare la sorgente, **Ctrl+rotella** per zoomare la sorgente e **F** per adattare. Cambiare fotogramma sorgente o ridimensionare la finestra conserva la selezione. Annulla ferma il lavoro in corso; chiudere attende che l'operazione nativa corrente termini in sicurezza.
 
-### Anteprima rapida (render di bozza)
+### Anteprima live
 
-Regolare i parametri su stack grandi è lento a risoluzione piena. Apri **Impostazioni di rendering** e seleziona **Anteprima rapida**: OpenFocus produce prima una bozza a metà della dimensione lineare (mai sotto 320 px sul lato lungo), in genere diverse volte più veloce, registrazione inclusa. Il messaggio di completamento (e il tooltip del risultato più recente) indica **Qualità: anteprima**, e la bozza **non** viene aggiunta alla cronologia output. Deseleziona la casella e renderizza di nuovo per ottenere il risultato a risoluzione piena. La modalità anteprima non si applica ai rendering ROI e non inquina mai la cache di allineamento a risoluzione piena.
+Carica almeno due immagini e seleziona **Anteprima live** nella barra delle azioni. Nella finestra di anteprima, scegli OpenFocus A, B o C e regola i parametri o l’intervallo dei fotogrammi del sottogruppo. Seleziona **Applica parametri** per trasferire le impostazioni all’area di lavoro, quindi scegli **Avvia render** per ottenere un risultato a piena risoluzione da salvare.
 
 ---
 
@@ -667,7 +669,7 @@ L’elaborazione a tasselli è attiva per impostazione predefinita. Il messaggio
 Accesso: **Impostazioni → Impostazioni avanzate → Fusione**:
 
 - **Dimensione blocco tassello**: dimensione di ogni tassello di elaborazione (1024 px predefiniti)
-- **Sovrapposizione tasselli**: sovrapposizione tra tasselli per una miscelazione senza cuciture (256 px predefiniti)
+- **Sovrapposizione tasselli**: sovrapposizione tra tasselli per una miscelazione senza cuciture (128 px predefiniti)
 - **Soglia tasselli**: dimensione immagine oltre la quale si usano i tasselli (2048 px predefiniti)
 
 Limiti in pixel
@@ -710,9 +712,9 @@ Il pianificatore considera core fisici, affinità e quote CPU, ed esegue un solo
 
 ### Accelerazione GPU
 
-Per StackMFF V1/V2/V3, installa il pacchetto compatibile da **Impostazioni → Componenti di accelerazione IA**. OpenFocus offre TensorRT e PyTorch CUDA in Windows con NVIDIA, PyTorch CUDA in Linux con NVIDIA e PyTorch MPS su Apple Silicon. In base al dispositivo, può usare DirectML, CoreML o la CPU. Consulta i [requisiti GPU](GPU_SUPPORT.md).
+Per StackMFF V1–V4, installa il pacchetto compatibile da **Impostazioni → Componenti di accelerazione IA**. OpenFocus offre TensorRT e PyTorch CUDA in Windows con NVIDIA, PyTorch CUDA in Linux con NVIDIA e PyTorch MPS su Apple Silicon. In base al dispositivo, può usare DirectML, CoreML o la CPU. Consulta i [requisiti GPU](GPU_SUPPORT.md).
 
-OpenFocus B può accelerare l’elaborazione della profondità e l’unione delle sorgenti su una GPU OpenCL compatibile; secondo la memoria disponibile può usare fasi GPU limitate o ripiegare sulla CPU. Con l'accelerazione GPU attiva, OpenFocus A, OpenFocus C, Filtro guidato, GFG-FGF, DCT e DTCWT possono eseguire la fusione dell'immagine intera su una GPU OpenCL compatibile; se la memoria è insufficiente o il dispositivo o il driver presenta problemi, ripiegano sulla CPU. L'esportazione della mappa di profondità di C e l’allineamento usano la CPU. Vedi [supporto GPU](GPU_SUPPORT.md).
+OpenFocus B può accelerare l’elaborazione della profondità e l’unione delle sorgenti su una GPU OpenCL compatibile; secondo la memoria disponibile può usare fasi GPU limitate o ripiegare sulla CPU. Con l'accelerazione GPU attiva, OpenFocus A, OpenFocus C, Filtro guidato, GFG-FGF, DCT e DTCWT possono eseguire la fusione dell'immagine intera su una GPU OpenCL compatibile; se la memoria è insufficiente o il dispositivo o il driver presenta problemi, ripiegano sulla CPU. OpenFocus C può calcolare la profondità a metà risoluzione su una GPU OpenCL compatibile. Vedi [supporto GPU](GPU_SUPPORT.md).
 
 - Attiva o disattiva in **Impostazioni → Accelerazione GPU**
 - Deselezionandola si forzano sulla CPU i metodi di fusione compatibili — utile se i driver GPU danno problemi
@@ -854,7 +856,7 @@ openfocus describe                      # JSON: metodi, parametri, capacità, co
 openfocus gui [--control] [--socket NAME] [paths…]   # avvia l'app desktop
 openfocus ctl <command> [flags]          # controlla una finestra in esecuzione (vedi AGENT_CONTROL_SPEC.md)
 openfocus recipe create FILE --input … --output … [processing flags]
-openfocus recipe run FILE [--dry-run] [--experimental]
+openfocus recipe run FILE [--dry-run] [--experimental] [--legacy]
 openfocus retouch replay CHECKPOINT --base BASE --sources … --output RESULT
 ```
 
@@ -870,7 +872,7 @@ python main.py --input ./stack_folder --output ./result/fused.png
 python main.py -i ./stack_folder -o ./result/fused.png -m dtcwt -a ecc -t 8
 
 # StackMFF V3 forzato su CPU con una dimensione tassello personalizzata
-python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --experimental
+python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --legacy
 
 # Elenco file esplicito; anche i file video sono accettati come input
 python main.py -i img1.jpg img2.jpg img3.jpg -o fused.png -m gfgfgf
@@ -894,8 +896,12 @@ Ad esempio, aggiungi `--align openfocus --alignment-report alignment.json` a un 
 | `--output-dir, -d` | Modalità batch: fonde ogni cartella di input scrivendo `<cartella>.png` per stack |
 | `--resume` | Salta la cartella solo se tutti i risultati richiesti sono file regolari non vuoti; non verifica contenuto o parametri |
 | `--config FILE` | Modalità batch: override JSON per cartella, ad es. `{"stackA": {"method": "dct"}}` |
-| `--method, -m` | Metodi stabili (`openfocus_a`, `openfocus_b` predefinito, `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`) e sperimentali (`stackmff`, `stackmffv2`, `stackmffv3`) |
-| `--experimental` | Consente di usare i metodi di fusione sperimentali in questa esecuzione, anche se scelti con `--config` |
+| `--method, -m` | Stabili (`openfocus_a`, `openfocus_b`(predefinito), `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`). Sperimentale (`stackmffv4`). Legacy (`stackmff`, `stackmffv2`, `stackmffv3`). |
+| `--experimental` | Abilita i metodi sperimentali. |
+| `--legacy` | Abilita i metodi legacy. |
+| `--native-raw`, `--native-batch-format` | Fusione RAW nello spazio lineare della fotocamera e formato batch facoltativo. |
+| `--temp-dir DIR` | Cartella esistente e scrivibile per i dati temporanei. |
+| `--watermark TEXT`, `--watermark-*` | Filigrana di testo visibile e opzioni di stile. |
 | `--param KEY=JSON_VALUE` | Imposta qualsiasi parametro di fusione; ripetibile e prevale sulle opzioni legacy |
 | `--align, -a` | `none` (predefinito), `homography`, `ecc`, `both`, `openfocus` |
 | `--align-param KEY=JSON_VALUE` | Imposta qualsiasi parametro di registrazione; ripetibile |
@@ -947,7 +953,7 @@ openfocus recipe run line.json
 openfocus recipe run line.json --dry-run
 ```
 
-Se la ricetta usa un metodo di fusione sperimentale, aggiungi `--experimental` ogni volta che la esegui, anche in una prova con `--dry-run`. La ricetta memorizza il metodo scelto.
+Usa `--experimental` per le ricette con StackMFF V4 e `--legacy` per V1/V2/V3, anche con `--dry-run`.
 
 `recipe create --project project.ofproj --input ./stack --output ./out/fused.tif` cattura le impostazioni di elaborazione di un progetto su input scelti esplicitamente; le sorgenti del progetto possono essere state spostate. Le ricette rifiutano controlli transitori come `--dry-run`, `--resume`, `--json` e `--config`, e richiedono che l'output sia fuori da tutte le cartelle di input (e diverso da un input selezionato esplicitamente). Una maschera difetti viene memorizzata per percorso relativo con un'impronta SHA-256, quindi una maschera mancante o modificata fa fallire l'esecuzione. Le modifiche alla sorgente del progetto (rotazione, capovolgimento, campo piatto) non possono essere catturate; esporta prima lo stack corretto.
 
@@ -1050,7 +1056,7 @@ Codici di uscita: `0` successo, `1` errore di elaborazione, `2` errore d'uso. `p
 
 #### IA non disponibile
 
-- Attiva e conferma le funzioni sperimentali nelle impostazioni avanzate; senza questa scelta i metodi IA desktop sono disabilitati. Runtime e modello sono requisiti separati.
+- Nelle impostazioni avanzate, attiva le funzioni sperimentali per StackMFF V4 o le funzionalità legacy per V1–V3. Runtime e modello sono requisiti separati.
 - Controlla ONNX Runtime e il modello incluso.
 - Controlla in **Aiuto → Invia feedback → Diagnostica → Informazioni sull'ambiente**
 
@@ -1070,7 +1076,7 @@ Codici di uscita: `0` successo, `1` errore di elaborazione, `2` errore d'uso. `p
 #### Elaborazione lenta
 
 - Usa la modalità risorse Massima per un batch non presidiato, oppure filtro guidato / GFG-FGF invece di un metodo IA
-- Riduci la risoluzione delle immagini o usa **Anteprima rapida** durante la regolazione
+- Riduci la risoluzione delle immagini o usa **Anteprima live** per regolare OpenFocus A/B/C
 
 #### Avviso di Windows SmartScreen al primo avvio
 
