@@ -43,8 +43,10 @@ from utils.sorting import natural_sort_key as _image_sort_key
 from core.image_loader import apply_exif_orientation
 from core.registration_errors import RejectedAlignmentFrame
 from core.frame_storage import capture_scratch, create_frame, run_with_scratch, store_frame
-from utils.logging_setup import log_action, log_operation
+from utils.logging_setup import get_logger, log_action, log_operation
 from utils.performance_profile import current as _profile
+
+logger = get_logger(__name__)
 
 _ORIGINAL_FIND_TRANSFORM_ECC = cv2.findTransformECC
 _ecc_native_lock = threading.Lock()
@@ -689,27 +691,16 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
     h_orig, w_orig = images[0].shape[:2]
     roi = normalize_alignment_roi(alignment_roi, (h_orig, w_orig))
     roi_center = ((roi[0] + roi[2] / 2.0, roi[1] + roi[3] / 2.0) if roi is not None else None)
-    # 如果单张图像过大（任一边 >= 2048），强制将用于下采样的目标宽度设为 1024
-    max_dim = max(h_orig, w_orig)
-    if max_dim >= 2048:
-        try:
-            # 记录之前的值以便调试
-            prev_down = downscale_width
-        except NameError:
-            prev_down = None
-        downscale_width = 1024
-        print(f"[Registration] Large image detected ({h_orig}x{w_orig}), setting downscale_width {prev_down} -> {downscale_width}")
-    
     # 全局累积矩阵 (用于将当前帧直接映射回第0帧)
     H_global = np.eye(3, dtype=np.float32)
     
     # 收集所有变换矩阵用于精确裁切
     H_matrices = [np.eye(3, dtype=np.float32)]  # 第一张是基准，单位矩阵
 
-    print(f"Aligning {num_images} images using Sequential Homography (Parallel Optimized)...")
+    logger.info("Aligning %d images using Sequential Homography (Parallel Optimized)...", num_images)
 
     # --- 2. 并行特征提取 ---
-    print("  - Step 1/3: Extracting features concurrently...")
+    logger.debug("  - Step 1/3: Extracting features concurrently...")
 
     from core.frame_resolution_cache import within_retention_limit
     large_stack = not within_retention_limit(images)
@@ -783,7 +774,7 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
                 if failure_policy == 'fail':
                     _report_alignment(idx, 'homography', 'failed', reason='insufficient features', reference_index=last_index)
                     raise RejectedAlignmentFrame('Homography', idx, 'insufficient features')
-                print(f"Warning: Frame {idx} features insufficient. Keeping original position.")
+                logger.warning("Frame %d features insufficient. Keeping original position.", idx)
                 _report_alignment(idx, 'homography', 'fallback', reason='insufficient features',
                                   reference_index=last_index, transform=H_global)
                 H_matrices.append(H_global.copy())
@@ -809,7 +800,7 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
                 if failure_policy == 'fail':
                     _report_alignment(idx, 'homography', 'failed', reason='insufficient matches', reference_index=last_index, match_count=len(good_matches))
                     raise RejectedAlignmentFrame('Homography', idx, 'insufficient matches')
-                print(f"Warning: Frame {idx} poor matches ({len(good_matches)}). Keeping previous trajectory.")
+                logger.warning("Frame %d poor matches (%d). Keeping previous trajectory.", idx, len(good_matches))
                 _report_alignment(idx, 'homography', 'fallback', reason='insufficient matches',
                                   reference_index=last_index, transform=H_global,
                                   match_count=len(good_matches))
@@ -835,7 +826,7 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
             )
             estimated = bound_reason is None
             if not estimated:
-                print(f"Frame {idx} alignment rejected ({bound_reason}).")
+                logger.warning("Frame %d alignment rejected (%s).", idx, bound_reason)
                 if failure_policy == 'fail':
                     _report_alignment(idx, 'homography', 'failed', reason=bound_reason, reference_index=last_index, match_count=len(good_matches))
                     raise RejectedAlignmentFrame('Homography', idx, bound_reason)
@@ -859,7 +850,7 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
     del last_kps, last_des, curr_kps, curr_des
 
     # --- 4. 并行应用变换与裁切 ---
-    print("  - Step 3/3: Warping images concurrently...")
+    logger.debug("  - Step 3/3: Warping images concurrently...")
     
     if auto_crop:
         # 预先计算裁切区域，直接变换到目标区域，避免先变换后裁切的浪费
@@ -867,7 +858,7 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
         _record_grouped_crop(top, bottom, left, right)
         do_crop = True
         if top >= bottom or left >= right:
-            print("Warning: Invalid crop region, skipping crop.")
+            logger.warning("Invalid crop region, skipping crop.")
             do_crop = False
             target_w, target_h = w_orig, h_orig
             offset_x, offset_y = 0, 0
@@ -876,7 +867,7 @@ def _align_homography_impl(input_source, output_path=None, img_filenames=None, d
             target_h = bottom - top
             offset_x = -left
             offset_y = -top
-            print(f"    Optimized: Warping directly to cropped region ({target_w}x{target_h})...")
+            logger.debug("    Optimized: Warping directly to cropped region (%dx%d)...", target_w, target_h)
     else:
         top, bottom, left, right = 0, h_orig, 0, w_orig
         _record_grouped_crop(top, bottom, left, right)
@@ -1826,7 +1817,7 @@ def _prepare_and_estimate_pairs(values, prepare, estimate, workers, should_cance
 
                     prepared[index] = pool.submit(
                         run_with_scratch, scratch,
-                        staged('registration.prepare', prepare_one))
+                        staged('registration.prepare', carry_warp_accelerator(prepare_one)))
                     work_left -= prepare_bytes
                     retained.add(index)
                     next_prepare += 1
@@ -2031,10 +2022,6 @@ def _align_openfocus_impl(input_source, output_path=None, img_filenames=None, *,
 
 # ========== ECC对齐算法实现（高精度） ==========
 
-def _ecc_width(shape, requested):
-    return 1024 if max(shape[:2]) >= 2048 else requested
-
-
 def _ecc_resize_geometry(shape, downscale_width):
     h, w = shape[:2]
     scale = downscale_width / float(w) if w > downscale_width else 1.0
@@ -2066,15 +2053,14 @@ def _plan_deferred_ecc(images, downscale_width, accelerate_ecc, preference, thre
     if accelerate_ecc:
         from core._ecc_area_gpu import _AXIS, _TILE_ROWS
 
-    width = _ecc_width(images[0].shape, downscale_width)
     max_pixels = prepare_bytes = prepare_bytes_cpu = 0
     jpeg_inputs = {}
     for frame in images:
         _check_cancel(should_cancel)
-        h, w, scale = _ecc_resize_geometry(frame.shape, width)
+        h, w, scale = _ecc_resize_geometry(frame.shape, downscale_width)
         pixels = max(1, h) * max(1, w)
         max_pixels = max(max_pixels, pixels)
-        jpeg = None if alignment_roi is not None else _plan_jpeg_ecc(frame, width)
+        jpeg = None if alignment_roi is not None else _plan_jpeg_ecc(frame, downscale_width)
         if jpeg is not None:
             jpeg_inputs[id(frame)] = jpeg
             req = max(jpeg.workspace_bytes, 2 * pixels + 64 * 1024)
@@ -2200,12 +2186,6 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
     h_orig, w_orig = images[0].shape[:2]
     roi = normalize_alignment_roi(alignment_roi, (h_orig, w_orig))
     roi_center = ((roi[0] + roi[2] / 2.0, roi[1] + roi[3] / 2.0) if roi is not None else None)
-    # 如果单张图像过大（任一边 >= 2048），强制将用于下采样的目标宽度设为 1024
-    requested_width = downscale_width
-    downscale_width = _ecc_width(images[0].shape, requested_width)
-    if max(h_orig, w_orig) >= 2048:
-        print(f"[Registration][ECC] Large image detected ({h_orig}x{w_orig}), setting downscale_width {requested_width} -> {downscale_width}")
-    
     # 全局变换矩阵 (3x3 单位矩阵)
     H_global = np.eye(3, dtype=np.float32)
     
@@ -2304,7 +2284,7 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
         prepared_data = pyr_builder(gray) if use_pyr_reuse else gray
         return prepared_data, scale, key, identity
 
-    print(f"Aligning {len(images)} images using ECC (Parallel Optimized)...")
+    logger.info("Aligning %d images using ECC (Parallel Optimized)...", len(images))
 
     # --- 3. 并行预处理 ---
     # print("  - Step 1/3: Preprocessing images concurrently...")
@@ -2413,7 +2393,12 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
         return result
 
     from contextlib import closing, nullcontext
-    with closing(area_gpu) if area_gpu is not None else nullcontext():
+    # A frame an earlier stage warped lazily resolves through the exact warp
+    # accelerator while ECC downsamples it, on the worker that prepares it.
+    lazy_warps = accelerate_ecc and any(
+        isinstance(getattr(frame, 'processor', None), PerspectiveWarp) for frame in images)
+    with closing(area_gpu) if area_gpu is not None else nullcontext(), \
+            deferred_ecc_warp_accelerator(lazy_warps) as estimate_warp:
         if max_workers == 1:
             pair_transforms = []
             profile = _profile()
@@ -2454,6 +2439,9 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
         if area_gpu is not None:
             log_action('registration_ecc_resize', device=area_gpu.device_name or 'CPU',
                        gpu_resizes=area_gpu.frames_resized, frames=len(images))
+    if estimate_warp is not None and estimate_warp.gpu_warps:
+        log_action('registration_estimate_warp', method='ecc', device=estimate_warp.device_name,
+                   gpu_warps=estimate_warp.gpu_warps, cpu_warps=estimate_warp.cpu_warps)
 
     trajectory_failed = False
     for idx, (warp_matrix, cc) in enumerate(pair_transforms, start=1):
@@ -2488,7 +2476,7 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
         if bound_reason is not None:
             if failure_policy == 'fail':
                 raise RejectedAlignmentFrame('ECC', idx, bound_reason)
-            print(f"Warning: ECC frame {idx + 1} fell back ({bound_reason}). Assuming no motion.")
+            logger.warning("ECC frame %d fell back (%s). Assuming no motion.", idx + 1, bound_reason)
             H_inv = H_matrices[-1]
         else:
             # The local matrix maps the previous frame to this frame. Compose on the left.
@@ -2522,7 +2510,7 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
         _record_grouped_crop(top, bottom, left, right)
         do_crop = True
         if top >= bottom or left >= right:
-            print("Warning: Invalid crop region, skipping crop.")
+            logger.warning("Invalid crop region, skipping crop.")
             do_crop = False
             target_w, target_h = w_orig, h_orig
             offset_x, offset_y = 0, 0
@@ -2563,7 +2551,7 @@ def _align_ecc_impl(input_source, output_path=None, img_filenames=None, downscal
             if required > budget:
                 raise ResourceLimitError("Insufficient VRAM for explicit CuPy alignment")
             HAS_CUPY = True
-            print("    [Info] Explicit CuPy alignment uses linear interpolation.")
+            logger.info("Explicit CuPy alignment uses linear interpolation.")
         except ImportError as error:
             raise RuntimeError("Explicit CuPy alignment backend is unavailable") from error
     if defer_warps:
@@ -2652,15 +2640,11 @@ def _stabilisation_impl(input_source, output_path=None, filenames=None):
              if os.path.splitext(file)[1].lower() in ['.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.bmp', '.tif', '.tiff', '.webp']],
             key=_image_sort_key
         )
+        from utils.image_utils import imread_unicode
+
         images = []
         for path in img_paths:
-            if os.name == 'nt' and not path.isascii():
-                data = np.fromfile(path, dtype=np.uint8)
-                frame = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
-                del data
-            else:
-                frame = cv2.imread(path)
-            images.append(frame)
+            images.append(imread_unicode(path, cv2.IMREAD_COLOR))
         # Store original filenames with extensions
         img_filenames = [os.path.basename(path) for path in img_paths]
     else:
@@ -2999,11 +2983,9 @@ class ImageRegistration:
                 from core.resource_policy import registration_working_set
                 from core.source_frames import frame_resolution_bytes
                 if deferred and all(step in ('homography', 'ecc') for step in self.steps):
-                    # Deferred homography/combined estimation downscales each frame to
-                    # at most downscale_width (1024px for >=2048px sources) for SIFT
-                    # and never materializes full-resolution warps during registration.
-                    dw = 1024 if max(height, width) >= 2048 else self.downscale_width
-                    scale = min(1.0, dw / float(max(1, width)))
+                    # Budget SIFT at the requested working width. Deferred
+                    # warps do not materialize full-resolution outputs here.
+                    scale = min(1.0, self.downscale_width / float(max(1, width)))
                     scaled_px = max(1, round(height * scale) * round(width * scale))
                     feature_scratch = scaled_px * 32 + 16 * 1024 * 1024
                     fixed = 0
@@ -3140,7 +3122,7 @@ class ImageRegistration:
                 return _align_ecc_impl(
                     input_source, output_path, downscale_width=self.downscale_width,
                     thread_count=thread_count, should_cancel=should_cancel, use_gpu=self.use_gpu,
-                    failure_policy='continue' if self.ecc_recovery_report is not None else failure_policy,
+                    failure_policy=failure_policy,
                     defer_warps=self.defer_warps,
                     plan_callback=self._perspective_stages.append, accelerate_ecc=self.accelerate_ecc,
                     stage_budget=stage_budget, dispatch_callback=self._record_dispatch,

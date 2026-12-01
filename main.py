@@ -221,6 +221,7 @@ if __name__ == "__main__":
 
 from PyQt6 import sip
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QMainWindow,
     QWidget,
@@ -299,7 +300,7 @@ from constants import (
 from core.algorithms import (
     FUSION_DEFAULT, fusion_algorithms, registration_algorithms, get_fusion, get_registration,
     fusion_defaults, resolve_fusion_parameters, desktop_registration_parameters,
-    registration_parameter_specs,
+    registration_parameter_specs, live_preview_fusion_ids,
 )
 
 
@@ -324,6 +325,11 @@ def __getattr__(name: str):
 _ORPHAN_THREADS: list = []
 
 
+def _log_suppressed(context: str) -> None:
+    from utils.logging_setup import get_logger
+    get_logger(__name__).debug("%s suppressed", context, exc_info=True)
+
+
 def _capture_label_state(host):
     """Label set as plain data for an undo snapshot (None when absent)."""
     manager = getattr(host, "label_manager", None)
@@ -332,6 +338,7 @@ def _capture_label_state(host):
     try:
         return manager.export_state()
     except Exception:
+        _log_suppressed("label export_state")
         return None
 
 
@@ -363,6 +370,7 @@ def _capture_watermark_snapshot(host) -> dict:
     try:
         return watermark.capture_state(host)
     except Exception:
+        _log_suppressed("watermark capture_state")
         return {}
 
 
@@ -451,7 +459,7 @@ def _restore_label_state(host, label_state) -> None:
     try:
         manager.import_state(label_state)
     except Exception:
-        pass
+        _log_suppressed("label import_state")
 
 
 def _shutdown_worker(worker, timeout_ms=1500):
@@ -472,7 +480,7 @@ def _shutdown_worker(worker, timeout_ms=1500):
         try:
             cancel()
         except Exception:
-            pass
+            _log_suppressed("worker cancel callback")
     elif hasattr(worker, "is_cancelled"):
         worker.is_cancelled = True
     if worker.isRunning():
@@ -548,6 +556,7 @@ class OpenFocus(QMainWindow):
     storage_fallback_notice = pyqtSignal(str, str, str)
     account_session_loaded = pyqtSignal(object, object)
     _developer_grant_revalidated = pyqtSignal(object)
+    source_revision_changed = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -642,6 +651,11 @@ class OpenFocus(QMainWindow):
         self.legacy_features = False
         # 恢复持久化设置与最近文件（语言需在菜单构建前应用）
         load_window_settings(self)
+        settings = get_settings()
+        if (not settings.contains('ui/legacy_features')
+                and fusion_is_legacy(getattr(self, '_preferred_fusion_method', None))):
+            self.legacy_features = True
+            settings.setValue('ui/legacy_features', True)
         self.ui_theme = self._resolved_theme()
         saved_alignment = getattr(self, '_preferred_alignment_method', None)
         self._alignment_choice_explicit = bool(saved_alignment is not None and (
@@ -880,6 +894,9 @@ class OpenFocus(QMainWindow):
         self.result_slider.actionTriggered.connect(self.render_manager.inspect_previous_output)
         # 连接右侧面板的ROI模式退出请求信号
         self.lbl_result_img.roiModeExitRequested.connect(self._on_roi_mode_exit_requested)
+        self.lbl_result_img.customContextMenuRequested.connect(
+            self.output_manager.show_result_canvas_context_menu
+        )
         self.lbl_result_info = result_panel.info_label
         self.result_slider.valueChanged.connect(self.update_result_view)
 
@@ -930,7 +947,6 @@ class OpenFocus(QMainWindow):
         self.btn_render_more = right_panel_components.btn_render_more
         self.btn_compare_all = right_panel_components.btn_compare
         self.btn_compare_all.clicked.connect(self.render_manager.start_compare_all)
-        self.chk_quick_preview = right_panel_components.chk_quick_preview
         self.btn_method_help = right_panel_components.btn_method_help
         self.btn_reg_help = right_panel_components.btn_reg_help
         self.btn_context_help = right_panel_components.btn_context_help
@@ -1009,6 +1025,7 @@ class OpenFocus(QMainWindow):
                 lambda *_: self._mark_project_setting_changed())
         self.combo_align.currentIndexChanged.connect(self._remember_alignment_choice)
         self.combo_fusion.currentIndexChanged.connect(self._maybe_probe_device_kind)
+        self.combo_fusion.currentIndexChanged.connect(self.source_manager.schedule_v4_prewarm)
         self.combo_align.activated.connect(self._remember_alignment_choice)
 
         # Brightness options are remembered independently for each method.
@@ -1172,6 +1189,8 @@ class OpenFocus(QMainWindow):
                         return True
 
         if key == Qt.Key.Key_Space:
+            if isinstance(focus, QAbstractItemView):
+                return False
             handled = False
             if hasattr(self, 'lbl_source_img') and self.lbl_source_img and self.lbl_source_img.isVisible():
                 if self.lbl_source_img.underMouse():
@@ -1218,6 +1237,8 @@ class OpenFocus(QMainWindow):
         if callable(sync_align):
             sync_align()
         self._refresh_live_preview_availability()
+        self._sync_substack_actions()
+        self.source_revision_changed.emit()
 
     def _refresh_live_preview_availability(self) -> None:
         has_stack = len(getattr(self, "raw_images", None) or []) >= 2
@@ -1240,8 +1261,7 @@ class OpenFocus(QMainWindow):
         else:
             self.lbl_status_memory.setText(trans.t('status_ram').format('N/A'))
 
-        from core.multi_focus_fusion import (OPENCL_FUSION_ALGORITHMS,
-                                             neural_device_kind, openfocus_gpu_available,
+        from core.multi_focus_fusion import (neural_device_kind, openfocus_gpu_available,
                                              openfocus_gpu_name, short_render_device_name)
         from fusion_methods import neural_runtime
         try:
@@ -1250,6 +1270,8 @@ class OpenFocus(QMainWindow):
             self._maybe_probe_device_kind()
             opencl_name = openfocus_gpu_name() or 'OpenCL'
             method = self.combo_fusion.currentData()
+            if method == 'stackmffv4':
+                capability = neural_runtime.prefer_v4_device(capability)
             result = (self.render_manager.last_result
                       if self.render_manager.last_state == 'done' else None)
             unadmitted = neural_runtime.unadmitted_accelerator()
@@ -1261,7 +1283,7 @@ class OpenFocus(QMainWindow):
                 if result and result.get('method') == method:
                     device = result['device']
                     state = 'actual'
-                elif method in OPENCL_FUSION_ALGORITHMS:
+                elif method not in (None, 'none') and get_fusion(method).opencl:
                     if opencl:
                         device, state = opencl_name, 'ready'
                     elif opencl is None:
@@ -1303,6 +1325,7 @@ class OpenFocus(QMainWindow):
             method = self.combo_fusion.currentData()
             return method != "none" and get_fusion(method).neural
         except Exception:
+            _log_suppressed("current fusion neural check")
             return False
 
     # --- 逻辑控制 ---
@@ -1384,7 +1407,7 @@ class OpenFocus(QMainWindow):
             from utils import recovery
             recovery.write_snapshot(self)
         except Exception:
-            pass
+            _log_suppressed("recovery write_snapshot")
 
     def _capture_label_state(self):
         """Label set as plain data, for undo snapshots.
@@ -1398,6 +1421,7 @@ class OpenFocus(QMainWindow):
         try:
             return manager.export_state()
         except Exception:
+            _log_suppressed("stack snapshot label export_state")
             return None
 
     def prepare_scalebar_undo(self, previous: dict) -> dict:
@@ -1495,7 +1519,7 @@ class OpenFocus(QMainWindow):
             try:
                 self.get_or_create_source_pixmap.cache_clear()
             except Exception:
-                pass
+                _log_suppressed("source pixmap cache_clear")
 
     def push_undo(self) -> None:
         """Snapshot the stack before a mutation.
@@ -1659,7 +1683,6 @@ class OpenFocus(QMainWindow):
             self._alignment_choice_explicit = False
 
             # Restore rendering options to their defaults.
-            self.chk_quick_preview.setChecked(False)
             self.chk_base_correct.setChecked(False)
             self.chk_reverse_order.setChecked(False)
             self.chk_sharpen_output.setChecked(False)
@@ -1824,7 +1847,7 @@ class OpenFocus(QMainWindow):
             try:
                 is_ai_fusion_available()
             except Exception:
-                pass
+                _log_suppressed("ai fusion availability probe")
             finally:
                 done.set()
 
@@ -1867,10 +1890,9 @@ class OpenFocus(QMainWindow):
         """Resolve the accelerator only when the selected method uses it."""
         if not getattr(self, 'use_gpu', True) or not self.isVisible():
             return
-        from core.multi_focus_fusion import (OPENCL_FUSION_ALGORITHMS, neural_device_kind,
-                                             openfocus_gpu_available)
+        from core.multi_focus_fusion import neural_device_kind, openfocus_gpu_available
         method = self.combo_fusion.currentData()
-        if method in OPENCL_FUSION_ALGORITHMS and openfocus_gpu_available() is None:
+        if method not in (None, 'none') and get_fusion(method).opencl and openfocus_gpu_available() is None:
             self._probe_device_kind_async(include_neural=False)
         elif self._ai_method_selected() and neural_device_kind() is None:
             self._probe_device_kind_async()
@@ -2044,6 +2066,7 @@ class OpenFocus(QMainWindow):
                                               get_settings)
             return str(get_settings().value(UPDATE_BANNER_DISMISSED_KEY, "") or "")
         except Exception:
+            _log_suppressed("read dismissed update banner setting")
             return ""
 
     def _set_banner_dismissed_tag(self, tag: str) -> None:
@@ -2056,7 +2079,7 @@ class OpenFocus(QMainWindow):
             else:
                 settings.remove(UPDATE_BANNER_DISMISSED_KEY)
         except Exception:
-            pass
+            _log_suppressed("persist dismissed update banner setting")
 
     def _on_banner_dismissed(self, tag: str) -> None:
         self._set_banner_dismissed_tag(tag or self.update_manager.tag)
@@ -2081,13 +2104,12 @@ class OpenFocus(QMainWindow):
         if manager.staged_tag():
             self.install_update_now()
             return
-        if manager.zip_url:
-            if manager.can_self_update():
-                self._apply_update_and_restart(manager.zip_url, tag)
-            else:
-                self._download_and_launch_update(manager.setup_url, tag)
-            return
-        self._open_releases_page()
+        if manager.zip_url and manager.can_self_update():
+            self._apply_update_and_restart(manager.zip_url, tag)
+        elif manager.setup_url:
+            self._download_and_launch_update(manager.setup_url, tag)
+        else:
+            self._open_releases_page()
 
     def _show_whats_new(self) -> None:
         """'What's new': release notes when the check fetched them, else the
@@ -2364,10 +2386,7 @@ class OpenFocus(QMainWindow):
                     cancel(worker.cancel)
         exports = getattr(self, 'export_manager', None)
         if exports is not None:
-            if getattr(exports, 'gif_worker', None) is not None:
-                cancel(exports._cancel_gif)
-            if getattr(exports, 'layered_worker', None) is not None:
-                cancel(exports._cancel_layered_tiff)
+            cancel(exports.cancel_active_exports)
         output = getattr(self, 'output_manager', None)
         dng = getattr(output, 'linear_dng_worker', None)
         if dng is not None and dng.isRunning():
@@ -2381,6 +2400,15 @@ class OpenFocus(QMainWindow):
         roi = getattr(self, 'roi_alignment_worker', None)
         if roi is not None and roi.isRunning():
             cancel(roi.cancel)
+        cancel(self._cancel_aligned_preview_worker)
+        for name in ('_source_decode_workers', '_source_preview_workers', '_roi_preview_workers'):
+            for worker in tuple(getattr(self, name, {}).values()):
+                if name == '_roi_preview_workers':
+                    worker.next_request = None
+                cancel(worker.request_cancel)
+        accelerator = getattr(self, 'accelerator_banner', None)
+        if accelerator is not None and accelerator.installing():
+            cancel(accelerator.shutdown_running)
         try:
             from dialogs.depthmap import _ORPHAN_WORKERS
             for worker in tuple(_ORPHAN_WORKERS):
@@ -2548,6 +2576,7 @@ class OpenFocus(QMainWindow):
             box.setIcon(QMessageBox.Icon.Information)
             box.setWindowTitle(trans.t('update_available_title'))
             can_one_click = manager.can_self_update() and (bool(zip_url) or staged)
+            download_btn = None
             notes = getattr(self.update_manager, "notes", "") or ""
             if notes:
                 box.setDetailedText(notes)
@@ -2570,8 +2599,9 @@ class OpenFocus(QMainWindow):
             else:
                 box.setText(trans.t('update_available_text').format(version=tag)
                             + ("\n" + trans.t('update_notes_hint') if notes else ""))
-                download_btn = box.addButton(
-                    trans.t('btn_download_install'), QMessageBox.ButtonRole.AcceptRole)
+                if setup_url:
+                    download_btn = box.addButton(
+                        trans.t('btn_download_install'), QMessageBox.ButtonRole.AcceptRole)
                 open_btn = box.addButton(
                     trans.t('btn_open_downloads'), QMessageBox.ButtonRole.ActionRole)
                 box.addButton(trans.t('btn_later'), QMessageBox.ButtonRole.RejectRole)
@@ -2583,7 +2613,7 @@ class OpenFocus(QMainWindow):
                 self.install_update_now()
             elif can_one_click and clicked is install_btn:
                 self._apply_update_and_restart(zip_url, tag)
-            elif (not can_one_click) and clicked is download_btn:
+            elif download_btn is not None and clicked is download_btn:
                 self._download_and_launch_update(setup_url, tag)
             elif clicked is open_btn:
                 QDesktopServices.openUrl(QUrl(page_url))
@@ -2772,6 +2802,7 @@ class OpenFocus(QMainWindow):
             self.setWindowTitle("OpenFocus")
 
     def _mark_project_dirty(self) -> None:
+        self._project_edit_revision = getattr(self, '_project_edit_revision', 0) + 1
         if not getattr(self, "_project_dirty", False):
             self._project_dirty = True
             self._update_project_title()
@@ -2874,6 +2905,7 @@ class OpenFocus(QMainWindow):
                              trans.t('msg_update_in_progress'))
             return
 
+        import shutil
         import tempfile
         from utils import updater
         from utils.self_update import sanitize_tag
@@ -2882,9 +2914,14 @@ class OpenFocus(QMainWindow):
             QDesktopServices.openUrl(QUrl(updater.RELEASES_PAGE_URL))
             return
 
-        dest = os.path.join(
-            tempfile.gettempdir(),
-            f"OpenFocus-{sanitize_tag(tag)}-{sanitize_tag(os.path.basename(url))}")
+        asset = update_manager_for(self).installer_for(tag, url)
+        if asset is None:
+            QDesktopServices.openUrl(QUrl(updater.RELEASES_PAGE_URL))
+            return
+
+        staging_dir = tempfile.mkdtemp(prefix='OpenFocus-update-')
+        suffix = 'setup.exe' if sys.platform == 'win32' else 'macos.dmg'
+        dest = os.path.join(staging_dir, f'OpenFocus-{sanitize_tag(tag)}-{suffix}')
 
         class _DownloadWorker(QThread):
             progress = pyqtSignal(int, int)
@@ -2899,12 +2936,13 @@ class OpenFocus(QMainWindow):
 
             def run(self) -> None:
                 try:
-                    updater.download_to_file(
-                        url, dest,
+                    updater.download_verified_installer(
+                        url, dest, digest=asset.digest, size=asset.size,
                         on_progress=lambda d, tt: self.progress.emit(d, tt),
                         should_cancel=lambda: self._cancelled)
                     self.done.emit(True, dest)
                 except Exception as exc:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
                     self.done.emit(False, str(exc))
 
         # A visible, working Cancel button. Passing "" used to create a
@@ -2922,6 +2960,10 @@ class OpenFocus(QMainWindow):
 
         def _on_download_done(ok: bool, message: str) -> None:
             self._update_progress.close()
+            if getattr(self, '_shutting_down', False):
+                if ok:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                return
             if not ok:
                 if message != "download cancelled":
                     show_warning_box(self, trans.t('update_check_failed_title'), message)
@@ -2930,7 +2972,9 @@ class OpenFocus(QMainWindow):
                 self, trans.t('update_downloaded_title'),
                 trans.t('update_run_installer'),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if reply == QMessageBox.StandardButton.Yes:
+            if reply != QMessageBox.StandardButton.Yes or getattr(self, '_shutting_down', False):
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            else:
                 if sys.platform == "win32":
                     os.startfile(message)  # noqa: S606 - user-confirmed installer
                 else:
@@ -2996,7 +3040,7 @@ class OpenFocus(QMainWindow):
             from utils import recovery
             recovery.write_snapshot(self)
         except Exception:
-            pass
+            _log_suppressed("recovery write_snapshot")
         self.refresh_annotation_views()
         if where == "all" and baked:
             message = trans.t("watermark_removed_all_baked")
@@ -3079,7 +3123,7 @@ class OpenFocus(QMainWindow):
             if self.current_display_index is not None and self.stack_images:
                 self.update_source_view(self.current_display_index)
         except Exception:
-            pass
+            _log_suppressed("refresh source annotation view")
         try:
             item = self.output_list.currentItem()
             if item is not None:
@@ -3090,7 +3134,7 @@ class OpenFocus(QMainWindow):
                 self.output_manager.show_registration_result(
                     getattr(self, "current_result_index", 0))
         except Exception:
-            pass
+            _log_suppressed("refresh output annotation view")
         if getattr(self, "wipe_active", False):
             self._update_wipe_images()
 
@@ -3098,12 +3142,16 @@ class OpenFocus(QMainWindow):
     def show_scale_bar_dialog(self) -> None:
         """Configure the exported-image scale bar with a live preview."""
         from dialogs.scalebar import ScaleBarDialog
-        ScaleBarDialog(self).exec()
+        dialog = ScaleBarDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.exec()
 
     def show_watermark_dialog(self) -> None:
         """Configure the visible tiled watermark with a live preview."""
         from dialogs.watermark import WatermarkDialog
-        WatermarkDialog(self).exec()
+        dialog = WatermarkDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.exec()
 
     def show_depth_map_dialog(self) -> None:
         """Focus-position (pseudo-depth) map viewer and exporter."""
@@ -3229,20 +3277,24 @@ class OpenFocus(QMainWindow):
                 from utils import recovery
                 recovery.write_snapshot(self)
             except Exception:
-                pass
+                _log_suppressed("retouch recovery write_snapshot")
             return True, ""
         except Exception as exc:  # noqa: BLE001 - reported in the dialog
+            _log_suppressed("retouch output publish")
             return False, str(exc)
 
     def show_advanced_settings_dialog(self) -> None:
         """Open the categorized application preferences."""
         from dialogs.advanced_settings import AdvancedSettingsDialog
-        AdvancedSettingsDialog(self).exec()
+        dialog = AdvancedSettingsDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.exec()
 
     def show_raw_develop_dialog(self) -> None:
         """Open the interactive RAW Develop parameters dialog."""
         from dialogs.raw_develop import RawDevelopDialog
         dialog = RawDevelopDialog(self, theme=getattr(self, "ui_theme", None))
+        dialog.finished.connect(dialog.deleteLater)
         dialog.exec()
 
     def _settings_reset_busy(self) -> bool:
@@ -3288,7 +3340,6 @@ class OpenFocus(QMainWindow):
                 restore_default_settings(self)
                 configure_storage_directory(self.storage_directory)
                 self.drag_export_format = '.jpg'
-                self.chk_quick_preview.setChecked(False)
                 self.reset_to_default()
                 self.apply_theme(self.theme_mode)
                 self.set_use_gpu(self.use_gpu)
@@ -3375,12 +3426,13 @@ class OpenFocus(QMainWindow):
 
         from dialogs.live_preview import LivePreviewDialog
 
+        preview_methods = live_preview_fusion_ids()
         method = self.current_fusion_method()
-        if method not in ("openfocus_a", "openfocus_b", "openfocus_c"):
-            method = "openfocus_b"
+        if method not in preview_methods:
+            method = FUSION_DEFAULT if FUSION_DEFAULT in preview_methods else preview_methods[0]
         method_params = {
             m: self.fusion_parameters_for(m)
-            for m in ("openfocus_a", "openfocus_b", "openfocus_c")
+            for m in preview_methods
         }
         alignment = self.current_alignment_method()
         reg_params = self.registration_parameters_for(alignment)
@@ -4534,7 +4586,9 @@ class OpenFocus(QMainWindow):
     def show_feedback_dialog(self) -> None:
         """Report a bug or suggestion, with the session log attached."""
         from dialogs.feedback import FeedbackDialog
-        FeedbackDialog(self).exec()
+        dialog = FeedbackDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.exec()
 
     def display_fusion_result(self):
         """显示融合结果到右侧预览区"""
@@ -5185,8 +5239,10 @@ class OpenFocus(QMainWindow):
                 if res is not None:
                     img, is_display = res
                     preview_img = img if is_display else display_image(img)
-            elif isinstance(frame, np.ndarray):
-                preview_img = display_image(_small(frame, PREVIEW_EDGE))
+            else:
+                import numpy as np
+                if isinstance(frame, np.ndarray):
+                    preview_img = display_image(_small(frame, PREVIEW_EDGE))
             if preview_img is not None:
                 pix = cv2_to_pixmap(preview_img, icc_profile=profile, apply_icc=apply_icc,
                                     display_profile=display_profile)
@@ -5336,7 +5392,7 @@ class OpenFocus(QMainWindow):
                         hwnd, attribute, ctypes.byref(value), 4) == 0:
                     break
         except Exception:
-            pass
+            _log_suppressed("DWM title bar theme update")
 
     def show_contact_info(self):
         """Open Contact Us without interrupting work in the main window."""
@@ -5424,7 +5480,6 @@ class OpenFocus(QMainWindow):
             if align_params is not None
             else deepcopy(self.registration_parameters_for(resolved_align))
         )
-        preview_widget = getattr(self, "chk_quick_preview", None)
         resolved_options = {
             "exposure_match": bool(self.brightness_option_for("exposure_match", resolved_method)),
             "exposure_reference_index": getattr(self, "exposure_reference_index", None),
@@ -5434,7 +5489,7 @@ class OpenFocus(QMainWindow):
             "reverse_order": bool(getattr(self, "stack_reverse_order", False)),
             "sharpen_output": bool(getattr(self, "sharpen_output", False)),
             "sharpen_strength": getattr(self, "sharpen_strength", DEFAULT_SHARPEN_STRENGTH),
-            "preview": bool(preview_widget.isChecked()) if preview_widget is not None else False,
+            "preview": False,
         }
         if options:
             resolved_options.update(deepcopy(options))
@@ -5459,6 +5514,7 @@ class OpenFocus(QMainWindow):
             options=resolved_options,
             frame_count=len(resolved_indices),
             source_content_revision=getattr(self, "source_content_revision", 0),
+            source_frame_ids=tuple(map(id, self.raw_images)),
         )
         job_id = self.render_queue.enqueue(item)
         if hasattr(self, "statusBar") and self.statusBar() is not None:
@@ -5503,15 +5559,6 @@ class OpenFocus(QMainWindow):
                 if rec is not None and getattr(rec, "output_id", None) == item.result_output_id:
                     target_row = row
                     break
-        if target_row is None and item.result_name:
-            for row in range(output_list.count()):
-                row_item = output_list.item(row)
-                if row_item is not None and row_item.text() == item.result_name:
-                    target_row = row
-                    break
-        if (target_row is None and item.result_index is not None
-                and 0 <= item.result_index < output_list.count()):
-            target_row = item.result_index
 
         if target_row is None:
             if hasattr(self, "statusBar") and self.statusBar() is not None:
@@ -5565,14 +5612,17 @@ class OpenFocus(QMainWindow):
 
         dialog = BatchProcessingDialog(self)
 
-        if preload_folder_paths:
-            if len(preload_folder_paths) == 1:
-                dialog.preload_single_folder(preload_folder_paths[0], scale_factor)
-            else:
-                dialog.preload_multiple_folders(preload_folder_paths, scale_factor)
+        try:
+            if preload_folder_paths:
+                if len(preload_folder_paths) == 1 and os.path.isdir(preload_folder_paths[0]):
+                    dialog.preload_single_folder(preload_folder_paths[0], scale_factor)
+                else:
+                    dialog.preload_multiple_folders(preload_folder_paths, scale_factor)
 
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self._start_batch_from_dialog(dialog)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._start_batch_from_dialog(dialog)
+        finally:
+            dialog.deleteLater()
 
     def _start_batch_from_dialog(self, dialog) -> None:
         """Start the batch described by an accepted dialog.
@@ -5669,9 +5719,21 @@ class OpenFocus(QMainWindow):
     def _is_mouse_in_preview(self) -> bool:
         return self._mouse_in_source_preview or self._mouse_in_result_preview
 
+    def _opened_dialogs(self, module_name, class_name):
+        dialog_type = getattr(sys.modules.get(f'dialogs.{module_name}'), class_name, None)
+        return self.findChildren(dialog_type) if dialog_type is not None else ()
+
+    @staticmethod
+    def _retiring_dialog_workers():
+        for module_name, field in (
+            ('batch', '_TRACKED_IMPORT_WORKERS'),
+            ('raw_develop', '_ORPHAN_PREVIEW_WORKERS'),
+            ('live_preview', '_ORPHAN_PREVIEW_WORKERS'),
+        ):
+            yield from getattr(sys.modules.get(f'dialogs.{module_name}'), field, ())
+
     def _has_work_in_flight(self) -> bool:
-        """True while a render, batch job, ROI alignment, GIF export or
-        stack load runs."""
+        """Check for running user work before offering to stop it on exit."""
         running = []
         running.append(getattr(self, '_standalone_retouch_load_dialog', None) is not None)
         render_manager = getattr(self, 'render_manager', None)
@@ -5696,12 +5758,8 @@ class OpenFocus(QMainWindow):
         if roi_worker is not None:
             running.append(roi_worker.isRunning())
         export_manager = getattr(self, 'export_manager', None)
-        gif_worker = getattr(export_manager, 'gif_worker', None) if export_manager else None
-        if gif_worker is not None:
-            running.append(gif_worker.isRunning())
-        layered_worker = getattr(export_manager, 'layered_worker', None) if export_manager else None
-        if layered_worker is not None:
-            running.append(layered_worker.isRunning())
+        if export_manager is not None:
+            running.extend(worker.isRunning() for worker in export_manager.active_workers())
         output_manager = getattr(self, 'output_manager', None)
         dng_worker = getattr(output_manager, 'linear_dng_worker', None) if output_manager else None
         if dng_worker is not None:
@@ -5716,86 +5774,119 @@ class OpenFocus(QMainWindow):
                 running.append(review.isRunning())
             running.extend(worker.isRunning() for worker in
                            getattr(source_manager, '_retiring_review_workers', ()))
+        gallery = getattr(self, 'gallery_controller', None)
+        if gallery is not None:
+            running.append(gallery.publication_in_progress)
+        accelerator = getattr(self, 'accelerator_banner', None)
+        if accelerator is not None:
+            running.append(accelerator.installing())
+        sensor_cleanup = sys.modules.get('ui.sensor_cleanup')
+        running.extend(worker.isRunning() for worker in getattr(sensor_cleanup, '_INSPECTIONS', ()))
+        for name in ('_source_decode_workers', '_source_preview_workers', '_roi_preview_workers'):
+            running.extend(worker.isRunning() for worker in getattr(self, name, {}).values())
+        for owner, name in ((self, '_aligned_preview_worker'),
+                            (output_manager, '_stack_thumbnail_worker'),
+                            (output_manager, '_registration_preview_worker')):
+            worker = getattr(owner, name, None)
+            if worker is not None:
+                running.append(worker.isRunning())
+        for module, name, fields in (
+            ('account', 'AccountDialog', ('_cancel',)),
+            ('depthmap', 'DepthMapDialog', ('_worker', '_export_worker', '_measurement_worker', '_visual_worker')),
+            ('compare', 'CompareDialog', ('_worker', '_reference_worker', '_source_preview_workers', '_display_workers')),
+            ('watermark', 'WatermarkDialog', ('_pixel_worker', '_region_worker')),
+            ('scalebar', 'ScaleBarDialog', ('_pixel_worker', '_region_worker')),
+            ('mosaic', 'MosaicDialog', ('worker',)),
+            ('batch', 'BatchProcessingDialog', ('_import_worker', '_adaptive_worker', '_ome_preview_worker')),
+            ('raw_develop', 'RawDevelopDialog', ('_preview_worker',)),
+            ('batch_converter', 'BatchConverterDialog', ('worker',)),
+            ('retouch', 'RetouchDialog', ('_edit_dialog', '_checkpoint_dialog', '_sharpness_worker')),
+        ):
+            for dialog in self._opened_dialogs(module, name):
+                running.append(dialog.isVisible() and any(getattr(dialog, field, None) for field in fields))
+        running.extend(dialog.engine.has_running_workers for dialog in
+                       self._opened_dialogs('watch_folder', 'WatchFolderDialog'))
+        running.extend(worker.isRunning() for worker in self._retiring_dialog_workers())
+        running.extend(dialog.loading_overlay.isVisible() for dialog in
+                       self._opened_dialogs('live_preview', 'LivePreviewDialog'))
         # An unopened dialog cannot own a depth worker. Avoid loading its
         # image-processing dependencies just to ask if the desktop is idle.
         depth_dialog = sys.modules.get('dialogs.depthmap')
         running.extend(w.isRunning() for w in getattr(depth_dialog, '_ORPHAN_WORKERS', ()))
         return any(running)
 
+    def _close_protection_state(self):
+        return (getattr(self, 'source_revision', 0),
+                getattr(self, '_project_edit_revision', 0),
+                getattr(self, '_project_dirty', False),
+                frozenset(record.output_id for record in self.output_manager.protected_records()))
+
+    def _confirm_workspace_close(self, *, confirm_running):
+        self._close_confirmation_active = True
+        try:
+            while True:
+                initial = self._close_protection_state()
+                if not self.output_manager.confirm_unexported_on_exit():
+                    return None
+                if self._close_protection_state() != initial:
+                    continue
+                if not self._confirm_discard_project_changes('msg_discard_unsaved_project_quit'):
+                    return None
+                if self._close_protection_state() != initial:
+                    continue
+                if confirm_running and self._has_work_in_flight():
+                    box = QMessageBox(self)
+                    style_message_box(box)
+                    box.setIcon(QMessageBox.Icon.Question)
+                    box.setWindowTitle(trans.t('msg_warning'))
+                    box.setText(trans.t('msg_quit_during_render'))
+                    quit_btn = box.addButton(trans.t('btn_quit_anyway'), QMessageBox.ButtonRole.AcceptRole)
+                    keep_btn = box.addButton(trans.t('btn_continue'), QMessageBox.ButtonRole.RejectRole)
+                    box.setDefaultButton(keep_btn)
+                    box.exec()
+                    if box.clickedButton() is not quit_btn:
+                        return None
+                    confirm_running = False
+                if self._close_protection_state() == initial:
+                    return initial
+        finally:
+            self._close_confirmation_active = False
+
+    def _freeze_for_shutdown(self, approved_state):
+        windows = [widget for widget in self.findChildren(QWidget)
+                   if widget.isWindow() and widget.isVisible() and widget.isEnabled()]
+        self._close_frozen_windows = (self, *windows)
+        self._close_approved_state = approved_state
+        for widget in self._close_frozen_windows:
+            widget.setEnabled(False)
+        self._show_status_message(trans.t('msg_quit_stopping'), 0)
+
     def closeEvent(self, event):
-        """Clean up background threads before closing the window."""
+        """Drain workers before committing session shutdown."""
+        if getattr(self, '_shutdown_complete', False):
+            super().closeEvent(event)
+            return
         if getattr(self, '_close_confirmation_active', False):
             event.ignore()
             return
+        frozen_windows = getattr(self, '_close_frozen_windows', ())
         force_quit = bool(getattr(self, '_force_quit', False)
-                          or getattr(self, '_retouch_quit_authorized', False)
                           or getattr(self, '_restart_for_update', False))
-        if not force_quit:
-            self._close_confirmation_active = True
-            try:
-                def protection_state():
-                    manager = getattr(self, 'output_manager', None)
-                    records = getattr(manager, 'protected_records', None)
-                    return (getattr(self, 'source_revision', 0),
-                            getattr(self, '_project_dirty', False),
-                            frozenset(id(record) for record in records()) if callable(records) else frozenset())
-
-                while True:
-                    initial = protection_state()
-                    manager = getattr(self, 'output_manager', None)
-                    if manager is not None and not manager.confirm_unexported_on_exit():
-                        event.ignore()
-                        return
-                    if protection_state() != initial:
-                        continue
-                    if getattr(self, '_project_dirty', False):
-                        if not self._confirm_discard_project_changes('msg_discard_unsaved_project_quit'):
-                            event.ignore()
-                            return
-                    if protection_state() != initial:
-                        continue
-                    if self._has_work_in_flight():
-                        box = QMessageBox(self)
-                        style_message_box(box)
-                        box.setIcon(QMessageBox.Icon.Question)
-                        box.setWindowTitle(trans.t('msg_warning'))
-                        box.setText(trans.t('msg_quit_during_render'))
-                        quit_btn = box.addButton(trans.t('btn_quit_anyway'), QMessageBox.ButtonRole.AcceptRole)
-                        box.addButton(trans.t('btn_continue'), QMessageBox.ButtonRole.RejectRole)
-                        box.setDefaultButton(quit_btn)
-                        box.exec()
-                        if box.clickedButton() is not quit_btn:
-                            event.ignore()
-                            return
-                    if protection_state() == initial:
-                        break
-            finally:
-                self._close_confirmation_active = False
-
-        def opened_dialogs(module_name, class_name):
-            dialog_type = getattr(sys.modules.get(f'dialogs.{module_name}'), class_name, None)
-            return self.findChildren(dialog_type) if dialog_type is not None else ()
-
-        if not getattr(self, '_shutting_down', False):
-            render_process = sys.modules.get('core.render_process')
-            if render_process is not None:
-                render_process.shutdown_persistent_worker(background=True)
+        approved_state = getattr(self, '_close_approved_state', None)
+        if not frozen_windows and not force_quit:
+            approved_state = self._confirm_workspace_close(confirm_running=True)
+            if approved_state is None:
+                event.ignore()
+                return
         self._shutting_down = True
-        tour = getattr(self, "_onboarding_tour", None)
-        if tour is not None:
-            tour.stop()
-        for dialog in opened_dialogs('welcome', 'WelcomeDialog'):
-            if dialog.isVisible():
-                dialog.reject()
-        self._cancel_depth_warmup()
-        self.render_manager.cancel_storage_preflight()
+        opened_dialogs = self._opened_dialogs
         render_queue = getattr(self, 'render_queue', None)
-        if render_queue is not None:
-            render_queue.pause()
-            render_queue.cancel_pending_jobs()
-        queue_dialog = getattr(self, '_render_queue_dialog', None)
-        if queue_dialog is not None and not sip.isdeleted(queue_dialog):
-            queue_dialog.close()
+        if not frozen_windows:
+            self._close_resume_queue = render_queue is not None and not render_queue.is_paused()
+            if render_queue is not None:
+                render_queue.pause()
+            self._cancel_depth_warmup()
+            self.render_manager.cancel_pending_start()
 
         # Keep dialog owners and their documents alive while native work stops.
         # A Python reference to a QThread cannot protect it from destruction
@@ -5813,8 +5904,11 @@ class OpenFocus(QMainWindow):
         if sensor_cleanup is not None:
             shutdown_running = sensor_cleanup.cancel_sensor_inspections(self) or shutdown_running
         for module_name, class_name in (('scalebar', 'ScaleBarDialog'),
-                                        ('watermark', 'WatermarkDialog'),
-                                        ('compare', 'CompareDialog'),
+                                        ('watermark', 'WatermarkDialog')):
+            for dialog in opened_dialogs(module_name, class_name):
+                if dialog._pixel_worker is not None or dialog._region_worker is not None:
+                    shutdown_running = dialog.shutdown_running() or shutdown_running
+        for module_name, class_name in (('compare', 'CompareDialog'),
                                         ('watch_folder', 'WatchFolderDialog'),
                                         ('live_preview', 'LivePreviewDialog')):
             for dialog in opened_dialogs(module_name, class_name):
@@ -5822,11 +5916,28 @@ class OpenFocus(QMainWindow):
         for dialog in opened_dialogs('batch_converter', 'BatchConverterDialog'):
             if not dialog.close():
                 shutdown_running = True
+        for dialog in opened_dialogs('mosaic', 'MosaicDialog'):
+            if dialog.worker is not None:
+                dialog.reject()
+                shutdown_running = True
+        for module_name, class_name in (('batch', 'BatchProcessingDialog'),
+                                        ('raw_develop', 'RawDevelopDialog')):
+            for dialog in opened_dialogs(module_name, class_name):
+                if dialog.isVisible():
+                    dialog.reject()
+        for dialog in opened_dialogs('depthmap', 'DepthMapDialog'):
+            dialog.reject()
+        shutdown_running = shutdown_running or any(
+            worker.isRunning() for worker in self._retiring_dialog_workers())
+        depth = sys.modules.get('dialogs.depthmap')
+        for worker in tuple(getattr(depth, '_ORPHAN_WORKERS', ())):
+            if worker.isRunning():
+                worker.cancel()
+                shutdown_running = True
         loader = getattr(self, '_standalone_retouch_load_dialog', None)
         if loader is not None:
             loader.reject()
             shutdown_running = True
-        self.render_manager._closing = True
         render_worker = getattr(self.render_manager, 'worker', None)
         if render_worker is not None and render_worker.isRunning():
             render_worker.cancel()
@@ -5845,8 +5956,7 @@ class OpenFocus(QMainWindow):
                 worker.cancel()
             shutdown_running = True
         for dialog in opened_dialogs('retouch', 'RetouchDialog'):
-            dialog.setEnabled(False)
-            dialog_busy = False
+            dialog_busy = dialog._applying
             for name in ("_edit_dialog", "_checkpoint_dialog"):
                 operation = getattr(dialog, name, None)
                 if operation is not None:
@@ -5859,9 +5969,6 @@ class OpenFocus(QMainWindow):
             if worker is not None and worker.isRunning():
                 worker.requestInterruption()
                 dialog_busy = True
-            if not dialog_busy:
-                dialog._allow_close = True
-                dialog_busy = not dialog.close()
             shutdown_running = shutdown_running or dialog_busy
         # Include detail-map workers detached by an already closed workspace.
         retouch = sys.modules.get('dialogs.retouch')
@@ -5892,18 +5999,84 @@ class OpenFocus(QMainWindow):
         wipe = getattr(self, 'wipe_widget', None)
         if wipe is not None:
             shutdown_running = wipe.cancel_regions() or shutdown_running
-        timer = getattr(self, "_retouch_shutdown_timer", None)
+        if not frozen_windows:
+            self._cancel_aligned_preview_worker()
+        source_manager = getattr(self, 'source_manager', None)
+        load_worker = getattr(source_manager, '_load_worker', None)
+        if load_worker is not None:
+            load_worker.request_cancel()
+            shutdown_running = load_worker.isRunning() or shutdown_running
+        for worker in (getattr(self, 'roi_alignment_worker', None),
+                       getattr(self, '_aligned_preview_worker', None),
+                       getattr(output_manager, 'linear_dng_worker', None),
+                       getattr(self, '_update_download_worker', None),
+                       getattr(source_manager, '_review_worker', None),
+                       *getattr(source_manager, '_retiring_review_workers', ())):
+            if worker is not None and worker.isRunning():
+                worker.cancel()
+                shutdown_running = True
+        export_manager = getattr(self, 'export_manager', None)
+        if export_manager is not None and any(worker.isRunning() for worker in export_manager.active_workers()):
+            export_manager.cancel_active_exports()
+            shutdown_running = True
+        timer = getattr(self, '_shutdown_timer', None)
         if shutdown_running:
-            self._retouch_quit_authorized = True
+            if not frozen_windows:
+                self._freeze_for_shutdown(approved_state)
             if timer is None:
                 from PyQt6.QtCore import QTimer
-                timer = self._retouch_shutdown_timer = QTimer(self)
+                timer = self._shutdown_timer = QTimer(self)
+                timer.setSingleShot(True)
                 timer.timeout.connect(self.close)
             timer.start(50)
             event.ignore()
             return
         if timer is not None:
             timer.stop()
+        if frozen_windows:
+            self._close_frozen_windows = ()
+            self._close_approved_state = None
+            for widget in frozen_windows:
+                if not sip.isdeleted(widget):
+                    widget.setEnabled(True)
+            self.statusBar().clearMessage()
+            if not force_quit and self._close_protection_state() != approved_state:
+                self._shutting_down = False
+                approved_state = self._confirm_workspace_close(confirm_running=False)
+                if approved_state is None:
+                    if self._close_resume_queue:
+                        render_queue.resume()
+                    event.ignore()
+                    return
+                self._shutting_down = True
+                # A confirmation can process queued completions or start an export.
+                self._freeze_for_shutdown(approved_state)
+                timer.start(0)
+                event.ignore()
+                return
+
+        self.render_manager._closing = True
+        for dialog in opened_dialogs('retouch', 'RetouchDialog'):
+            dialog._allow_close = True
+            dialog.close()
+        for module_name, class_name in (('scalebar', 'ScaleBarDialog'),
+                                        ('watermark', 'WatermarkDialog')):
+            for dialog in opened_dialogs(module_name, class_name):
+                dialog.reject()
+        render_process = sys.modules.get('core.render_process')
+        if render_process is not None:
+            render_process.shutdown_persistent_worker(background=True)
+        if render_queue is not None:
+            render_queue.cancel_pending_jobs()
+        queue_dialog = getattr(self, '_render_queue_dialog', None)
+        if queue_dialog is not None and not sip.isdeleted(queue_dialog):
+            queue_dialog.close()
+        tour = getattr(self, '_onboarding_tour', None)
+        if tour is not None:
+            tour.stop()
+        for dialog in opened_dialogs('welcome', 'WelcomeDialog'):
+            if dialog.isVisible():
+                dialog.reject()
         activity = getattr(self, '_activity_logger', None)
         if activity is not None:
             activity.stop()
@@ -5933,7 +6106,6 @@ class OpenFocus(QMainWindow):
         from utils import recovery
         if getattr(self, 'raw_images', None):
             recovery.write_snapshot(self)
-        recovery.mark_clean_exit()
 
         # Stop ROI alignment worker if running
         if getattr(self, 'roi_alignment_worker', None) is not None:
@@ -5958,23 +6130,8 @@ class OpenFocus(QMainWindow):
         manager = getattr(self, 'update_manager', None)
         if manager is not None:
             manager.shutdown()
-        _shutdown_worker(getattr(self, '_update_download_worker', None))
-        try:
-            depth_dialog = sys.modules.get('dialogs.depthmap')
-            for orphan in tuple(getattr(depth_dialog, '_ORPHAN_WORKERS', ())):
-                orphan.cancel()
-                _shutdown_worker(orphan)
-        except Exception:
-            pass
 
         self.render_manager.worker = None
-
-        # Stop GIF saver worker if running (no cancel support; wait briefly)
-        if hasattr(self, 'export_manager'):
-            _shutdown_worker(getattr(self.export_manager, 'gif_worker', None))
-            _shutdown_worker(getattr(self.export_manager, 'layered_worker', None))
-        if hasattr(self, 'output_manager'):
-            _shutdown_worker(getattr(self.output_manager, 'linear_dng_worker', None))
 
         if batch_manager is not None and batch_manager._thread is not None:
             batch_manager._teardown_worker()
@@ -5986,6 +6143,9 @@ class OpenFocus(QMainWindow):
         # Remove temp JPGs written for drag-out export
         if hasattr(self, 'output_list') and hasattr(self.output_list, 'cleanup_temp_files'):
             self.output_list.cleanup_temp_files()
+
+        recovery.mark_clean_exit()
+        self._shutdown_complete = True
 
         log_action("shutdown.completed", elapsed_ms=round(
             (perf_counter() - shutdown_started) * 1000, 3))
@@ -6062,6 +6222,8 @@ class OpenFocus(QMainWindow):
         self._update_dynamic_status()
         self._refresh_gpu_action()
         self.persist_settings()
+        if self.use_gpu and hasattr(self, "source_manager"):
+            self.source_manager.schedule_v4_prewarm()
 
     def set_ui_icc_preview(self, enabled: bool) -> None:
         """Toggle color-managed desktop previews without changing image data."""
@@ -6089,7 +6251,7 @@ class OpenFocus(QMainWindow):
             try:
                 self.refresh_annotation_views()
             except Exception:
-                pass
+                _log_suppressed("refresh annotation views after language switch")
 
     def set_restore_last_stack(self, enabled: bool) -> None:
         """Toggle auto-restoring the last opened stack on startup."""
@@ -6357,8 +6519,6 @@ class OpenFocus(QMainWindow):
             self._update_source_title_text()
         if hasattr(self, 'lbl_result_title'):
             self.lbl_result_title.setText(trans.t('panel_output'))
-        set_panel_label(c.chk_quick_preview, trans.t('chk_quick_preview'),
-                        trans.t('chk_quick_preview_hint'))
         dialog = getattr(self, '_render_settings_dialog', None)
         if dialog is not None:
             dialog.retranslate()

@@ -80,7 +80,7 @@ def _app_version() -> str:
     try:
         from constants import APP_VERSION
         return str(APP_VERSION)
-    except Exception:  # pragma: no cover - constants always ships
+    except ImportError:  # pragma: no cover - constants always ships
         return "unknown"
 
 

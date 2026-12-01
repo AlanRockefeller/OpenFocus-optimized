@@ -20,8 +20,8 @@ from utils.frame_pixels import BoundedPreviewWorker
 from utils.image_utils import cv2_to_pixmap
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH
 from utils.settings_store import get_settings
-from core.algorithms import (FUSION_DEFAULT, alignment_steps, fusion_algorithms, get_fusion,
-    registration_parameter_specs, registration_algorithms, resolve_fusion_parameters,
+from core.algorithms import (FUSION_DEFAULT, alignment_steps, default_base_frame, fusion_algorithms,
+    get_fusion, registration_parameter_specs, registration_algorithms, resolve_fusion_parameters,
     desktop_registration_parameters)
 from ui.algorithm_parameters import AlgorithmParameterPanel
 from ui.algorithm_combo import (apply_method_availability, fusion_label, fusion_lock_reason,
@@ -226,6 +226,9 @@ class CompareDialog(QDialog):
                 _widget.setProperty("controlId", _control)
         for _method, _box in self._checks.items():
             _box.setProperty("controlId", f"method_{_method}")
+        revision_changed = getattr(window_main, 'source_revision_changed', None)
+        if revision_changed is not None:
+            revision_changed.connect(self._update_adopt_actions)
 
     def _first_available_method(self) -> str:
         if self._checks[FUSION_DEFAULT].isEnabled():
@@ -296,8 +299,7 @@ class CompareDialog(QDialog):
                                 else spec.default_base_correct)
             settings['method_options'][spec.id] = {
                 'exposure_match': exp_match,
-                'base_frame': ('first' if spec.id in ('openfocus_a', 'openfocus_b', 'openfocus_c')
-                               else 'last') if base_correct else 'none',
+                'base_frame': default_base_frame(spec.id, base_correct),
             }
         return settings
 
@@ -1040,8 +1042,7 @@ class CompareDialog(QDialog):
         if 'base_frame' in options:
             ctx_base = options.get('base_frame', 'none')
         elif 'base_correct' in options:
-            ctx_base = (('first' if method in ('openfocus_a', 'openfocus_b', 'openfocus_c')
-                         else 'last') if options.get('base_correct') else 'none')
+            ctx_base = default_base_frame(method, bool(options.get('base_correct')))
         elif 'base_frame' in details_options:
             ctx_base = details_options['base_frame']
         else:
@@ -1078,7 +1079,7 @@ class CompareDialog(QDialog):
             reference = self._shared['exposure_reference_index']
             # Older results lack an explicit reference. Derive their input
             # index from the exposure rule at the time they were produced.
-            legacy = first if method in ('openfocus_a', 'openfocus_b', 'openfocus_c') else last_index - first
+            legacy = first if default_base_frame(method, True) == 'first' else last_index - first
             saved_reference = details_options.get(
                 'exposure_reference_index', options.get('exposure_reference_index', legacy))
             saved_rgb = details_options.get('exposure_match_rgb', options.get('exposure_match_rgb', False))
@@ -1543,6 +1544,9 @@ class CompareDialog(QDialog):
     def _start_request(self):
         if self._closing or not self._auto_enabled or self._worker is not None:
             return
+        if not self._source_revision_matches():
+            self._update_adopt_actions()
+            return
         if not selected_item_enabled(self.align_combo):
             self._set_idle()
             self.status_label.setText(self.align_combo.currentData(Qt.ItemDataRole.ToolTipRole))
@@ -1658,7 +1662,18 @@ class CompareDialog(QDialog):
             return None
         return self._full_results.get(method) or self._reused_full.get(method)
 
+    def _source_revision_matches(self):
+        return self._source_revision == getattr(self.window_main, 'source_revision', 0)
+
     def _update_adopt_actions(self) -> None:
+        if not self._source_revision_matches():
+            self._auto_enabled = False
+            self._preview_timer.stop()
+            for button in (self.btn_run, self.btn_adopt_params, self.btn_adopt_output,
+                           self.btn_verify, self.btn_retry):
+                button.setEnabled(False)
+            self.status_label.setText(trans.t('msg_dialog_stack_changed'))
+            return
         method = self._selected_method
         available = bool(method) and self._worker is None and not self._closing
         direction_mismatch = (bool(method) and self._result_is_current(method)
@@ -1710,6 +1725,9 @@ class CompareDialog(QDialog):
 
     def _adopt_params(self) -> None:
         """Copy the candidate's parameters to the main window; no render."""
+        if not self._source_revision_matches():
+            self._update_adopt_actions()
+            return
         method = self._selected_method
         if (not method or not self.btn_adopt_params.isEnabled()
                 or not self._result_is_current(method)
@@ -1755,6 +1773,9 @@ class CompareDialog(QDialog):
 
     def _adopt_output(self) -> None:
         """Publish the selected full-frame result as a new output."""
+        if not self._source_revision_matches():
+            self._update_adopt_actions()
+            return
         method = self._selected_method
         if not method or self._published or self._publishing or self._worker is not None:
             return

@@ -6,10 +6,37 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Support video files (MP4, AVI, MOV, MKV, WMV, FLV, WebM) alongside stack folders in Batch Processing (desktop file picker, path input, drag-and-drop, progressive thumbnails, and CLI `--input ... --output-dir`), using a reusable out-of-process `VideoDecodeSession` with reduced startup overhead and batched scratch space checks.
 - Add developer tooling for sample focus stacks published outside OpenFocus:
   a versioned manifest, a verified download cache, a packer with a metadata
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
+
+### Changed
+- Optimize StackMFF V4 (`StreamFocusNet` Flash) CUDA inference and fusion: run the FP16 checkpoint directly in pure FP16 with FP32 summary states (`bmm` streaming cross-plane accumulation), add end-to-end GPU luma conversion / fusion (`stream_fuse_v4`) avoiding CPU logits round-trips, enable single-encode feature caching (`all` / `e2_f4`) bounded by WDDM-safe effective free VRAM, expand auto CUDA tile blocks up to `1408` for `>2K` images, allow sub-`2048` whole-frame admission for deep linear-layer CUDA stacks, and avoid redundant crop copies on resident contiguous/strided tiles.
+
+### Fixed
+- Upgrade the opt-in `auto_defect_repair` pre-alignment filter (`utils/sensor_cleanup.py`, default OFF in Render Settings) to detect and repair both `1x1` isolated defects (`3x3` median) and compact Bayer-demosaiced hot/dead pixel clusters up to `5x5` / `20` pixels (`7x7` spatial median with same-channel polarity purity and unmasked `7x7` neighborhood repair) that persist across `>= 75%` of up to 9 sampled frames (`>= 4` frames; strict intersection for `2-3` frames) via pigeonhole sparse evaluation.
+- Prevent Windows `faulthandler` from walking other running Python threads on handled COM/Shell SEH exceptions (such as `0x80010108` `RPC_E_DISCONNECTED`) and suspend OpenFocus-owned `faulthandler` during native Windows file/folder dialogs and OLE drag-and-drop so shell extensions cannot trigger an access violation inside `python312.dll` or pollute `.crash.txt`.
+- Inspect alpha pixels within the bounded preview budget (and stream large 8/16-bit RGBA/LA PNG `IDAT` rows via `zlib` when larger than the preview decode budget) so fully opaque PNGs of any resolution are treated as ordinary 3-channel RGB frames instead of failing alignment, preview, or batch processing.
+- Allow recognized non-surrogate Windows cloud placeholder reparse tags (`IO_REPARSE_TAG_CLOUD*` and `IO_REPARSE_TAG_ONEDRIVE`) in `utils/project_file.py` while keeping symlinks, junctions, name-surrogate links (`IO_REPARSE_TAG_LX_SYMLINK`, `IO_REPARSE_TAG_WCI_LINK`), and unknown reparse points blocked; normalize relative local reference paths before drive checks.
+- Default `tile_block_size` before checking warm StackMFF V4 CUDA reuse, track child-reported V4 CUDA idle status with 120s expiry across warmup and renders, prevent redundant V4 CUDA prewarm threads when already warm, preempt background prewarm on real jobs so user actions never stall behind it, warm OpenCL programs alongside V4 CUDA warmup, and trigger V4 prewarm when enabling GPU while `stackmffv4` is selected.
+- Pause background monitor ICC polling when the application is inactive, use `nullcontext()` instead of `torch.autocast('cuda', enabled=False)` for FP32/non-CUDA inference, accept `ai.onnx` as a standard ONNX domain in TensorRT attention stabilization, and remove an unused local variable in registration.
+- Use only the part of an alignment area that lies on the image when the
+  selection starts left of or above it. The origin was clamped but the width
+  and height kept, so alignment looked at pixels outside the selection, and an
+  area entirely off the image became one on it. Such an area is now cleared.
+- Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
+  in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
+  signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.
+  A truncated TIFF header is now reported as not a DNG instead of raising.
+
+## [2.1.1] - 2026-11-30
+
+### Added
+- Browse the OpenFocus website in all 12 desktop languages, with localized
+  home and contributor pages, matching user manuals, and a language menu that
+  works without JavaScript.
 - Choose the exposure matching reference from the input preview or source list.
   All fusion methods default to the first processed frame. The preview marks
   the active reference, and projects save an explicit selection.
@@ -41,22 +68,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stack, and stream a TIFF or BigTIFF with physical spacing and origin.
 
 ### Changed
-- Warp 16-bit RGB frames with Lanczos4 about twice as fast on x86-64 CPUs
-  with AVX2, as in OpenFocus B frame preparation. The native warp produces the
-  same bytes as OpenCV, checks that against OpenCV once per run, and leaves
-  every other case to OpenCV.
+- Show a short privacy summary on the website homepage and link to the full
+  policy in each language. The footer links directly to the Apache 2.0
+  application license and the README's StackMFF license terms.
+- The website community section displays three equally sized QR images. The
+  Discord image updates automatically when an administrator publishes a replacement.
+- Nest RGB balancing under exposure matching and disable it when matching is
+  off. Both modes use the reference selected in the source stack. The source
+  preview marks the reference with a rounded, translucent label and regular-weight text.
+- Use the standalone Live Preview action from the render toolbar. Start Render
+  and the desktop render queue use full resolution by default.
+- Reduce preprocessing time and memory for RGB exposure balancing. Accumulate
+  channel means without converting full row strips to float32, and normalize
+  directly into the destination frame.
 - Prepare aligned source frames for Auto Background in parallel when the RAM
-  budget covers the extra decodes. CLI and Retouch respect the render thread limit.
+  budget covers the extra decodes. CLI and Retouch apply the rendering resource
+  mode and thread limit to preparation, TIFF strip decoding and native edge cleaning.
 - Measure background spill and edge occlusion with one set of distance labels
   per analysis, preserving the original pixel order within each band.
 - Reduce 16-bit aligned frames directly to quarter size during Auto Background
   edge cleaning with the native area-reduction kernel when available.
-- Nest RGB balancing under exposure matching and disable it when matching is
-  off. Both modes use the reference selected in the source stack. The source
-  preview marks the reference with a rounded, translucent label and regular-weight text.
-- Reduce preprocessing time and memory for RGB exposure balancing. Accumulate
-  channel means without converting full row strips to float32, and normalize
-  directly into the destination frame.
 - Check only surviving candidate neighborhoods once automatic defect detection
   finds sparse sites. Share those coordinates across frames and repair them in
   batches before alignment.
@@ -74,46 +105,86 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per frame. Outputs are unchanged pixel for pixel, and the render report names
   the device that ran OpenFocusAlign's warps. Without an admitted OpenCL device,
   a row-mode fusion job lends its idle workers to the warp, as it does for ECC.
+- Warp 16-bit RGB frames with Lanczos4 about twice as fast on x86-64 CPUs
+  with AVX2, as in OpenFocus B frame preparation. The native warp produces the
+  same bytes as OpenCV, checks that against OpenCV once per run, and leaves
+  every other case to OpenCV.
 - Decode TIFF pages stored as many LZW, Deflate, ZSTD or PackBits strips in
-  parallel runs of strips instead of one pool task per strip. The decoded
-  samples are the same.
+  parallel runs of strips instead of one pool task per strip. Strips stored
+  back to back are read one run at a time inside those tasks, and in the host
+  byte order each strip decodes straight into its rows. The decoded samples
+  are the same. A source descriptor carries the memory such a page needs from
+  its header, so OpenFocusAlign prepares up to four sources at a time where
+  one fitted before.
 - Hash each source file once per render when it validates aligned frames. The
   digest is reused only while the file keeps its size, write time, identity and
   change time, so a rewrite or replacement that preserves the timestamp is
   still detected.
+- Build the OpenCL programs of OpenFocus B and the deferred Lanczos4 warp
+  while the idle render child warms up, so the first render does not wait
+  for them.
+- Resolve the frames Homography defers through the exact OpenCL Lanczos4 warp
+  while ECC estimates its transforms on them, instead of warping every frame
+  on the CPU between the two steps. Outputs are unchanged pixel for pixel.
 
 ### Fixed
+- Honor the selected registration downscale width on large stacks. ECC fusion
+  stops when a frame is rejected under the strict policy.
+- Keep queued renders bound to their original sources and show the exact
+  result for each completed job. Resume dispatch when earlier work releases
+  the renderer.
+- Apply the desktop processing settings to Watch Folder Monitor and leave
+  cancelled captures eligible to retry. Reject CLI batch destinations that
+  would be scanned back into the input stack.
+- Preserve annotations in layered PSD/PSB composites and per-page metadata in
+  multi-page TIFF. Protect existing files during turntable format fallback.
+- Verify the installer download against the published size and SHA-256 before
+  launching it. Bound reads of file references supplied by projects.
+- Use render-attached focus positions for eligible CLI depth exports. Keep
+  HTML animation export memory bounded as more frames are added.
+- Show the backend-managed Discord QR code in Contact Us and the GitHub READMEs. Opening the dialog fetches the current image from the same source as the website.
 - Replace the application style sheet in place when a window applies its
   appearance. Clearing it first rebuilt Qt's style sheet machinery for every new
   window, and a later style sheet change (switching theme, for example) could
   then crash on an object that was already gone.
+- Use the exact OpenCL Lanczos4 warp and the ECC `INTER_AREA` accelerator in
+  desktop releases. Both admitted only the OpenCV 5.0.0 build, while releases
+  resolve OpenCV 4.11.0 on Python 3.12 and ran every warp and reduction on
+  the CPU. Both audited builds now pass; outputs are unchanged pixel for
+  pixel.
+- Decode a TIFF page whose compressed strips are stored out of strip order
+  with every row in place. The parallel strip decoder placed them in file
+  order.
 - Reuse ECC registration when changing fusion methods with compatible alignment
   settings and automatic defect repair. Render details report preparation,
   registration, deferred warps, fusion, finalization and dispatch/display time.
 - Match illustrated help text and diagrams to the owning window's theme.
 - Close the workspace without importing unopened tools or waiting on the UI
   thread for an idle render child to exit.
-- Release StackMFF accelerator sessions when a render ends so the next render
-  can use the freed GPU memory. Retry with smaller tiles if a GPU allocation
-  fails. Show the actual fusion device and any CPU fallback reason in render
-  and comparison results.
+- Release temporary StackMFF accelerator buffers when a render ends. Retry with
+  smaller tiles if a GPU allocation fails, and show the actual fusion device and
+  any CPU fallback reason in render and comparison results.
 - Size StackMFF V4 tiles using separate CPU inference RAM and Windows DirectML
   device memory estimates. Tile even below the size threshold when the current
   budget requires it, and replan smaller tiles if CPU memory drops during a run.
+- Prefer streamed PyTorch CUDA for StackMFF V4 with the managed Windows pack.
+  Keep luma and logits on the host, reuse the full-stack summary across two-layer
+  chunks, and use the same device budget in planning and inference. Preserve
+  V4's exported Softmax axes in TensorRT engines and show the actual inference
+  backends in neural fusion result details.
+- Warm up the StackMFF V4 CUDA worker after loading a stack or selecting V4.
+  Reuse it across nearby desktop renders so a new stack can start inference
+  without reloading the CUDA runtime.
+- Show the configured block limit and overlap alongside the grid actually used
+  when the fusion planner adjusts the tile dimensions.
 - Stop a render from failing with `partially initialized module
   'fusion_methods._openfocus_execution' has no attribute '_current'`. A worker
   could size a band job while another thread was still importing that module
   for the first time; it now proceeds as it does outside an execution job.
-
-### Fixed
-- Use only the part of an alignment area that lies on the image when the
-  selection starts left of or above it. The origin was clamped but the width
-  and height kept, so alignment looked at pixels outside the selection, and an
-  area entirely off the image became one on it. Such an area is now cleared.
-- Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
-  in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
-  signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.
-  A truncated TIFF header is now reported as not a DNG instead of raising.
+- Show files with upper-case extensions, such as `IMG_0001.JPG` and
+  `P1010001.ORF`, in the Linux system file picker. GTK matched the picker's
+  extension patterns case-sensitively, so Open frames and the other open
+  pickers hid them. Folder loading and drag and drop were not affected.
 
 ## [2.1.0] - 2026-11-29
 

@@ -28,7 +28,7 @@ OpenFocus to profesjonalna aplikacja desktopowa do wieloogniskowej fuzji obrazó
 ### Najważniejsze funkcje
 
 - **Wieloogniskowa fuzja obrazów**: wiele zdjęć o różnych punktach ostrości łączy się w jeden w pełni ostry obraz
-- **Fuzja obrazów** obejmuje stabilne metody OpenFocus A/B/C, Guided Filter, DCT, DTCWT i GFG-FGF, eksperymentalne metody StackMFF V1/V2/V3 oraz tryb tylko wyrównania
+- **Jedenaście metod fuzji**. OpenFocus A/B/C, Guided Filter, DCT, DTCWT i GFG-FGF są stabilne. StackMFF V4 jest eksperymentalny, a V1–V3 to starsze metody. Dostępny jest też tryb tylko wyrównania.
 - **Rejestracja obrazów**: ECC, homografia, homografia → ECC i szybkie wyrównanie OpenFocus
 - **Automatyczne tło**: zastąpienie niespokojnego tła ze stacku jedną prawdziwą klatką oraz pokazanie, gdzie żadna klatka nie uchwyciła sceny wyraźnie
 - **Porównanie suwakiem**: kontrola wyrównania i wyniku za pomocą przeciąganego dzielnika A/B
@@ -57,7 +57,7 @@ OpenFocus to profesjonalna aplikacja desktopowa do wieloogniskowej fuzji obrazó
 
 Stosy przezroczystych PNG można łączyć w aplikacji desktopowej, przetwarzaniu wsadowym lub wierszu poleceń, ale nie w trybie grupowym. Każda klatka musi być 8- lub 16-bitowym PNG o tych samych wymiarach i głębi, z tą samą maską alfa. Maska musi być zerowa poza jednym niepustym prostokątem i mieć stałą, niezerową nieprzezroczystość wewnątrz niego. Dopuszczalna jest częściowa przezroczystość o stałej nieprzezroczystości. Widoczny prostokąt jest łączony niezależnie, więc ukryte kolory nie wpływają na pomiar ostrości ani granice kafelków. Wyjściowy PNG zachowuje rozmiar płótna i nieprzezroczystość; ukryte kolory wyniku są zerowane. Widoki źródła i wyniku w aplikacji pokazują przezroczystość na szachownicy.
 
-Wczytaj w pełnym rozmiarze, wybierz brak wyrównania, wyłącz szybki podgląd i ROI, a następnie wyrenderuj i zapisz jako PNG. Przetwarzanie wsadowe wymaga metody fuzji i wyjścia PNG bez zapisywania wyrównanego stosu. Wyrównanie, zmiana rozmiaru i skalowanie w dół, korekcja pyłu, mapy głębi, porównanie, retusz, etykiety i paski skali nie są obsługiwane dla danych przezroczystych. Metoda, która zmienia wymiary prostokąta, jest odrzucana. Zmienne lub rozmyte maski, różne maski klatek, przezroczysty TIFF na wejściu i wyjście inne niż PNG, w tym GIF i wielostronicowy TIFF, nie są obsługiwane. CLI odrzuca również czyszczenie matrycy i mapy głębi dla przezroczystego wejścia.
+Wczytaj w pełnym rozmiarze, wybierz brak wyrównania, wyłącz ROI, a następnie wyrenderuj i zapisz jako PNG. Przetwarzanie wsadowe wymaga metody fuzji i wyjścia PNG bez zapisywania wyrównanego stosu. Wyrównanie, zmiana rozmiaru i skalowanie w dół, korekcja pyłu, mapy głębi, porównanie, retusz, etykiety i paski skali nie są obsługiwane dla danych przezroczystych. Metoda, która zmienia wymiary prostokąta, jest odrzucana. Zmienne lub rozmyte maski, różne maski klatek, przezroczysty TIFF na wejściu i wyjście inne niż PNG, w tym GIF i wielostronicowy TIFF, nie są obsługiwane. CLI odrzuca również czyszczenie matrycy i mapy głębi dla przezroczystego wejścia.
 
 Odpowiednik w CLI to `python main.py --input ./png-stack --output ./result.png --method guided_filter --align none`.
 
@@ -108,7 +108,7 @@ Przy pierwszym uruchomieniu otwiera się okno powitalne, w którym można wybra�
 2. Wybierz metodę fuzji na prawym panelu. Domyślnie wybrana jest metoda **OpenFocus B**.
 3. Wybierz metodę rejestracji; domyślnie wybrany jest **ECC**. Jeśli stos jest już wyrównany, wybierz **Bez wyrównania**
 4. W razie potrzeby zmień parametry wybranej metody
-5. *(opcjonalnie)* Otwórz **Ustawienia renderowania** i zaznacz **Szybki podgląd**, aby najpierw dobrać parametry na zmniejszonym szkicu
+5. *(opcjonalnie)* Otwórz **Podgląd na żywo** na pasku akcji, aby dostroić OpenFocus A/B/C na zmniejszonym podglądzie w kolorze
 6. Kliknij **Rozpocznij renderowanie**
 7. Wyeksportuj wynik
 
@@ -135,7 +135,7 @@ Prawy panel zawiera parametry i listy:
 
 1. **Rejestracja**: lista rozwijana metod i parametry wybranej metody
 2. **Fuzja**: lista rozwijana metod, parametry i tryb wyjścia AI
-3. **Ustawienia renderowania**: okno zawiera szybki podgląd, odwróconą kolejność klatek, dopasowanie ekspozycji, usuwanie dryfu jasności i wyostrzanie wyniku
+3. **Ustawienia renderowania**: okno zawiera odwróconą kolejność klatek, dopasowanie ekspozycji, usuwanie dryfu jasności i wyostrzanie wyniku
 4. **Przyciski akcji**: rozpoczęcie renderowania oraz przywrócenie domyślnych, ustawienia renderowania i renderowanie wszystkimi metodami
 5. **Lista obrazów źródłowych**: wczytane klatki, pola wyboru i przycisk **Sprawdź klatki**
 6. **Lista wyników**: utworzone wyniki i ich menu kontekstowe
@@ -407,7 +407,9 @@ Dodatkowe parametry otwiera **Ustawienia → Ustawienia zaawansowane → Rejestr
 
 ## 8. Metody fuzji obrazów
 
-**OpenFocus A, B i C, Guided Filter, GFG-FGF, DCT i DTCWT** to stabilne metody fuzji. Nowy profil aplikacji desktopowej domyślnie używa **OpenFocus B** z rejestracją **ECC**. Aby użyć eksperymentalnych metod fuzji (StackMFF V1/V2/V3) lub eksperymentalnych metod rejestracji, przejdź do **Ustawienia → Ustawienia zaawansowane → Ogólne** i zaznacz **Włącz funkcje eksperymentalne**. W CLI dodaj `--experimental` przy każdym uruchomieniu z eksperymentalną metodą fuzji.
+Nowy profil aplikacji desktopowej używa **OpenFocus B** z rejestracją **ECC**. W **Ustawienia → Ustawienia zaawansowane → Ogólne** wybierz **Włącz funkcje eksperymentalne** dla StackMFF V4 lub eksperymentalnej rejestracji oraz **Włącz starsze funkcje** dla StackMFF V1/V2/V3. W CLI użyj `--experimental` dla V4 i `--legacy` dla V1–V3.
+
+StackMFF V4 przetwarza obraz strumieniowo i obsługuje mieszanie ważone, wybór źródła dla każdego piksela oraz mapy głębi.
 
 ### StackMFF V3 (uczenie głębokie)
 
@@ -520,9 +522,9 @@ Naciśnij **F11** lub przycisk **Pełny ekran (F11)**, aby wykorzystać cały ek
 
 Przeciągaj obraz źródłowy lewym przyciskiem, aby przesuwać biały kwadrat inspekcji; po zwolnieniu przycisku pozostaje na miejscu. Prawe panele pokazują dokładnie ten obszar z tego samego wyrównanego stosu. Kółko zmienia powiększenie obszaru, przeciąganie prawym przyciskiem przesuwa źródło, **Ctrl+kółko** powiększa źródło, a **F** dopasowuje. Zmiana klatki źródłowej lub rozmiaru okna zachowuje zaznaczenie. **Anuluj** zatrzymuje dalszą pracę; zamknięcie czeka na bezpieczny powrót bieżącej operacji natywnej.
 
-### Szybki podgląd (szkic renderu)
+### Podgląd na żywo
 
-Dostrajanie parametrów na dużych stosach w pełnej rozdzielczości jest wolne. Otwórz **Ustawienia renderowania** i zaznacz **Szybki podgląd**, a OpenFocus najpierw wyrenderuje szkic w połowie liniowego rozmiaru (lecz nie mniejszy niż 320 px na dłuższym boku) — zwykle kilka razy szybciej, łącznie z rejestracją. Komunikat o zakończeniu (oraz podpowiedź najnowszego wyniku) pokazuje **Jakość: Podgląd**, a szkic **nie jest dodawany** do historii wyników. Odznacz pole i wyrenderuj ponownie, aby uzyskać wynik w pełnej rozdzielczości. Tryb podglądu nie dotyczy renderów ROI i nigdy nie zanieczyszcza pamięci podręcznej wyrównania w pełnej rozdzielczości.
+Wczytaj co najmniej dwa obrazy i wybierz **Podgląd na żywo** na pasku akcji. W oknie podglądu wybierz OpenFocus A, B lub C i dostosuj parametry albo zakres klatek podstosu. Wybierz **Zastosuj parametry**, aby przenieść ustawienia do obszaru roboczego, a następnie **Rozpocznij renderowanie**, aby uzyskać wynik w pełnej rozdzielczości do zapisania.
 
 ---
 
@@ -680,7 +682,7 @@ Przetwarzanie kafelkowe jest domyślnie włączone. Komunikat pod polami opisuje
 Otwierane przez **Ustawienia → Ustawienia zaawansowane → Fuzja**:
 
 - **Rozmiar kafelka (px)**: rozmiar każdego przetwarzanego kafelka (domyślnie 1024 px)
-- **Nakładka kafelków (px)**: nakładka między kafelkami dla bezszwowego mieszania (domyślnie 256 px, nie więcej niż połowa kafelka)
+- **Nakładka kafelków (px)**: nakładka między kafelkami dla bezszwowego mieszania (domyślnie 128 px, nie więcej niż połowa kafelka)
 - **Kafelkuj powyżej (px)**: rozmiar obrazu, powyżej którego włączane są kafelki (domyślnie 2048 px)
 
 Zakresy w pikselach
@@ -722,9 +724,9 @@ Planista uwzględnia fizyczne rdzenie, powinowactwo CPU i limity oraz uruchamia 
 
 ### Akceleracja GPU
 
-Dla StackMFF V1/V2/V3 zainstaluj zgodny pakiet w **Ustawienia → Składniki przyspieszania AI**. OpenFocus oferuje TensorRT i PyTorch CUDA w systemie Windows z kartą NVIDIA, PyTorch CUDA w systemie Linux z kartą NVIDIA oraz PyTorch MPS na Apple Silicon. Zależnie od urządzenia może użyć DirectML, CoreML lub CPU. Zobacz [wymagania GPU](GPU_SUPPORT.md).
+Dla StackMFF V1–V4 zainstaluj zgodny pakiet w **Ustawienia → Składniki przyspieszania AI**. OpenFocus oferuje TensorRT i PyTorch CUDA w systemie Windows z kartą NVIDIA, PyTorch CUDA w systemie Linux z kartą NVIDIA oraz PyTorch MPS na Apple Silicon. Zależnie od urządzenia może użyć DirectML, CoreML lub CPU. Zobacz [wymagania GPU](GPU_SUPPORT.md).
 
-OpenFocus B może przyspieszać przetwarzanie głębi i łączenie źródeł na zgodnym GPU OpenCL; zależnie od budżetu pamięci może używać ograniczonych etapów GPU lub wrócić do CPU. Po włączeniu akceleracji GPU OpenFocus A, OpenFocus C, Filtr sterowany, GFG-FGF, DCT i DTCWT mogą wykonywać fuzję całego obrazu na zgodnym GPU OpenCL; przy braku pamięci lub problemach z urządzeniem albo sterownikiem wracają do CPU. Eksport mapy głębi C i wyrównanie używają CPU. Zobacz [obsługę GPU](GPU_SUPPORT.md).
+OpenFocus B może przyspieszać przetwarzanie głębi i łączenie źródeł na zgodnym GPU OpenCL; zależnie od budżetu pamięci może używać ograniczonych etapów GPU lub wrócić do CPU. Po włączeniu akceleracji GPU OpenFocus A, OpenFocus C, Filtr sterowany, GFG-FGF, DCT i DTCWT mogą wykonywać fuzję całego obrazu na zgodnym GPU OpenCL; przy braku pamięci lub problemach z urządzeniem albo sterownikiem wracają do CPU. OpenFocus C może również obliczać głębię w połowie rozdzielczości na zgodnym GPU OpenCL. Zobacz [obsługę GPU](GPU_SUPPORT.md).
 
 - Przełącznik znajduje się w **Ustawienia → Akceleracja GPU**
 - Odznaczenie wymusza obsługiwane metody fuzji na CPU — przydatne przy problemach ze sterownikami GPU
@@ -871,7 +873,7 @@ openfocus describe                      # JSON: metody, parametry, możliwości,
 openfocus gui [--control] [--socket NAME] [paths…]   # uruchom aplikację desktopową
 openfocus ctl <command> [flags]          # steruj działającym oknem (patrz AGENT_CONTROL_SPEC.md)
 openfocus recipe create FILE --input … --output … [processing flags]
-openfocus recipe run FILE [--dry-run] [--experimental]  # odtwórz zapisany przepis headless
+openfocus recipe run FILE [--dry-run] [--experimental] [--legacy]  # odtwórz zapisany przepis headless
 openfocus retouch replay CHECKPOINT --base BASE --sources … --output RESULT
 ```
 
@@ -887,7 +889,7 @@ python main.py --input ./stack_folder --output ./result/fused.png
 python main.py -i ./stack_folder -o ./result/fused.png -m dtcwt -a ecc -t 8
 
 # StackMFF V3 wymuszony na CPU z niestandardowym rozmiarem kafelka
-python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --experimental
+python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --legacy
 
 # Jawna lista plików; pliki wideo są również akceptowane jako wejście
 python main.py -i img1.jpg img2.jpg img3.jpg -o fused.png -m gfgfgf
@@ -911,8 +913,12 @@ Na przykład dodaj `--align openfocus --alignment-report alignment.json` do poje
 | `--output-dir, -d` | Tryb wsadowy: łączy każdy folder wejściowy, zapisując `<folder>.png` dla każdego stosu |
 | `--resume` | Pomija folder tylko wtedy, gdy wszystkie żądane wyniki są niepustymi zwykłymi plikami; nie sprawdza treści ani parametrów |
 | `--config FILE` | Tryb wsadowy: JSON z nadpisaniami dla każdego folderu, np. `{"stackA": {"method": "openfocus_a"}}` |
-| `--method, -m` | Stabilne metody to `openfocus_a`, `openfocus_b` (domyślna), `openfocus_c`, `guided_filter`, `dct`, `dtcwt` i `gfgfgf`. Eksperymentalne metody to `stackmff`, `stackmffv2` i `stackmffv3` |
-| `--experimental` | Zezwala na użycie eksperymentalnych metod fuzji w tym uruchomieniu CLI |
+| `--method, -m` | Stabilne (`openfocus_a`, `openfocus_b`(domyślnie), `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`). Eksperymentalna (`stackmffv4`). Starsze (`stackmff`, `stackmffv2`, `stackmffv3`). |
+| `--experimental` | Włącza eksperymentalne metody fuzji. |
+| `--legacy` | Włącza starsze metody fuzji. |
+| `--native-raw`, `--native-batch-format` | Fuzja RAW w liniowej przestrzeni aparatu i opcjonalny format wyjścia wsadowego. |
+| `--temp-dir DIR` | Istniejący katalog z prawem zapisu na dane tymczasowe. |
+| `--watermark TEXT`, `--watermark-*` | Widoczny tekstowy znak wodny i opcje stylu. |
 | `--param KEY=JSON_VALUE` | Ustawia dowolny parametr fuzji; można powtarzać, nadpisuje starsze flagi |
 | `--align, -a` | `none` (domyślnie), `homography`, `ecc`, `both`, `openfocus` |
 | `--align-param KEY=JSON_VALUE` | Ustawia dowolny parametr rejestracji; można powtarzać |
@@ -964,7 +970,7 @@ openfocus recipe run line.json
 openfocus recipe run line.json --dry-run
 ```
 
-Przepis zapisuje wybraną metodę fuzji. Jeśli jest ona eksperymentalna, dodaj `--experimental` do każdego wywołania `openfocus recipe run`, również podczas próby z `--dry-run`.
+Użyj `--experimental` dla przepisów ze StackMFF V4 i `--legacy` dla V1/V2/V3, także przy `--dry-run`.
 
 `recipe create --project project.ofproj --input ./stack --output ./out/fused.tif` przechwytuje ustawienia przetwarzania projektu dla jawnie wybranych wejść; źródła projektu mogą być przeniesione. Przepisy odrzucają tymczasowe opcje, takie jak `--dry-run`, `--resume`, `--json`, `--json-progress` i `--config`, oraz wymagają, aby wyjście znajdowało się poza każdym folderem wejściowym (i różniło się od jawnie wybranego wejścia). Maska defektów jest przechowywana ścieżką względną z odciskiem SHA-256, więc brakująca lub zmieniona maska powoduje błąd uruchomienia. Edycji źródeł projektu (obrót, odbicie, pole płaskie) nie można przechwycić; najpierw wyeksportuj poprawiony stos.
 
@@ -1089,7 +1095,7 @@ Kody wyjścia: `0` — sukces, `1` — błąd przetwarzania, `2` — błąd uży
 
 #### AI niedostępne
 
-- Włącz i zatwierdź funkcje eksperymentalne w ustawieniach zaawansowanych; bez tego metody AI w aplikacji są wyłączone. Środowisko i model to osobne wymagania.
+- W ustawieniach zaawansowanych włącz funkcje eksperymentalne dla StackMFF V4 lub starsze funkcje dla V1–V3. Środowisko i model to osobne wymagania.
 - Sprawdź ONNX Runtime i dołączony model.
 - Sprawdź przez **Pomoc → Wyślij opinię → Diagnostyka → Informacje o środowisku**
 - StackMFF V3 nie wymaga torchvision
@@ -1111,7 +1117,7 @@ Kody wyjścia: `0` — sukces, `1` — błąd przetwarzania, `2` — błąd uży
 #### Wolne przetwarzanie
 
 - Do nienadzorowanego przetwarzania wsadowego wybierz tryb zasobów „Maksymalny” albo użyj filtra sterowanego / GFG-FGF zamiast metody AI
-- Zmniejsz rozdzielczość obrazów lub używaj **Szybkiego podglądu**, gdy dobierasz parametry
+- Zmniejsz rozdzielczość obrazów lub użyj opcji **Podgląd na żywo**, aby dostroić OpenFocus A/B/C
 
 #### Ostrzeżenie Windows SmartScreen przy pierwszym uruchomieniu
 

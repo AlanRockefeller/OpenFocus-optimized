@@ -1,8 +1,10 @@
 # OpenFocus website
 
-Static product site for OpenFocus with English at `/` and Simplified Chinese
-at `/zh/`. The build produces one HTML file per language with inlined CSS
-and JavaScript. A Cloudflare Worker serves the static assets and live routes.
+The OpenFocus website supports the desktop app's 12 languages. English lives
+at `/` and Simplified Chinese at `/zh/`. The other paths are `/de/`, `/es/`,
+`/fr/`, `/it/`, `/ja/`, `/ko/`, `/nl/`, `/pl/`, `/pt/` and `/ru/`. Each has a
+homepage, a `contributors/` page and a `privacy/` page with inline CSS and
+JavaScript. A Cloudflare Worker serves the static assets and live routes.
 
 Full operating manual (architecture, R2 mirror, release checklist,
 troubleshooting): [`docs/WEBSITE_OPERATIONS.md`](../docs/WEBSITE_OPERATIONS.md).
@@ -14,14 +16,16 @@ python tools/build_site.py
 ```
 
 Output goes to `site/dist/` (git-ignored). The build also writes `robots.txt`,
-`sitemap.xml`, `_headers` and a bilingual `404.html`, and derives the icon,
+`sitemap.xml`, `_headers` and localized `404.html` pages, and derives the icon,
 Open Graph image and WebP screenshots from `assets/`.
 
-The community section uses `/wechat-group.png` and `/wechat-official-account.jpg`
-for its same-origin WeChat image links. The Worker proxies both paths to the
-public QR endpoints at `https://account.openfocus.top` and serves PNG bytes at
-both URLs. Responses use `Cache-Control: no-store`. An unpublished QR returns
-`404`, and an upstream failure returns `502`.
+The community section displays three equally sized QR images. The Worker
+proxies `/wechat-group.png`, `/wechat-official-account.jpg`, and
+`/discord-qr.png` to the corresponding public QR endpoints at
+`https://account.openfocus.top`. All three serve PNG with
+`Cache-Control: no-store`. An unpublished QR returns `404`, and an upstream
+failure returns `502`. The Discord card shows an availability message when
+its image cannot load.
 
 Publish or rotate the QR codes in the account service admin console. The website
 uses the current values on subsequent requests without a site rebuild or deploy.
@@ -48,10 +52,13 @@ python -m http.server 8788 --directory site/dist
 `http://127.0.0.1:8788/` is English, `/zh/` is Chinese. This static server
 omits the Worker QR, download and API routes and the custom 404 page.
 
-## Deploy
+Use the local Worker to preview routing, language selection and custom 404 pages.
 
-Before deploying the QR routes, publish both WeChat codes in the account
-service so the live image URLs are available when the site switches over.
+```bash
+npx wrangler dev -c site/wrangler.jsonc --port 8788
+```
+
+## Deploy
 
 A production deploy needs an authenticated Cloudflare account that can reach
 the `openfocus.top` zone, the `openfocus-site` Worker, the
@@ -89,31 +96,38 @@ is absent or unavailable. The admin statistics API requires a server-only
 bearer secret. See [analytics operations](../docs/WEBSITE_OPERATIONS.md#optional-private-analytics)
 for database creation, binding, migrations, secret setup, privacy, retention and
 the limits of these counts. No analytics database ID or secret is in this repo.
-The English and Chinese home pages include a privacy section linked from the
-footer; publish it before enabling the analytics binding.
+Every homepage includes a short privacy summary at `#privacy`. The summary
+and footer both link to the full policy in the current language.
+The footer links to the application license and the [StackMFF terms in the README](../README.md#license).
 
 ## Editing
 
 | File | Holds |
 |---|---|
-| `site/site_content.py` | Copy, links and download cards; the current desktop version comes from `/api/latest` |
-| `site/template.html` | Page structure; `{{placeholders}}` resolve from the content |
+| `site/languages.json` | Language codes, native names, HTML tags and Open Graph locales |
+| `site/copy/<code>.json` | Localized copy for the home, contributor, privacy and 404 pages |
+| `site/site_content.py` | Shared links, manual URLs, download cards and command examples |
+| `site/template.html` | Shared page layout, head, navigation and footer |
+| `site/home_template.html`, `site/contributors_template.html`, `site/privacy_template.html` | The main content of each page |
 | `site/style.css` | Design tokens (light/dark), layout, responsive rules |
 | `site/app.js` | Theme, OS-aware navigation download, Linux desktop availability, copy button and menus |
-| `site/worker.js` | Language negotiation, `www` → apex, live WeChat QR routes, website downloads and mirror-only desktop updates |
+| `site/worker.js` | Language negotiation, `www` → apex, live community QR routes, website downloads and mirror-only desktop updates |
 | `site/install.sh` | macOS app installer + Linux CLI installer (`curl … | sh`, `--dry-run`) |
 | `site/install.ps1` | Windows installer (`irm … | iex`, `OPENFOCUS_DRY_RUN=1`) |
 | `site/wrangler.jsonc` | Worker name and static-asset routing |
 | `tools/build_site.py` | Build: assets, pages, sitemap, headers, 404 |
 
-Adding a language: add one dict to `LOCALES` with the same keys, rebuild. The
-language menu, `hreflang` tags and sitemap pick it up automatically.
+To add a language, add its metadata to `site/languages.json`, translate
+`site/copy/en.json` into `site/copy/<code>.json`, and provide the matching
+`docs/USER_MANUAL_<CODE>.md`. Keep the copy keys and formatting placeholders
+when translating. The Worker routes, language menu, reciprocal `hreflang`
+links and sitemap are generated from the registry.
 
 The theme button cycles through light, dark and system modes. Each selection is
 saved when browser storage is available; if storage is blocked, the selection
-and system changes still work for the current page. With JavaScript disabled,
-the English and Chinese links and all navigation links remain available,
-including on mobile screens.
+and system changes still work for the current page. The language menu works
+on mobile and without JavaScript. Selecting a language saves it in a cookie.
+With JavaScript enabled, switching languages also keeps the current section.
 
 The Worker resolves `/api/latest` and `/download/latest/*` from stable release
 metadata. The Linux x86-64 desktop download and extraction commands appear only
