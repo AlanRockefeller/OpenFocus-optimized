@@ -45,6 +45,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with AVX2, as in OpenFocus B frame preparation. The native warp produces the
   same bytes as OpenCV, checks that against OpenCV once per run, and leaves
   every other case to OpenCV.
+- Reuse pre-exposure aligned pixels from CLI fusion for Auto Background cleaning
+  when scratch space permits. Limit outline color estimation to candidate edges.
+- Reduce temporary memory for packed 16-bit RGB channel exchange with the native
+  extension. Render profiles report RAW unpacking and postprocessing separately.
 - Prepare aligned source frames for Auto Background in parallel when the RAM
   budget covers the extra decodes. CLI and Retouch respect the render thread limit.
 - Measure background spill and edge occlusion with one set of distance labels
