@@ -28,7 +28,7 @@ OpenFocus는 연구자, 엔지니어, 이미지 처리 전문가를 위해 만�
 ### 주요 기능
 
 - **다초점 이미지 합성**: 초점이 각기 다른 여러 이미지를 하나의 완전히 초점이 맞은 이미지로 결합합니다
-- **합성 알고리즘**은 안정 버전인 OpenFocus A/B/C, 가이드 필터, DCT, DTCWT, GFG-FGF와 실험적 방식인 StackMFF V1/V2/V3(딥러닝)를 포함합니다. 정합 전용 모드도 있습니다.
+- **11가지 합성 방식**. OpenFocus A/B/C, 가이드 필터, DCT, DTCWT, GFG-FGF는 안정 버전이며 StackMFF V4는 실험적, V1/V2/V3은 레거시입니다. 정합 전용 모드도 있습니다.
 - **이미지 정합**: OpenFocus(고속), ECC, 호모그래피 중 하나를 선택해 이동·회전·크기·원근 변화를 보정합니다
 - **자동 배경**: 지저분한 스택 배경을 실제 프레임 하나로 바꾸고, 어떤 프레임도 선명하게 보지 못한 곳을 표시
 - **와이프 비교 보기**: A/B 구분선 보기로 정합 상태를 확인하고 결과를 비교합니다
@@ -64,7 +64,7 @@ OpenFocus는 연구자, 엔지니어, 이미지 처리 전문가를 위해 만�
 경계에 영향을 주지 않습니다. PNG 출력은 원래 캔버스와 불투명도를 유지하고 숨은 출력 색은
 0입니다. 데스크톱 소스/결과 보기는 투명 영역을 체커보드로 표시합니다.
 
-원래 크기로 불러오고 정합 없음, 빠른 미리보기와 ROI를 끈 뒤 PNG로 렌더링해 저장하세요.
+원래 크기로 불러오고 정합 없음, ROI를 끈 뒤 PNG로 렌더링해 저장하세요.
 배치는 합성 방식과 PNG 출력이 필요하고 정합된 스택 저장은 지원하지 않습니다. 투명
 데이터에서는 정합, 크기 조정/축소, 더스트 보정, 깊이 맵, 비교, 리터치, 레이블, 스케일
 바를 쓸 수 없습니다. 사각형 크기를 바꾸는 합성 방식은 거부됩니다. 그라디언트나 페더
@@ -119,7 +119,7 @@ irm https://openfocus.top/install.ps1 | iex
 2. 오른쪽 패널에서 합성 설정을 구성합니다(기본 합성 방식은 **OpenFocus B**)
 3. **정합** 드롭다운에서 **하나만** 선택합니다(기본값은 ECC)
 4. 필요에 따라 선택한 합성 방식의 매개변수를 조정합니다
-5. *(선택 사항)* **렌더 설정**을 열고 **빠른 미리보기**를 선택해 축소된 초안으로 매개변수를 먼저 시험합니다
+5. *(선택 사항)* 작업 표시줄의 **실시간 미리보기**를 열어 축소된 컬러 영상으로 OpenFocus A/B/C를 조정합니다
 6. **렌더 시작**을 클릭해 처리를 시작합니다
 7. 결과를 내보냅니다
 
@@ -146,7 +146,7 @@ OpenFocus 인터페이스는 크게 세 영역으로 구성됩니다.
 
 1. **합성 설정**: 합성 알고리즘과 커널 크기를 선택합니다
 2. **정합 설정**: 드롭다운에서 정합 방식을 하나 고릅니다(정렬 안 함 포함)
-3. **작업 버튼**: 렌더 시작과 초기화, **렌더 설정**, 모든 방식 렌더링이 있습니다. 렌더 설정 대화상자에서 빠른 미리보기, 프레임 순서, 노출 맞춤, 밝기 드리프트 제거, 출력 선명화를 설정합니다
+3. **작업 버튼**: 렌더 시작과 초기화, **렌더 설정**, 모든 방식 렌더링이 있습니다. 렌더 설정 대화상자에서 프레임 순서, 노출 맞춤, 밝기 드리프트 제거, 출력 선명화를 설정합니다
 4. **원본 이미지 목록**: 불러온 모든 이미지의 파일 이름을 보여 줍니다
 5. **출력 목록**: 생성된 결과를 보여 줍니다
 
@@ -561,9 +561,9 @@ EXIF Orientation 태그가 있는 카메라 JPEG/TIFF 파일은 가져오기 과
 ## 8. 이미지 합성 방식
 
 안정 합성 방식은 **OpenFocus A, B, C, 가이드 필터, GFG-FGF, DCT, DTCWT**입니다. 새 데스크톱 프로필의 기본값은 **OpenFocus B**와
-**ECC** 정합입니다. 데스크톱에서 실험적 합성 방식(StackMFF V1/V2/V3)이나 실험적 정합 방식을 사용하려면
-**설정 → 고급 설정 → 일반**에서 **실험적 기능 활성화**를 선택하세요. CLI에서 실험적 합성 방식을
-쓰려면 실행할 때마다 `--experimental`을 지정하세요.
+**ECC** 정합입니다. **설정 → 고급 설정 → 일반**에서 StackMFF V4와 실험적 정합에는 **실험적 기능 활성화**, StackMFF V1/V2/V3에는 **레거시 기능 사용**을 선택하세요. CLI에서 V4에는 `--experimental`, V1–V3에는 `--legacy`를 지정하세요.
+
+StackMFF V4는 스트리밍 추론을 사용하며 가중합, 픽셀별 소스 프레임 선택, 깊이 맵을 지원합니다.
 
 ### 가이드 필터
 
@@ -724,14 +724,9 @@ EXIF Orientation 태그가 있는 카메라 JPEG/TIFF 파일은 가져오기 과
 프레임을 바꾸거나 창 크기를 조정해도 선택이 유지됩니다. 취소는 이후 작업을 멈추고,
 닫기는 현재 네이티브 작업이 안전하게 돌아올 때까지 기다립니다.
 
-### 빠른 미리보기 (초안 렌더링)
+### 실시간 미리보기
 
-큰 스택에서 전체 해상도로 매개변수를 조정하면 느립니다. **렌더 설정**을 열고
-**빠른 미리보기**를 선택하면 OpenFocus가 먼저 선형 크기의 절반(긴 변 최소 320px)으로
-초안을 렌더링합니다. 정합을 포함해 보통 몇 배 빠릅니다. 완료 메시지(및 최신 결과의
-툴팁)에는 **품질: 미리보기**가 표시되며 초안은 **출력 기록에 추가되지 않습니다**. 상자를
-해제하고 다시 렌더링하면 전체 해상도 결과가 만들어집니다. 미리보기 모드는 ROI
-렌더링에는 적용되지 않고 전체 해상도 정합 캐시를 오염시키지도 않습니다.
+이미지를 두 장 이상 불러온 뒤 작업 버튼 모음에서 **실시간 미리보기**를 선택하세요. 미리보기 창에서 OpenFocus A, B 또는 C를 선택하고 파라미터나 서브스택의 프레임 범위를 조정하세요. **파라미터 적용**을 선택해 작업 영역에 설정을 반영하고, **렌더 시작**을 눌러 저장할 수 있는 전체 해상도 결과를 만드세요.
 
 ---
 
@@ -939,7 +934,7 @@ Windows에서는 별도의 후보 버전을 준비하고 전환할 때 포터블
 **설정 → 고급 설정 → 합성**에서 접근합니다.
 
 - **타일 블록 크기**: 각 처리 타일의 크기(기본값: 1024px)
-- **타일 겹침**: 이음매 없는 혼합을 위한 타일 간 겹침(기본값: 256px)
+- **타일 겹침**: 이음매 없는 혼합을 위한 타일 간 겹침(기본값: 128 px)
 - **타일 임계값**: 이 크기를 넘는 이미지에 타일을 사용(기본값: 2048px)
 
 설정 범위(픽셀)
@@ -985,9 +980,9 @@ Windows에서는 별도의 후보 버전을 준비하고 전환할 때 포터블
 
 ### GPU 가속 토글
 
-**설정 → AI 가속 구성 요소**에서 StackMFF V1/V2/V3에 맞는 패키지를 설치할 수 있습니다. NVIDIA GPU가 있는 Windows에서는 TensorRT와 PyTorch CUDA, Linux에서는 PyTorch CUDA, Apple Silicon Mac에서는 PyTorch MPS를 제공합니다. 장치에 따라 DirectML, CoreML 또는 CPU를 사용할 수 있습니다. 자세한 내용은 [GPU 요구 사항](GPU_SUPPORT.md)을 참조하세요.
+**설정 → AI 가속 구성 요소**에서 StackMFF V1–V4에 맞는 패키지를 설치할 수 있습니다. NVIDIA GPU가 있는 Windows에서는 TensorRT와 PyTorch CUDA, Linux에서는 PyTorch CUDA, Apple Silicon Mac에서는 PyTorch MPS를 제공합니다. 장치에 따라 DirectML, CoreML 또는 CPU를 사용할 수 있습니다. 자세한 내용은 [GPU 요구 사항](GPU_SUPPORT.md)을 참조하세요.
 
-OpenFocus B는 호환 OpenCL GPU로 깊이 처리와 원본 병합을 가속할 수 있습니다. 메모리 예산에 따라 제한된 GPU 단계를 사용하거나 CPU로 전환합니다. GPU 가속을 켜면 OpenFocus A, OpenFocus C, 가이드 필터, GFG-FGF, DCT 및 DTCWT는 호환 OpenCL GPU에서 전체 이미지 합성을 수행할 수 있습니다. 메모리가 부족하거나 장치 또는 드라이버에 문제가 있으면 CPU로 전환합니다. C의 깊이 맵 내보내기와 정렬은 CPU를 사용합니다. [GPU 지원](GPU_SUPPORT.md)을 참고하세요.
+OpenFocus B는 호환 OpenCL GPU로 깊이 처리와 원본 병합을 가속할 수 있습니다. 메모리 예산에 따라 제한된 GPU 단계를 사용하거나 CPU로 전환합니다. GPU 가속을 켜면 OpenFocus A, OpenFocus C, 가이드 필터, GFG-FGF, DCT 및 DTCWT는 호환 OpenCL GPU에서 전체 이미지 합성을 수행할 수 있습니다. 메모리가 부족하거나 장치 또는 드라이버에 문제가 있으면 CPU로 전환합니다. OpenFocus C는 절반 해상도의 깊이 처리에도 호환 OpenCL GPU를 사용할 수 있습니다. [GPU 지원](GPU_SUPPORT.md)을 참고하세요.
 
 - **설정 → GPU 가속**에서 전환합니다
 - 선택을 해제하면 지원되는 합성 방식이 CPU로 강제됩니다. GPU 드라이버가 문제를 일으킬 때
@@ -1281,7 +1276,7 @@ openfocus describe                      # JSON: 방식, 매개변수, 기능, �
 openfocus gui [--control] [--socket NAME] [경로…]   # 데스크톱 앱 시작
 openfocus ctl <command> [flags]          # 실행 중인 창 제어(AGENT_CONTROL_SPEC.md)
 openfocus recipe create FILE --input … --output … [처리 옵션]
-openfocus recipe run FILE [--dry-run] [--experimental]  # 저장된 헤드리스 레시피 재생
+openfocus recipe run FILE [--dry-run] [--experimental] [--legacy]  # 저장된 헤드리스 레시피 재생
 openfocus retouch replay CHECKPOINT --base BASE --sources … --output RESULT
 ```
 
@@ -1304,7 +1299,7 @@ python main.py --input ./stack_folder --output ./result/fused.png
 python main.py -i ./stack_folder -o ./result/fused.png -m dtcwt -a ecc -t 8
 
 # StackMFF V3를 CPU로 강제하고 사용자 지정 타일 크기 사용
-python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --experimental
+python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --legacy
 
 # 파일을 명시적으로 나열. 동영상 파일도 입력으로 받습니다
 python main.py -i img1.jpg img2.jpg img3.jpg -o fused.png -m gfgfgf
@@ -1341,8 +1336,7 @@ openfocus recipe run workflow.json --dry-run
 openfocus recipe run workflow.json
 ```
 
-레시피에는 선택한 합성 방식이 저장됩니다. 실험적 합성 방식을 쓰는 레시피는 `--dry-run`으로
-확인할 때도 `openfocus recipe run`을 실행할 때마다 `--experimental`을 지정하세요.
+레시피에서 StackMFF V4를 쓸 때는 `--experimental`, V1/V2/V3을 쓸 때는 `--legacy`를 지정하세요. `--dry-run`에도 같은 옵션을 사용합니다.
 
 레시피 JSON 버전 1은 `version`, `input` 배열, `output` 또는 `output_dir`, `options`
 객체를 담습니다. 경로는 레시피 파일 기준 상대 경로이므로 옮길 때 입력도 함께 옮기세요.
@@ -1399,8 +1393,12 @@ openfocus retouch replay edits.ofretouch --base fused.png --sources frame1.png f
 | `--input, -i` | 이미지 폴더, 동영상 파일, 하나 이상의 이미지 파일, 또는 다중 페이지 TIFF |
 | `--output, -o` | 단일 스택 출력 경로(확장자가 형식 결정). `--output-dir`이 없으면 필수 |
 | `--output-dir, -d` | 배치 모드: 각 입력 폴더를 처리하고 스택마다 `<folder>.png` 기록 |
-| `--method, -m` | 안정 버전은 `openfocus_a`, `openfocus_b`(기본값), `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`. 실험적 방식은 `stackmff`, `stackmffv2`, `stackmffv3` |
-| `--experimental` | 이 CLI 실행에서 실험적 합성 방식 사용 허용 |
+| `--method, -m` | 안정 버전 (`openfocus_a`, `openfocus_b`(기본값), `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`). 실험적 방식 (`stackmffv4`). 레거시 방식 (`stackmff`, `stackmffv2`, `stackmffv3`). |
+| `--experimental` | 실험적 합성 방식을 허용합니다. |
+| `--legacy` | 레거시 합성 방식을 허용합니다. |
+| `--native-raw`, `--native-batch-format` | 카메라 선형 색 공간에서 RAW를 합성하고 일괄 출력 형식을 선택합니다. |
+| `--temp-dir DIR` | 임시 데이터를 저장할 수 있는 쓰기 가능한 기존 폴더. |
+| `--watermark TEXT`, `--watermark-*` | 표시되는 텍스트 워터마크와 스타일 옵션. |
 | `--param KEY=JSON_VALUE` | 합성 매개변수. 여러 번 지정할 수 있고 기존 전용 플래그보다 우선 |
 | `--align, -a` | `none`(기본값), `homography`, `ecc`, `openfocus`, `both` |
 | `--align-param KEY=JSON_VALUE` | 정합 매개변수. 예: `failure_policy="fail"`, `reference_frame=3` |
@@ -1530,7 +1528,7 @@ openfocus retouch replay edits.ofretouch --base fused.png --sources frame1.png f
 
 - 무인 배치에는 **최대** 리소스 모드를 쓰거나 AI 방식 대신 가이드 필터 / GFG-FGF를
   사용하세요
-- 이미지 해상도를 낮추거나 조정 중에는 **빠른 미리보기**를 사용하세요
+- 이미지 해상도를 낮추거나 **실시간 미리보기**로 OpenFocus A/B/C를 조정하세요
 
 #### Windows 첫 실행 시 SmartScreen 경고
 

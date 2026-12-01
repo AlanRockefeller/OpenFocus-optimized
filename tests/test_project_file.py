@@ -62,7 +62,6 @@ def _window(paths, folder, scale=1.0):
     w.set_registration_parameters = lambda method, values: w._registration_parameters_by_method.__setitem__(
         method, resolve_registration_parameters(method, values))
     w.slider_smooth = _Slider()
-    w.chk_quick_preview = None
     w.raw_images = [np.zeros((8, 8, 3), np.uint8) for _ in paths]
     w.image_filenames = [os.path.basename(p) for p in paths]
     w.image_source_paths = list(paths)
@@ -81,6 +80,29 @@ def _make_stack(folder, n=3):
         assert cv2.imwrite(p, np.full((8, 8, 3), i, np.uint8))
         paths.append(p)
     return paths
+
+
+def test_project_read_rejects_ordinary_file_over_size_limit(tmp_path, monkeypatch):
+    path = tmp_path / "session.ofproj"
+    path.write_text(json.dumps({"openfocus_project": 4, "sources": ["frame.png"]}), encoding="utf-8")
+    monkeypatch.setattr(project_file, "_PROJECT_JSON_LIMIT", path.stat().st_size - 1)
+    ok, error, state = project_file.validate_project(path, require_sources=False)
+    assert not ok and "byte limit" in error and state == {}
+
+
+def test_project_file_read_polls_cancellation_between_chunks(tmp_path, monkeypatch):
+    from core.registration import RegistrationCancelled
+
+    path = tmp_path / "session.ofproj"
+    path.write_bytes(b"abcdefgh")
+    monkeypatch.setattr(project_file, "_PROJECT_READ_CHUNK", 4)
+    cancelled = False
+    chunks = project_file._project_file_chunks(path, max_bytes=8, memory_factor=1,
+                                              should_cancel=lambda: cancelled)
+    assert next(chunks) == b"abcd"
+    cancelled = True
+    with pytest.raises(RegistrationCancelled):
+        next(chunks)
 
 
 def test_save_records_the_folder_of_every_frame(tmp_path, monkeypatch):
@@ -732,3 +754,37 @@ def test_save_project_refuses_to_overwrite_a_source_frame(tmp_path, recorded_pat
     assert not project_file.save_project(window, spelled)[0]
     assert open(paths[1], "rb").read() == before
     assert project_file.save_project(window, str(tmp_path / "stack" / "session.ofproj"))[0]
+
+
+def test_reparse_point_allows_cloud_files_and_rejects_redirections(tmp_path, monkeypatch):
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    reparse = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    assert not project_file._is_reparse_point(SimpleNamespace(st_file_attributes=0, st_reparse_tag=0))
+    # Known non-surrogate cloud placeholder tags are allowed.
+    for cloud_tag in (0x9000001A, 0x9000101A, 0x9000F01A, 0x80000021):
+        assert not project_file._is_reparse_point(
+            SimpleNamespace(st_file_attributes=reparse, st_reparse_tag=cloud_tag)
+        )
+    # Missing tags, symlinks, junctions, name-surrogate links, and unknown tags are rejected.
+    assert project_file._is_reparse_point(SimpleNamespace(st_file_attributes=reparse))
+    for rejected_tag in (
+        0,
+        getattr(stat_mod, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+        getattr(stat_mod, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        0xA000001D,  # IO_REPARSE_TAG_LX_SYMLINK
+        0xA0000027,  # IO_REPARSE_TAG_WCI_LINK
+        0x8000001B,  # IO_REPARSE_TAG_APPEXECLINK
+        0x80001234,  # unknown non-cloud tag
+    ):
+        assert project_file._is_reparse_point(
+            SimpleNamespace(st_file_attributes=reparse, st_reparse_tag=rejected_tag)
+        )
+
+    if os.name == "nt":
+        rel = tmp_path / "mask.png"
+        rel.write_bytes(b"png")
+        monkeypatch.chdir(tmp_path)
+        project_file._require_local_reference("mask.png")

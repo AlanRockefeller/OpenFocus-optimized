@@ -25,7 +25,7 @@ from core.algorithms import fusion_algorithms, registration_algorithms
 from core.experimental import alignment_is_experimental
 from dialogs.help import HelpDialog
 from locales import trans
-from ui import styles
+import ui.styles as styles
 from ui.context_help_diagrams import render_help_diagram
 from utils.design_tokens import RADIUS, WEIGHT, palette
 
@@ -75,7 +75,6 @@ _CONTROL_ID_TOPICS: dict[str, str] = {
     "live_preview_feather": "feather",
     "live_preview_btn_apply_render": "render_action",
     "live_preview_btn_enqueue": "render_queue",
-    "chk_quick_preview": "opt_quick_preview",
     "chk_reverse_order": "opt_reverse_order",
     "chk_exposure_match": "opt_exposure_match",
     "chk_base_correct": "opt_base_correct",

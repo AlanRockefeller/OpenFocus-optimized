@@ -187,7 +187,7 @@ import ui.styles  # noqa: E402  (import order, see above)
 from PyQt6.QtCore import QRectF  # noqa: E402
 from PyQt6.QtGui import QAction  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
-    QCheckBox, QComboBox, QListWidget, QPushButton, QRadioButton, QSlider, QWidget,
+    QComboBox, QListWidget, QPushButton, QRadioButton, QSlider, QWidget,
 )
 
 from locales import trans  # noqa: E402
@@ -365,7 +365,6 @@ def _render_window(frames):
         max(0, w.combo_fusion.findData(code)))
     w.set_alignment_method = lambda code: w.combo_align.setCurrentIndex(
         max(0, w.combo_align.findData(code)))
-    w.chk_quick_preview = QCheckBox()
     from core.algorithms import fusion_defaults, registration_defaults, get_fusion
     w.fusion_parameters_for = lambda method, depth=False: (
         {} if method == "none" else fusion_defaults(method, depth=depth))
@@ -560,8 +559,7 @@ def test_quick_preview_render_does_not_publish_its_draft(qapp, monkeypatch):
     frames = [np.zeros((60, 1400, 3), dtype=np.uint8) + i for i in range(3)]
     w = _render_window(frames)
     rm, saved = _patched_render_manager(monkeypatch, w)
-    w.chk_quick_preview.setChecked(True)
-    rm.start_render()
+    rm.start_render(preview=True)
 
     _finish_alignment(rm, w, rm.worker.args[0])
 
@@ -603,8 +601,7 @@ def test_reused_alignment_preview_displays_and_owns_draft(qapp, monkeypatch):
     aligned = _finish_alignment(manager, window, manager.worker.args[0])
     window.output_list.addItem("old output")
     window.output_list.setCurrentRow(0)
-    window.chk_quick_preview.setChecked(True)
-    assert manager.start_render() == "started"
+    assert manager.start_render(preview=True) == "started"
     assert manager._render_context["aligned"]
     assert manager.worker.kwargs["alignment"] == "none"
     draft = [image[::2, ::2].copy() for image in aligned]
@@ -733,8 +730,7 @@ def test_cancelled_render_clears_preview_mode(qapp, monkeypatch):
     frames = [np.zeros((30, 40, 3), dtype=np.uint8) for _ in range(2)]
     w = _render_window(frames)
     rm, _saved = _patched_render_manager(monkeypatch, w)
-    w.chk_quick_preview.setChecked(True)
-    rm.start_render()
+    rm.start_render(preview=True)
 
     rm.on_render_error("CANCELLED: user requested")
 
@@ -752,7 +748,12 @@ def test_render_all_queues_only_stable_methods_without_opt_in(qapp, monkeypatch)
     window.set_alignment_method('ecc')
     manager, _ = _patched_render_manager(monkeypatch, window, ai_available=True)
     started = []
-    monkeypatch.setattr(manager, 'start_render', lambda *, force_algorithm: started.append(force_algorithm))
+
+    def start_render(*, force_algorithm):
+        started.append(force_algorithm)
+        return 'started'
+
+    monkeypatch.setattr(manager, 'start_render', start_render)
     manager.start_compare_all()
     assert started == ['openfocus_a']
     assert manager._compare_queue == [
@@ -1503,8 +1504,10 @@ def _retouch_shutdown_window(monkeypatch, force):
             self._force_quit = force
             self._project_dirty = True
             self.output_manager = SimpleNamespace(
-                confirm_unexported_on_exit=lambda: record("output"))
-            self.render_manager = SimpleNamespace(cancel_storage_preflight=lambda: None, worker=None)
+                confirm_unexported_on_exit=lambda: record("output"),
+                protected_records=lambda: (),
+            )
+            self.render_manager = SimpleNamespace(cancel_pending_start=lambda: None, worker=None)
             self.usage_analytics = SimpleNamespace(shutdown=lambda: record("shutdown"))
 
         def _confirm_discard_project_changes(self, *_args):

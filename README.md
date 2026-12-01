@@ -9,7 +9,7 @@
 <p align="center"><strong>Every pixel, its sharpest frame.</strong></p>
 
 <p align="center">
-  Ten fusion algorithms, five alignment choices and a source-locked retouch workspace for macro, microscopy and industrial stacks. 16-bit end to end, a headless CLI, and a UI in twelve languages.
+  Eleven fusion algorithms, five alignment choices and a source-locked retouch workspace for macro, microscopy and industrial stacks. 16-bit end to end, a headless CLI, and a UI in twelve languages.
 </p>
 
 <p align="center">
@@ -55,7 +55,7 @@
 ## 📢 News
 
 > [!NOTE]
-> **OpenFocus 2.0.0** adds a Linux desktop build, GPU acceleration for OpenFocus A/B/C on compatible devices, and original-pixel inspection with reusable method comparisons. [Download](https://openfocus.top/#download) · [Changelog](./CHANGELOG.md#200)
+> **OpenFocus 2.1.1** adds per-frame fusion exclusion masks, OME-TIFF microscopy Z-stacks, calibrated microscope scan stitching, resumable retouch projects, calibrated depth line profiles and 32-bit float TIFF depth export, monitor ICC and mixed-profile 16-bit color management, per-channel RGB exposure balancing and automatic persistent defect repair, darktable CLI integration, Watch Folder arrival review, and the 12-language website (building on experimental StackMFF V4 introduced in 2.1.0). [Download](https://openfocus.top/#download) · [Changelog](./CHANGELOG.md#211---2026-11-30)
 
 Earlier releases are in the [Changelog](./CHANGELOG.md).
 
@@ -72,11 +72,11 @@ This is not mandatory, but highly appreciated.
 <tr>
 <td width="46%" valign="middle">
 
-### AI fusion: StackMFF V3
+### AI fusion
 
-StackMFF V3 uses AI to combine the sharpest parts of your source frames.
+StackMFF V4 blends or selects sharply focused source pixels and estimates focus depth. The demo shows StackMFF V3.
 
-[StackMFF V3 →](https://github.com/Xinzhe99/StackMFF-V3) · [Benchmark →](tools/synthetic_benchmark.py)
+[Fusion methods →](docs/FUSION_METHODS.md) · [Benchmark →](tools/synthetic_benchmark.py)
 
 </td>
 <td width="54%">
@@ -120,7 +120,7 @@ Compare methods side by side and reuse the best result or settings.
 
 ### Depth map &amp; 3D
 
-Create depth maps, calibrate physical Z, and export textured 3D surfaces.
+Create depth maps across eight depth-capable methods, calibrate physical Z, measure calibrated line profiles and step heights (CSV), export color PNG or 32-bit float TIFF depth maps, and export textured 3D OBJ surfaces.
 
 </td>
 <td width="54%">
@@ -134,7 +134,7 @@ Create depth maps, calibrate physical Z, and export textured 3D surfaces.
 
 ### Source-locked retouch
 
-Paint details from contributing source frames onto the fused result. Auto background swaps a messy stacked background for one real frame and shows where no frame saw the scene clearly.
+Paint details from contributing source frames onto the fused result, mask out unwanted regions per frame before fusion, and save resumable retouch projects with full undo/redo history. Auto background swaps a messy stacked background for one real frame and shows where no frame saw the scene clearly.
 
 </td>
 <td width="54%">
@@ -148,7 +148,7 @@ Paint details from contributing source frames onto the fused result. Auto backgr
 
 ### Batch processing
 
-Process multiple stacks at once, with optional grouped fusion for large stacks.
+Process multiple stack folders and video files (MP4, AVI, MOV, MKV, WMV, FLV, WebM) at once, with optional grouped fusion for large stacks and Watch Folder arrival review.
 
 </td>
 <td width="54%">
@@ -207,20 +207,20 @@ Control the desktop app through a token-protected local channel.
 
 **Also in the box:**
 
-- **Workflow** — stack browser, sharpness curve, original-pixel zoom and loupe, ROI and reusable settings.
-- **Microscopy** — 16-bit processing, TIFF Z-stacks, calibration and dust correction.
-- **Image formats** — supported transparent PNG stacks and ICC profile preservation.
-- **Headless CLI** — batch processing, reusable recipes, EXIF focus ordering, auto background and JSON output.
-- **Projects and recovery** — session files, undo/redo and crash recovery.
+- **Workflow** — stack browser, sharpness curve, original-pixel zoom and loupe, ROI, per-frame exclusion masks, exposure reference selection, Watch Folder arrival review, and reusable settings.
+- **Microscopy** — 16-bit processing, TIFF &amp; OME-TIFF Z-stacks, calibrated microscope scan stitching (TIFF/BigTIFF), per-channel RGB exposure balancing, automatic persistent defect repair, calibration, and dust correction.
+- **Image formats** — monitor ICC display color management, wide-gamut 16-bit mixed-profile fusion, supported transparent &amp; opaque RGBA PNG stacks, RAW/HEIC, video files, and ICC profile preservation.
+- **Headless CLI** — batch folders and video files, darktable CLI export/re-import integration, reusable recipes, EXIF focus ordering, auto background, `--experimental` / `--legacy` tiers, and JSON output.
+- **Projects and recovery** — session files, resumable retouch projects, saved per-frame exclusion masks, undo/redo, and crash recovery.
 - **Languages** — twelve UI languages with automatic locale detection.
 - **Memory** — bounded frame/tile work, disk-backed intermediates and neural models loaded only when selected.
 
 OpenFocus A, B and C, Guided Filter, GFG-FGF, DCT and DTCWT are the stable
-fusion methods. To use the experimental fusion methods (StackMFF V1/V2/V3),
-enable **Experimental features** in Advanced Settings or pass `--experimental`
-to the headless CLI.
+fusion methods. StackMFF V4 requires **Enable experimental features** in
+Advanced Settings or `--experimental` in the CLI. For StackMFF V1/V2/V3,
+choose **Enable legacy features** or pass `--legacy`.
 
-StackMFF V1/V2/V3 run with the bundled ONNX Runtime. **Settings → AI acceleration
+StackMFF V1–V4 run with the bundled ONNX Runtime. **Settings → AI acceleration
 components** can install TensorRT and PyTorch CUDA on compatible Windows NVIDIA
 systems, PyTorch CUDA on Linux NVIDIA systems, and PyTorch MPS on Apple Silicon.
 With GPU acceleration enabled, OpenFocus tries the installed native engine,
@@ -316,7 +316,7 @@ See the [CLI manual](./docs/USER_MANUAL_EN.md#14-command-line-interface).
 <a id="community"></a>
 ## Community & Support
 
-Questions, ideas or feedback? Join our [Discord community](https://discord.gg/Jamr2SR5). We reply as soon as we can; we're based in Beijing (UTC+8), so time differences may affect response times.
+Questions, ideas or feedback? Scan the Discord QR code to join our community. We reply as soon as we can from Beijing (UTC+8).
 
 - **Docs** — [User Manual](./docs/USER_MANUAL_EN.md) (twelve languages) · [Changelog](./CHANGELOG.md) · [Performance](./docs/PERFORMANCE.md) · [Fusion methods](./docs/FUSION_METHODS.md)
 - [Privacy policy](./docs/PRIVACY.md)
@@ -324,16 +324,18 @@ Questions, ideas or feedback? Join our [Discord community](https://discord.gg/Ja
 - **Feedback** — open an [issue](https://github.com/Xinzhe99/OpenFocus/issues) for bugs, ideas and algorithm work
 - **Credits** — each fusion/registration algorithm keeps its original research licence; StackMFF V3 lives at [Xinzhe99/StackMFF-V3](https://github.com/Xinzhe99/StackMFF-V3)
 
-**WeChat:** Scan to join the OpenFocus group or follow our official account.
+Scan a QR code to join the OpenFocus Discord or WeChat group, or follow our official WeChat account.
 
 <table>
   <tr>
     <th align="center">WeChat group</th>
     <th align="center">Official account</th>
+    <th align="center">Discord</th>
   </tr>
   <tr>
     <td align="center" valign="top"><img src="https://account.openfocus.top/v1/qr/wechat-group" alt="QR code for the OpenFocus WeChat group" width="260"></td>
     <td align="center" valign="top"><img src="https://account.openfocus.top/v1/qr/wechat-official-account" alt="QR code for the OpenFocus WeChat official account" width="260"></td>
+    <td align="center" valign="top"><a href="https://account.openfocus.top/v1/qr/discord"><img src="https://account.openfocus.top/v1/qr/discord" alt="QR code to join the OpenFocus Discord community" width="260"></a></td>
   </tr>
 </table>
 
@@ -353,13 +355,18 @@ Questions, ideas or feedback? Join our [Discord community](https://discord.gg/Ja
 <a id="license"></a>
 ## License
 
-The OpenFocus application is released under the [Apache License, Version 2.0](./LICENSE)
-(see [NOTICE](./NOTICE)).
-The retrained StackMFF V1/V2 wrappers and weights have separate StackMFF V3
-License 1.0 terms, which restrict redistribution, inclusion in other projects
-and commercial use without the licensor's prior written permission. The
-bundled StackMFF V3 v2.0 snapshot remains MIT licensed. See the full
-[third-party notices](./docs/THIRD_PARTY_NOTICES.md) for provenance and terms.
+The OpenFocus application is released under the [Apache License, Version 2.0](./LICENSE).
+See [NOTICE](./NOTICE). StackMFF components have their own license terms.
+
+The retrained StackMFF V1 and V2 models, weights, and associated wrapper and
+inference code are governed by the [StackMFF V3 License 1.0](./docs/THIRD_PARTY_NOTICES.md#stackmff-v3-license-10-retrained-v1v2-derivatives).
+The licensor's prior written permission is required to redistribute these
+components, including copies extracted from OpenFocus, to incorporate them into
+projects made available outside your organization, or to use them commercially.
+
+The bundled original StackMFF V3 v2.0 snapshot is licensed under MIT. See
+[THIRD_PARTY_NOTICES](./docs/THIRD_PARTY_NOTICES.md) for full provenance and
+third-party license terms.
 
 <a id="developing"></a>
 ## Developing

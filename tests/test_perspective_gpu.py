@@ -17,6 +17,7 @@ from core.registration import (
     RegistrationCancelled,
     _deferred_ecc_gpu,
     _perspective_source,
+    _prepare_and_estimate_pairs,
     deferred_ecc_warp_accelerator,
 )
 from core.source_frames import resolve_frame
@@ -191,6 +192,56 @@ def test_failed_device_check_disables_the_scope_and_reports_the_cpu_warp(monkeyp
         np.testing.assert_array_equal(warp(image), expected)
         assert backend.cpu_warps == 2 and backend._disabled
     assert backend._buffers is None
+
+
+def test_warm_programs_build_both_entries_and_leave_a_failed_check_to_the_first_warp(monkeypatch):
+    monkeypatch.setattr(cv2.ipp, 'useIPP_NotExact', lambda: False)
+
+    def admitted(self):
+        self._round_mode = lambda: 0
+        return True
+
+    built = []
+    monkeypatch.setattr(gpu.ExactPerspectiveGpu, '_initialize', admitted)
+    monkeypatch.setattr(gpu, '_verified_program',
+                        lambda cl, device, *, inverse_map=False: built.append(inverse_map))
+    assert gpu.warm_programs() is True
+    assert built == [False, True]
+
+    def failed(cl, device, *, inverse_map=False):
+        raise RuntimeError('self-check differed')
+
+    monkeypatch.setattr(gpu, '_verified_program', failed)
+    assert gpu.warm_programs() is False
+    monkeypatch.setattr(gpu.ExactPerspectiveGpu, '_initialize', lambda self: False)
+    monkeypatch.setattr(gpu, '_verified_program',
+                        lambda *args, **kwargs: pytest.fail('unexpected program build'))
+    assert gpu.warm_programs() is False
+
+
+@pytest.mark.parametrize('failure', [None, RuntimeError('compiler unavailable')])
+def test_fusion_warm_programs_build_every_program_or_reports_the_failure(monkeypatch, failure):
+    from fusion_methods import _openfocus_gpu
+
+    device, order = object(), []
+    monkeypatch.setattr(_openfocus_gpu, '_device', lambda cl: device)
+
+    def merge(cl, selected):
+        order.append('merge')
+        if failure is not None:
+            raise failure
+        return object(),
+
+    monkeypatch.setattr(_openfocus_gpu, '_get_or_build_merge_program', merge)
+    monkeypatch.setattr(_openfocus_gpu, '_get_or_build_depth_program',
+                        lambda cl, selected, context: order.append('depth'))
+    monkeypatch.setattr(gpu, 'warm_programs', lambda: order.append('warp') or True)
+    assert _openfocus_gpu.warm_programs() is (failure is None)
+    assert order == (['merge', 'depth', 'warp'] if failure is None else ['merge'])
+    monkeypatch.setattr(_openfocus_gpu, '_device', lambda cl: None)
+    monkeypatch.setattr(_openfocus_gpu, '_get_or_build_merge_program',
+                        lambda *args: pytest.fail('unexpected program build'))
+    assert _openfocus_gpu.warm_programs() is False
 
 
 def test_declined_warps_keep_the_opencv_fallback_exact_and_receive_contiguous_storage():
@@ -456,6 +507,65 @@ def test_registration_reports_the_device_that_ran_its_eager_warps(tmp_path, monk
     assert accelerated.dispatch[-1].warp == 'OpenCL: Test Device'
     for frame, reference in zip(actual, expected):
         np.testing.assert_array_equal(frame, reference)
+
+
+def test_pair_preparation_carries_the_warp_accelerator_to_its_workers():
+    def prepare(value):
+        return value, None, None, _deferred_ecc_gpu.get()
+
+    def estimate(index, previous, current):
+        return index
+
+    token = _deferred_ecc_gpu.set('accelerator')
+    try:
+        results, identities = _prepare_and_estimate_pairs(list(range(5)), prepare, estimate, 3)
+    finally:
+        _deferred_ecc_gpu.reset(token)
+    assert results == [1, 2, 3, 4] and identities == ['accelerator'] * 5
+    results, identities = _prepare_and_estimate_pairs(list(range(5)), prepare, estimate, 3)
+    assert results == [1, 2, 3, 4] and identities == [None] * 5
+
+
+def test_ecc_estimation_accelerates_the_frames_an_earlier_stage_warped_lazily(tmp_path, monkeypatch):
+    import threading
+    from core import resource_policy
+
+    snapshot = resource_policy.ResourceSnapshot(available_ram=4 * 1024 ** 3, total_ram=8 * 1024 ** 3)
+    monkeypatch.setattr(resource_policy, 'probe_memory', lambda: snapshot)
+    monkeypatch.setattr(resource_policy, 'cpu_capacity', lambda snapshot, preference: 2)
+    stack = _stack(tmp_path)
+    first = tifffile.imread(os.path.join(stack, '01.tif'))
+    move = cv2.getRotationMatrix2D((160, 120), -0.3, 0.998)
+    move[0, 2] -= 1.75
+    tifffile.imwrite(os.path.join(stack, '02.tif'),
+                     cv2.warpAffine(first, move, (320, 240), flags=cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REFLECT101), compression=None)
+    expected = ImageRegistration(method='both', downscale_width=320).process(
+        stack, output_path=None, thread_count=2)
+    built, threads = [], []
+
+    class Recorder(_Recorder):
+        def __init__(self):
+            super().__init__()
+            built.append(self)
+
+        def warp(self, *args, **kwargs):
+            threads.append(threading.current_thread())
+            return super().warp(*args, **kwargs)
+
+    monkeypatch.setattr(gpu, 'ExactPerspectiveGpu', Recorder)
+    engine = ImageRegistration(method='both', downscale_width=320, accelerate_ecc=True,
+                               defer_warps=True)
+    frames = engine.process(stack, output_path=None, thread_count=2)
+    # Both stages keep their own warps deferred. The estimation alone lends
+    # the accelerator, to the two frames Homography warped lazily, on the
+    # workers that prepare them.
+    assert [step.warp for step in engine.dispatch] == ['CPU', 'CPU']
+    assert len(built) == 1 and built[0].closed
+    assert built[0].gpu_warps == 2 and built[0]._gpu_by_method == {'homography': 2}
+    assert len(threads) == 2 and all(thread is not threading.current_thread() for thread in threads)
+    for frame, reference in zip(frames, expected):
+        np.testing.assert_array_equal(resolve_frame(frame), resolve_frame(reference))
 
 
 @pytest.mark.parametrize('method', ['ecc', 'homography'])
