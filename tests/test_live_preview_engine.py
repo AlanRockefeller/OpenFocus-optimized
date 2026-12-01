@@ -100,7 +100,8 @@ class TestProxyAcquisitionAndMemory:
                 full_bytes = 4 * 1200 * 1800 * 3
                 assert session.approx_memory_bytes < full_bytes
 
-    def test_reuses_source_frame_preview_without_full_decode(self, tmp_path: Path):
+    @pytest.mark.parametrize('size, edge', [('medium', 720), ('large', 768)])
+    def test_reuses_source_frame_preview_without_full_decode(self, tmp_path: Path, monkeypatch, size, edge):
         from core.source_frames import SourceFrame
 
         frames = _make_synthetic_focus_stack(n_frames=3, height=960, width=1440)
@@ -120,20 +121,58 @@ class TestProxyAcquisitionAndMemory:
             )
             sources.append(sf)
 
-        # Monkeypatch full_resolution to fail if ever called during proxy acquisition.
-        def _forbid_full(*_args, **_kwargs):
-            raise AssertionError("LivePreviewSession must not full-decode when preview >= target size")
+        from core import source_frames
 
-        orig = SourceFrame.full_resolution
-        SourceFrame.full_resolution = _forbid_full  # type: ignore[assignment]
-        try:
-            with LivePreviewSession(sources, size="medium", align_method="none") as session:
-                assert session.frame_count == 3
-                assert max(session.proxy_size) == PREVIEW_SIZES["medium"]
-                res = session.render(LivePreviewRequest(method="openfocus_b"))
-                assert res.image_bgr.shape[:2] == session.proxy_shape[:2]
-        finally:
-            SourceFrame.full_resolution = orig  # type: ignore[assignment]
+        def forbid_full(*_args, **_kwargs):
+            pytest.fail('A valid source preview must preclude a new decode')
+
+        monkeypatch.setattr(SourceFrame, 'full_resolution', forbid_full)
+        monkeypatch.setattr(source_frames, 'scan_source', forbid_full)
+        with LivePreviewSession(sources, size=size, align_method='none') as session:
+            assert max(session.proxy_size) == edge
+            assert session.frame_count == 3
+
+    def test_deep_stack_adapts_resolution_and_retains_every_slice(self):
+        stack = [np.full((400, 600, 3), row, np.uint8) for row in range(50)]
+        budget = 16 * 1024 * 1024
+        with LivePreviewSession(stack, size='large', align_method='none', max_cache_bytes=budget) as session:
+            assert session.frame_count == len(stack)
+            assert max(session.proxy_size) < 600
+            assert session.approx_memory_bytes <= budget
+            assert np.all(session.get_source_frame(49) == 49)
+            for method in LIVE_PREVIEW_METHODS:
+                result = session.render(LivePreviewRequest(method=method))
+                assert result.image_bgr.shape == session.proxy_shape
+                assert session.approx_memory_bytes <= budget
+
+    def test_missing_previews_serialize_full_frame_decodes(self, monkeypatch):
+        import threading
+        from core import source_frames
+
+        pixels = np.full((48, 64, 3), 512, np.uint16)
+        frames = [source_frames.SourceFrame(
+            f'frame-{index}.tif', 0, pixels.shape, pixels.dtype, None, (), preview_is_available=False)
+            for index in range(8)]
+        monkeypatch.setattr(source_frames, 'ensure_display_preview', lambda *_args, **_kwargs: None)
+        lock = threading.Lock()
+        active = 0
+        calls = []
+
+        def decode(frame, **_kwargs):
+            nonlocal active
+            with lock:
+                assert active == 0
+                active += 1
+                calls.append(frame)
+            time.sleep(.01)
+            with lock:
+                active -= 1
+            return pixels
+
+        monkeypatch.setattr(source_frames.SourceFrame, 'full_resolution', decode)
+        with LivePreviewSession(frames, size=32, align_method='none', max_workers=4) as session:
+            assert set(calls) == set(frames) and len(calls) == len(frames)
+            assert session.get_source_frame(3).shape == (24, 32, 3)
 
     def test_unicode_path_jpeg_and_png_loading(self, tmp_path: Path):
         unicode_dir = tmp_path / "测试目录_微距"
@@ -330,7 +369,7 @@ class TestFusionMethodsAndParameters:
             assert session._c_weight_levels is not None
             # Switching through all 3 methods under a tight budget evicts older caches.
             assert session._a_burt_levels is None or session._b_gray_half is None
-            assert session.approx_memory_bytes <= budget + 4 * 1024 * 1024
+            assert session.approx_memory_bytes <= budget
             # Switching back rebuilds seamlessly with accurate output.
             res_a = session.render(LivePreviewRequest(method="openfocus_a", radius=8))
             assert res_a.image_bgr.shape == session.proxy_shape
@@ -437,3 +476,184 @@ class TestLookupCancellationAndLifecycle:
             session.get_source_frame(0)
         with pytest.raises(RuntimeError):
             session.render(LivePreviewRequest(method="openfocus_b"))
+
+
+def test_registered_live_preview_extensions_render_via_descriptor(monkeypatch):
+    from dataclasses import replace
+    import sys
+    import types
+    from core import algorithms
+
+    monkeypatch.setattr(algorithms, "_FUSION", dict(algorithms._FUSION))
+    algorithms.register_fusion(
+        replace(
+            algorithms.get_fusion("openfocus_b"),
+            id="qa_preview_extension",
+            display_name="QA Preview Ext",
+        )
+    )
+
+    module = types.ModuleType("openfocus_test_custom_preview")
+    module.blend_preview = lambda fusion, images, img_resize=None, **kw: images[-1].copy()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    algorithms.register_fusion(
+        algorithms.FusionAlgorithm(
+            id="qa_custom_preview",
+            label_key="qa_custom_preview",
+            display_name="QA Custom Preview",
+            file_tag="QACustom",
+            runner="openfocus_test_custom_preview:blend_preview",
+            supports_live_preview=True,
+            manual_tiling_supported=False,
+        )
+    )
+
+    stack = _make_synthetic_focus_stack(n_frames=3, height=96, width=144)
+    with LivePreviewSession(stack, size="small", align_method="none") as session:
+        res_alias = session.render(LivePreviewRequest(method="qa_preview_extension"))
+        assert res_alias.method == "qa_preview_extension"
+        assert res_alias.image_bgr.dtype == np.uint8
+        assert res_alias.image_bgr.ndim == 3
+
+        res_custom = session.render(LivePreviewRequest(method="qa_custom_preview"))
+        assert res_custom.method == "qa_custom_preview"
+        assert res_custom.image_bgr.dtype == np.uint8
+        assert res_custom.image_bgr.shape[:2] == session.proxy_shape[:2]
+        assert res_custom.depth_histogram.size == 0
+
+
+def test_custom_preview_parameters_ranges_and_attached_depth_histogram(monkeypatch):
+    import sys
+    import types
+    from core import algorithms
+
+    monkeypatch.setattr(algorithms, "_FUSION", dict(algorithms._FUSION))
+
+    def _level_runner(fusion, images, img_resize=None, level=24, focus_callback=None, **kw):
+        h, w = images[0].shape[:2]
+        if focus_callback is not None:
+            focus_callback(np.full((h, w), float(len(images) - 1), dtype=np.float32), len(images) - 1)
+        return np.full((h, w, 3), int(level), dtype=np.uint8)
+
+    def _radius_runner(fusion, images, img_resize=None, radius=64, **kw):
+        h, w = images[0].shape[:2]
+        return np.full((h, w, 3), int(radius), dtype=np.uint8)
+
+    module = types.ModuleType("openfocus_test_custom_params_preview")
+    module.level_runner = _level_runner
+    module.radius_runner = _radius_runner
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    level_spec = algorithms.FusionAlgorithm(
+        id="qa_custom_level",
+        label_key="qa_level",
+        display_name="QA Custom Level",
+        file_tag="QALevel",
+        runner="openfocus_test_custom_params_preview:level_runner",
+        parameters=(algorithms.ParameterSpec("level", "qa_level", 24, 0, 255),),
+        depth=algorithms.DepthSpec(
+            "openfocus_test_custom_params_preview:level_runner",
+            (),
+            render_attached=True,
+        ),
+        supports_live_preview=True,
+        manual_tiling_supported=False,
+    )
+    radius_spec = algorithms.FusionAlgorithm(
+        id="qa_custom_radius",
+        label_key="qa_radius",
+        display_name="QA Custom Radius",
+        file_tag="QARadius",
+        runner="openfocus_test_custom_params_preview:radius_runner",
+        parameters=(algorithms.ParameterSpec("radius", "qa_radius", 64, 51, 128),),
+        supports_live_preview=True,
+        manual_tiling_supported=False,
+    )
+    algorithms.register_fusion(level_spec)
+    algorithms.register_fusion(radius_spec)
+
+    stack = _make_synthetic_focus_stack(n_frames=2, height=48, width=64)
+    with LivePreviewSession(stack, size="small", align_method="none") as session:
+        res = session.render(
+            LivePreviewRequest(method="qa_custom_level", parameters={"level": 196})
+        )
+        assert int(res.image_bgr[0, 0, 0]) == 196
+        np.testing.assert_allclose(res.depth_histogram, np.array([0.0, 1.0], dtype=np.float32))
+
+        for req in (
+            LivePreviewRequest(method="qa_custom_radius"),
+            LivePreviewRequest(method="qa_custom_radius", radius=64),
+            LivePreviewRequest(method="qa_custom_radius", parameters={"radius": 64}),
+        ):
+            r_res = session.render(req)
+            assert int(r_res.image_bgr[0, 0, 0]) == 64
+
+    with pytest.raises(ValueError):
+        LivePreviewRequest(method="qa_custom_radius", radius=20)
+    with pytest.raises(ValueError):
+        LivePreviewRequest(method="qa_custom_radius", parameters={"radius": 200})
+
+
+def test_choice_and_unbounded_parameter_specs_render_in_live_preview(monkeypatch):
+    import sys
+    import types
+    from core import algorithms
+
+    monkeypatch.setattr(algorithms, "_FUSION", dict(algorithms._FUSION))
+
+    def _choice_smoothing_runner(fusion, images, img_resize=None, smoothing="coarse", **kw):
+        h, w = images[0].shape[:2]
+        val = 180 if smoothing == "fine" else 60
+        return np.full((h, w, 3), val, dtype=np.uint8)
+
+    def _unbounded_radius_runner(fusion, images, img_resize=None, radius=8, **kw):
+        h, w = images[0].shape[:2]
+        return np.full((h, w, 3), int(radius), dtype=np.uint8)
+
+    module = types.ModuleType("openfocus_test_choice_unbounded")
+    module.choice_runner = _choice_smoothing_runner
+    module.unbounded_runner = _unbounded_radius_runner
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    algorithms.register_fusion(
+        algorithms.FusionAlgorithm(
+            id="qa_choice_smoothing",
+            label_key="qa_smoothing",
+            display_name="QA Choice Smoothing",
+            file_tag="QAChoice",
+            runner="openfocus_test_choice_unbounded:choice_runner",
+            parameters=(
+                algorithms.ParameterSpec(
+                    "smoothing", "qa_smoothing", "coarse", choices=("coarse", "fine")
+                ),
+            ),
+            supports_live_preview=True,
+            manual_tiling_supported=False,
+        )
+    )
+    algorithms.register_fusion(
+        algorithms.FusionAlgorithm(
+            id="qa_unbounded_radius",
+            label_key="qa_radius",
+            display_name="QA Unbounded Radius",
+            file_tag="QAUnbounded",
+            runner="openfocus_test_choice_unbounded:unbounded_runner",
+            parameters=(algorithms.ParameterSpec("radius", "qa_radius", 8),),
+            supports_live_preview=True,
+            manual_tiling_supported=False,
+        )
+    )
+
+    stack = _make_synthetic_focus_stack(n_frames=2, height=48, width=64)
+    with LivePreviewSession(stack, size="small", align_method="none") as session:
+        res_choice = session.render(
+            LivePreviewRequest(method="qa_choice_smoothing", parameters={"smoothing": "fine"})
+        )
+        assert int(res_choice.image_bgr[0, 0, 0]) == 180
+
+        for req in (
+            LivePreviewRequest(method="qa_unbounded_radius", radius=64),
+            LivePreviewRequest(method="qa_unbounded_radius", parameters={"radius": 64}),
+        ):
+            res_unbounded = session.render(req)
+            assert int(res_unbounded.image_bgr[0, 0, 0]) == 64

@@ -32,6 +32,7 @@ from utils.memory import InsufficientMemoryError
 from utils.settings_store import (get_last_dialog_dir, image_save_dir, image_save_filter,
                                   remember_image_save, set_last_dialog_dir)
 from utils.path_identity import same_path
+from utils.platform_utils import configure_native_worker_stack
 
 
 def _check_cancel(cancel):
@@ -191,6 +192,7 @@ class _Worker(QThread):
 
     def __init__(self, operation, parent=None):
         super().__init__(parent)
+        configure_native_worker_stack(self)
         self.operation = operation
         self._stop = threading.Event()
 
@@ -290,6 +292,7 @@ class MosaicDialog(QDialog):
             self.resize(1500, 900)
         self.frames = []
         self.transforms = []
+        self._placed = []
         self.items = []
         self.connected = []
         self.preview_opacities = []
@@ -897,6 +900,8 @@ class MosaicDialog(QDialog):
                 for item in self.items:
                     item.setVisible(False)
             raise
+        self._placed.extend(placements is not None or index == 0
+                            for index in range(len(old), len(self.frames)))
         self._invalidate_plan()
         self.list.setCurrentRow(len(self.frames) - 1)
         self.status.clear()
@@ -911,6 +916,7 @@ class MosaicDialog(QDialog):
         self.transforms = self._current_transforms()
         del self.frames[index]
         del self.transforms[index]
+        del self._placed[index]
         del self.connected[index]
         del self.preview_opacities[index]
         if not self.frames:
@@ -936,6 +942,7 @@ class MosaicDialog(QDialog):
             self.frames, self.grid_rows.value(), self.grid_cols.value(),
             order=self.grid_order.currentData(), direction=self.grid_direction.currentData(),
             start_corner=self.grid_corner.currentData(), overlap_pct=self.grid_overlap.value())
+        self._placed = [True] * len(self.frames)
         self.connected = [False] * len(self.frames)
         self._rebuild()
         self.status.setText(trans.t('mosaic_grid_applied'))
@@ -1010,6 +1017,7 @@ class MosaicDialog(QDialog):
         if self.worker is not None:
             return
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            self._placed[item.index] = True
             self._invalidate_plan()
             self.connected = [False] * len(self.frames)
             for index, frame in enumerate(self.frames):
@@ -1073,6 +1081,7 @@ class MosaicDialog(QDialog):
         scale = self.scale_spin.value() / 100
         a, b = scale * math.cos(angle), scale * math.sin(angle)
         self.transforms[index][:2, :2] = ((a, -b), (b, a))
+        self._placed[index] = True
         self.connected = [False] * len(self.frames)
         self._rebuild()
         self.status.setText(trans.t('mosaic_manual'))
@@ -1128,17 +1137,22 @@ class MosaicDialog(QDialog):
             return
         points = tuple(points)
         calibrated = self._scan_calibration is not None
+        use_placements = (all(camera.yaw or camera.pitch for camera in cameras[1:])
+                          if cameras else all(self._placed))
 
         def align(cancel, progress):
             return auto_align(frames, transforms, cancel, progress,
                 control_points=points, cameras=cameras, optimize_fov=optimize_fov,
-                detect_features=detect_features, overlap_only=calibrated)
+                detect_features=detect_features, overlap_only=calibrated, use_placements=use_placements)
 
         def complete(result):
             if revision != self._revision:
                 return
             self.transforms = [matrix.copy() for matrix in result.transforms]
             self.connected = list(result.connected)
+            if not cameras:
+                self._placed = [placed or connected for placed, connected in
+                                zip(self._placed, result.connected)]
             self.control_points = tuple(result.control_points)
             self._selected_points = ()
             if result.cameras:

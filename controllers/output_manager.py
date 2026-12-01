@@ -171,7 +171,7 @@ def _linear_dng_annotated_image(record, labels, state, should_cancel=None):
     display = develop_linear(image, metadata)
     check_cancel()
     annotated = labels.prepare_bgr_image('output', display, 0, output_id=record.output_id)
-    annotated = scalebar.burn(annotated, state['scale'])
+    annotated = scalebar.burn(annotated, state['scale'], strict=True)
     if state.get('watermark'):
         from utils import watermark
         annotated = watermark.burn(annotated, state['watermark'])
@@ -283,7 +283,14 @@ def registration_tooltip_lines(details):
 def fusion_device_lines(details):
     if details is None or details.device is None:
         return []
-    lines = [trans.t('info_fusion_device').format(details.device)]
+    from core.algorithms import get_fusion
+
+    try:
+        neural = get_fusion(details.algorithm).neural
+    except ValueError:
+        neural = False
+    label = 'info_inference_backend' if neural else 'info_fusion_device'
+    lines = [trans.t(label).format(details.device)]
     if details.cpu_fallback:
         lines.append(trans.t('render_gpu_cpu_fallback'))
     lines.extend(details.fallback_reasons)
@@ -304,6 +311,10 @@ def _fusion_tooltip_lines(record):
             block, overlap, count = details.tile_grid
             lines.append(trans.t('output_fusion_tiled').format(width=width, height=height))
             lines.append(trans.t('output_fusion_grid').format(block=block, overlap=overlap, count=count))
+            request = details.tile_request
+            if request is not None and request != (block, overlap):
+                lines.append(trans.t('output_fusion_tile_request').format(
+                    block=request[0], overlap=request[1]))
         method = details.algorithm
         params, options = dict(details.parameters), dict(details.options)
     else:
@@ -835,7 +846,7 @@ class OutputManager:
     def update_output_list_for_fusion(self, label: str, *, context=None,
                                       linear_dng_metadata=None, source_paths=(),
                                       fusion_details=None, registration_details=None,
-                                      source_output_names=(), source_output_ids=()) -> None:
+                                      source_output_names=(), source_output_ids=()) -> Optional[OutputRecord]:
         window = self.window
 
         image = None
@@ -857,6 +868,7 @@ class OutputManager:
             if source_output_ids:
                 record.source_output_ids = tuple(str(oid) for oid in source_output_ids)
         self._insert_output(image, label, record)
+        return record
 
     def add_batch_outputs(self, paths, watermark_baked: bool = False) -> int:
         """Append finished batch files to the output list.
@@ -1274,7 +1286,7 @@ class OutputManager:
             raise ValueError(trans.t('transparent_desktop_unsupported').format(path=path))
         if not record.annotations_baked:
             image = labels.prepare_bgr_image('output', image, 0, output_id=record.output_id)
-            image = scalebar.burn(image, cfg)
+            image = scalebar.burn(image, cfg, strict=True)
         wm_cfg = state.get('watermark')
         if wm_cfg:
             from utils import watermark
@@ -1484,7 +1496,7 @@ class OutputManager:
             image = labels.prepare_bgr_image(
                 "output", image, 0, output_id=record.output_id)
             image = scalebar.burn(
-                image, scalebar.export_cfg(self.window, record=record))
+                image, scalebar.export_cfg(self.window, record=record), strict=True)
         if wm_cfg is not None:
             image = watermark.burn(image, wm_cfg)
         if alpha is not None:
@@ -1664,10 +1676,9 @@ class OutputManager:
     # ------------------------------------------------------------------
     # Context menu & list operations
     # ------------------------------------------------------------------
-    def _prepare_output_context_selection(self, position: QPoint):
-        """Select the right-click target without collapsing a multi-selection."""
+    def _ensure_output_context_selection(self, target_item) -> None:
+        """Select *target_item* without collapsing an existing multi-selection."""
         window = self.window
-        target_item = window.output_list.itemAt(position)
         if target_item is not None:
             if not target_item.isSelected():
                 window.output_list.clearSelection()
@@ -1676,7 +1687,61 @@ class OutputManager:
             # collapses it to the right-clicked row.
             window.output_list.setCurrentItem(
                 target_item, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _prepare_output_context_selection(self, position: QPoint):
+        """Select the right-click target without collapsing a multi-selection."""
+        target_item = self.window.output_list.itemAt(position)
+        self._ensure_output_context_selection(target_item)
         return target_item
+
+    def _displayed_output_item(self):
+        """Return the ``output_list`` item currently shown on the result canvas."""
+        window = self.window
+        lbl_result = getattr(window, "lbl_result_img", None)
+        if (
+            lbl_result is None
+            or getattr(lbl_result, "roi_mode", False)
+            or getattr(lbl_result, "align_roi_mode", False)
+        ):
+            return None
+        if hasattr(lbl_result, "_base_pixmap"):
+            base_pixmap = lbl_result._base_pixmap
+            if base_pixmap is None or base_pixmap.isNull():
+                return None
+        else:
+            pixmap = lbl_result.pixmap() if hasattr(lbl_result, "pixmap") else None
+            if pixmap is None or pixmap.isNull():
+                return None
+
+        output_list = getattr(window, "output_list", None)
+        if output_list is None or output_list.count() == 0:
+            return None
+
+        current_item = output_list.currentItem()
+        fusion_result = getattr(window, "fusion_result", None)
+        if fusion_result is not None:
+            current_record = self.record_for_item(current_item) if current_item is not None else None
+            if current_record is not None and current_record.image is fusion_result:
+                return current_item
+            fusion_results = getattr(window, "fusion_results", ())
+            for row in range(output_list.count()):
+                item = output_list.item(row)
+                record = self.record_for_item(item)
+                if record is not None and record.image is fusion_result:
+                    return item
+                if 0 <= row < len(fusion_results) and fusion_results[row] is fusion_result:
+                    return item
+            return current_item
+
+        if current_item is not None:
+            current_record = self.record_for_item(current_item)
+            if (
+                current_record is not None
+                and current_record.kind == "aligned"
+                and getattr(window, "registration_results", None)
+            ):
+                return current_item
+        return None
 
     def stackable_selected_records(self, target_item=None) -> list[OutputRecord]:
         """Selected image-bearing output records in chronological (oldest-first) order."""
@@ -1711,9 +1776,10 @@ class OutputManager:
             interactive=interactive,
         )
 
-    def _build_output_context_menu(self, target_item) -> QMenu:
+    def _build_output_context_menu(self, target_item, *, parent=None,
+                                   include_gallery: bool = False) -> QMenu:
         window = self.window
-        menu = QMenu(window.output_list)
+        menu = QMenu(parent if parent is not None else window.output_list)
         menu.setToolTipsVisible(True)
 
         # Save As and Retouch follow the right-click target; on blank space
@@ -1832,6 +1898,11 @@ class OutputManager:
         delete_action.triggered.connect(self.delete_selected_output_images)
         menu.addAction(delete_action)
 
+        if include_gallery:
+            gallery = getattr(window, "gallery_controller", None)
+            if gallery is not None and hasattr(gallery, "append_result_context_menu_actions"):
+                gallery.append_result_context_menu_actions(menu)
+
         return menu
 
     def show_output_context_menu(self, position: QPoint) -> None:
@@ -1841,6 +1912,34 @@ class OutputManager:
             menu.exec(self.window.output_list.mapToGlobal(position))
         finally:
             menu.deleteLater()
+
+    def build_result_canvas_context_menu(self) -> QMenu | None:
+        """Build the output context menu for the image currently shown on ``lbl_result_img``."""
+        target_item = self._displayed_output_item()
+        if target_item is None:
+            return None
+        self._ensure_output_context_selection(target_item)
+        lbl_result = getattr(self.window, "lbl_result_img", None)
+        menu = self._build_output_context_menu(
+            target_item, parent=lbl_result, include_gallery=True
+        )
+        menu.setObjectName("result_canvas_context_menu")
+        menu.setProperty("controlId", "result_canvas_context_menu")
+        return menu
+
+    def show_result_canvas_context_menu(self, position: QPoint) -> QMenu | None:
+        """Show the output context menu when right-clicking the fused image canvas."""
+        lbl_result = getattr(self.window, "lbl_result_img", None)
+        if lbl_result is None:
+            return None
+        menu = self.build_result_canvas_context_menu()
+        if menu is None:
+            return None
+        try:
+            menu.exec(lbl_result.mapToGlobal(position))
+        finally:
+            menu.deleteLater()
+        return menu
 
     def _sync_output_selection_after_removal(self, min_row: int) -> None:
         window = self.window
@@ -1984,7 +2083,7 @@ class OutputManager:
             if selected_filter == layered_filter:
                 window.export_manager.export_layered_tiff(record, original, file_path)
                 return
-            if selected_filter == psd_filter or os.path.splitext(file_path)[1].lower() == '.psd':
+            if selected_filter == psd_filter or os.path.splitext(file_path)[1].lower() in ('.psd', '.psb'):
                 window.export_manager.export_layered_psd(record, original, file_path)
                 return
             file_path = window.export_manager.normalize_export_path(file_path, selected_filter=selected_filter)
@@ -2438,7 +2537,7 @@ def publish_aligned_stack(window, frames, *, filenames=None, icc_profile=None,
                           source_frames=None, source_indices=None, source_revision=0,
                           linear_dng_metadata=None, alignment_options=None,
                           source_exif=b"", frame_exif=(), frame_icc_profiles=(),
-                          registration_details=None) -> None:
+                          registration_details=None) -> Optional[OutputRecord]:
     """List an aligned stack once; write its folder only on explicit export."""
     if not frames:
         return
@@ -2474,5 +2573,6 @@ def publish_aligned_stack(window, frames, *, filenames=None, icc_profile=None,
     window.output_list.set_aligned_stack_icon(item)
     window.output_manager._queue_stack_thumbnail(record, frames[0])
     window.aligned_stack_dir = None
+    return record
 
 
