@@ -3,6 +3,7 @@ import ctypes
 import math
 import os
 import sys
+import time
 from threading import Lock
 
 import cv2
@@ -121,15 +122,21 @@ BLOCK(block16_bgr_rev, ushort, convert_ushort_sat_rte, 1)
 '''
 
 
+# Windows x64 wheels whose generic CPU paths were audited against the exact
+# OpenCL kernels. Desktop releases resolve 4.11.0 with NumPy 1.x.
+_AUDITED_OPENCV = ('4.11.0', '5.0.0')
+
+
 def _cpu_contract():
     """Admit only the audited generic CPU path and its rounding semantics."""
-    if sys.platform != 'win32' or cv2.__version__ != '5.0.0':
+    version = cv2.__version__
+    if sys.platform != 'win32' or version not in _AUDITED_OPENCV:
         return False
     fields = dict(line.strip().split(':', 1) for line in cv2.getBuildInformation().splitlines()
                   if ':' in line)
     fields = {key: value.strip() for key, value in fields.items()}
     flags = fields.get('C++ flags (Release)', '').lower().split()
-    return (fields.get('Version control') == '5.0.0'
+    return (fields.get('Version control') == version
             and fields.get('Host', '').endswith('AMD64')
             and fields.get('Baseline') == 'SSE SSE2 SSE3'
             and '/cl.exe ' in fields.get('C++ Compiler', '').lower()
@@ -172,6 +179,7 @@ class ExactAreaGpu:
         self._disabled = False
         self._cl = None
         self._shape = None
+        self._vram_retry_at = 0.0
         self._buffers = self._ys = None
         self._context = None
         self._queue = None
@@ -222,8 +230,11 @@ class ExactAreaGpu:
         if unified:
             budget = int(self._device.global_mem_size) // 4
         else:
+            if time.monotonic() < self._vram_retry_at:
+                return False
             memory = _free_vram(self._device)
             if memory is None:
+                self._vram_retry_at = time.monotonic() + 2.0
                 return False
             budget = policy.vram_budget(policy.ResourceSnapshot(free_vram=memory[0], total_vram=memory[1]))
         # Charge the output and one stripe of host transfer staging. Device
@@ -290,7 +301,6 @@ class ExactAreaGpu:
                     return None
                 if self._shape != (image.shape, image.dtype, width, height):
                     if not self._workspace(image, width, height, channels, block):
-                        self._disabled = True
                         self.fell_back = True
                         return None
                 shape = (height, width) if channels == 1 else (height, width, channels)

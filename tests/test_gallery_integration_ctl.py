@@ -184,7 +184,6 @@ def integrated_window(qapp, monkeypatch, tmp_path):
     window.align_cache_enabled = False
     window.restore_last_stack = False
     window.set_alignment_method("none")
-    window.chk_quick_preview.setChecked(False)
     window.show()
     qapp.processEvents()
 
@@ -992,8 +991,12 @@ def test_hub_balance_follows_publish_and_voucher_redeem(integrated_window, monke
     hub.reject()
 
 
-def test_close_waits_for_gallery_publish_receipt(integrated_window, monkeypatch):
+@pytest.mark.parametrize('force', [False, True])
+def test_close_waits_for_gallery_publish_receipt(integrated_window, monkeypatch, force):
     from threading import Event
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication
+    from locales import trans
     from utils.gallery_client import HttpResponse
 
     window, _server, _settings, root = integrated_window
@@ -1029,15 +1032,43 @@ def test_close_waits_for_gallery_publish_receipt(integrated_window, monkeypatch)
     hub.add_publish_files([str(path)])
     hub.work_published.connect(receipts.append)
     hub.publish_btn.click()
+    decisions = []
+
+    def confirm(_key):
+        decisions.append(window._project_edit_revision)
+        return len(decisions) == 1
+
+    def accept_work_prompt():
+        box = QApplication.activeModalWidget()
+        assert box.text() == trans.t('msg_quit_during_render')
+        next(button for button in box.buttons() if button.text() == trans.t('btn_quit_anyway')).click()
 
     try:
         _wait_until(entered.is_set)
-        window._force_quit = True
+        assert window._has_work_in_flight()
+        window._force_quit = force
+        if not force:
+            window._mark_project_dirty()
+            monkeypatch.setattr(window, '_confirm_discard_project_changes', confirm)
+            QTimer.singleShot(0, accept_work_prompt)
         assert not window.close()
         assert window.isVisible() and hub.isVisible()
+        assert not window.isEnabled() and not hub.isEnabled()
+        assert not getattr(window.render_manager, '_closing', False)
+        if not force:
+            # An already queued workspace change arrives while the upload drains.
+            window._mark_project_dirty()
         assert not receipts
         release.set()
-        _wait_until(lambda: not window.isVisible())
+        if force:
+            _wait_until(lambda: not window.isVisible())
+        else:
+            _wait_until(lambda: len(decisions) == 2)
+            assert decisions[1] == decisions[0] + 1
+            assert window.isVisible() and window.isEnabled() and hub.isEnabled()
+            assert window._project_dirty and not window._shutting_down
+            assert not getattr(window.render_manager, '_closing', False)
+            assert not window.render_queue.is_paused()
         assert [receipt["work"]["id"] for receipt in receipts] == ["published-work"]
         assert authorization == ["Bearer tok_alpha"]
     finally:
@@ -1389,6 +1420,10 @@ def test_controller_fluency_lifecycle_rollback_delete_screensaver_pause_and_them
 
     window, _server, _settings, _root = integrated_window
     gallery = window.gallery_controller
+    # Complete the scheduled startup before counting dialog refreshes. Startup
+    # may otherwise refresh the signed-in account during an event pump below.
+    window._gallery_start_timer.stop()
+    gallery.start(fetch_remote=False)
 
     # 1. Open screensaver pauses showcase slideshow + danmaku overlay and resumes on close.
     assert gallery.show_gallery_showcase(force=True)
@@ -1557,3 +1592,30 @@ def test_controller_fluency_lifecycle_rollback_delete_screensaver_pause_and_them
     gallery.shutdown()
     assert gallery.showcase_window is None
     assert gallery._closed is True
+
+
+def test_shutdown_honor_dialog_teardown_error_logs_honor_dialog(integrated_window, monkeypatch):
+    import controllers.gallery_controller as gc_mod
+    from PyQt6.QtWidgets import QDialog
+
+    window, _server, _settings, _tmp_path = integrated_window
+    gallery = window.gallery_controller
+
+    class _FailingHonorDialog(QDialog):
+        def reject(self):
+            raise RuntimeError("honor teardown boom")
+
+    dlg = _FailingHonorDialog()
+    gallery._honor_dialogs.append(dlg)
+
+    logged = []
+    monkeypatch.setattr(
+        gc_mod._logger,
+        "debug",
+        lambda msg, *args, **kwargs: logged.append(msg % args if args else str(msg)),
+    )
+
+    gallery.shutdown()
+    assert gallery._honor_dialogs == []
+    assert any("honor dialog" in entry.lower() for entry in logged)
+    assert all("_upload_prompt_dialog" not in entry for entry in logged)

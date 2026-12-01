@@ -191,7 +191,7 @@ class OutputListWidget(QListWidget):
                 image = labels.prepare_bgr_image(
                     'output', image, 0,
                     output_id=record.output_id if record else None)
-            image = scalebar.burn(image, scale_cfg)
+            image = scalebar.burn(image, scale_cfg, strict=True)
         from utils import watermark
         return watermark.burn(image, wm_cfg)
 
@@ -220,7 +220,9 @@ class OutputListWidget(QListWidget):
             drag = QDrag(self)
             drag.setMimeData(mime_data)
             handed_off = True
-            drag.exec(supportedActions)
+            from utils.diagnostics import suspend_native_faulthandler
+            with suspend_native_faulthandler():
+                drag.exec(supportedActions)
         finally:
             self._drag_active = False
             if not handed_off or self._drag_aborted():

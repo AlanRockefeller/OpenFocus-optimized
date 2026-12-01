@@ -28,6 +28,37 @@ def test_v3_fuses_on_cpu():
     assert float(out.mean()) > 1.0
 
 
+@pytest.mark.parametrize(('height', 'width', 'mode'), [
+    (65, 67, 'reflect'), (64, 65, 'reflect'), (65, 64, 'reflect'), (31, 67, 'edge'),
+])
+def test_v3_v4_gray_stage_pads_like_attention_runtime(height, width, mode):
+    from fusion_methods import stackmffv3, stackmffv4
+
+    rng = np.random.default_rng(437)
+    frames = [rng.integers(0, 256, (height, width), dtype=np.uint8) for _ in range(3)]
+    original = np.stack(frames)[None].astype(np.float32) / 255.0
+    padded = np.pad(original, ((0, 0), (0, 0), (0, (-height) % 64), (0, (-width) % 64)),
+                    mode=mode)
+
+    assert stackmffv4._stage_gray is stackmffv3._stage_gray
+    np.testing.assert_array_equal(stackmffv3._stage_gray(frames, None), padded)
+
+
+@pytest.mark.parametrize('weights', [WEIGHTS, 'weights/stackmff_v4_flash.onnx'])
+def test_prepared_runtime_logits_match_direct_padding_on_cpu(weights):
+    from fusion_methods import neural_runtime, stackmffv3
+
+    height, width = 67, 69
+    rng = np.random.default_rng(437)
+    frames = [rng.integers(0, 256, (height, width, 3), dtype=np.uint8) for _ in range(2)]
+    staged = stackmffv3._stage_gray(frames, None)
+    direct = neural_runtime.logits(staged[..., :height, :width], weights, 'CPU', 1)
+    prepared = neural_runtime.logits(staged, weights, 'CPU', 1)[..., :height, :width]
+
+    assert neural_runtime.actual_device() == 'CPU'
+    np.testing.assert_array_equal(prepared, direct)
+
+
 def test_both_modes_produce_a_result():
     soft = _fuse("soft")
     hard = _fuse("hard")
@@ -154,7 +185,7 @@ def test_ai_tile_progress_never_skips_ahead(monkeypatch):
 
 @pytest.mark.parametrize('shape', [(1, 1), (63, 65), (64, 64), (65, 67)])
 @pytest.mark.parametrize('grayscale', [False, True])
-def test_gray_staging_matches_single_replicate_padding(shape, grayscale):
+def test_gray_staging_matches_attention_padding(shape, grayscale):
     from fusion_methods import stackmffv3 as ai
     import cv2
     from utils.image_utils import normalize_fuse_input
@@ -169,8 +200,9 @@ def test_gray_staging_matches_single_replicate_padding(shape, grayscale):
         (frame if grayscale else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)) / np.float32(255)
         for frame in normalized
     ])[None]
-    expected = np.pad(expected, ((0, 0), (0, 0), (0, (-h) % 64),
-                                 (0, (-w) % 64)), mode='edge')
+    ph, pw = (-h) % 64, (-w) % 64
+    mode = 'reflect' if ph < h and pw < w else 'edge'
+    expected = np.pad(expected, ((0, 0), (0, 0), (0, ph), (0, pw)), mode=mode)
     actual = ai._stage_gray(frames, None)
     np.testing.assert_array_equal(actual, expected)
 

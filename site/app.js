@@ -62,35 +62,36 @@
   // Mobile navigation
   const nav = $('#nav');
   const menuBtn = $('#menu');
+  const languagePicker = $('.langs');
   if (nav && menuBtn) {
     menuBtn.addEventListener('click', () => {
       const open = nav.classList.toggle('open');
       menuBtn.setAttribute('aria-expanded', String(open));
+      if (open && languagePicker) languagePicker.open = false;
     });
-    nav.querySelectorAll('.links a').forEach((a) => {
-      a.addEventListener('click', () => {
-        nav.classList.remove('open');
-        menuBtn.setAttribute('aria-expanded', 'false');
-      });
+    const closeNav = () => {
+      nav.classList.remove('open');
+      menuBtn.setAttribute('aria-expanded', 'false');
+    };
+    nav.querySelectorAll('.links a').forEach((a) => a.addEventListener('click', closeNav));
+    languagePicker?.addEventListener('toggle', () => {
+      if (languagePicker.open) closeNav();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && nav.classList.contains('open')) {
+        closeNav();
+        menuBtn.focus();
+      }
     });
     nav.dataset.enhanced = '';
   }
 
   // Language menu
-  const langBtn = $('#langbtn');
-  const langMenu = $('#langmenu');
-  if (langBtn && langMenu) {
-    const close = () => {
-      langMenu.hidden = true;
-      langBtn.setAttribute('aria-expanded', 'false');
-    };
-    langBtn.addEventListener('click', () => {
-      const show = langMenu.hidden;
-      langMenu.hidden = !show;
-      langBtn.setAttribute('aria-expanded', String(show));
-    });
+  if (languagePicker) {
+    const summary = $('summary', languagePicker);
+    const links = languagePicker.querySelectorAll('a[hreflang]');
     const updateLanguageLinks = () => {
-      langMenu.querySelectorAll('a[hreflang]').forEach((link) => {
+      links.forEach((link) => {
         const target = new URL(link.href);
         target.hash = window.location.hash;
         link.href = target.href;
@@ -99,17 +100,14 @@
     updateLanguageLinks();
     window.addEventListener('hashchange', updateLanguageLinks);
     document.addEventListener('click', (e) => {
-      if (!langMenu.hidden && !langMenu.contains(e.target) && !langBtn.contains(e.target)) close();
+      if (languagePicker.open && !languagePicker.contains(e.target)) languagePicker.open = false;
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        close();
-        if (nav) nav.classList.remove('open');
-        if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
+      if (e.key === 'Escape' && languagePicker.open) {
+        languagePicker.open = false;
+        summary.focus();
       }
     });
-    langMenu.hidden = true;
-    langBtn.closest('.langs').dataset.enhanced = '';
   }
 
   // Hairline under the nav once the page scrolls
@@ -119,23 +117,31 @@
     onScroll();
   }
 
-  // A build-time source version may differ from the current desktop download.
-  // Show a version only after the live release metadata supplies it.
-  const applyReleaseTag = (tag) => {
-    document.querySelectorAll('[data-release-tag]').forEach((node) => {
-      node.textContent = tag + ' · ';
-    });
-  };
+  const discordQr = $('#discord-qr');
+  if (discordQr) {
+    const image = $('img', discordQr);
+    const unavailable = () => {
+      discordQr.hidden = true;
+      $('#discord-qr-unavailable').hidden = false;
+    };
+    image.addEventListener('error', unavailable, { once: true });
+    if (image.complete && !image.naturalWidth) unavailable();
+  }
 
   // Keep version labels and download cards on the current stable release.
   (async () => {
+    const releaseTags = document.querySelectorAll('[data-release-tag]');
+    if (!releaseTags.length) return;
+
     try {
       const res = await fetch('/api/latest', { headers: { accept: 'application/json' } });
       if (!res.ok) return;
       const data = await res.json();
       if (!data || typeof data.tag !== 'string' || !/^v\d+(?:\.\d+)*$/.test(data.tag) ||
           data.tag.split('.').some((part) => /^0*999999999$/.test(part)) || data.actual_tag) return;
-      applyReleaseTag(data.tag);
+      releaseTags.forEach((node) => {
+        node.textContent = data.tag + ' · ';
+      });
       const linuxStatus = $('#linux-status');
       const linuxDownload = $('#linux-download');
       if (linuxStatus && linuxDownload && data.assets && typeof data.assets === 'object') {
@@ -213,6 +219,7 @@
         const span = document.createElement('span');
         span.className = 'contrib-text';
         span.textContent = text;
+        if (table.dataset.lang !== lang) span.lang = lang;
 
         const issueLink = document.createElement('a');
         issueLink.className = 'contrib-issue';

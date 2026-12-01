@@ -9,13 +9,13 @@
 <p align="center"><strong>Każdy piksel z najostrzejszej klatki.</strong></p>
 
 <p align="center">
-  Dziesięć algorytmów fuzji, pięć opcji wyrównania (w tym brak wyrównania) i przestrzeń retuszu powiązana ze źródłami dla makrofotografii, mikroskopii i stosów przemysłowych. 16 bitów na całej ścieżce, headless CLI i interfejs w dwunastu językach.
+  Jedenaście algorytmów fuzji, pięć opcji wyrównania (w tym brak wyrównania) i przestrzeń retuszu powiązana ze źródłami dla makrofotografii, mikroskopii i stosów przemysłowych. 16 bitów na całej ścieżce, headless CLI i interfejs w dwunastu językach.
 </p>
 
 <p align="center">
   <a href="https://github.com/Xinzhe99/OpenFocus/releases"><img src="https://img.shields.io/github/v/release/Xinzhe99/OpenFocus?label=release&color=2f81f7" alt="Release"></a>
   <a href="https://github.com/Xinzhe99/OpenFocus/stargazers"><img src="https://img.shields.io/github/stars/Xinzhe99/OpenFocus?color=e3b341" alt="Stars"></a>
-  <a href="../../docs/THIRD_PARTY_NOTICES.md"><img src="https://img.shields.io/badge/license-MIT%20%2B%20model%20terms-3fb950" alt="License: MIT + model terms"></a>
+  <a href="../../docs/THIRD_PARTY_NOTICES.md"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20model%20terms-3fb950" alt="Licencja: Apache 2.0 i warunki dotyczące modeli"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
 </p>
 
@@ -55,7 +55,7 @@
 ## 📢 Aktualności
 
 > [!NOTE]
-> **[v2.0.0 jest dostępne w wersji stabilnej](https://github.com/Xinzhe99/OpenFocus/releases/tag/v2.0.0)** — Wydanie zawiera przenośne archiwum aplikacji desktopowej dla systemu Linux x86_64. Szczegóły w [historii zmian](../../CHANGELOG.md).
+> **OpenFocus 2.1.1** dodaje maski wykluczenia dla poszczególnych klatek, stosy Z OME-TIFF w mikroskopii, kalibrowane zszywanie skanów mikroskopowych, wznawialne projekty retuszu, kalibrowane profile linii głębi i eksport TIFF float32, zarządzanie barwą ICC monitora oraz 16-bitową fuzję mieszanych profili w szerokim gamucie, kanałowe wyrównanie ekspozycji RGB i automatyczną naprawę trwałych defektów, integrację CLI z darktable, sprawdzanie przychodzących plików w Folderze obserwowanym oraz stronę w 12 językach (w oparciu o eksperymentalne strumieniowe składanie StackMFF V4 z wersji 2.1.0). [Pobierz](https://openfocus.top/#download) · [Historia zmian](../../CHANGELOG.md#211---2026-11-30)
 
 Wcześniejsze wydania opisuje [historia zmian](../../CHANGELOG.md).
 
@@ -72,11 +72,11 @@ Nie jest to obowiązkowe, ale bardzo mile widziane.
 <tr>
 <td width="46%" valign="middle">
 
-### Fuzja AI: StackMFF V3 (eksperymentalna)
+### Fuzja AI
 
-StackMFF V3 wykorzystuje AI do łączenia ostrych fragmentów klatek źródłowych.
+StackMFF V4 strumieniowo wybiera lub łączy ostre piksele źródłowe i szacuje głębię ostrości. Wersja demonstracyjna prezentuje StackMFF V3.
 
-[StackMFF V3 →](https://github.com/Xinzhe99/StackMFF-V3) · [Benchmark →](../../tools/synthetic_benchmark.py)
+[Metody fuzji →](../../docs/FUSION_METHODS.md) · [Benchmark →](../../tools/synthetic_benchmark.py)
 
 </td>
 <td width="54%">
@@ -108,8 +108,6 @@ Porównuj klatkę źródłową z wynikiem fuzji za pomocą przesuwanego podział
 
 Porównuj metody obok siebie i wykorzystaj wybrany wynik lub jego ustawienia.
 
-OpenFocus A, OpenFocus B, OpenFocus C, Guided Filter, GFG-FGF, DCT i DTCWT to stabilne metody fuzji. Metody eksperymentalne (StackMFF V1/V2/V3) można włączyć w aplikacji desktopowej w **Ustawienia → Ustawienia zaawansowane… → Włącz funkcje eksperymentalne**, a w CLI bez interfejsu graficznego opcją `--experimental`.
-
 </td>
 <td width="54%">
 
@@ -122,7 +120,7 @@ OpenFocus A, OpenFocus B, OpenFocus C, Guided Filter, GFG-FGF, DCT i DTCWT to st
 
 ### Mapa głębi i 3D
 
-Twórz mapy głębi i eksportuj teksturowane powierzchnie 3D.
+Twórz mapy głębi ośmioma metodami obsługującymi głębię, kalibruj oś Z, mierz skalibrowane profile liniowe i uskoki wysokości (CSV), eksportuj kolorowe mapy PNG lub 32-bitowe float TIFF oraz teksturowane powierzchnie 3D OBJ.
 
 </td>
 <td width="54%">
@@ -136,7 +134,7 @@ Twórz mapy głębi i eksportuj teksturowane powierzchnie 3D.
 
 ### Retusz powiązany ze źródłami
 
-Retuszuj wynik pikselami z klatek źródłowych. Automatyczne tło zastępuje niespokojne tło ze stacku jedną prawdziwą klatką.
+Domalowuj detale z klatek źródłowych na wynik, maskuj niepożądane obszary dla każdej klatki przed fuzją i zapisuj wznawialne projekty retuszu z pełną historią cofania/ponawiania. Automatyczne tło zastępuje niespokojne tło ze stosu jedną prawdziwą klatką i wskazuje miejsca bez ostrej klatki.
 
 </td>
 <td width="54%">
@@ -150,7 +148,7 @@ Retuszuj wynik pikselami z klatek źródłowych. Automatyczne tło zastępuje ni
 
 ### Przetwarzanie wsadowe
 
-Przetwarzaj wiele stosów z opcjonalną fuzją grupową ograniczającą zużycie pamięci.
+Przetwarzaj jednocześnie wiele folderów stosów i plików wideo (MP4, AVI, MOV, MKV, WMV, FLV, WebM), z opcjonalną fuzją grupową oraz kontrolą napływających plików w Folderze obserwowanym.
 
 </td>
 <td width="54%">
@@ -209,14 +207,17 @@ Steruj aplikacją przez lokalny kanał agenta chroniony tokenem.
 
 **W zestawie także:**
 
-- **Przepływ pracy ze stosem ostrości** — przeglądarka stosu, krzywa ostrości, szybki podgląd, render ROI i zapamiętane ustawienia.
-- **Gotowość do mikroskopii** — 16 bitów, kalibracja TIFF, korekcja pola płaskiego i wielostronicowe stosy Z.
-- **Profile kolorów** — eksport pojedynczych obrazów zachowuje wspólny profil RGB ICC bez konwersji kolorów.
-- **Przezroczysty PNG** — łączenie i eksport zgodnych stosów z prostokątnymi maskami w pełnym rozmiarze.
-- **Headless CLI** — `openfocus` z trybem wsadowym, `--dry-run`, `--resume` i wyjściem JSON.
-- **Projekty i odzyskiwanie** — sesje `.ofproj`, odzyskiwanie po awarii oraz cofanie i ponawianie zmian.
+- **Przepływ pracy** — przeglądarka stosu, krzywa ostrości, powiększenie 1:1 i lupa, ROI, maski wykluczenia dla klatek, wybór referencji ekspozycji, sprawdzanie przychodzących plików w Folderze obserwowanym i ustawienia wielokrotnego użytku.
+- **Mikroskopia** — przetwarzanie 16-bitowe, stosy Z TIFF i OME-TIFF, kalibrowane zszywanie skanów mikroskopowych (TIFF/BigTIFF), kanałowe wyrównanie ekspozycji RGB, automatyczna naprawa trwałych defektów, kalibracja skali i korekcja kurzu.
+- **Formaty i barwa** — zarządzanie barwą ICC monitora, 16-bitowa fuzja mieszanych profili w szerokiej przestrzeni barw, przezroczyste i nieprzezroczyste stosy PNG RGBA, RAW/HEIC, pliki wideo oraz zachowanie profili ICC.
+- **Headless CLI** — przetwarzanie wsadowe folderów i wideo, integracja CLI z darktable, receptury, sortowanie po krokach ostrości EXIF, automatyczne tło, tryby `--experimental` / `--legacy` i wyjście JSON.
+- **Projekty i odzyskiwanie** — sesje `.ofproj`, wznawialne projekty retuszu, zapisane maski wykluczenia, cofanie/ponawianie oraz odzyskiwanie po awarii.
 - **Dwanaście języków interfejsu** — automatyczne wykrywanie; nowe języki można dodać w `locales/<code>.py`.
-- **Oszczędność pamięci** — sieć neuronowa jest ładowana tylko w razie potrzeby.
+- **Pamięć** — przetwarzanie klatek i kafelków w granicach budżetu, pliki tymczasowe na dysku oraz ładowanie modeli neuronowych dopiero po ich wybraniu.
+
+OpenFocus A, B i C, Guided Filter, GFG-FGF, DCT i DTCWT to stabilne metody fuzji. StackMFF V4 wymaga włączenia **Włącz funkcje eksperymentalne** w Ustawieniach zaawansowanych lub `--experimental` w CLI; StackMFF V1/V2/V3 wymagają opcji **Włącz starsze funkcje** lub `--legacy`.
+
+Modele StackMFF V1–V4 działają w oparciu o dołączone ONNX Runtime. **Ustawienia → Komponenty akceleracji AI** instaluje TensorRT i PyTorch CUDA na zgodnych systemach Windows NVIDIA, PyTorch CUDA w Linux NVIDIA oraz PyTorch MPS na Apple Silicon. Przy włączonej akceleracji GPU OpenFocus próbuje kolejno zainstalowanego silnika natywnego, dostępnego akceleratora ONNX Runtime oraz CPU; diagnostyka zapisuje faktycznie użyty silnik. Zobacz [wsparcie GPU](../GPU_SUPPORT.md).
 
 <a id="install"></a>
 ## ⬇️ Instalacja
@@ -273,7 +274,9 @@ Zobacz [podręcznik CLI](../USER_MANUAL_PL.md#14-interfejs-wiersza-poleceń).
 <a id="community"></a>
 ## Społeczność i wsparcie
 
-Masz pytania, pomysły lub uwagi? Dołącz do naszej [społeczności Discord](https://discord.gg/Jamr2SR5). Odpowiadamy tak szybko, jak to możliwe; pracujemy według czasu pekińskiego (UTC+8), więc różnica czasu może opóźnić odpowiedź.
+Masz pytania, pomysły lub uwagi? Zeskanuj kod QR, aby dołączyć do naszej społeczności na Discordzie. Odpowiadamy tak szybko, jak to możliwe, według czasu pekińskiego (UTC+8).
+
+<a href="https://account.openfocus.top/v1/qr/discord"><img src="https://account.openfocus.top/v1/qr/discord" alt="Kod QR społeczności OpenFocus na Discordzie" width="260"></a>
 
 - **Dokumentacja** — [podręcznik użytkownika](../USER_MANUAL_PL.md) (dwanaście języków) · [historia zmian](../../CHANGELOG.md) · [wydajność](../PERFORMANCE.md) · [metody fuzji](../FUSION_METHODS.md)
 - **Cytowanie** — [CITATION.cff](../../CITATION.cff); każde wydanie jest archiwizowane na Zenodo ([DOI](https://doi.org/10.5281/zenodo.23050823))
@@ -283,9 +286,11 @@ Masz pytania, pomysły lub uwagi? Dołącz do naszej [społeczności Discord](ht
 <a id="license"></a>
 ## Licencja
 
-Aplikacja OpenFocus jest udostępniana na [licencji MIT](../../LICENSE).
+Aplikacja OpenFocus jest udostępniana na [licencji Apache, wersja 2.0](../../LICENSE). Zobacz [NOTICE](../../NOTICE). Komponenty StackMFF mają odrębne warunki licencji.
 
-**Licencje StackMFF.** Nowe wagi i wrappery V1/V2 podlegają StackMFF V3 License 1.0. Kopiowanie, rozpowszechnianie, włączanie do innych projektów i użycie komercyjne wymagają uprzedniej pisemnej zgody posiadacza praw. Oryginalna dołączona wersja migawkowa StackMFF V3 v2.0 pozostaje na licencji MIT. Zobacz [informacje o oprogramowaniu stron trzecich](../../docs/THIRD_PARTY_NOTICES.md).
+Ponownie wytrenowane modele StackMFF V1 i V2, ich wagi oraz powiązany kod integracji i wnioskowania podlegają [StackMFF V3 License 1.0](../../docs/THIRD_PARTY_NOTICES.md#stackmff-v3-license-10-retrained-v1v2-derivatives). Ponowne rozpowszechnianie tych komponentów, w tym kopii wyodrębnionych z OpenFocus, włączanie ich do projektów udostępnianych poza własną organizacją oraz użycie komercyjne wymagają uprzedniej pisemnej zgody licencjodawcy.
+
+Dołączona oryginalna wersja StackMFF V3 v2.0 jest objęta licencją MIT. Pochodzenie i pełne warunki licencji opisano w [THIRD_PARTY_NOTICES](../../docs/THIRD_PARTY_NOTICES.md).
 
 <a id="developing"></a>
 ## Rozwój

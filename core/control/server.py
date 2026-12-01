@@ -263,6 +263,7 @@ class ControlServer(QObject):
         self._load_error = None
         self._load_finished = True
         self._render_id = 0
+        self._default_render_preview = False
         self._tracked_load_bound = None
         self._tracked_render_bound = None
         self._dialogs_patched = False
@@ -691,6 +692,11 @@ class ControlServer(QObject):
             if handler is None:
                 raise ControlError("not_found", f"Unknown command: {command}",
                                    f"Known commands: {', '.join(_COMMANDS)}")
+            if getattr(self.window, '_shutting_down', False) and command not in (
+                'ping', 'app.info', 'app.state', 'stack.frames', 'render.state',
+                'output.list', 'batch.state', 'dialog.list', 'ui.actions', 'ui.find', 'ui.tree',
+            ):
+                raise ControlError('busy', trans.t('msg_quit_stopping'))
             from utils.file_dialogs import control_picker_context
             with control_picker_context():
                 result = handler(args)
@@ -731,6 +737,7 @@ class ControlServer(QObject):
                 "label": fusion_label(spec),
                 "category": spec.category,
                 "experimental": spec.experimental,
+                "legacy": spec.legacy,
                 "available": not reason,
                 "unavailable_reason": reason or None,
                 "neural": spec.neural,
@@ -783,7 +790,7 @@ class ControlServer(QObject):
                 "reverse_order": bool(getattr(window, "stack_reverse_order", False)),
                 "sharpen_output": bool(getattr(window, "sharpen_output", False)),
                 "sharpen_strength": getattr(window, "sharpen_strength", DEFAULT_SHARPEN_STRENGTH),
-                "preview": bool(window.chk_quick_preview.isChecked()),
+                "preview": self._default_render_preview,
                 "thread_count": int(getattr(window, "thread_count", 0)),
                 "use_gpu": bool(getattr(window, "use_gpu", False)),
                 "tile_enabled": bool(getattr(window, "tile_enabled", True)),
@@ -1015,8 +1022,8 @@ class ControlServer(QObject):
             window.set_use_gpu(value)
             value = window.use_gpu
         elif name == "preview":
-            window.chk_quick_preview.setChecked(value)
-            value = window.chk_quick_preview.isChecked()
+            self._default_render_preview = value
+            return {"name": name, "value": value}
         elif name == "storage_directory":
             from core.frame_storage import configure_storage_directory
             try:
@@ -1043,10 +1050,7 @@ class ControlServer(QObject):
                 or getattr(manager, '_pending_storage', None) is not None):
             raise ControlError("busy", "A render is already running",
                                "Wait for render.state to leave 'rendering' or call render.cancel.")
-        preview = _boolean(args, "preview", default=False)
-        # Apply both ways: leaving an earlier preview request checked would
-        # silently turn every later "full" render into a downscaled draft.
-        self.window.chk_quick_preview.setChecked(preview)
+        preview = _boolean(args, "preview", default=self._default_render_preview)
         method = self.window.current_fusion_method()
         alignment = self.window.current_alignment_method()
         if method == "none" and alignment == "none":
@@ -1070,7 +1074,7 @@ class ControlServer(QObject):
         before = self._render_id
         try:
             status = manager.start_render(interactive=False, confirmed=confirm,
-                                          roi_choice=roi_choice)
+                                          preview=preview, roi_choice=roi_choice)
         except ValueError as error:
             raise ControlError("invalid_argument", str(error)) from error
         if status == 'preflight':
@@ -1421,6 +1425,8 @@ class ControlServer(QObject):
         dialog.destroyed.connect(forget)
         if name == "batch":
             dialog.accepted.connect(lambda d=dialog: self._start_batch(d))
+        if name in ('settings', 'batch', 'feedback', 'scalebar', 'watermark', 'converter', 'mosaic'):
+            dialog.finished.connect(dialog.deleteLater)
         self._dialogs[name] = dialog
         dialog.show()
         dialog.raise_()
@@ -1452,7 +1458,6 @@ class ControlServer(QObject):
             dialog = AdvancedSettingsDialog(window)
         elif name == "batch":
             from dialogs.batch import BatchProcessingDialog
-            dialog = BatchProcessingDialog(window)
             folders = args.get("folders")
             if folders is not None:
                 if (not isinstance(folders, list)
@@ -1460,12 +1465,13 @@ class ControlServer(QObject):
                                    for folder in folders)):
                     raise ControlError("invalid_argument",
                                        "folders must be a list of paths")
-                dialog.add_folders_to_list(folders)
             output_dir = args.get("output_dir")
+            if output_dir is not None and (not isinstance(output_dir, str) or not output_dir):
+                raise ControlError("invalid_argument", "output_dir must be a path")
+            dialog = BatchProcessingDialog(window)
+            if folders is not None:
+                dialog.add_folders_to_list(folders)
             if output_dir is not None:
-                if not isinstance(output_dir, str) or not output_dir:
-                    raise ControlError("invalid_argument",
-                                       "output_dir must be a path")
                 dialog.rb_custom_folder.setChecked(True)
                 dialog.custom_folder_path.setText(output_dir)
         elif name == "compare":
@@ -1486,12 +1492,13 @@ class ControlServer(QObject):
         elif name == "watermark":
             from dialogs.watermark import WatermarkDialog
             dialog = WatermarkDialog(window)
-            dialog.finished.connect(dialog.deleteLater)
         elif name == "converter":
             from dialogs.batch_converter import BatchConverterDialog
             dialog = BatchConverterDialog(window)
-            dialog.finished.connect(dialog.deleteLater)
-        elif name in ('dust', 'mosaic'):
+        elif name == 'mosaic':
+            from dialogs.mosaic import MosaicDialog
+            dialog = MosaicDialog(window)
+        elif name == 'dust':
             raise ControlError('invalid_argument', trans.t('development_unavailable_hint'))
         elif name == "retouch":
             dialog = self._retouch_dialog()
@@ -1763,6 +1770,8 @@ class ControlServer(QObject):
         # Let the response reach the socket before a modal exec() starts; a
         # 0 ms timer runs before the buffered write is flushed.
         def fire():
+            if sip.isdeleted(self.window) or getattr(self.window, '_shutting_down', False):
+                return
             if native_picker_active() or isinstance(QApplication.activeModalWidget(), QFileDialog):
                 QTimer.singleShot(100, fire)
                 return
@@ -1881,7 +1890,8 @@ class ControlServer(QObject):
         from PyQt6 import sip
 
         def fire(action=selected):
-            if not sip.isdeleted(action):
+            if (not sip.isdeleted(action) and not sip.isdeleted(self.window)
+                    and not getattr(self.window, '_shutting_down', False)):
                 from utils.file_dialogs import control_picker_context
                 with control_picker_context():
                     action.trigger()

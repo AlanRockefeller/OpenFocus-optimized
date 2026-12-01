@@ -15,7 +15,6 @@ from fusion_methods.stackmffv3 import (
     _blend_tile,
     _cancel,
     _read_stack,
-    _resolve_device,
     _stage_gray,
     _validate_tiles,
     normalize_mode,
@@ -46,7 +45,9 @@ def _prepare_inference(frames, model_path, use_gpu, thread_count=None,
                        resource_preference='balanced', execution_plan=None,
                        result_count=1, fixed_bytes=0):
     """Admit model loading and O(N) inference workspace for StackMFF V4."""
-    device = _resolve_device(use_gpu)
+    from fusion_methods.neural_runtime import resolve_job_device
+
+    device = resolve_job_device(use_gpu, linear_layers=True, model_path=model_path)
     return common.plan_attention_inference(
         'stackmffv4', frames, model_path, device,
         thread_count=thread_count, resource_preference=resource_preference,
@@ -59,12 +60,15 @@ def _stackmffv4_batch_impl(tiles_list, model_path, use_gpu, mode='soft',
                            resource_preference='balanced', execution_plan=None,
                            focus_callback=None, *, tile_plan=None):
     """Fuse ordered tiles for StackMFF V4 using single-scale O(N) inference."""
+    from fusion_methods import neural_runtime
+
     with common.neural_lease(tile_plan or execution_plan, should_cancel):
         _cancel(should_cancel)
         if not tiles_list:
             return []
         _validate_tiles(tiles_list)
         mode = normalize_mode(mode)
+        sigma = 0.0 if mode == 'hard' else SOFT_SIGMA
         profile = _profile()
         if tile_plan is None:
             with profile.stage('plan_attention_inference'):
@@ -75,22 +79,36 @@ def _stackmffv4_batch_impl(tiles_list, model_path, use_gpu, mode='soft',
                 profile.add('threads', 'plan_attention_inference', plan.native_threads)
         else:
             model, device, plan = model_path, tile_plan.device_kind, tile_plan
+        use_direct = neural_runtime.can_use_v4_gpu_direct(model, device)
         results = []
         for frames in tiles_list:
             _cancel(should_cancel)
             is_16bit = any(frame.dtype == np.uint16 for frame in frames)
-            with profile.stage('stage_gray'):
-                batch_input = _stage_gray(frames, should_cancel, threads=plan.native_threads)
-            with profile.stage('probabilities'):
-                probs = _probabilities(batch_input, model, device, mode, should_cancel,
-                                       plan.native_threads)
-            del batch_input
             h, w = frames[0].shape[:2]
             grayscale = frames[0].ndim == 2
-            with profile.stage('blend_tile'):
-                fused = _blend_tile(probs[0, :, :h, :w], frames, mode, should_cancel,
-                                    focus_callback, threads=plan.native_threads)
-            del probs
+            fused = None
+            if use_direct:
+                with profile.stage('v4_gpu_direct'):
+                    direct = neural_runtime.fuse_v4_native(
+                        frames, model, device, mode, sigma, should_cancel,
+                        want_focus=focus_callback is not None,
+                        threads=plan.native_threads,
+                    )
+                if direct is not None:
+                    fused, focus_map = direct
+                    if focus_callback is not None and focus_map is not None:
+                        focus_callback(focus_map, len(frames) - 1)
+            if fused is None:
+                with profile.stage('stage_gray'):
+                    batch_input = _stage_gray(frames, should_cancel, threads=plan.native_threads)
+                with profile.stage('probabilities'):
+                    probs = _probabilities(batch_input, model, device, mode, should_cancel,
+                                           plan.native_threads)
+                del batch_input
+                with profile.stage('blend_tile'):
+                    fused = _blend_tile(probs[0, :, :h, :w], frames, mode, should_cancel,
+                                        focus_callback, threads=plan.native_threads)
+                del probs
             if not is_16bit and fuse_output_dtype(frames) is np.uint8:
                 fused = np.clip(np.round(fused), 0, 255).astype(np.uint8)
             else:
