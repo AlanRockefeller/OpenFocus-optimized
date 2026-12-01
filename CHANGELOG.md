@@ -41,6 +41,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stack, and stream a TIFF or BigTIFF with physical spacing and origin.
 
 ### Changed
+- Read the next aligned frame from the scratch disk while OpenFocus B fuses
+  the current one, when memory allows. The full-frame pass of a 110-frame
+  20-megapixel stack took 36 s instead of 44 s.
 - Warp 16-bit RGB frames with Lanczos4 about twice as fast on x86-64 CPUs
   with AVX2, as in OpenFocus B frame preparation. The native warp produces the
   same bytes as OpenCV, checks that against OpenCV once per run, and leaves
