@@ -12,6 +12,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
 ### Fixed
+- Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
+  past the end of the source image, and the native call rejects arrays that are
+  not aligned to their element size.
 - Keep Batch Processing responsive when a folder or video is added while an
   earlier thumbnail is still loading. On a busy machine the finished import
   worker could be released before the dialog saw it finish, leaving the dialog
