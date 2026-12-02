@@ -42,6 +42,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   defer JIT initialization while native image kernels are available.
 - Offer smaller in-app updates from OpenFocus 2.1.1 on Windows x64, macOS with
   Apple Silicon, and Linux x86-64.
+- Warp RGB frames with Lanczos4 interpolation about 1.8x faster on CPUs with
+  AVX2, with identical pixels. On a 110-frame 20-megapixel stack this cuts
+  OpenFocus C fusion from 100 s to 78 s and the OpenFocus B snapshot from
+  129 s to 108 s.
 
 ### Fixed
 - Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
