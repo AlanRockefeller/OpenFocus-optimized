@@ -11,6 +11,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
+### Changed
+- Use direct 2D OpenCL kernels for OpenFocus C's pyramid and drop its full-size
+  horizontal buffer and one of two filter planes, about 180 MiB less GPU
+  memory for a 24-megapixel stack, with output identical to the CPU path.
+
 ### Fixed
 - Keep Batch Processing responsive when a folder or video is added while an
   earlier thumbnail is still loading. On a busy machine the finished import
