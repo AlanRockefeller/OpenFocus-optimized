@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
     QSlider,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -55,7 +56,7 @@ from ui.algorithm_parameters import AlgorithmParameterPanel
 from ui.context_help import register_help_target
 from widgets.flow_layout import FlowPanel
 from widgets.stepper import StepperSpinBox
-from widgets.workspace import WorkspaceSplitter
+from widgets.workspace import WorkspaceSplitter, bind_fullscreen_button
 from utils import colormap as cmap
 from utils.image_utils import imwrite_auto
 from utils.settings_store import get_settings, image_save_dir, remember_image_save
@@ -670,18 +671,39 @@ class DepthVisualWorker(QThread):
         target_w, target_h = s['preview_size']
         scale = min(target_w / width, target_h / height, 1.)
         w, h = max(1, int(width * scale)), max(1, int(height * scale))
-        require_memory(w * h * 96 + (index.nbytes * 6 if opts['smooth'] else 0))
-        if opts['smooth']:
-            index = smooth_index_map(index, opts['smooth'])
-        # Nearest samples preserve the actual frame positions, also at ROI edges.
-        grid = np.ix_(np.arange(h) * height // h, np.arange(w) * width // w)
-        values = index[grid]
-        if mask is not None:
-            mask = mask[grid]
-            values[~mask] = np.nan
-        if opts['overlay'] is not None:
-            opts['overlay'] = opts['overlay'][grid]
-        return _depth_color_pixels(values, mask, opts, values)
+        retained = sum(value.nbytes for value in self.cache.values() if isinstance(value, np.ndarray))
+        require_memory(retained + w * h * 96)
+        if self.isInterruptionRequested():
+            return None
+        # Downsample nearest samples before smoothing so interactive 2D previews
+        # stay bounded to viewport pixels while exports keep full resolution.
+        if (h, w) != (height, width):
+            grid = np.ix_(np.arange(h) * height // h, np.arange(w) * width // w)
+            work_index = np.asarray(index[grid], dtype=np.float32)
+            work_mask = mask[grid] if mask is not None else None
+            if opts['overlay'] is not None:
+                opts['overlay'] = opts['overlay'][grid]
+        else:
+            work_index = index
+            work_mask = mask
+        # Scale smoothing radius proportionally to preview resolution so thin
+        # structures visible in full-res smoothing are preserved at preview scale.
+        smooth_strength = int(opts['smooth'])
+        if smooth_strength > 0 and scale < 1.0:
+            smooth_strength = max(1, int(smooth_strength * scale))
+        smooth_key = (s.get('map_key'), id(mask), w, h, smooth_strength)
+        if self.cache.get('map_smooth_key') == smooth_key:
+            values = self.cache['map_smooth']
+        else:
+            if self.isInterruptionRequested():
+                return None
+            smoothed = smooth_index_map(work_index, smooth_strength)
+            values = np.where(work_mask, smoothed, np.nan) if work_mask is not None else smoothed
+            self.cache['map_smooth'] = values
+            self.cache['map_smooth_key'] = smooth_key
+        if self.isInterruptionRequested():
+            return None
+        return _depth_color_pixels(values, work_mask, opts, values)
 
     def run(self):
         from core.resource_policy import heavy_job, require_memory
@@ -695,8 +717,8 @@ class DepthVisualWorker(QThread):
                         preview = self._map_preview()
                 else:
                     preview = self._map_preview()
-                if not self.isInterruptionRequested():
-                    self.ok.emit({'preview': preview, 'cache': {}})
+                if preview is not None and not self.isInterruptionRequested():
+                    self.ok.emit({'preview': preview, 'cache': self.cache})
                 return
             with heavy_job(self.isInterruptionRequested):
                 s, cache = self.snapshot, self.cache
@@ -1052,6 +1074,8 @@ class DepthMapDialog(QDialog):
         layout.setContentsMargins(14, 10, 14, 10)
 
         splitter = WorkspaceSplitter()
+        self._splitter = splitter
+        splitter.splitterMoved.connect(lambda _pos, _idx: self._refresh_preview())
 
         # ---- preview side ----
         pv = QWidget()
@@ -1126,23 +1150,33 @@ class DepthMapDialog(QDialog):
         toolbar_3d.add(mode_wrap)
 
         self.btn_export_anaglyph = QPushButton(trans.t("depth_3d_export_anaglyph"))
+        self.btn_export_anaglyph.setObjectName("secondaryButton")
+        self.btn_export_anaglyph.setAutoDefault(False)
         self.btn_export_anaglyph.clicked.connect(self._export_anaglyph)
         toolbar_3d.add(self.btn_export_anaglyph)
 
         self.btn_export_stereo_pair = QPushButton(trans.t("depth_3d_export_stereo_pair"))
+        self.btn_export_stereo_pair.setObjectName("secondaryButton")
+        self.btn_export_stereo_pair.setAutoDefault(False)
         self.btn_export_stereo_pair.clicked.connect(self._export_stereo_pair)
         toolbar_3d.add(self.btn_export_stereo_pair)
 
         self.btn_export_turntable = QPushButton(trans.t("depth_3d_export_turntable"))
+        self.btn_export_turntable.setObjectName("secondaryButton")
+        self.btn_export_turntable.setAutoDefault(False)
         self.btn_export_turntable.clicked.connect(self._export_turntable)
         toolbar_3d.add(self.btn_export_turntable)
 
         self.btn_export_html_3d = QPushButton(trans.t("depth_3d_export_html"))
+        self.btn_export_html_3d.setObjectName("secondaryButton")
+        self.btn_export_html_3d.setAutoDefault(False)
         self.btn_export_html_3d.setToolTip(trans.t("depth_3d_export_html_hint"))
         self.btn_export_html_3d.clicked.connect(self._export_html_3d)
         toolbar_3d.add(self.btn_export_html_3d)
 
         self.btn_surface_reset = QPushButton(trans.t("depth_3d_reset"))
+        self.btn_surface_reset.setObjectName("secondaryButton")
+        self.btn_surface_reset.setAutoDefault(False)
         self.btn_surface_reset.clicked.connect(self._reset_3d_view)
         toolbar_3d.add(self.btn_surface_reset)
         surf_lay.addWidget(toolbar_3d)
@@ -1156,7 +1190,7 @@ class DepthMapDialog(QDialog):
         self.lbl_surface_state.setWordWrap(True)
         surf_lay.addWidget(self.lbl_surface_state)
 
-        # Relief + Detail compact row
+        # Relief + Detail + collapsible multi-light toggle row
         geom_row = QHBoxLayout()
         geom_row.setContentsMargins(0, 0, 0, 0)
         geom_row.setSpacing(10)
@@ -1168,6 +1202,7 @@ class DepthMapDialog(QDialog):
         self.relief_spin.setRange(1, 100)
         self.relief_spin.setSuffix(" %")
         self.relief_spin.setValue(15)
+        self.relief_spin.setMaximumWidth(116)
         self.relief_spin.setToolTip(trans.t("depth_relief_hint"))
         relief_label.setBuddy(self.relief_spin)
         self.relief_spin.valueChanged.connect(
@@ -1186,7 +1221,9 @@ class DepthMapDialog(QDialog):
         self.detail_slider.setValue(60)
         self.detail_slider.setToolTip(trans.t("depth_3d_detail_hint"))
         self.detail_value = QLabel("0.60x")
-        self.detail_value.setMinimumWidth(34)
+        self.detail_value.setMinimumWidth(
+            max(48, self.detail_value.fontMetrics().horizontalAdvance("1.00x") + 10)
+        )
         self.detail_value.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.detail_slider.sliderPressed.connect(lambda: self.surface.set_interactive(True))
@@ -1198,9 +1235,21 @@ class DepthMapDialog(QDialog):
         detail_row.addWidget(self.detail_slider, 1)
         detail_row.addWidget(self.detail_value)
         geom_row.addLayout(detail_row, 1)
+
+        self.btn_lighting_toggle = QToolButton()
+        self.btn_lighting_toggle.setObjectName("paramDisclosureButton")
+        self.btn_lighting_toggle.setCheckable(True)
+        self.btn_lighting_toggle.setChecked(False)
+        self.btn_lighting_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.btn_lighting_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.btn_lighting_toggle.setText(trans.t("depth_3d_lighting_group"))
+        self.btn_lighting_toggle.toggled.connect(self._set_lighting_expanded)
+        geom_row.addWidget(self.btn_lighting_toggle)
         surf_lay.addLayout(geom_row)
 
-        # Multi-light studio controls (2-column compact grid so left pane never overflows)
+        # Multi-light studio controls (collapsed by default so the 3D canvas leads)
         self.lighting_group = QGroupBox(trans.t("depth_3d_lighting_group"))
         light_grid = QGridLayout(self.lighting_group)
         light_grid.setContentsMargins(8, 6, 8, 6)
@@ -1213,7 +1262,9 @@ class DepthMapDialog(QDialog):
             slider.setValue(initial)
             slider.setMinimumWidth(56)
             val_lbl = QLabel(fmt_fn(initial))
-            val_lbl.setMinimumWidth(34)
+            val_lbl.setMinimumWidth(
+                max(42, val_lbl.fontMetrics().horizontalAdvance("360°") + 8)
+            )
             val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             slider.sliderPressed.connect(lambda: self.surface.set_interactive(True))
             slider.sliderReleased.connect(lambda: self.surface.set_interactive(False))
@@ -1243,10 +1294,13 @@ class DepthMapDialog(QDialog):
         _add_light_cell(2, 0, "depth_3d_light_ambient", self.light_ambient_slider, self.light_ambient_val)
 
         self.btn_light_reset = QPushButton(trans.t("depth_3d_light_reset"))
+        self.btn_light_reset.setObjectName("secondaryButton")
+        self.btn_light_reset.setAutoDefault(False)
         self.btn_light_reset.clicked.connect(self._reset_lighting)
         light_grid.addWidget(self.btn_light_reset, 2, 3, 1, 3)
         for c in (1, 4):
             light_grid.setColumnStretch(c, 1)
+        self.lighting_group.setVisible(False)
         surf_lay.addWidget(self.lighting_group)
 
         self.tabs.addTab(surf_page, trans.t("depth_tab_3d"))
@@ -1457,12 +1511,16 @@ class DepthMapDialog(QDialog):
 
         # ---- actions ----
         # Export choices live beside the preview. Compute stays within reach.
-        btns = FlowPanel(h_spacing=6, v_spacing=6)
+        footer_bar = QHBoxLayout()
+        footer_bar.setContentsMargins(0, 0, 0, 0)
+        footer_bar.setSpacing(6)
         self.compute_btn = QPushButton(trans.t("depth_compute"))
         self.compute_btn.setObjectName('primaryButton')
         self.compute_btn.setToolTip(trans.t("depth_manual_compute_hint"))
         self.compute_btn.clicked.connect(self._compute)
         self.cancel_btn = QPushButton(trans.t("btn_cancel_compute"))
+        self.cancel_btn.setObjectName("secondaryButton")
+        self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.clicked.connect(self._cancel)
         self.btn_save_color = QPushButton(trans.t("depth_save_color"))
         self.btn_save_color.clicked.connect(lambda: self._save(colorized=True))
@@ -1474,7 +1532,11 @@ class DepthMapDialog(QDialog):
         self.btn_save_html_3d = QPushButton(trans.t("depth_3d_export_html"))
         self.btn_save_html_3d.setToolTip(trans.t("depth_3d_export_html_hint"))
         self.btn_save_html_3d.clicked.connect(self._export_html_3d)
+        self.btn_fullscreen = QPushButton()
+        bind_fullscreen_button(self, self.btn_fullscreen, on_state_changed=self._on_window_state_changed)
         close_btn = QPushButton(trans.t("btn_close"))
+        close_btn.setObjectName("secondaryButton")
+        close_btn.setAutoDefault(False)
         close_btn.clicked.connect(self.reject)
         self.btn_save_indices = QPushButton(trans.t("depth_save_indices"))
         self.btn_save_render = QPushButton(trans.t("depth_save_render"))
@@ -1507,34 +1569,27 @@ class DepthMapDialog(QDialog):
         self._export_maps_card.setObjectName("card")
         maps_card_lay = QVBoxLayout(self._export_maps_card)
         maps_card_lay.setContentsMargins(12, 10, 12, 12)
-        maps_card_lay.setSpacing(8)
+        maps_card_lay.setSpacing(6)
         maps_title = QLabel(trans.t("depth_export_maps_group"), self._export_maps_card)
         maps_title.setObjectName("sectionLabel")
         maps_card_lay.addWidget(maps_title)
-        maps_grid = QGridLayout()
-        maps_grid.setContentsMargins(0, 0, 0, 0)
-        maps_grid.setHorizontalSpacing(8)
-        maps_grid.setVerticalSpacing(8)
-        maps_grid.setColumnStretch(0, 1)
-        maps_grid.setColumnStretch(1, 1)
-        for idx, btn in enumerate((
+        for btn in (
             self.btn_save_color,
             self.btn_save_raw,
             self.btn_save_indices,
             self.btn_save_render,
             self.btn_save_contrast,
             self.btn_save_physical,
-        )):
+        ):
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            maps_grid.addWidget(btn, idx // 2, idx % 2)
-        maps_card_lay.addLayout(maps_grid)
+            maps_card_lay.addWidget(btn)
         export_lay.addWidget(self._export_maps_card)
 
         self._export_mesh_card = QFrame(export_content)
         self._export_mesh_card.setObjectName("card")
         mesh_card_lay = QVBoxLayout(self._export_mesh_card)
         mesh_card_lay.setContentsMargins(12, 10, 12, 12)
-        mesh_card_lay.setSpacing(8)
+        mesh_card_lay.setSpacing(6)
         mesh_title = QLabel(trans.t("depth_export_mesh_group"), self._export_mesh_card)
         mesh_title.setObjectName("sectionLabel")
         mesh_card_lay.addWidget(mesh_title)
@@ -1547,20 +1602,19 @@ class DepthMapDialog(QDialog):
         mesh_row.addWidget(self.mesh_size)
         mesh_row.addStretch(1)
         mesh_card_lay.addLayout(mesh_row)
-        mesh_btn_row = QHBoxLayout()
-        mesh_btn_row.setContentsMargins(0, 0, 0, 0)
-        mesh_btn_row.setSpacing(8)
         self.btn_save_3d.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.btn_save_html_3d.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        mesh_btn_row.addWidget(self.btn_save_3d, 1)
-        mesh_btn_row.addWidget(self.btn_save_html_3d, 1)
-        mesh_card_lay.addLayout(mesh_btn_row)
+        mesh_card_lay.addWidget(self.btn_save_3d)
+        mesh_card_lay.addWidget(self.btn_save_html_3d)
         export_lay.addWidget(self._export_mesh_card)
         export_lay.addStretch(1)
 
-        for button in (self.compute_btn, self.cancel_btn, close_btn):
-            btns.add(button)
-        layout.addWidget(btns)
+        footer_bar.addWidget(self.compute_btn)
+        footer_bar.addWidget(self.cancel_btn)
+        footer_bar.addStretch(1)
+        footer_bar.addWidget(self.btn_fullscreen)
+        footer_bar.addWidget(close_btn)
+        layout.addLayout(footer_bar)
 
         for w in (self.map_combo, self.invert_chk, self.gamma_spin,
                   self.smooth_spin, self.opacity_spin, self.relief_spin):
@@ -1578,7 +1632,8 @@ class DepthMapDialog(QDialog):
         self._update_source_summary()
         self._reconcile_controls()
         for _control in ("method_combo", "align_combo", "compute_btn",
-                         "cancel_btn", "btn_save_color", "btn_save_raw",
+                         "cancel_btn", "btn_fullscreen", "btn_lighting_toggle",
+                         "btn_save_color", "btn_save_raw",
                          "btn_save_3d", "btn_save_html_3d", "btn_export_html_3d",
                          "btn_save_indices", "btn_save_render", "fusion_parameter_panel",
                          "registration_parameter_panel", "measurement_x_spacing",
@@ -1589,7 +1644,7 @@ class DepthMapDialog(QDialog):
                 _widget.setProperty("controlId", _control)
         self._load_rendered_depth()
         self._register_context_help()
-        splitter.fit_dialog(980, 680)
+        splitter.fit_dialog(1120, 740)
         revision_changed = getattr(parent, 'source_revision_changed', None)
         if revision_changed is not None:
             revision_changed.connect(self._reconcile_controls)
@@ -2164,6 +2219,33 @@ class DepthMapDialog(QDialog):
     def _on_overlay_toggled(self, _checked: bool) -> None:
         self._sync_progressive_controls()
         self._refresh_preview()
+
+    def _set_lighting_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
+        if hasattr(self, "btn_lighting_toggle"):
+            self.btn_lighting_toggle.setArrowType(
+                Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+            )
+        if hasattr(self, "lighting_group"):
+            self.lighting_group.setVisible(expanded)
+        if hasattr(self, "surface"):
+            self.surface.update()
+
+    def set_fullscreen(self, enabled: bool) -> None:
+        """Toggle fullscreen mode on the depth-map workspace."""
+        ctl = getattr(self, "_workspace_window_ctl", None)
+        if ctl is not None:
+            ctl.set_fullscreen(enabled)
+
+    def toggle_fullscreen(self) -> None:
+        """Flip between windowed/maximized and fullscreen mode."""
+        self.set_fullscreen(not self.isFullScreen())
+
+    def _on_window_state_changed(self) -> None:
+        if hasattr(self, "_resize_timer") and hasattr(self, "btn_save_3d"):
+            self._refresh_preview()
+        if hasattr(self, "surface"):
+            self.surface.update()
 
     def resizeEvent(self, event):
         """拖大/最大化窗口后预览要跟着重排（防抖 120ms）。"""

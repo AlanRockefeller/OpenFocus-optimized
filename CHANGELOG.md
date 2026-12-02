@@ -13,13 +13,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
 ### Changed
-- Read the next aligned frame from the scratch disk while OpenFocus B fuses
-  the current one, when memory allows. The full-frame pass of a 110-frame
-  20-megapixel stack took 36 s instead of 44 s.
+- Reuse pre-exposure aligned pixels from CLI fusion for Auto Background cleaning
+  when scratch space permits. Limit outline color estimation to candidate edges.
+- Reduce temporary memory for packed 16-bit RGB channel exchange with the native
+  extension. Render profiles report RAW unpacking and postprocessing separately.
 - Optimize StackMFF V4 (`StreamFocusNet` Flash) CUDA inference and fusion: run the FP16 checkpoint directly in pure FP16 with FP32 summary states (`bmm` streaming cross-plane accumulation), add end-to-end GPU luma conversion / fusion (`stream_fuse_v4`) avoiding CPU logits round-trips, enable single-encode feature caching (`all` / `e2_f4`) bounded by WDDM-safe effective free VRAM, expand auto CUDA tile blocks up to `1408` for `>2K` images, allow sub-`2048` whole-frame admission for deep linear-layer CUDA stacks, and avoid redundant crop copies on resident contiguous/strided tiles.
 - Scale camera RAW sensor values and store them as BGR in one compiled pass
   while decoding, about 0.2 s less CPU per 20-megapixel frame with identical
   pixels.
+- When memory allows, start reading the next mapped frame while fusion uses
+  the current one. OpenFocus B skips frames that cannot contribute to the merge.
 
 ### Fixed
 - Finish renders with automatic defect repair when the stack has isolated
@@ -32,6 +35,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Allow recognized non-surrogate Windows cloud placeholder reparse tags (`IO_REPARSE_TAG_CLOUD*` and `IO_REPARSE_TAG_ONEDRIVE`) in `utils/project_file.py` while keeping symlinks, junctions, name-surrogate links (`IO_REPARSE_TAG_LX_SYMLINK`, `IO_REPARSE_TAG_WCI_LINK`), and unknown reparse points blocked; normalize relative local reference paths before drive checks.
 - Default `tile_block_size` before checking warm StackMFF V4 CUDA reuse, track child-reported V4 CUDA idle status with 120s expiry across warmup and renders, prevent redundant V4 CUDA prewarm threads when already warm, preempt background prewarm on real jobs so user actions never stall behind it, warm OpenCL programs alongside V4 CUDA warmup, and trigger V4 prewarm when enabling GPU while `stackmffv4` is selected.
 - Pause background monitor ICC polling when the application is inactive, use `nullcontext()` instead of `torch.autocast('cuda', enabled=False)` for FP32/non-CUDA inference, accept `ai.onnx` as a standard ONNX domain in TensorRT attention stabilization, and remove an unused local variable in registration.
+- On Linux, reclaim loose render frame scratch after ten minutes when the
+  filesystem can confirm that no process still has it open or mapped.
 - Use only the part of an alignment area that lies on the image when the
   selection starts left of or above it. The origin was clamped but the width
   and height kept, so alignment looked at pixels outside the selection, and an
@@ -40,12 +45,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in a camera-linear stack. Checking whether a RAW is a DNG now reads its TIFF
   signature first, so ORF, CR3 and RAF files no longer reach the TIFF parser.
   A truncated TIFF header is now reported as not a DNG instead of raising.
-- On Linux, remove frame scratch left in the temp folder by a killed or
-  crashed render at the next startup, or at a later one for frames written in
-  the last ten minutes. The check that no process still uses a frame gave up
-  whenever it could not inspect another user's process, which every desktop
-  has, so on a tmpfs temp folder those frames held memory until the next
-  reboot.
 
 ## [2.1.1] - 2026-11-30
 
