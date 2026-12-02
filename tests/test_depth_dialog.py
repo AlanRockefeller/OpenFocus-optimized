@@ -1805,3 +1805,301 @@ def test_visual_worker_bounds_memory_for_102mp_3d_preview(monkeypatch):
     assert res['extent'] == (H - 1, W - 1)
     assert max(res['surface'].shape) == 600
     assert res['surface_texture'].shape[:2] == res['surface'].shape
+
+
+def test_visual_worker_2d_map_downsamples_before_smoothing_and_caches(monkeypatch):
+    import dialogs.depthmap as dm
+    import core.depth_map as depth_map
+    import core.resource_policy as rp
+
+    H, W = 8736, 11648
+    col = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+    huge_index = np.broadcast_to(col, (H, W))
+    recorded_mem = []
+    smooth_shapes = []
+    orig_smooth = depth_map.smooth_index_map
+    monkeypatch.setattr(rp, "require_memory", lambda bytes_needed, **_kw: recorded_mem.append(int(bytes_needed)))
+    monkeypatch.setattr(
+        depth_map,
+        "smooth_index_map",
+        lambda idx, strength=0: (smooth_shapes.append((idx.shape, strength)), orig_smooth(idx, strength))[1],
+    )
+
+    snapshot = {
+        'index': huge_index,
+        'mask': None,
+        'map_key': 'test-2d-102mp',
+        'map_only': True,
+        'texture_color': True,
+        'texture': None,
+        'texture_metadata': None,
+        'texture_identity': 'color',
+        'overlay_identity': None,
+        'color': {
+            'smooth': 2,
+            'colormap': 'turbo',
+            'stops': None,
+            'invert': False,
+            'gamma': 1.0,
+            'overlay': None,
+            'overlay_metadata': None,
+            'opacity': 0.3,
+        },
+        'physical': False,
+        'z_enabled': False,
+        'indices': (0, 1),
+        'z0': 0.0,
+        'step': 1.0,
+        'direction': 1,
+        'pixel_size': None,
+        'mesh_size': 600,
+        'relief': 0.15,
+        'preview_dpr': 1.0,
+        'preview_size': (800, 600),
+    }
+
+    results = []
+    w1 = dm.DepthVisualWorker(snapshot, {'keep_3d': 'marker'})
+    w1.ok.connect(results.append)
+    w1.run()
+    assert len(results) == 1
+    assert recorded_mem and recorded_mem[0] < 100 * 1024 * 1024
+    expected_scale = min(800 / W, 600 / H, 1.0)
+    assert len(smooth_shapes) == 1 and smooth_shapes[0] == ((600, 800), max(1, int(2 * expected_scale)))
+    cache = results[0]['cache']
+    assert cache.get('keep_3d') == 'marker'
+    assert 'map_smooth' in cache
+
+    # Changing colormap/invert reuses cached smoothed preview without re-smoothing.
+    snap2 = dict(snapshot, color=dict(snapshot['color'], invert=True))
+    results2 = []
+    w2 = dm.DepthVisualWorker(snap2, cache)
+    w2.ok.connect(results2.append)
+    w2.run()
+    assert len(results2) == 1
+    assert len(smooth_shapes) == 1
+
+
+def test_visual_worker_2d_map_preserves_thin_structure_with_scaled_smoothing():
+    import dialogs.depthmap as dm
+
+    idx = np.full((480, 640), 0.15, dtype=np.float32)
+    idx[:, 100:108] = 0.85
+    opts = {
+        'smooth': 5,
+        'colormap': 'turbo',
+        'stops': None,
+        'invert': False,
+        'gamma': 1.0,
+        'overlay': None,
+        'overlay_metadata': None,
+        'opacity': 0.3,
+    }
+    full_color = dm._depth_color_pixels(idx, None, dict(opts))
+
+    snapshot = {
+        'index': idx,
+        'mask': None,
+        'map_key': 'thin-bar',
+        'map_only': True,
+        'texture_color': True,
+        'texture': None,
+        'texture_metadata': None,
+        'texture_identity': 'color',
+        'overlay_identity': None,
+        'color': dict(opts),
+        'physical': False,
+        'z_enabled': False,
+        'indices': (0, 1),
+        'z0': 0.0,
+        'step': 1.0,
+        'direction': 1,
+        'pixel_size': None,
+        'mesh_size': 600,
+        'relief': 0.15,
+        'preview_dpr': 1.0,
+        'preview_size': (160, 120),
+    }
+
+    results = []
+    worker = dm.DepthVisualWorker(snapshot, {})
+    worker.ok.connect(results.append)
+    worker.run()
+    assert len(results) == 1
+    preview = results[0]['preview']
+    assert preview.shape[:2] == (120, 160)
+    # Full-res smooth=5 keeps the 8px bar; downsampled 160x120 preview must preserve
+    # the corresponding 2-column strip (cols 25:27) instead of wiping it to background.
+    np.testing.assert_array_equal(preview[60, 25], full_color[240, 104])
+    np.testing.assert_array_equal(preview[60, 26], full_color[240, 104])
+    assert not np.array_equal(preview[60, 25], preview[60, 10])
+
+
+def test_visual_worker_2d_map_preserves_half_scale_thin_bar():
+    import dialogs.depthmap as dm
+
+    idx = np.full((480, 640), 0.15, dtype=np.float32)
+    idx[:, 100:104] = 0.85
+    opts = {
+        'smooth': 3,
+        'colormap': 'turbo',
+        'stops': None,
+        'invert': False,
+        'gamma': 1.0,
+        'overlay': None,
+        'overlay_metadata': None,
+        'opacity': 0.3,
+    }
+    full_color = dm._depth_color_pixels(idx, None, dict(opts))
+
+    snapshot = {
+        'index': idx,
+        'mask': None,
+        'map_key': 'half-scale-thin-bar',
+        'map_only': True,
+        'texture_color': True,
+        'texture': None,
+        'texture_metadata': None,
+        'texture_identity': 'color',
+        'overlay_identity': None,
+        'color': dict(opts),
+        'physical': False,
+        'z_enabled': False,
+        'indices': (0, 1),
+        'z0': 0.0,
+        'step': 1.0,
+        'direction': 1,
+        'pixel_size': None,
+        'mesh_size': 600,
+        'relief': 0.15,
+        'preview_dpr': 1.0,
+        'preview_size': (320, 240),
+    }
+
+    results = []
+    worker = dm.DepthVisualWorker(snapshot, {})
+    worker.ok.connect(results.append)
+    worker.run()
+    assert len(results) == 1
+    preview = results[0]['preview']
+    assert preview.shape[:2] == (240, 320)
+    # Full-res smooth=3 preserves the 4px bar; half-scale 320x240 preview floors
+    # smooth_strength to 1 (3x3 median), preserving the 2-column strip (cols 50:52).
+    np.testing.assert_array_equal(preview[120, 50], full_color[240, 102])
+    np.testing.assert_array_equal(preview[120, 51], full_color[240, 102])
+    assert not np.array_equal(preview[120, 50], preview[120, 20])
+
+
+def test_visual_worker_2d_map_smooth1_downscaled_clears_isolated_spikes():
+    import dialogs.depthmap as dm
+
+    idx = np.full((480, 640), 0.15, dtype=np.float32)
+    idx[12:468:15, 12:628:24] = 0.95
+    opts = {
+        'smooth': 1,
+        'colormap': 'turbo',
+        'stops': None,
+        'invert': False,
+        'gamma': 1.0,
+        'overlay': None,
+        'overlay_metadata': None,
+        'opacity': 0.3,
+    }
+    full_color = dm._depth_color_pixels(idx, None, dict(opts))
+    assert np.all(full_color == full_color[0, 0])
+
+    snapshot = {
+        'index': idx,
+        'mask': None,
+        'map_key': 'smooth1-spikes',
+        'map_only': True,
+        'texture_color': True,
+        'texture': None,
+        'texture_metadata': None,
+        'texture_identity': 'color',
+        'overlay_identity': None,
+        'color': dict(opts),
+        'physical': False,
+        'z_enabled': False,
+        'indices': (0, 1),
+        'z0': 0.0,
+        'step': 1.0,
+        'direction': 1,
+        'pixel_size': None,
+        'mesh_size': 600,
+        'relief': 0.15,
+        'preview_dpr': 1.0,
+        'preview_size': (639, 479),
+    }
+
+    results = []
+    worker = dm.DepthVisualWorker(snapshot, {})
+    worker.ok.connect(results.append)
+    worker.run()
+    assert len(results) == 1
+    preview = results[0]['preview']
+    assert preview.shape[:2] == (479, int(640 * 479 / 480))
+    np.testing.assert_array_equal(preview, np.broadcast_to(full_color[0, 0], preview.shape))
+
+
+def test_depth_dialog_fullscreen_maximize_stretch_and_lighting_disclosure(depth_dialog, qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from locales import trans
+
+    dialog, _window = depth_dialog()
+    flags = dialog.windowFlags()
+    assert bool(flags & Qt.WindowType.WindowMaximizeButtonHint)
+    assert bool(flags & Qt.WindowType.WindowMinimizeButtonHint)
+    assert dialog.isSizeGripEnabled()
+    assert dialog.btn_fullscreen.text() == trans.t("compare_fullscreen")
+
+    dialog.resize(1120, 740)
+    qapp.processEvents()
+    init_left, init_right = dialog._splitter.sizes()
+    assert init_left > init_right
+    assert init_right <= 400
+
+    dialog.tabs.setCurrentIndex(1)
+    qapp.processEvents()
+    assert not dialog.btn_lighting_toggle.isChecked()
+    assert not dialog.lighting_group.isVisible()
+    collapsed_surface_h = dialog.surface.height()
+    assert dialog.detail_value.width() >= (
+        dialog.detail_value.fontMetrics().horizontalAdvance("1.00x")
+    )
+
+    dialog.btn_lighting_toggle.click()
+    qapp.processEvents()
+    assert dialog.btn_lighting_toggle.isChecked()
+    assert dialog.lighting_group.isVisible()
+    expanded_surface_h = dialog.surface.height()
+    assert collapsed_surface_h > expanded_surface_h
+
+    dialog.btn_lighting_toggle.click()
+    qapp.processEvents()
+    assert not dialog.lighting_group.isVisible()
+
+    dialog.resize(1920, 1080)
+    qapp.processEvents()
+    wide_left, wide_right = dialog._splitter.sizes()
+    assert wide_left > init_left + 400
+    assert wide_right <= 420
+
+    dialog.btn_fullscreen.click()
+    qapp.processEvents()
+    assert dialog.isFullScreen()
+    assert dialog.btn_fullscreen.text() == trans.t("compare_exit_fullscreen")
+
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    qapp.processEvents()
+    assert not dialog.isFullScreen()
+    assert dialog.isVisible()
+    assert dialog.btn_fullscreen.text() == trans.t("compare_fullscreen")
+
+    QTest.keyClick(dialog, Qt.Key.Key_F11)
+    qapp.processEvents()
+    assert dialog.isFullScreen()
+    QTest.keyClick(dialog, Qt.Key.Key_F11)
+    qapp.processEvents()
+    assert not dialog.isFullScreen()
