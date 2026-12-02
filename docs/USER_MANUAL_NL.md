@@ -28,7 +28,7 @@ OpenFocus is een professionele desktoptoepassing voor multifocus-beeldfusie, bed
 ### Belangrijkste functies
 
 - **Multifocus-beeldfusie**: meerdere afbeeldingen met verschillende scherpstelpunten combineren tot één volledig scherp beeld
-- **Beeldfusie** met de stabiele methoden OpenFocus A, B en C, Guided Filter, DCT, DTCWT en GFG-FGF, de experimentele methoden StackMFF V1/V2/V3, en een modus met alleen uitlijning
+- **Elf fusiemethoden**. OpenFocus A/B/C, Guided Filter, DCT, DTCWT en GFG-FGF zijn stabiel. StackMFF V4 is experimenteel en V1–V3 zijn verouderde methoden. Er is ook een modus met alleen uitlijning.
 - **Beeldregistratie**: verschoven beeldreeksen uitlijnen met ECC, homografie, homografie met daaropvolgende ECC-verfijning of de snelle OpenFocus-uitlijning
 - **Automatische achtergrond**: een onrustige gestapelde achtergrond vervangen door één echt frame, en zien waar geen frame de scène scherp zag
 - **Bronvaste retouche**: pixels schilderen vanuit de frames die het resultaat echt hebben gemaakt, met bron- en herstelpenseel, belichtingspenseel en ongedaan maken per streek
@@ -55,7 +55,7 @@ OpenFocus is een professionele desktoptoepassing voor multifocus-beeldfusie, bed
 
 Transparante PNG-stapels kunnen in de desktopapp, in batchverwerking en op de opdrachtregel zonder groepsfusie worden verwerkt. Elk frame moet een 8- of 16-bit PNG met dezelfde afmetingen en bitdiepte en hetzelfde alfamasker zijn. Het masker moet buiten precies één niet-lege rechthoek nul zijn en binnen die rechthoek één constante, niet-nul dekkingsgraad hebben; gedeeltelijk transparante constante dekking is toegestaan. Alleen de zichtbare rechthoek wordt gefuseerd, zodat verborgen kleuren geen invloed hebben op de scherptemeting of tegelgrenzen. De PNG-uitvoer behoudt de oorspronkelijke canvasgrootte en dekking; verborgen uitvoerkleuren zijn nul. Bron- en resultaatweergaven tonen transparantie tegen een schaakbordpatroon.
 
-Laad op volledige grootte, kies geen uitlijning, schakel Snel voorbeeld en ROI uit, render en sla op als PNG. Batchverwerking vereist een fusiemethode en PNG-uitvoer zonder een uitgelijnde stapel op te slaan. Uitlijning, formaatwijziging of verkleining, flat-fieldcorrectie, dieptekaarten, methodenvergelijking, retoucheren en schaalbalken zijn niet beschikbaar voor transparante gegevens; labels kunnen niet in een export worden ingebrand. Een fusiemethode die de afmetingen van de rechthoek wijzigt, wordt geweigerd. Afwijkende of zachte maskers, verschillende maskers per frame, transparante TIFF-invoer en niet-PNG-uitvoer, inclusief GIF en meerbladige TIFF, zijn niet mogelijk. De CLI weigert bovendien sensorreiniging en dieptekaarten voor transparante invoer.
+Laad op volledige grootte, kies geen uitlijning, schakel ROI uit, render en sla op als PNG. Batchverwerking vereist een fusiemethode en PNG-uitvoer zonder een uitgelijnde stapel op te slaan. Uitlijning, formaatwijziging of verkleining, flat-fieldcorrectie, dieptekaarten, methodenvergelijking, retoucheren en schaalbalken zijn niet beschikbaar voor transparante gegevens; labels kunnen niet in een export worden ingebrand. Een fusiemethode die de afmetingen van de rechthoek wijzigt, wordt geweigerd. Afwijkende of zachte maskers, verschillende maskers per frame, transparante TIFF-invoer en niet-PNG-uitvoer, inclusief GIF en meerbladige TIFF, zijn niet mogelijk. De CLI weigert bovendien sensorreiniging en dieptekaarten voor transparante invoer.
 
 Het CLI-equivalent is bijvoorbeeld `python main.py --input ./png-stack --output ./result.png --method guided_filter --align none`.
 
@@ -124,7 +124,7 @@ De eerste start opent het welkomstvenster, waar je het thema kiest en de meegele
 2. Stel de fusie-instellingen in op het rechterpaneel. **OpenFocus B** is de standaardmethode.
 3. De registratie start met **ECC**; kies **Geen uitlijning** als de frames al zijn uitgelijnd
 4. Pas de kernelgrootte of methodespecifieke parameters aan als dat nodig is
-5. *(optioneel)* Open **Renderinstellingen** en vink **Snel voorbeeld** aan om de parameters eerst op een verkleind concept te testen
+5. *(optioneel)* Open **Live voorbeeld** in de actiebalk om OpenFocus A/B/C af te stellen op een verkleind kleurvoorbeeld
 6. Klik op **▶ Renderen** om de verwerking te starten
 7. Exporteer je resultaten
 
@@ -151,7 +151,7 @@ Het rechterpaneel bevat alle configuratieopties, verticaal gegroepeerd:
 
 1. **Fusie-instellingen**: fusiemethode en bijbehorende parameters kiezen
 2. **Registratie-instellingen**: uitlijningsmethode en bijbehorende parameters kiezen
-3. **Renderinstellingen**: de dialoog bevat snel voorbeeld, framevolgorde, belichtingsafstemming, verwijdering van helderheidsdrift en uitvoerverscherping
+3. **Renderinstellingen**: de dialoog bevat framevolgorde, belichtingsafstemming, verwijdering van helderheidsdrift en uitvoerverscherping
 4. **Actieknoppen**: renderen starten, herstellen, renderinstellingen openen en alle methoden renderen
 5. **Lijst met bronframes**: alle geladen afbeeldingen met bestandsnamen en selectievakjes
 6. **Uitvoerlijst**: de gegenereerde resultaten
@@ -424,7 +424,9 @@ Meer instellingen via **Instellingen → Geavanceerde instellingen… → Regist
 
 ## 8. Fusiemethoden
 
-**OpenFocus A, B en C, Guided Filter, GFG-FGF, DCT en DTCWT** zijn de stabiele fusiemethoden. Een nieuw desktopprofiel start met **OpenFocus B** en **ECC**. Voor de experimentele fusiemethoden (StackMFF V1/V2/V3) en experimentele registratiemethoden kies je **Instellingen → Geavanceerde instellingen → Algemeen** en vink je **Experimentele functies inschakelen** aan. Voeg op de CLI bij elke uitvoering met een experimentele fusiemethode `--experimental` toe.
+Een nieuw desktopprofiel start met **OpenFocus B** en **ECC**. Kies in **Instellingen → Geavanceerde instellingen → Algemeen** voor StackMFF V4 en experimentele registratie **Experimentele functies inschakelen** en voor StackMFF V1/V2/V3 **Verouderde functies inschakelen**. Gebruik in de CLI `--experimental` voor V4 en `--legacy` voor V1–V3.
+
+StackMFF V4 gebruikt streaming-inferentie en ondersteunt gewogen menging, selectie van een bronframe per pixel en dieptekaarten.
 
 ### Guided Filter
 
@@ -539,9 +541,9 @@ Druk op **F11** of de knop **Volledig scherm (F11)** om het hele scherm te gebru
 
 Sleep de bronafbeelding met de linkermuisknop om het witte inspectievierkant te verplaatsen; bij loslaten blijft het staan. De rechterpanelen tonen precies dat gebied uit dezelfde uitgelijnde stapel. Gebruik het muiswiel om de vergroting van het gebied te wijzigen, rechterslepen om de bron te pannen, **Ctrl+wiel** om de bron te zoomen en **F** om in te passen. Wisselen van bronframe of formaatwijziging van het venster behoudt de selectie. **Annuleren** stopt verder werk; sluiten wacht tot de huidige native bewerking veilig terugkeert.
 
-### Snel voorbeeld (conceptrender)
+### Live voorbeeld
 
-Parameters afstellen op grote stapels is traag op volledige resolutie. Open **Renderinstellingen** en vink **Snel voorbeeld** aan: OpenFocus rendert dan eerst een verkleind concept (de helft van de lineaire afmeting, minimaal 320 px aan de langste zijde) — meestal meerdere keren sneller, inclusief registratie. De voltooiingsmelding (en de tooltip van het nieuwste resultaat) meldt **Kwaliteit: voorbeeld**; het concept wordt **niet** aan de uitvoergeschiedenis toegevoegd. Vink het vakje uit en render opnieuw voor het resultaat op volledige resolutie. De voorbeeldmodus geldt niet voor ROI-renders en vervuilt nooit de uitlijningscache op volledige resolutie.
+Laad minstens twee beelden en kies **Live voorbeeld** in de actiebalk. Kies in het voorbeeldvenster OpenFocus A, B of C en pas de parameters of het framebereik van de substapel aan. Kies **Parameters toepassen** om de instellingen over te nemen in de werkruimte. Kies daarna **Renderen** om een resultaat op volledige resolutie te maken dat je kunt opslaan.
 
 ---
 
@@ -706,7 +708,7 @@ Tegelverwerking staat standaard aan. De status onder de velden beschrijft hoe de
 Toegang via **Instellingen → Geavanceerde instellingen… → Fusie**:
 
 - **Tegelgrootte (px)**: grootte van elke verwerkingstegel (standaard: 1024 px)
-- **Tegeloverlap (px)**: overlap tussen tegels voor naadloze samenvoeging (standaard: 256 px)
+- **Tegeloverlap (px)**: overlap tussen tegels voor naadloze samenvoeging (standaard: 128 px)
 - **Tegels boven (px)**: beeldgrootte waarboven tegels worden gebruikt (standaard: 2048 px)
 
 Grenzen in pixels
@@ -751,9 +753,9 @@ De planner houdt rekening met fysieke cores, CPU-affiniteit en quota en voert é
 
 ### GPU-versnelling
 
-Voor StackMFF V1/V2/V3 installeer je het geschikte pakket via **Instellingen → AI-versnellingsonderdelen**. OpenFocus biedt TensorRT en PyTorch CUDA op Windows met NVIDIA, PyTorch CUDA op Linux met NVIDIA en PyTorch MPS op Apple Silicon. Afhankelijk van het apparaat kan OpenFocus terugvallen op DirectML, CoreML of de CPU. Zie de [GPU-vereisten](GPU_SUPPORT.md).
+Voor StackMFF V1–V4 installeer je het geschikte pakket via **Instellingen → AI-versnellingsonderdelen**. OpenFocus biedt TensorRT en PyTorch CUDA op Windows met NVIDIA, PyTorch CUDA op Linux met NVIDIA en PyTorch MPS op Apple Silicon. Afhankelijk van het apparaat kan OpenFocus terugvallen op DirectML, CoreML of de CPU. Zie de [GPU-vereisten](GPU_SUPPORT.md).
 
-OpenFocus B kan diepteverwerking en bronfusie versnellen op een geschikte OpenCL-GPU; afhankelijk van het geheugenbudget zijn begrensde GPU-stappen of terugval op de CPU mogelijk. Als GPU-versnelling is ingeschakeld, kunnen OpenFocus A, OpenFocus C, Geleide filter, GFG-FGF, DCT en DTCWT fusie van het volledige beeld op een geschikte OpenCL-GPU uitvoeren; bij onvoldoende geheugen of problemen met het apparaat of stuurprogramma vallen ze terug op de CPU. De export van C's dieptekaart en uitlijning gebruiken de CPU. Zie [GPU-ondersteuning](GPU_SUPPORT.md).
+OpenFocus B kan diepteverwerking en bronfusie versnellen op een geschikte OpenCL-GPU; afhankelijk van het geheugenbudget zijn begrensde GPU-stappen of terugval op de CPU mogelijk. Als GPU-versnelling is ingeschakeld, kunnen OpenFocus A, OpenFocus C, Geleide filter, GFG-FGF, DCT en DTCWT fusie van het volledige beeld op een geschikte OpenCL-GPU uitvoeren; bij onvoldoende geheugen of problemen met het apparaat of stuurprogramma vallen ze terug op de CPU. OpenFocus C kan diepte op halve resolutie ook op een geschikte OpenCL-GPU berekenen. Zie [GPU-ondersteuning](GPU_SUPPORT.md).
 
 - Schakel via **Instellingen → GPU-versnelling**
 - Uitschakelen dwingt ondersteunde fusiemethoden naar de CPU — nuttig bij problemen met GPU-stuurprogramma's
@@ -894,7 +896,7 @@ openfocus describe                      # JSON: methoden, parameters, mogelijkhe
 openfocus gui [--control] [--socket NAAM] [paden…]   # desktopapp starten
 openfocus ctl <command> [flags]          # een draaiend venster besturen (zie AGENT_CONTROL_SPEC.md)
 openfocus recipe create FILE --input … --output … [verwerkingsopties]
-openfocus recipe run FILE [--dry-run] [--experimental]  # een opgeslagen headless recept afspelen
+openfocus recipe run FILE [--dry-run] [--experimental] [--legacy]  # een opgeslagen headless recept afspelen
 openfocus retouch replay CHECKPOINT --base BASE --sources … --output RESULT
 ```
 
@@ -910,7 +912,7 @@ python main.py --input ./stack_folder --output ./result/fused.png
 python main.py -i ./stack_folder -o ./result/fused.png -m dtcwt -a ecc -t 8
 
 # StackMFF V3 geforceerd op CPU, met aangepaste tegelgrootte
-python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --experimental
+python main.py -i ./stack_folder -o ./result/fused.png -m stackmffv3 --cpu --tile-size 512 --legacy
 
 # Expliciete bestandslijst; videobestanden worden ook als invoer geaccepteerd
 python main.py -i img1.jpg img2.jpg img3.jpg -o fused.png -m gfgfgf
@@ -931,8 +933,12 @@ Voeg voor één rendering bijvoorbeeld `--align openfocus --alignment-report ali
 | `--input, -i` | Beeldmap of -mappen, videobestand, een of meer beeldbestanden of een meerbladige TIFF |
 | `--output, -o` | Pad van het uitvoerbeeld (de extensie bepaalt het formaat) |
 | `--output-dir, -d` | Batchmodus: elke invoermap fuseren en per stapel `<map>.png` schrijven |
-| `--method, -m` | Stabiele methoden zijn `openfocus_a`, `openfocus_b` (standaard), `openfocus_c`, `guided_filter`, `dct`, `dtcwt` en `gfgfgf`. Experimentele methoden zijn `stackmff`, `stackmffv2` en `stackmffv3` |
-| `--experimental` | Experimentele fusiemethoden toestaan voor deze CLI-uitvoering |
+| `--method, -m` | Stabiel (`openfocus_a`, `openfocus_b`(standaard), `openfocus_c`, `guided_filter`, `dct`, `dtcwt`, `gfgfgf`). Experimenteel (`stackmffv4`). Verouderd (`stackmff`, `stackmffv2`, `stackmffv3`). |
+| `--experimental` | Schakelt experimentele fusiemethoden in. |
+| `--legacy` | Schakelt verouderde fusiemethoden in. |
+| `--native-raw`, `--native-batch-format` | Cameralineaire RAW-fusie en optionele indeling voor batchuitvoer. |
+| `--temp-dir DIR` | Bestaande, beschrijfbare map voor tijdelijke gegevens. |
+| `--watermark TEXT`, `--watermark-*` | Zichtbaar tekstwatermerk en stijlinstellingen. |
 | `--align, -a` | `none` (standaard), `homography`, `ecc`, `both`, `openfocus` |
 | `--param KEY=JSON_VALUE` | Fusieparameter; herhaal voor meerdere sleutels; overschrijft oudere flags |
 | `--align-param KEY=JSON_VALUE` | Registratieparameter; herhaal voor meerdere sleutels |
@@ -986,7 +992,7 @@ openfocus recipe run workflow.json --dry-run
 openfocus recipe run workflow.json
 ```
 
-Het recept bewaart de gekozen fusiemethode. Geef `--experimental` mee aan elke `openfocus recipe run` die een experimentele fusiemethode gebruikt, ook bij een proefrun met `--dry-run`.
+Gebruik `--experimental` voor recepten met StackMFF V4 en `--legacy` voor V1/V2/V3, ook bij `--dry-run`.
 
 Het JSON-formaat van versie 1 bevat `version`, een `input`-array, ofwel `output` of `output_dir`, en een `options`-object. Paden zijn relatief ten opzichte van het receptbestand; verplaats het recept samen met zijn invoerbestanden. Bij het maken worden de CLI-instellingen en opgeloste algoritmeparameters vastgelegd. Onbekende velden, ongeldige waarden en niet-ondersteunde versies worden geweigerd. Een proefrun controleert de invoer zonder resultaatbestanden te schrijven. Bestaande projectbestanden blijven ongewijzigd.
 
@@ -1115,7 +1121,7 @@ Exitcodes: `0` succes, `1` verwerkingsfout, `2` gebruiksfout. `python main.py --
 #### Trage verwerking
 
 - Gebruik voor een onbeheerde batch de modus **Maximaal**, of Guided Filter / GFG-FGF in plaats van een AI-methode
-- Verlaag de beeldresolutie of gebruik **Snel voorbeeld** tijdens het afstellen
+- Verlaag de beeldresolutie of gebruik **Live voorbeeld** om OpenFocus A/B/C af te stellen
 
 #### Windows SmartScreen-waarschuwing bij de eerste start
 

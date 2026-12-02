@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from core.registration import ImageRegistration, RegistrationCancelled, deferred_alignment_timer
 from core.render_context import RegistrationDetails
-from core.multi_focus_fusion import MultiFocusFusion, OPENCL_FUSION_ALGORITHMS
+from core.multi_focus_fusion import MultiFocusFusion
 from core.fusion_diagnostics import log_effective_fusion
 from core.frame_storage import is_mapped_frame, store_frame, scratch_directory, estimate_fusion_space
 from core.source_frames import materialize_frames, processing_preview, resolve_frame
@@ -44,8 +44,6 @@ def _render_error_category(exc):
     return 'other'
 
 logger = get_logger(__name__)
-
-_RENDER_DEPTH_METHODS = frozenset(('openfocus_b', 'openfocus_c', 'stackmffv2', 'stackmffv3', 'stackmffv4'))
 
 
 def _crop_transparent_for_gui(images, should_cancel=None):
@@ -1055,16 +1053,16 @@ class RenderWorker(QThread):
                 raise RegistrationCancelled()
             aligned_depth = registration_performed or (roi_rect_int is not None and self.is_images_aligned)
             self.stage_signal.emit("fuse")
-            full_frame_roi = roi_rect_int is not None and get_fusion(self.algorithm).roi is None
+            spec = get_fusion(self.algorithm)
+            render_depth = not self.preview and spec.depth is not None and spec.depth.render_attached
+            full_frame_roi = roi_rect_int is not None and spec.roi is None
             fusion_images = (processed_images if full_frame_roi or cropped_images is None
                              else cropped_images)
             log_action('render.fusion_region', roi_rect=roi_rect_int, full_frame_roi=full_frame_roi,
                        roi_base_index=(max(0, min(self.roi_base_index, len(processed_images) - 1))
                                        if self.roi_mode == 'paste' and processed_images else None),
                        alignment_reused=self.alignment_reused, alignment_computed=self.alignment_computed)
-            focus_region = ({'depth_crop': roi_rect_int}
-                            if full_frame_roi and not self.preview and self.algorithm in _RENDER_DEPTH_METHODS
-                            else {})
+            focus_region = {'depth_crop': roi_rect_int} if full_frame_roi and render_depth else {}
             validity = None
             from core.source_frames import NativePreparedCache
             previous_preparation = self.prepared_cache
@@ -1073,7 +1071,7 @@ class RenderWorker(QThread):
                 # The cache describes the earlier alignment, not new warps.
                 previous_preparation = self.prepared_cache = None
             observer = nullcontext()
-            if self.algorithm in _RENDER_DEPTH_METHODS and not self.preview and aligned_depth:
+            if render_depth and aligned_depth:
                 from core.render_context import RenderAlignmentMask
                 from core.source_frames import observe_resolved_frames
                 validity = RenderAlignmentMask(fusion_images, roi_rect_int if full_frame_roi else None,
@@ -1287,7 +1285,7 @@ class RenderWorker(QThread):
         if self.is_cancelled or not is_current():
             raise RegistrationCancelled()
         self.registration_details = RegistrationDetails(dispatch, reuse)
-        print("Registration cache hit — skipping alignment")
+        logger.debug("Registration cache hit — skipping alignment")
         return cached
 
     def _cache_filenames(self):
@@ -1456,6 +1454,7 @@ class RenderWorker(QThread):
         self._deferred_alignment_time = 0.0
         started = time.monotonic()
         from core.transparency import restore_transparent_canvas
+        spec = get_fusion(self.algorithm)
         self.rendered_depth = None
         domain_shape = images[0].shape[:2]
         with deferred_alignment_timer() as align_timer:
@@ -1466,7 +1465,7 @@ class RenderWorker(QThread):
             from utils.image_utils import quantize_fuse_output
             fusion = MultiFocusFusion(algorithm=self.algorithm,
                 fusion_parameters=self.fusion_parameters, use_gpu=self.use_gpu,
-                tile_enabled=(False if self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')
+                tile_enabled=(False if not spec.manual_tiling_supported
                               else self.tile_enabled if self.tile_enabled is not None else True),
                 tile_block_size=self.tile_block_size if self.tile_block_size is not None else TILE_BLOCK_SIZE,
                 tile_overlap=self.tile_overlap if self.tile_overlap is not None else TILE_OVERLAP,
@@ -1496,7 +1495,7 @@ class RenderWorker(QThread):
             with profile.stage('prepare_input'):
                 images, is_16bit = prepare_fusion_input(images, should_cancel)
             callbacks = {}
-            if not self.preview and self.algorithm in _RENDER_DEPTH_METHODS:
+            if not self.preview and spec.depth is not None and spec.depth.render_attached:
                 from core.render_context import store_rendered_focus
 
                 def capture(positions, scale):
@@ -1522,7 +1521,7 @@ class RenderWorker(QThread):
                 with profile.stage('fusion_mask_projection'):
                     callbacks['mask_regions'] = mask_regions(geometry, self.fusion_masks, should_cancel)
             if (self.live_preview_sink is not None and not self.preview and not self.fusion_masks
-                    and self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')):
+                    and spec.supports_live_preview):
                 from core.fusion_live_preview import LiveFusionPreview
                 callbacks['live_preview'] = LiveFusionPreview(self.live_preview_sink)
             fusion_started = time.monotonic()
@@ -1557,7 +1556,7 @@ class RenderWorker(QThread):
             with profile.stage('sharpen'):
                 result = sharpen_output(result, should_cancel, strength=self.sharpen_strength,
                                         thread_count=self.thread_count)
-        device = fusion.get_info()['device'] if (get_fusion(self.algorithm).neural or self.algorithm in OPENCL_FUSION_ALGORITHMS) else 'CPU'
+        device = fusion.get_info()['device'] if spec.neural or spec.opencl else 'CPU'
         with profile.stage('finalize_output'):
             quantized = quantize_fuse_output(result, is_16bit)
             if transparent is not None:
@@ -1712,34 +1711,50 @@ class BatchImportWorker(QThread):
         return first
 
     def _load_thumbnails(self):
+        from contextlib import ExitStack
+        from core.video_import import VideoDecodeSession, extract_video_thumbnail, is_video_file
         from utils.sorting import natural_sort_key
         loader = self._loader()
         excluded = PathIdentitySet(self.exclude_paths)
         results = []
         failed = False
-        for folder in self.folder_paths:
-            if self.is_cancelled:
-                break
-            try:
-                files = loader.folder_image_files(folder, excluded)
-                files.sort(key=lambda item: natural_sort_key(item[0]))
-                first = None
-                for _, path in files:
-                    if self.is_cancelled:
-                        break
-                    first = self._decode_bounded_thumbnail(path)
-                    if first is not None:
-                        break
-                results.append((folder, first))
-                failed |= first is None
-                if not self.is_cancelled:
-                    self.folder_loaded.emit(folder, first)
-            except Exception:
-                logger.exception('batch folder thumbnail failed: %s', folder)
-                results.append((folder, None))
-                failed = True
-                if not self.is_cancelled:
-                    self.folder_loaded.emit(folder, None)
+        video_session = None
+        with ExitStack() as stack:
+            def get_video_session():
+                nonlocal video_session
+                if video_session is None:
+                    video_session = stack.enter_context(VideoDecodeSession())
+                return video_session
+
+            for folder in self.folder_paths:
+                if self.is_cancelled:
+                    break
+                try:
+                    if os.path.isfile(folder) and is_video_file(folder):
+                        first = extract_video_thumbnail(
+                            folder, self.scale_factor, lambda: self.is_cancelled,
+                            session=get_video_session(), max_edge=60,
+                        )
+                    else:
+                        files = loader.folder_image_files(folder, excluded)
+                        files.sort(key=lambda item: natural_sort_key(item[0]))
+                        first = None
+                        for _, path in files:
+                            if self.is_cancelled:
+                                break
+                            first = self._decode_bounded_thumbnail(path)
+                            if first is not None:
+                                break
+                    results.append((folder, first))
+                    failed |= first is None
+                    if not self.is_cancelled:
+                        self.folder_loaded.emit(folder, first)
+                except Exception:
+                    logger.exception('batch folder thumbnail failed: %s', folder)
+                    results.append((folder, None))
+                    failed = True
+                    if not self.is_cancelled:
+                        self.folder_loaded.emit(folder, None)
         if not self.is_cancelled:
             self.folders_loaded.emit(results)
         return not failed
@@ -1926,7 +1941,7 @@ class BatchWorker(QThread):
                     raise RegistrationCancelled()
                 if scale_cfg:
                     from utils import scalebar
-                    image = scalebar.burn(image, scale_cfg)
+                    image = scalebar.burn(image, scale_cfg, strict=True)
                 if watermark_cfg:
                     from utils import watermark
                     try:
@@ -1979,10 +1994,18 @@ class BatchWorker(QThread):
     def run(self):
         """Run all input modes with identical terminal-state accounting."""
         from contextlib import ExitStack
+        from core.video_import import VideoDecodeSession, is_video_file
 
         ome = self.import_mode == 'ome_tiff'
         ome_reader_path = None
         listing_errors = {}
+        video_session = None
+
+        def _task_name_for(path):
+            if os.path.isfile(path) and is_video_file(path):
+                return os.path.splitext(os.path.basename(path))[0]
+            return os.path.basename(os.path.normpath(path))
+
         with log_operation("batch", method=self.processing_settings.get('fusion_method'),
                            parameters=self.processing_settings.get('fusion_params'),
                            registration=self.processing_settings.get('alignment', self.processing_settings.get('reg_methods', ())),
@@ -1995,7 +2018,14 @@ class BatchWorker(QThread):
                            use_gpu=self.use_gpu, reg_downscale_width=self.reg_downscale_width,
                            tile_enabled=self.tile_enabled, tile_block_size=self.tile_block_size,
                            tile_overlap=self.tile_overlap, tile_threshold=self.tile_threshold,
-                           ai_batch_size=self.ai_batch_size, exposure_match=self.exposure_match) as operation, ExitStack() as ome_readers:
+                           ai_batch_size=self.ai_batch_size, exposure_match=self.exposure_match) as operation, \
+                ExitStack() as ome_readers, ExitStack() as video_stack:
+            def get_video_session():
+                nonlocal video_session
+                if video_session is None:
+                    video_session = video_stack.enter_context(VideoDecodeSession())
+                return video_session
+
             try:
                 if self.processing_settings.get('group_size', 0) and self.import_mode != 'multiple_folders':
                     raise ValueError('Grouped fusion supports multiple folder mode only; split mode preloads frames')
@@ -2023,8 +2053,7 @@ class BatchWorker(QThread):
                     tasks = [(f'{os.path.basename(source)}_{i + 1:03d}', stack)
                              for i, stack in enumerate(stacks)]
                 else:
-                    tasks = [(os.path.basename(os.path.normpath(path)), path)
-                             for path in self.folder_paths]
+                    tasks = [(_task_name_for(path), path) for path in self.folder_paths]
                 if not ome:
                     self._refuse_earlier_result_as_input(stacks if split else None, listing_errors)
                 total = len(tasks)
@@ -2061,6 +2090,8 @@ class BatchWorker(QThread):
                                         ome_reader = ome_readers.enter_context(TiffFile(source_path))
                                         ome_reader_path = source_path
                                     self._process_ome_group(ome_reader, group, name, index)
+                                elif os.path.isfile(data) and is_video_file(data):
+                                    self.process_single_video(data, video_session=get_video_session())
                                 else:
                                     self.process_single_folder(data)
                                 if self.is_cancelled:
@@ -2148,7 +2179,13 @@ class BatchWorker(QThread):
         for key in tile_kwargs:
             if runtime.get(key) is not None:
                 tile_kwargs[key] = runtime[key]
-        if method in ('openfocus_a', 'openfocus_b', 'openfocus_c'):
+        spec = None
+        if method and method != 'none':
+            try:
+                spec = get_fusion(method)
+            except ValueError:
+                spec = None
+        if spec is not None and not spec.manual_tiling_supported:
             tile_kwargs['tile_enabled'] = False
         return tile_kwargs
 
@@ -2565,6 +2602,47 @@ class BatchWorker(QThread):
         self._process_single_stack(entries, self._get_output_path_for_single_folder(folder_path),
                                    os.path.basename(os.path.normpath(folder_path)), 0)
 
+    def process_single_video(self, video_path, video_session=None):
+        """Decode one video out-of-process and run the shared stack pipeline."""
+        from core.video_import import load_video
+
+        if self.processing_settings.get('group_size', 0):
+            raise ValueError('Grouped fusion does not support video inputs; disable grouping to process video files')
+        output_format = self.processing_settings.get('format', 'png').lstrip('.').lower()
+        if output_format == 'dng':
+            raise ValueError('Linear DNG export requires matching camera RAW frames')
+        if self.processing_settings.get('defect_mask_path', ''):
+            raise ValueError('Cannot use a sensor defect mask with video frames')
+
+        scale = float(self.processing_settings.get('load_scale_factor', 1.0))
+        success, message, images = load_video(
+            video_path, scale, lambda: self.is_cancelled, session=video_session,
+        )
+        if self.is_cancelled or message == 'CANCELLED':
+            raise RegistrationCancelled()
+        if not success or not images:
+            raise ValueError(message or 'No frames could be extracted from the video')
+
+        self._linear_dng_metadata = None
+        self._source_icc_profile = b''
+        self.image_loader.px_size_um = None
+        abs_video = os.path.abspath(video_path)
+        stem = os.path.splitext(os.path.basename(abs_video))[0]
+        entries = [
+            (abs_video, image, None, f'{stem}_frame_{idx:04d}.png', b'', b'')
+            for idx, image in enumerate(images)
+        ]
+        try:
+            self._process_single_stack(
+                entries,
+                self._get_output_path_for_single_folder(os.path.dirname(abs_video)),
+                stem,
+                0,
+            )
+        finally:
+            entries.clear()
+            images.clear()
+
     def _process_grouped_folder(self, folder_path):
         from core.grouped_fusion import grouped_fuse
         from core.image_loader import common_icc_profile, _consistent_px_size_um
@@ -2813,7 +2891,7 @@ class GifSaverWorker(QThread):
                             image = self.label_manager.prepare_bgr_image(self.target_type, image, index)
                         if self.scale_cfg:
                             from utils import scalebar
-                            image = scalebar.burn(image, self.scale_cfg)
+                            image = scalebar.burn(image, self.scale_cfg, strict=True)
                         if self.watermark_cfg:
                             from utils import watermark
                             try:

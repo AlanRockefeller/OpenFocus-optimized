@@ -1296,10 +1296,13 @@ def lp_background(img, bgmask, sigma, scale=4):
 
 def _range_area(image, mask, size, gains=None, threads=1):
     """Apply the exposure gain and validity weights before area averaging."""
+    # Fractional quarter-scale boxes have non-dyadic weights. OpenCV builds
+    # can round their weighted sums differently, so use OpenCV for those boxes.
     if (isinstance(gains, np.ndarray) and gains.dtype == np.float32 and gains.shape == (3,)
             and image.dtype == np.uint16 and image.ndim == 3 and image.shape[2] == 3
             and image.flags.c_contiguous and min(image.shape[:2]) >= 16
             and size == (image.shape[1] // 4, image.shape[0] // 4)
+            and image.shape[0] % 4 == image.shape[1] % 4 == 0
             and (mask is None or (mask.dtype == np.bool_ and mask.ndim == 2
                                   and mask.shape == image.shape[:2] and mask.flags.c_contiguous))):
         from core._native import load_native
@@ -1309,7 +1312,7 @@ def _range_area(image, mask, size, gains=None, threads=1):
             coverage = None if mask is None else np.empty(small.shape[:2], np.float32)
             kernel(image, mask, np.ascontiguousarray(gains), small, coverage, threads)
             return small, coverage
-    # Other layouts, resize factors and older builds keep the OpenCV path.
+    # Fractional sizes, other layouts and older builds use the OpenCV path.
     if gains is not None:
         image = _apply_match_gains(image, gains)
     coverage = None
@@ -1320,27 +1323,32 @@ def _range_area(image, mask, size, gains=None, threads=1):
     return cv2.resize(image, size, interpolation=cv2.INTER_AREA), coverage
 
 
-def _range_threads(thread_count) -> int:
-    """Resolve the native thread count for quarter-res range reduction."""
+def _background_threads(thread_count, resource_preference="balanced") -> int:
+    """Resolve the thread allowance for work on one frame at a time."""
     if thread_count is None:
         return 1
     requested = max(0, int(thread_count))
     if requested == 1:
         return 1
     from core.resource_policy import native_thread_ceiling
-    ceiling = native_thread_ceiling(user_threads=requested)
+    ceiling = native_thread_ceiling(preference=resource_preference, user_threads=requested)
     return ceiling if requested > 0 else min(max(1, cv2.getNumThreads()), ceiling)
 
 
 def recorded_range(count, load_matched, shape, sigma=None, scale=4,
-                   valid_masks=None, *, cancelled=None, progress=None, match_frame=None, threads=1):
+                   valid_masks=None, *, cancelled=None, progress=None, match_frame=None, threads=1,
+                   resource_preference=None):
     """Per-pixel min and max (quarter res, low-passed, exposure-matched) over
     every frame: the span of what the camera actually recorded at each spot.
     Near an edge the frame where it is sharp records the darkened view and
     the defocused frames record the glow; the clean background lies between.
     With match_frame, the loader supplies source pixels and match_frame returns
-    the integer pixels and channel gains to use during area reduction."""
+    the integer pixels and channel gains to use during area reduction.
+    When resource_preference is supplied, threads is a policy-limited request
+    (zero selects automatic); otherwise it is passed to the reducer as given."""
     sigma = _px(6.0) if sigma is None else sigma
+    if resource_preference is not None:
+        threads = _background_threads(threads, resource_preference)
     H, W = shape
     size = (W // scale, H // scale)
     lo = hi = None
@@ -1869,6 +1877,7 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
                        aligned: bool | Sequence[bool] = False,
                        composite_onto: Optional[np.ndarray] = None,
                        use_gpu: bool = True, thread_count: int = 1,
+                       resource_preference: str = "balanced",
                        progress: Optional[Callable[[float, str], None]] = None,
                        cancelled: Optional[Callable[[], bool]] = None) -> BackgroundFillResult:
     """Replace the background of `fused` with one of `frames`.
@@ -1931,8 +1940,8 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
     from core.resource_policy import (Workload, plan_execution, probe_memory, probe_resources,
                                       ram_budget, require_memory)
     from core.source_frames import (frame_resolution_bytes, materialize_for_repeated_access,
-                                    resolve_frame, select_frame_scratch, validate_frame_source,
-                                    without_source_cache_growth)
+                                    resolve_frame, select_frame_scratch, source_tiff_workers,
+                                    validate_frame_source, without_source_cache_growth)
 
     if cancelled is not None and cancelled():
         raise BackgroundFillCancelled()
@@ -1955,7 +1964,8 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
     if plan_preparation and not disk_backed:
         plan = plan_execution(Workload(algorithm="decode", frames=N, outer_tasks=min(8, N),
                                        fixed_bytes=resident - decode, per_worker_bytes=decode),
-                              snapshot=snapshot, user_threads=thread_count)
+                              snapshot=snapshot, preference=resource_preference,
+                              user_threads=thread_count)
         prepare_workers = min(plan.workers, plan.max_in_flight)
         required = background_working_set_bytes(H, W, N, use_gpu=gpu_focus, decode_bytes=decode,
                                                 prepare_workers=prepare_workers)
@@ -1967,9 +1977,10 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
         scratch_bytes += stack_bytes
     log.info('Background working set: %d admitted RAM bytes, %d focus table scratch bytes, %d frames, up to %d preparation workers',
              required, scratch_bytes, N, prepare_workers)
+    decode_threads = _background_threads(thread_count, resource_preference) if decode else 1
 
     def load_frame(index):
-        with without_source_cache_growth():
+        with without_source_cache_growth(), source_tiff_workers(decode_threads):
             return resolve_frame(frames[index], should_cancel=cancelled)
 
     def load_mask(index, pixels):
@@ -2003,10 +2014,13 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
         preferred = scratch_bytes + (sum(f.nbytes for f in frames) if clean and decode else 0)
         select_frame_scratch(frames, preferred_size=preferred, should_cancel=cancelled)
     if clean and decode:
-        with without_source_cache_growth(), deferred_ecc_warp_accelerator(use_gpu):
+        # Let the preparation pool own concurrency, as in eager source decoding.
+        with (without_source_cache_growth(), deferred_ecc_warp_accelerator(use_gpu),
+              source_tiff_workers(1 if prepare_workers > 1 else decode_threads)):
             try:
                 frames = materialize_for_repeated_access(
                     frames, cancelled, thread_count=prepare_workers, staging_bytes=scratch_bytes,
+                    resource_preference=resource_preference,
                     parallel_processed=prepare_workers > 1,
                     progress_callback=None if progress is None else
                     lambda done, total: advance(0.5 * done / total))
@@ -2264,10 +2278,10 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
             mask = valid_bg if k == k_bg else load_mask(k, frame)
             return frame, mask
 
-        threads = _range_threads(thread_count)
         lo_q, hi_q = recorded_range(N, load_for_range, (H, W), cancelled=cancelled,
                                     progress=advance if progress is not None else None,
-                                    match_frame=matching_inputs, threads=threads)
+                                    match_frame=matching_inputs, threads=thread_count,
+                                    resource_preference=resource_preference)
         if cancelled is not None and cancelled():
             raise BackgroundFillCancelled()
         shift = clean_edges(fz, est, sub, dist, Wmap, lo_q, hi_q, 1.0)

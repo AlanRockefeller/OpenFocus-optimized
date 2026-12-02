@@ -261,7 +261,7 @@ def gfg_decision_index(afms, tie_eps=1e-6):
 
 def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int = None,
                 min_frame_focus=0.0, should_cancel=None, progress_callback=None,
-                use_gpu: bool = False, device_callback=None):
+                use_gpu: bool = False, device_callback=None, *, _focus_only=False):
     """
     GFG-FGF 优化实现版（支持 OpenCL GPU 加速与多核低内存流式 CPU 回退）。
     """
@@ -271,21 +271,18 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
             raise RegistrationCancelled()
 
     check_cancel()
+    from fusion_methods.openfocus_ab import _collect_directory_sources, _require_fusion_frames
+
     scratch = capture_scratch()
     if isinstance(input_source, str):
-        from fusion_methods.openfocus_ab import _collect_directory_sources
-
         if not os.path.exists(input_source):
             raise ValueError(f"Path not found: {input_source}")
 
-        stack_ori, img_paths = _collect_directory_sources(input_source, should_cancel)
-        if not img_paths:
-            raise ValueError("No images found in folder")
+        stack_ori, _ = _collect_directory_sources(input_source, should_cancel)
     else:
         stack_ori = input_source
 
-    if not stack_ori:
-        raise ValueError("Input stack is empty")
+    _require_fusion_frames(stack_ori)
 
     if progress_callback is not None:
         callback = progress_callback
@@ -297,7 +294,7 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
                 callback(index, total)
                 reported = index
 
-    if use_gpu:
+    if use_gpu and not _focus_only:
         from core.source_frames import SOURCE_CACHE
         from fusion_methods._openfocus_gpu import GpuError, log_fallback
         from fusion_methods._openfocus_gpu_gfg import GpuGfg
@@ -338,7 +335,7 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
         del prepared
 
     num_imgs = len(stack_ori)
-    total_steps = num_imgs * 2
+    total_steps = num_imgs if _focus_only else num_imgs * 2
     if progress_callback is not None:
         progress_callback(0, total_steps)
 
@@ -680,6 +677,10 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
             idm_map = decision.idx
             del decision
 
+        if _focus_only:
+            check_cancel()
+            return idm_map
+
         # ---------------------------------------------------------------------
         # 5. Decision refinement & weighted fusion (Pass 3)
         # ---------------------------------------------------------------------
@@ -994,34 +995,3 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
     if device_callback is not None:
         device_callback('CPU')
     return out
-
-
-if __name__ == "__main__":
-    import sys
-    import time
-
-    if len(sys.argv) > 1:
-        folder = sys.argv[1]
-        t0 = time.time()
-        out = gfgfgf_impl(folder, None)
-        t1 = time.time()
-        print(f"Fusion done in {t1 - t0:.4f}s")
-        cv2.imwrite('gfg_fused_opt.png', out)
-    else:
-        print("Running synthesis test...")
-        h, w = 1024, 1024
-        img1 = np.zeros((h, w, 3), dtype=np.uint8)
-        img2 = np.zeros((h, w, 3), dtype=np.uint8)
-        cv2.circle(img1, (300, 300), 100, (255, 255, 255), -1)
-        cv2.rectangle(img2, (600, 600), (900, 900), (0, 255, 0), -1)
-        blur1 = cv2.GaussianBlur(img1, (51, 51), 0)
-        blur2 = cv2.GaussianBlur(img2, (51, 51), 0)
-        src1 = img1.copy()
-        src1[:, 512:] = blur1[:, 512:]
-        src2 = img2.copy()
-        src2[:, :512] = blur2[:, :512]
-        t0 = time.time()
-        fused = gfgfgf_impl([src1, src2], None)
-        t1 = time.time()
-        print(f"Optimization Fusion Time: {t1 - t0:.4f}s for size {w}x{h}")
-        cv2.imwrite("test_fused.png", fused)

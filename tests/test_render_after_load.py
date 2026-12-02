@@ -84,18 +84,19 @@ def test_render_during_load_is_queued_and_cancellable(qapp):
     assert render._render_after_load is None
 
 
-def test_queued_render_starts_when_frames_arrive(qapp, monkeypatch):
+@pytest.mark.parametrize("preview", [False, True])
+def test_queued_render_starts_when_frames_arrive(qapp, monkeypatch, preview):
     from PyQt6.QtCore import QTimer
     window, render, source = _setup(qapp, frames=3)
-    render.start_render()
+    assert render.start_render(preview=preview) == "loading"
     started = []
     monkeypatch.setattr(QTimer, "singleShot", lambda _ms, fn: started.append(fn))
     _apply_and_finish_load(source)
     assert len(started) == 1
     called = []
-    render.start_render = lambda force_algorithm=None: called.append(force_algorithm)
+    render.start_render = lambda *, force_algorithm, preview: called.append((force_algorithm, preview))
     started[0]()
-    assert called == [None]
+    assert called == [(None, preview)]
     assert render._render_after_load is None
 
 
@@ -129,9 +130,9 @@ def test_compare_request_keeps_method_and_is_cancelled_with_run(qapp, monkeypatc
     monkeypatch.setattr(QTimer, "singleShot", lambda _ms, fn: started.append(fn))
     _apply_and_finish_load(source)
     called = []
-    render.start_render = lambda force_algorithm=None: called.append(force_algorithm)
+    render.start_render = lambda *, force_algorithm, preview: called.append((force_algorithm, preview))
     started[0]()
-    assert called == ["dct"]
+    assert called == [("dct", False)]
 
     render._render_after_load = {"force_algorithm": "openfocus_a", "compare": True}
     render._compare_mode = True
@@ -205,7 +206,8 @@ def test_post_load_prewarm_requires_current_idle_stack(qapp, monkeypatch, change
     monkeypatch.delenv('QT_QPA_PLATFORM', raising=False)
     monkeypatch.delenv('OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER', raising=False)
     calls = []
-    monkeypatch.setattr(render_process, 'prewarm_persistent_worker', lambda: calls.append(True))
+    monkeypatch.setattr(render_process, 'prewarm_persistent_worker',
+                        lambda *, warm_v4_cuda: calls.append(warm_v4_cuda))
     worker = source._load_worker
     worker._load_applied = True
     worker._load_stack = window.raw_images
@@ -223,7 +225,27 @@ def test_post_load_prewarm_requires_current_idle_stack(qapp, monkeypatch, change
         window._shutting_down = True
     timer.stop()
     timer.timeout.emit()
-    assert calls == ([True] if change is None else [])
+    assert calls == ([False] if change is None else [])
+
+
+def test_selecting_v4_after_import_schedules_cuda_warmup(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from core import render_process
+
+    window, _render, source = _setup(qapp, frames=3)
+    source._load_worker = None
+    window.use_gpu = True
+    window.combo_fusion = SimpleNamespace(currentData=lambda: 'stackmffv4')
+    monkeypatch.delenv('QT_QPA_PLATFORM', raising=False)
+    monkeypatch.delenv('OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER', raising=False)
+    calls = []
+    monkeypatch.setattr(render_process, 'prewarm_persistent_worker',
+                        lambda *, warm_v4_cuda: calls.append(warm_v4_cuda))
+    source.schedule_v4_prewarm()
+    assert source._render_prewarm_timer.isActive()
+    source._render_prewarm_timer.stop()
+    source._render_prewarm_timer.timeout.emit()
+    assert calls == [True]
 
 
 def test_control_poll_does_not_cancel_a_deferred_render(qapp, monkeypatch):
@@ -237,7 +259,7 @@ def test_control_poll_does_not_cancel_a_deferred_render(qapp, monkeypatch):
     called = []
     render.start_render = lambda **kwargs: called.append(kwargs)
     deferred[0]()
-    assert called == [{"force_algorithm": None}]
+    assert called == [{"force_algorithm": None, "preview": False}]
 
 
 def test_deferred_compare_cannot_join_a_restarted_comparison(qapp, monkeypatch):

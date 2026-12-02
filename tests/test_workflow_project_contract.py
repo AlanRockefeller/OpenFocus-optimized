@@ -141,9 +141,8 @@ def test_registration_preview_develops_native_raw(qapp, monkeypatch):
         (1024 / 1853, 1.0, 1024 / 1667), 'Canon', 'Canon EOS R6')
     window.set_fusion_method('none')
     window.set_alignment_method('ecc')
-    window.chk_quick_preview.setChecked(True)
     manager, _ = _patched_render_manager(monkeypatch, window)
-    assert manager.start_render(interactive=False) == 'started'
+    assert manager.start_render(interactive=False, preview=True) == 'started'
     manager.on_render_finished([frame, frame.copy()], None, True, 0.1, 0, 'CPU')
     color = window.lbl_result_img.pixmaps[-1].toImage().pixelColor(0, 0)
     expected = to_display_uint8(develop_linear(frame, window.linear_dng_metadata))[0, 0, ::-1]
@@ -325,12 +324,11 @@ def test_preview_reuses_only_matching_alignment_pixels(qapp, monkeypatch):
     from tests.test_gui_units import _render_window, _patched_render_manager
     window = _render_window([np.zeros((20, 30, 3), np.uint8) for _ in range(2)])
     window.set_alignment_method("ecc")
-    window.chk_quick_preview.setChecked(True)
     manager, _ = _patched_render_manager(monkeypatch, window)
     window.is_images_aligned = True
     window.aligned_images = [np.full((20, 30, 3), 77, np.uint8) for _ in range(2)]
     window.alignment_request_key = manager._alignment_key([0, 1])
-    manager.start_render()
+    manager.start_render(preview=True)
     assert int(manager.worker.args[0][0][0, 0, 0]) == 77
     assert manager.worker.kwargs["alignment"] == "none"
 
@@ -338,9 +336,8 @@ def test_preview_reuses_only_matching_alignment_pixels(qapp, monkeypatch):
 def test_preview_completion_is_discarded_after_source_revision_change(qapp, monkeypatch):
     from tests.test_gui_units import _render_window, _patched_render_manager
     window = _render_window([np.zeros((20, 30, 3), np.uint8) for _ in range(2)])
-    window.chk_quick_preview.setChecked(True)
     manager, _ = _patched_render_manager(monkeypatch, window)
-    manager.start_render()
+    manager.start_render(preview=True)
     handed = manager.worker.args[0]
     window.source_revision = 1
     manager.on_render_finished(handed, np.ones((20, 30, 3), np.uint8), False, 0, 1, "CPU")
@@ -478,7 +475,8 @@ def test_worker_reference_survives_result_until_thread_finishes(qapp):
     assert not manager._retiring_workers
 
 
-def test_sensor_cleanup_project_roundtrip_and_changed_mask_rejected(tmp_path):
+@pytest.mark.parametrize("denoise", [False, True])
+def test_sensor_cleanup_project_roundtrip_and_changed_mask_rejected(tmp_path, denoise):
     paths = _make_stack(str(tmp_path / 'source'), 2)
     mask_path = tmp_path / 'defects.png'
     mask = np.zeros((8, 8), np.uint8)
@@ -486,7 +484,7 @@ def test_sensor_cleanup_project_roundtrip_and_changed_mask_rejected(tmp_path):
     assert cv2.imwrite(str(mask_path), mask)
     window = _window(paths, str(tmp_path / 'source'))
     window.defect_mask_path = str(mask_path)
-    window.sensor_denoise = True
+    window.sensor_denoise = denoise
     project = str(tmp_path / 'session.ofproj')
     ok, error = project_file.save_project(window, project)
     assert ok, error
@@ -495,7 +493,7 @@ def test_sensor_cleanup_project_roundtrip_and_changed_mask_rejected(tmp_path):
     restored = _window(paths, str(tmp_path / 'source'))
     project_file._apply_after_load(restored, state)
     assert restored.defect_mask_path == str(mask_path)
-    assert restored.sensor_denoise is True
+    assert restored.sensor_denoise is denoise
 
     mask[2, 3] = 0
     mask[3, 4] = 255
@@ -503,6 +501,20 @@ def test_sensor_cleanup_project_roundtrip_and_changed_mask_rejected(tmp_path):
     ok, error, _ = project_file.validate_project(project)
     assert not ok
     assert 'sensor defect mask has changed' in error
+
+
+def test_project_checks_mask_size_before_decoding(tmp_path, monkeypatch):
+    paths = _make_stack(str(tmp_path / 'source'), 1)
+    mask = tmp_path / 'defects.png'
+    assert cv2.imwrite(str(mask), np.zeros((8, 8), np.uint8))
+    window = _window(paths, str(tmp_path / 'source'))
+    window.defect_mask_path = str(mask)
+    project = str(tmp_path / 'session.ofproj')
+    assert project_file.save_project(window, project)[0]
+
+    monkeypatch.setattr(project_file, '_PROJECT_MASK_LIMIT', mask.stat().st_size - 1)
+    ok, error, _ = project_file.validate_project(project)
+    assert not ok and 'byte limit' in error
 
 
 def test_sensor_controls_inspect_mask_and_reject_source_frame(qapp, tmp_path):
@@ -639,6 +651,7 @@ def test_roi_startup_rejects_stale_results(qapp, monkeypatch, changed):
         auto_defect_repair=False,
         reg_downscale_width=1024, thread_count=1, resource_preference='balanced',
         result_slider=QSlider(), result_control_bar=QWidget(),
+        btn_fusion_mask=QPushButton(checkable=True),
         btn_preview_roi=QPushButton(), label_manager=SimpleNamespace(
             frame_ids=lambda target: ['first', 'second']))
     from controllers.render_manager import RenderManager

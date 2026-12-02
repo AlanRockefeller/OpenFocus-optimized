@@ -8,7 +8,9 @@ import numpy as np
 from typing import Union, List, Tuple, Optional
 from utils import memory
 from utils.image_utils import apply_exposure_gain, normalize_fuse_input
-from utils.logging_setup import log_action, log_debug
+from utils.logging_setup import get_logger, log_action, log_debug
+
+logger = get_logger(__name__)
 from utils.performance_profile import current as _profile
 from utils.sorting import natural_sort_key
 from constants import FRAME_RAM_BUDGET_BYTES, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD
@@ -29,7 +31,6 @@ _DEFAULT_TILE_THRESHOLD = TILE_THRESHOLD
 _DEFAULT_AI_BATCH_SIZE = 2
 _PREPARED_CACHE_BYTES = 2 * 1024 ** 3
 _MAX_NEURAL_CHUNK_BYTES = 256 * 1024 ** 2
-OPENCL_FUSION_ALGORITHMS = ('openfocus_a', 'openfocus_b', 'openfocus_c', 'guided_filter', 'gfgfgf', 'dct', 'dtcwt')
 
 
 def set_tile_mode(enabled: bool):
@@ -447,6 +448,7 @@ class MultiFocusFusion:
                                 depth_smoothing=kwargs.get('smoothing', 4.) * .24,
                                 should_cancel=kwargs.get('should_cancel'),
                                 depth_override=kwargs.get('depth_override'),
+                                _depth_override_is_codes=kwargs.get('_depth_override_is_codes', False),
                                 feather=kwargs.get('feather', 3),
                                 progress_callback=kwargs.get('progress_callback'),
                                 use_gpu=self.use_gpu,
@@ -559,9 +561,9 @@ class MultiFocusFusion:
         else:
             return input_source
         if flipped:
-            print("Info: stack frames reversed per sort mode 'desc' "
-                  "(OpenFocus family: base reference / depth labels now "
-                  "anchor to the other end).")
+            logger.info("stack frames reversed per sort mode 'desc' "
+                        "(OpenFocus family: base reference / depth labels now "
+                        "anchor to the other end).")
         return frames
 
     def _exposure_gains_for_source(self, input_source, should_cancel=None,
@@ -646,8 +648,8 @@ class MultiFocusFusion:
                 "DCT fusion requires OpenCV. Install it with: pip install opencv-python-headless"
             ) from exc
 
-        if self.use_gpu and self.algorithm not in OPENCL_FUSION_ALGORITHMS:
-            print("Note: DCT fusion currently runs on CPU only; switching to CPU mode.")
+        if self.use_gpu and not self.descriptor.opencl:
+            logger.info("DCT fusion currently runs on CPU only; switching to CPU mode.")
             self.use_gpu = False
 
     def _validate_transform_environment(self) -> None:
@@ -668,8 +670,8 @@ class MultiFocusFusion:
 
     def _validate_spatial_environment(self) -> None:
         """验证空间域融合依赖"""
-        if self.use_gpu and self.algorithm not in OPENCL_FUSION_ALGORITHMS:
-            print(f"Note: {self.descriptor.display_name} fusion runs on CPU only; switching to CPU mode.")
+        if self.use_gpu and not self.descriptor.opencl:
+            logger.info("%s fusion runs on CPU only; switching to CPU mode.", self.descriptor.display_name)
             self.use_gpu = False
 
     def _validate_ai_environment(self) -> None:
@@ -712,10 +714,22 @@ class MultiFocusFusion:
             self.registration_warp_devices = {}
             self.deferred_alignment_seconds = 0.0
             try:
-                # Every method resolves deferred frames here, in whole images or tiles.
-                with deferred_alignment_timer() as align_timer, deferred_ecc_warp_accelerator(self.use_gpu) as warp:
-                    result = self._fuse_under_lease(
-                        input_source, img_resize, should_cancel, progress_callback, ecc_warp=warp, **kwargs)
+                for attempt in range(2):
+                    try:
+                        with (deferred_alignment_timer() as align_timer,
+                              deferred_ecc_warp_accelerator(self.use_gpu) as warp):
+                            result = self._fuse_under_lease(
+                                input_source, img_resize, should_cancel, progress_callback,
+                                ecc_warp=warp, **kwargs)
+                    except MemoryError:
+                        if (attempt or self.algorithm != 'stackmffv4'
+                                or not neural_runtime.reclaim_reused_v4_cuda_worker()):
+                            raise
+                    else:
+                        break
+                    # Replan after the failed attempt's arrays and CUDA process are gone.
+                    log_debug('v4_retry_after_releasing_cuda_worker')
+                    neural_runtime.start_inference_job()
             except RegistrationCancelled:
                 operation.cancel()
                 raise
@@ -783,8 +797,12 @@ class MultiFocusFusion:
         live_preview = kwargs.pop('live_preview', None)
         parameters = resolve_fusion_parameters(self.algorithm, values)
         kwargs.update(parameters)
-        if img_resize is not None and self.descriptor.runner == get_fusion('dct').runner:
-            raise ValueError("DCT fusion does not support dynamic resizing. Resize images before processing.")
+        is_dct = self.descriptor.runner == get_fusion('dct').runner
+        if is_dct:
+            if img_resize is not None:
+                raise ValueError("DCT fusion does not support dynamic resizing. Resize images before processing.")
+            if 'block_size' in kwargs:
+                kwargs['block_size'] = max(2, int(kwargs['block_size']))
         native_codes = self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')
         streaming_sources = self.descriptor.streaming_sources
         native_neural_tiles = False
@@ -903,23 +921,28 @@ class MultiFocusFusion:
             processed_reference = count - 1 - exposure_reference
         width, height = ((int(img_resize[0]), int(img_resize[1])) if img_resize
                          else (w, h))
-        allow_spatial_tiles = (spec.external_tiling_supported and (
-            spec.external_tiling_default or self.tile_threshold != _DEFAULT_TILE_THRESHOLD))
-        if allow_spatial_tiles and spec.tile_decider:
-            if spec.neural:
-                from fusion_methods.neural_runtime import resolve_job_device
-                device = resolve_job_device(self.use_gpu)
-            else:
+        needs_tiles = False
+        if spec.runner == get_fusion('dtcwt').runner and img_resize is None:
+            from fusion_methods.dtcwt import _check_spatial_shapes
+            _check_spatial_shapes(input_source)
+        if self.tile_enabled and spec.external_tiling_supported:
+            if spec.tile_decider:
                 device = 'CPU'
-            needs_tiles = resolve_runner(spec.tile_decider)(
-                input_source, self.tile_threshold, height=height, width=width, device=device)
-        else:
-            needs_tiles = allow_spatial_tiles and max(height, width) > self.tile_threshold
-        if self.algorithm == 'dtcwt':
-            # Activity selection is incremental; stack depth no longer makes
-            # an N-plane activity set. Respect the requested transform levels.
-            fixed, per_worker = resolve_runner(spec.resource_estimator)(height, width, kwargs, count)
-            needs_tiles = fixed + per_worker > memory_budget_bytes()
+                if spec.neural:
+                    from fusion_methods.neural_runtime import resolve_job_device
+                    device = resolve_job_device(self.use_gpu, linear_layers=self.algorithm == 'stackmffv4',
+                                                model_path=kwargs.get('model_path'))
+                tile_context = {}
+                if spec.tile_on_memory_pressure:
+                    from core.source_frames import frame_resolution_bytes, source_cache_growth_bytes
+                    overhead = (max(frame_resolution_bytes(frame) for frame in input_source)
+                                + source_cache_growth_bytes(input_source)) if streaming_sources else 0
+                    tile_context = {'parameters': kwargs, 'memory_overhead': overhead}
+                needs_tiles = resolve_runner(spec.tile_decider)(
+                    input_source, self.tile_threshold, height=height, width=width,
+                    device=device, **tile_context)
+            elif spec.external_tiling_default or self.tile_threshold != _DEFAULT_TILE_THRESHOLD:
+                needs_tiles = max(height, width) > self.tile_threshold
         identity_sources = input_source
         resize_for_tiles = (self.tile_enabled and needs_tiles and img_resize is not None
                             and self.algorithm not in ('openfocus_b', 'openfocus_c'))
@@ -1210,11 +1233,9 @@ class MultiFocusFusion:
                 **kwargs)
         elif (self.tile_enabled and needs_tiles and
                 (tile_resize is None or self.algorithm not in ('openfocus_b', 'openfocus_c'))):
-            # The neural scheduler chooses a grid that fits the current budget.
             kws = dict(kwargs)
-            kws.pop('block_size', None)
-            kws.pop('overlap', None)
-            if self.algorithm not in ('stackmffv3', 'stackmffv4'):
+            algorithm_block = kws.pop('block_size', 8 if is_dct else None)
+            if spec.depth is None or not spec.depth.render_attached:
                 kws.pop('focus_callback', None)
             with _profile().stage('tiled'):
                 result = self._fuse_tiled(
@@ -1223,7 +1244,10 @@ class MultiFocusFusion:
                     should_cancel=should_cancel, progress_callback=progress_callback,
                     exposure_gains=exposure_gains_ if deferred_exposure else None,
                     deferred_exposure=deferred_exposure,
-                    source_all_uint8=all(dtype == np.uint8 for _, dtype in frame_specs), **kws)
+                    algorithm_block_size=algorithm_block if is_dct else None,
+                    source_all_uint8=all(dtype == np.uint8 for _, dtype in frame_specs),
+                    live_preview=live_preview if spec.supports_live_preview else None,
+                    **kws)
         else:
             check_cancel()
             if not spec.neural:
@@ -1303,7 +1327,7 @@ class MultiFocusFusion:
                     kwargs['execution_plan'] = plan
             kwargs['should_cancel'] = should_cancel
             kwargs['progress_callback'] = progress_callback
-            if native_codes and live_preview is not None:
+            if spec.supports_live_preview and live_preview is not None:
                 kwargs['live_preview'] = live_preview
             from contextlib import nullcontext
             cache_access = nullcontext()
@@ -1335,7 +1359,8 @@ class MultiFocusFusion:
                     focus=mask_focus, focus_callback=focus_callback,
                     progress_callback=progress_callback, should_cancel=should_cancel,
                     ecc_warp=ecc_warp, thread_count=kwargs.get('thread_count'),
-                    model_path=kwargs.get('model_path'))
+                    model_path=kwargs.get('model_path'),
+                    algorithm_block_size=kwargs.get('block_size') if is_dct else None)
         check_cancel()
         if streaming_sources:
             from core.source_frames import validate_frame_source
@@ -1352,8 +1377,10 @@ class MultiFocusFusion:
                             ('exposure_match_rgb', self.exposure_match_rgb)))
         if spec.sort_frames:
             options.append(('reverse_order', self.sort_mode == 'desc'))
-        self.fusion_details = FusionDetails(self.algorithm, (width, height),
-                                           tuple(parameters.items()), tuple(options), self._tile_grid)
+        tile_request = (self.tile_block_size, self.tile_overlap) if self._tile_grid else None
+        self.fusion_details = FusionDetails(
+            self.algorithm, (width, height), tuple(parameters.items()), tuple(options),
+            self._tile_grid, tile_request=tile_request)
         return result
     
     def _fuse_guided_filter(self, 
@@ -1409,26 +1436,7 @@ class MultiFocusFusion:
         if img_resize is not None:
             raise ValueError("DCT fusion does not support dynamic resizing. Resize images before processing.")
 
-        # dct_focus_stack_fusion trims each tile to a whole number of
-        # blocks; a block size that is not a multiple of 8 therefore left a
-        # black strip at the image edges under tiling. Round down like the
-        # odd-kernel normalizations elsewhere.
-        if block_size and block_size % 8 != 0:
-            block_size = max(8, (block_size // 8) * 8)
-        original_shape = None
-        if isinstance(input_source, (list, tuple)) and input_source:
-            h, w = input_source[0].shape[:2]
-            if h < 8 or w < 8:
-                original_shape = (h, w)
-                from core.source_frames import process_frame
-                input_source = [process_frame(frame, lambda image: np.pad(image,
-                    ((0, max(0, 8 - h)), (0, max(0, 8 - w)))
-                    + ((0, 0),) * (image.ndim - 2), mode='edge'),
-                    shape=(frame.shape[0] + max(0, 8 - h),
-                           frame.shape[1] + max(0, 8 - w)) + frame.shape[2:],
-                    should_cancel=kwargs.get('should_cancel')) for frame in input_source]
-
-        result = dct_focus_stack_fusion(
+        return dct_focus_stack_fusion(
             input_source,
             output_path=None,
             block_size=block_size,
@@ -1439,7 +1447,6 @@ class MultiFocusFusion:
             use_gpu=self.use_gpu,
             device_callback=self._record_openfocus_device,
         )
-        return result[:original_shape[0], :original_shape[1]] if original_shape else result
     
     def _fuse_dtcwt(self,
                     input_source: Union[str, List[np.ndarray]],
@@ -1667,7 +1674,7 @@ class MultiFocusFusion:
             ram_budget_override=memory_budget_bytes(),
         )
         for reason in plan.reasons:
-            print(f"Info: resource plan: {reason}")
+            logger.info("resource plan: %s", reason)
         return max(1, int(plan.workers))
 
     def _compute_tile_weights(self, x0: int, y0: int, x1: int, y1: int,
@@ -1796,6 +1803,9 @@ class MultiFocusFusion:
                     exposure_gains=None,
                     deferred_exposure=False,
                     source_all_uint8=None,
+                    algorithm_block_size=None,
+                    focus_callback=None,
+                    live_preview=None,
                     **kwargs) -> np.ndarray:
         """
         分块（滑动窗口）融合：当单张图像尺寸过大时调用。
@@ -1853,13 +1863,27 @@ class MultiFocusFusion:
         # A tile can never be larger than the image. Clamping only the start
         # position is not enough: on a 5000x1000 stack with block_size 1024 the
         # y start went negative and every crop came out empty.
-        block_size = max(1, min(int(block_size), h, w))
-        # overlap 超过半瓦会让 step 逼近 1（每像素一个瓦片，等于无限循环），
-        # 用户把瓦片设小而重叠保持默认 256 时就会触发
-        overlap = _effective_tile_overlap(overlap, block_size)
-        num_images = len(imgs) if imgs is not None else len(files)
-
         descriptor = get_fusion(algorithm)
+        num_images = len(imgs) if imgs is not None else len(files)
+        if algorithm_block_size is not None:
+            kwargs['block_size'] = algorithm_block_size
+        if descriptor.tile_on_memory_pressure:
+            from core.algorithm_adapters import fit_spatial_tile
+            from core.source_frames import frame_resolution_bytes, source_cache_growth_bytes
+            source_overhead = (max(frame_resolution_bytes(frame) for frame in imgs)
+                               + source_cache_growth_bytes(imgs)) if descriptor.streaming_sources and imgs else 0
+            minimum = min(max(h, w), algorithm_block_size or 1)
+            block_size = max(minimum, min(int(block_size), h, w))
+            admitted = fit_spatial_tile(resolve_runner(descriptor.resource_estimator), kwargs,
+                                        num_images, block_size, memory_budget_bytes() - source_overhead)
+            block_size = max(minimum, admitted)
+        else:
+            block_size = max(1, min(int(block_size), h, w))
+        overlap = _effective_tile_overlap(overlap, block_size)
+        if descriptor.tile_runner and focus_callback is not None:
+            kwargs['focus_callback'] = focus_callback
+        if descriptor.tile_runner and live_preview is not None:
+            kwargs['live_preview'] = live_preview
         if descriptor.tile_runner in _NEURAL_TILE_RUNNERS:
             return resolve_runner(descriptor.tile_runner)(
                 self, imgs, img_dir, h, w, channels,
@@ -1872,9 +1896,13 @@ class MultiFocusFusion:
             parameters = {parameter.key: kwargs[parameter.key]
                           for parameter in descriptor.parameters if parameter.key in kwargs}
             parameters = resolve_fusion_parameters(algorithm, parameters)
+            if algorithm_block_size is not None:
+                parameters['block_size'] = algorithm_block_size
             _halo, grid = resolve_runner(descriptor.roi)(parameters, w, h)
-        ys = _tile_axis_starts(h, block_size, overlap, grid)
-        xs = _tile_axis_starts(w, block_size, overlap, grid)
+            if algorithm_block_size is not None and block_size - grid < 2:
+                overlap = 0
+        ys = _tile_axis_starts(h, min(h, block_size), overlap, grid)
+        xs = _tile_axis_starts(w, min(w, block_size), overlap, grid)
         tile_coords = [(x, y, min(x + block_size, w), min(y + block_size, h))
                        for y in ys for x in xs]
 
@@ -1930,13 +1958,14 @@ class MultiFocusFusion:
                                     exposure_gains[index] if match_depth else None)
                                 for index, frame in enumerate(imgs)]
             kernel = 2 * kwargs.get('radius', 8) + 1
-            smoothing = kwargs.get('smoothing', 4.)
+            smoothing = kwargs.get('smoothing', 4.) * .24 * (5.0 / 1.2)
             depth_threads = policy.cpu_capacity(policy.probe_resources(), self.resource_preference)
             if thread_count is not None and thread_count > 0:
                 depth_threads = min(depth_threads, thread_count)
             global_depth = depth_map(depth_images, None, kernel, smoothing, should_cancel,
                                      thread_count=depth_threads, half_resolution=True,
                                      preserve_detail=True, feather=kwargs.get('feather', 3),
+                                     return_codes=True,
                                      use_gpu=self.use_gpu,
                                      device_callback=self._record_openfocus_device)
             del depth_images
@@ -1979,7 +2008,7 @@ class MultiFocusFusion:
             # Directory tiles decode full source frames. Serializing them keeps
             # simultaneous full-frame decodes out of the tile-only budget.
             optimal_threads = 1
-        elif (self.use_gpu and algorithm in OPENCL_FUSION_ALGORITHMS
+        elif (self.use_gpu and descriptor.opencl
               and optimal_threads > 2 and ensure_openfocus_gpu_available()):
             # OpenCL device work serializes on _device_lock; keeping at most two
             # tile workers avoids holding many cropped stacks in RAM at once.
@@ -1988,8 +2017,13 @@ class MultiFocusFusion:
         weight = create_frame((h, w, 1), np.float32)
         acc[...] = 0
         weight[...] = 0
+        focus_sum = None
+        if global_depth is None and focus_callback is not None:
+            focus_sum = create_frame((h, w), np.float32)
+            focus_sum[...] = 0
+        focus_complete = focus_sum is not None
 
-        print(f"Tiled fusion: {optimal_threads} parallel workers (memory-optimized)")
+        logger.debug("Tiled fusion: %d parallel workers (memory-optimized)", optimal_threads)
         if block_size < max(h, w):
             self._record_tile_grid(block_size, overlap, len(tile_coords))
         log_debug('fusion_tiling', method=algorithm, frames=num_images, shape=(h, w, channels),
@@ -2003,7 +2037,7 @@ class MultiFocusFusion:
                            block_requested=self.tile_block_size, block_effective=block_size)
             profile.set('threads', tile_workers=optimal_threads)
 
-        def call_algo(crops, coords):
+        def call_algo(crops, coords, capture_focus, tile_preview=None):
             # Share cancellation with the backend's frame/channel boundaries.
             algo_kwargs = {k: v for k, v in kwargs.items()
                            if k not in ('should_cancel', 'progress_callback')}
@@ -2012,9 +2046,14 @@ class MultiFocusFusion:
             # oversubscribed the machine.
             algo_kwargs['thread_count'] = 1
             algo_kwargs['should_cancel'] = should_cancel
+            if capture_focus is not None:
+                algo_kwargs['focus_callback'] = capture_focus
+            if tile_preview is not None:
+                algo_kwargs['live_preview'] = tile_preview
             if global_depth is not None:
                 x0, y0, x1, y1 = coords
                 algo_kwargs['depth_override'] = global_depth[y0:y1, x0:x1]
+                algo_kwargs['_depth_override_is_codes'] = True
             if get_fusion(algorithm).ordered_plan:
                 # This tile runs inside the parent's pool and under its
                 # lease: hand the backend a serial child plan instead of
@@ -2083,8 +2122,21 @@ class MultiFocusFusion:
             with profile.stage('tile.crop'):
                 crops = _crop_frames(coords)
 
+            tile_focus = []
+            tile_preview = None
+            if live_preview is not None:
+                from core.fusion_live_preview import TileLivePreview
+                tile_preview = TileLivePreview()
+
+            def capture_focus(positions, scale):
+                tile_focus[:] = [positions, scale]
+
             with profile.stage('tile.fuse'):
-                fused_tile = call_algo(crops, coords)
+                fused_tile = call_algo(
+                    crops, coords, capture_focus if focus_sum is not None else None,
+                    tile_preview=tile_preview,
+                )
+            tile_gray = tile_preview.latest_gray if tile_preview is not None else None
             log_debug('fusion_tile', coords=coords,
                       elapsed_ms=round((time.perf_counter() - started) * 1000, 3))
             _check_cancel()
@@ -2111,7 +2163,7 @@ class MultiFocusFusion:
 
             weight2d = self._compute_tile_weights(x0, y0, x1, y1, fw, fh, w, h, overlap)
 
-            return (x0, y0, fh, fw, fused_tile, weight2d)
+            return (x0, y0, fh, fw, fused_tile, weight2d, tile_focus, tile_gray)
 
         # Bounded submission with deterministic reduction.
         #
@@ -2138,8 +2190,38 @@ class MultiFocusFusion:
             if should_cancel is not None and should_cancel():
                 raise RegistrationCancelled()
 
+        tile_preview_canvas = None
+        tile_preview_shape = None
+
         def _reduce(result):
-            x0, y0, fh, fw, fused_tile, weight2d = result
+            nonlocal focus_complete, tile_preview_canvas, tile_preview_shape
+            x0, y0, fh, fw, fused_tile, weight2d, tile_focus, tile_gray = result
+            if focus_sum is not None:
+                if tile_focus and tile_focus[0].shape == weight2d.shape and tile_focus[1] > 0:
+                    positions, scale = tile_focus
+                    focus_sum[y0:y0 + fh, x0:x0 + fw] += positions * (
+                        weight2d * ((num_images - 1) / scale))
+                else:
+                    focus_complete = False
+            if live_preview is not None and tile_gray is not None:
+                import cv2
+                if tile_preview_canvas is None:
+                    from core.fusion_live_preview import preview_shape
+                    tile_preview_shape = preview_shape(h, w)
+                    tile_preview_canvas = np.zeros(tile_preview_shape, dtype=np.uint8)
+                ph, pw = tile_preview_shape
+                py0 = (y0 * ph) // h
+                py1 = max(py0 + 1, min(ph, ((y0 + fh) * ph) // h))
+                px0 = (x0 * pw) // w
+                px1 = max(px0 + 1, min(pw, ((x0 + fw) * pw) // w))
+                th, tw = py1 - py0, px1 - px0
+                patch = tile_gray
+                if patch.shape != (th, tw):
+                    patch = cv2.resize(patch, (tw, th), interpolation=cv2.INTER_NEAREST)
+                tile_preview_canvas[py0:py1, px0:px1] = patch
+                live_preview.show_tiles(
+                    tile_preview_canvas, completed_tiles + 1, total_tiles, sampled=True,
+                )
             if (native_tile is not None and acc.dtype == np.float32
                     and weight.dtype == np.float32 and weight2d.dtype == np.float32
                     and fused_tile.dtype in (np.uint8, np.uint16, np.float32)):
@@ -2190,6 +2272,10 @@ class MultiFocusFusion:
             for start in range(0, h, 128):
                 _check_cancel()
                 stop = min(h, start + 128)
+                if focus_complete:
+                    target = focus_sum[start:stop]
+                    denom = weight[start:stop, :, 0]
+                    np.divide(target, denom, out=target, where=denom > 0)
                 if (native_tile is not None and acc.dtype == np.float32
                         and weight.dtype == np.float32 and out_dtype in (np.uint8, np.float32)):
                     native_tile.of_tile_finalize(_nd(acc), _nd(weight), _nd(fused),
@@ -2204,6 +2290,12 @@ class MultiFocusFusion:
                         np.rint(acc[rows], out=acc[rows])
                     fused[rows] = acc[rows]
         _check_cancel()
+        if focus_callback is not None:
+            if global_depth is not None:
+                scale = (65535 // (num_images - 1)) * (num_images - 1)
+                focus_callback(global_depth, scale)
+            elif focus_complete:
+                focus_callback(focus_sum, num_images - 1)
 
         if channels == 1:
             return fused[:, :, 0]
@@ -2247,24 +2339,28 @@ class MultiFocusFusion:
             files = [f for f in sorted(os.listdir(img_dir), key=natural_sort_key)
                      if f.lower().endswith(exts)]
         count = len(imgs) if imgs is not None else len(files)
+        from core.models.attention_workspace import v4_cuda_target_block
         from core.resource_policy import plan_neural_tiles, require_memory
         from fusion_methods.neural_runtime import (apply_inference_budget,
                                                    estimate_inference_bytes,
                                                    estimate_linear_inference_bytes,
                                                    estimate_linear_device_bytes,
                                                    resolve_job_device)
-        from fusion_methods.neural_common import ATTENTION_PAD_ALIGN
+        from fusion_methods.neural_common import ATTENTION_PAD_ALIGN, copy_tile_colors
         profile = _profile()
-        requested_device = resolve_job_device(self.use_gpu)
+        linear_layers = self.algorithm == 'stackmffv4'
         model_path = kwargs.get('model_path') or weights_path(os.path.basename(default_weights))
+        requested_device = resolve_job_device(self.use_gpu, linear_layers=linear_layers,
+                                              model_path=model_path)
+        if linear_layers:
+            block_size = v4_cuda_target_block(block_size, h, w, requested_device)
+            requested_block = block_size
         if mode_normalizer is not None:
             kwargs['mode'] = mode_normalizer(
                 kwargs.get('mode', self.fusion_parameters.get('mode', 'soft')))
         hard_pick = self.algorithm in ('stackmffv3', 'stackmffv4') and kwargs.get('mode') == 'hard'
-        inference_estimator = (estimate_linear_inference_bytes
-                               if self.algorithm == 'stackmffv4'
-                               else estimate_inference_bytes)
-        device_estimator = estimate_linear_device_bytes if self.algorithm == 'stackmffv4' else None
+        inference_estimator = estimate_linear_inference_bytes if linear_layers else estimate_inference_bytes
+        device_estimator = estimate_linear_device_bytes if linear_layers else None
 
         # Touch accumulator pages before reading the final child headroom.
         # Alignment, prepared frames and existing caches also belong to that
@@ -2369,13 +2465,14 @@ class MultiFocusFusion:
                 nonlocal tile_focus
                 tile_focus = positions
         total = len(tile_coords)
-        print(f"{label} tiled fusion: {total} tiles, one per call ({tile_plan.device_kind})")
+        logger.info("%s tiled fusion: %d tiles, one per call (%s)", label, total, tile_plan.device_kind)
         if progress_callback is not None:
             progress_callback(0, total)
 
         def _consume_tile(tile_idx, coords, crops=None):
             nonlocal tile_focus
             tile_started = time.perf_counter()
+            x0, y0, x1, y1 = coords
             with profile.tile(tile_idx, coords, count):
                 if crops is None and streamed_crops:
                     crops = tile_sources(imgs, coords, exposure_gains=exposure_gains,
@@ -2396,7 +2493,6 @@ class MultiFocusFusion:
                     raise RuntimeError("Fusion returned None for a tile")
                 if fused_tile.ndim == 2:
                     fused_tile = fused_tile[:, :, np.newaxis]
-                x0, y0, x1, y1 = coords
                 fh, fw = fused_tile.shape[:2]
                 with profile.stage('accumulate'):
                     weight2d = self._compute_tile_weights(
@@ -2615,7 +2711,7 @@ class MultiFocusFusion:
             from fusion_methods import neural_runtime
             kind = neural_runtime.cached_device() if self.use_gpu else 'CPU'
             device_name = self._actual_device or neural_runtime.display_name(kind or 'N/A')
-        elif self.algorithm in OPENCL_FUSION_ALGORITHMS:
+        elif self.descriptor.opencl:
             device_name = self._actual_device or 'CPU'
         else:
             device_name = 'CPU'

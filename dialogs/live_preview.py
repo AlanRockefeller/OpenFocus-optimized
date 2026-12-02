@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QEvent,
     QPoint,
@@ -55,8 +56,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.algorithms import get_fusion, resolve_fusion_parameters
+from core.algorithms import FUSION_DEFAULT, get_fusion, live_preview_fusion_ids, resolve_fusion_parameters
 from locales import trans
+from ui.algorithm_parameters import AlgorithmParameterPanel
 from ui.context_help import register_help_target
 from ui.styles import CURRENT_THEME, build_stylesheet
 from utils.design_tokens import FONT, RADIUS, SPACE, WEIGHT, palette
@@ -83,10 +85,44 @@ _METHOD_SHORT_NAMES: dict[str, str] = {
     "openfocus_b": "OpenFocus - B",
     "openfocus_c": "OpenFocus - C",
 }
+_BUILTIN_METHOD_META: dict[str, tuple[str, str]] = {
+    mid: (label_key, short) for mid, label_key, short in LIVE_PREVIEW_METHODS
+}
 
-# Keep any worker thread alive at module scope if native code takes longer than
-# our shutdown timeout, preventing Qt from aborting on QThread destruction.
+
+def _registered_live_preview_entries() -> list[tuple[str, Optional[str], str]]:
+    entries: list[tuple[str, Optional[str], str]] = []
+    for mid in live_preview_fusion_ids():
+        meta = _BUILTIN_METHOD_META.get(mid)
+        if meta is not None:
+            entries.append((mid, meta[0], meta[1]))
+        else:
+            spec = get_fusion(mid)
+            entries.append((mid, None, spec.display_name))
+    return entries
+
+
+def _uses_fast_sliders(method: str, spec) -> bool:
+    from core.live_preview import _resolve_fast_live_preview_engine
+    if _resolve_fast_live_preview_engine(method) is None:
+        return False
+    for p in spec.parameters:
+        if p.key not in ("radius", "smoothing", "feather"):
+            return False
+        if p.choices or p.minimum is None or p.maximum is None:
+            return False
+        if isinstance(p.default, bool) or not isinstance(p.default, (int, float)):
+            return False
+    return True
+
+# A closed dialog may still have a worker returning from a native decode.
 _ORPHAN_PREVIEW_WORKERS: set[QThread] = set()
+
+
+def _release_orphan_preview_worker(worker: QThread) -> None:
+    if worker in _ORPHAN_PREVIEW_WORKERS:
+        _ORPHAN_PREVIEW_WORKERS.remove(worker)
+        worker.deleteLater()
 
 
 def _qcolor_with_alpha(hex_or_css: str, alpha: int) -> QColor:
@@ -993,6 +1029,7 @@ class _LivePreviewWorker(QThread):
     prepareReady = pyqtSignal(int, int, int)     # (gen, width, height)
     frameReady = pyqtSignal(int, object, object, float, int, int, str, bool)
     # (request_id, bgr_image, depth_histogram, elapsed_ms, width, height, method, is_draft)
+    sourceReady = pyqtSignal(int, int, object)  # (generation, source index, unaligned frame)
     failed = pyqtSignal(str)
 
     def __init__(
@@ -1008,6 +1045,7 @@ class _LivePreviewWorker(QThread):
         self._cancel_prepare = threading.Event()
         self._cancel_render = threading.Event()
         self._pending_prepare: Optional[tuple[int, str]] = None
+        self._pending_source = None
         self._pending_render: Optional[tuple[int, str, dict, Optional[tuple[int, int]], bool]] = None
         self._session_lock = threading.Lock()
         self._session: Any = None
@@ -1018,6 +1056,8 @@ class _LivePreviewWorker(QThread):
         with self._cond:
             self._active_gen = gen
             self._pending_prepare = (gen, size_key)
+            self._pending_source = None
+            self._pending_render = None
             self._cancel_prepare.set()
             self._cancel_render.set()
             self._cond.notify_all()
@@ -1042,6 +1082,11 @@ class _LivePreviewWorker(QThread):
             )
             self._cond.notify_all()
 
+    def request_source(self, generation: int, index: int, frame: Any, edge: int) -> None:
+        with self._cond:
+            self._pending_source = (generation, index, frame, edge)
+            self._cond.notify_all()
+
     def get_source_frame(self, index: int, *, aligned: bool = True) -> Optional[np.ndarray]:
         with self._session_lock:
             session = self._session
@@ -1058,6 +1103,7 @@ class _LivePreviewWorker(QThread):
             self._stop_flag = True
             self._pending_prepare = None
             self._pending_render = None
+            self._pending_source = None
             self._cancel_prepare.set()
             self._cancel_render.set()
             self._cond.notify_all()
@@ -1089,16 +1135,21 @@ class _LivePreviewWorker(QThread):
                     while (
                         not self._stop_flag
                         and self._pending_prepare is None
+                        and self._pending_source is None
                         and self._pending_render is None
                     ):
                         self._cond.wait()
                     if self._stop_flag:
                         break
                     prep = self._pending_prepare
+                    source_req = None
                     if prep is not None:
                         self._pending_prepare = None
                         self._cancel_prepare.clear()
                         self._cancel_render.clear()
+                    elif self._pending_source is not None:
+                        source_req = self._pending_source
+                        self._pending_source = None
                     else:
                         render_req = self._pending_render
                         self._pending_render = None
@@ -1107,6 +1158,8 @@ class _LivePreviewWorker(QThread):
                 if prep is not None:
                     gen, size_key = prep
                     self._run_prepare(gen, size_key)
+                elif source_req is not None:
+                    self._run_source(*source_req)
                 else:
                     self._run_render(*render_req)
         finally:
@@ -1160,6 +1213,22 @@ class _LivePreviewWorker(QThread):
                 msg = str(exc)
                 if "cancel" not in msg.lower():
                     self.failed.emit(msg)
+
+    def _run_source(self, generation: int, index: int, frame: Any, edge: int) -> None:
+        from core.live_preview import _load_single_proxy
+        from core.resource_policy import heavy_job
+
+        def cancelled():
+            return (self._stop_flag or self._active_gen != generation
+                    or self._pending_source is not None)
+
+        try:
+            with heavy_job(cancelled):
+                proxy, _ = _load_single_proxy(frame, edge, cancel_check=cancelled)
+        except Exception:
+            proxy = None
+        if not cancelled():
+            self.sourceReady.emit(generation, index, proxy)
 
     def _run_render(
         self,
@@ -1251,11 +1320,9 @@ def _session_render(session, *, method: str, params: dict, substack_range, draft
         from core.live_preview import LivePreviewRequest
         req = LivePreviewRequest(
             method=method,
-            radius=int(params.get("radius", 8)),
-            smoothing=float(params.get("smoothing", 4.0)),
-            feather=int(params.get("feather", 3)),
             substack_range=substack_range,
             draft=bool(draft),
+            parameters=dict(params),
         )
         try:
             return render_fn(req, cancel_check=should_cancel)
@@ -1268,20 +1335,28 @@ def _session_render(session, *, method: str, params: dict, substack_range, draft
         try:
             return render_fn(
                 method=method,
-                radius=int(params.get("radius", 8)),
-                smoothing=float(params.get("smoothing", 4.0)),
-                feather=int(params.get("feather", 3)),
+                parameters=dict(params),
                 substack_range=substack_range,
                 draft=bool(draft),
             )
         except TypeError:
-            return render_fn(
-                method=method,
-                radius=int(params.get("radius", 8)),
-                smoothing=float(params.get("smoothing", 4.0)),
-                feather=int(params.get("feather", 3)),
-                substack_range=substack_range,
-            )
+            try:
+                return render_fn(
+                    method=method,
+                    radius=int(params.get("radius", 8)),
+                    smoothing=float(params.get("smoothing", 4.0)),
+                    feather=int(params.get("feather", 3)),
+                    substack_range=substack_range,
+                    draft=bool(draft),
+                )
+            except TypeError:
+                return render_fn(
+                    method=method,
+                    radius=int(params.get("radius", 8)),
+                    smoothing=float(params.get("smoothing", 4.0)),
+                    feather=int(params.get("feather", 3)),
+                    substack_range=substack_range,
+                )
 
 
 def _unpack_render_result(
@@ -1339,14 +1414,20 @@ class LivePreviewDialog(QDialog):
         self._registration_params = dict(registration_params or {})
         self._cached_transforms = list(cached_transforms) if cached_transforms is not None else None
         self._aligned_frames = list(aligned_frames) if aligned_frames is not None else None
-        self._unaligned_cache: tuple[Optional[tuple[str, int]], Optional[np.ndarray]] = (None, None)
+        self._unaligned_cache: tuple[Optional[tuple[int, int]], Optional[np.ndarray]] = (None, None)
         self._theme = theme or getattr(window_main, "ui_theme", None) or CURRENT_THEME
         self._custom_session_factory = session_factory
 
-        # Active method (strictly OpenFocus A/B/C; default to B).
-        self._method = initial_method if initial_method in _METHOD_SHORT_NAMES else "openfocus_b"
+        self._method_entries = _registered_live_preview_entries()
+        self._method_short_names = {mid: short for mid, _lk, short in self._method_entries}
+        default_method = (
+            FUSION_DEFAULT
+            if FUSION_DEFAULT in self._method_short_names
+            else self._method_entries[0][0]
+        )
+        self._method = initial_method if initial_method in self._method_short_names else default_method
         self._method_params: dict[str, dict[str, Any]] = {}
-        for mid in ("openfocus_a", "openfocus_b", "openfocus_c"):
+        for mid in self._method_short_names:
             supplied = (method_params or {}).get(mid) if method_params else None
             self._method_params[mid] = resolve_fusion_parameters(mid, supplied)
 
@@ -1403,8 +1484,10 @@ class LivePreviewDialog(QDialog):
         # Persistent single worker thread.
         self._worker = _LivePreviewWorker(self._create_session, parent=self)
         self._worker.prepareProgress.connect(self._on_prepare_progress)
+        self._worker.finished.connect(lambda w=self._worker: _release_orphan_preview_worker(w))
         self._worker.prepareReady.connect(self._on_prepare_ready)
         self._worker.frameReady.connect(self._on_frame_ready)
+        self._worker.sourceReady.connect(self._on_unaligned_source_ready)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
 
@@ -1570,8 +1653,9 @@ class LivePreviewDialog(QDialog):
         )
         self.method_group = QButtonGroup(self)
         self.method_radios: dict[str, QRadioButton] = {}
-        for mid, label_key, _short in LIVE_PREVIEW_METHODS:
-            rb = QRadioButton(trans.t(label_key), method_card)
+        for mid, label_key, short in self._method_entries:
+            label = trans.t(label_key) if label_key else short
+            rb = QRadioButton(label, method_card)
             rb.setProperty("controlId", f"live_preview_method_{mid}")
             rb.setProperty("method_id", mid)
             self.method_group.addButton(rb)
@@ -1622,6 +1706,11 @@ class LivePreviewDialog(QDialog):
         self.row_feather.slider.sliderPressed.connect(self._on_slider_drag_started)
         self.row_feather.slider.sliderReleased.connect(self._on_slider_drag_finished)
         params_lay.addWidget(self.row_feather)
+
+        self.generic_params_panel = AlgorithmParameterPanel(params_card)
+        self.generic_params_panel.setVisible(False)
+        self.generic_params_panel.valuesChanged.connect(self._on_generic_params_changed)
+        params_lay.addWidget(self.generic_params_panel)
 
         side_lay.addWidget(params_card)
 
@@ -1845,12 +1934,16 @@ class LivePreviewDialog(QDialog):
         self.btn_split_compare.setToolTip(trans.t("live_preview_split_compare_hint"))
         self.canvas.setToolTip(trans.t("live_preview_fit_hint"))
         self.lbl_method_title.setText(trans.t("live_preview_section_method"))
-        for mid, label_key, _short in LIVE_PREVIEW_METHODS:
-            self.method_radios[mid].setText(trans.t(label_key))
+        for mid, label_key, short in self._method_entries:
+            self.method_radios[mid].setText(trans.t(label_key) if label_key else short)
         self.lbl_params_title.setText(trans.t("live_preview_section_params"))
         self.row_radius.set_label(trans.t("label_of_radius"))
         self.row_smoothing.set_label(trans.t("label_of_smoothing"))
         self.row_feather.set_label(trans.t("label_of_feather"))
+        if self.generic_params_panel.isVisible():
+            self.generic_params_panel.set_parameters(
+                get_fusion(self._method).parameters, self._method_params[self._method]
+            )
         self.lbl_stack_title.setText(trans.t("live_preview_section_stack"))
         self.btn_view_fused.setText(trans.t("live_preview_view_fused"))
         self.chk_show_aligned.setText(trans.t("live_preview_show_aligned"))
@@ -1892,6 +1985,19 @@ class LivePreviewDialog(QDialog):
         params = self._method_params[self._method]
         spec = get_fusion(self._method)
         spec_by_key = {p.key: p for p in spec.parameters}
+
+        if not _uses_fast_sliders(self._method, spec):
+            self.row_radius.setVisible(False)
+            self.row_smoothing.setVisible(False)
+            self.row_feather.setVisible(False)
+            if spec.parameters:
+                self.generic_params_panel.set_parameters(spec.parameters, params)
+                self.generic_params_panel.setVisible(True)
+            else:
+                self.generic_params_panel.setVisible(False)
+            return
+
+        self.generic_params_panel.setVisible(False)
 
         # Radius: applies to OpenFocus A and B; hidden on C.
         has_radius = "radius" in spec_by_key
@@ -1947,7 +2053,7 @@ class LivePreviewDialog(QDialog):
         self.histogram_widget.set_current_slice(idx if showing_source else -1)
 
     def _update_perf_badge(self) -> None:
-        short = _METHOD_SHORT_NAMES.get(self._method, self._method)
+        short = self._method_short_names.get(self._method, self._method)
         w, h = self._proxy_logical_size if self._proxy_logical_size[0] > 0 else self._last_resolution
         if w > 0 and h > 0:
             draft_suffix = f" · {trans.t('live_preview_draft_tag')}" if self._last_is_draft else ""
@@ -1981,6 +2087,7 @@ class LivePreviewDialog(QDialog):
         self._preview_size = size_key
         self._session_ready = False
         self._prepare_gen += 1
+        self._unaligned_cache = (None, None)
         self.progress_bar.setRange(0, max(1, self._frame_count))
         self.progress_bar.setValue(0)
         self.lbl_loading.setText(
@@ -2062,9 +2169,12 @@ class LivePreviewDialog(QDialog):
         self._last_is_draft = bool(is_draft)
         if not is_draft and width > 0 and height > 0:
             self._proxy_logical_size = (int(width), int(height))
-        if histogram is not None:
+        if histogram is not None and np.asarray(histogram).size > 0:
             self._last_histogram = np.asarray(histogram, dtype=np.float32)
             self.histogram_widget.set_histogram(self._last_histogram)
+        else:
+            self._last_histogram = None
+            self.histogram_widget.set_histogram(None)
         self._update_perf_badge()
         if self._view_mode == "fused" and not self._peeking_source:
             self.canvas.set_overlay_badge("")
@@ -2093,7 +2203,7 @@ class LivePreviewDialog(QDialog):
             self.btn_zoom_fit.setText(f"{int(round(zoom * 100))}%")
 
     def _select_method(self, method_id: str) -> None:
-        if not method_id or method_id == self._method or method_id not in _METHOD_SHORT_NAMES:
+        if not method_id or method_id == self._method or method_id not in self._method_short_names:
             return
         self._method = str(method_id)
         self._sync_controls_to_state()
@@ -2124,21 +2234,36 @@ class LivePreviewDialog(QDialog):
             self._refine_timer.stop()
             self._submit_render(draft=False)
 
+    def _on_generic_params_changed(self, values: dict[str, Any]) -> None:
+        if self._method_params.get(self._method) == values:
+            return
+        self._method_params[self._method] = dict(values)
+        if self._view_mode != "fused":
+            self._view_mode = "fused"
+            self._update_stack_browser_ui()
+        self._refine_timer.stop()
+        self._submit_render(draft=False)
+
     def _unaligned_source_frame(self, index: int) -> Optional[np.ndarray]:
-        """Decode/downscale one unaligned proxy frame on demand without extra stack RAM."""
-        if not 0 <= index < len(self._images):
-            return None
-        cache_key = (self._preview_size, index)
-        if self._unaligned_cache[0] == cache_key and self._unaligned_cache[1] is not None:
-            return self._unaligned_cache[1]
-        try:
-            from core.live_preview import PREVIEW_SIZES, _load_single_proxy
-            target_edge = PREVIEW_SIZES.get(self._preview_size, 720)
-            frame, _shape = _load_single_proxy(self._images[index], target_edge)
-            self._unaligned_cache = (cache_key, frame)
-            return frame
-        except Exception:
-            return None
+        """Request one unaligned proxy without blocking source browsing."""
+        cache_key = (self._prepare_gen, index)
+        if self._unaligned_cache[0] != cache_key:
+            self._unaligned_cache = (cache_key, None)
+            edge = max(self._proxy_logical_size)
+            self._worker.request_source(self._prepare_gen, index, self._images[index], edge)
+        return self._unaligned_cache[1]
+
+    def _on_unaligned_source_ready(self, generation: int, index: int, frame) -> None:
+        cache_key = (generation, index)
+        if self._closing or not self._session_ready or self._unaligned_cache[0] != cache_key:
+            return
+        self._unaligned_cache = (cache_key, frame)
+        if frame is None or self._show_aligned_source or index != self._browse_index:
+            return
+        if self._split_compare and not self._peeking_source:
+            self._refresh_split_source_pixmap()
+        elif self._view_mode == 'source' or self._peeking_source:
+            self._show_source_slice(index, temporary_peek=self._peeking_source)
 
     def _get_source_pixmap(self, index: int) -> Optional[QPixmap]:
         if not self._session_ready or self._frame_count == 0:
@@ -2420,14 +2545,14 @@ class LivePreviewDialog(QDialog):
         if hasattr(self, "_refine_timer"):
             self._refine_timer.stop()
         worker = getattr(self, "_worker", None)
-        if worker is not None:
-            stopped = worker.stop_and_close(timeout_ms=2500)
+        if worker is not None and not sip.isdeleted(worker):
+            stopped = worker.stop_and_close(timeout_ms=0)
             if not stopped and worker.isRunning():
-                worker.setParent(None)
-                _ORPHAN_PREVIEW_WORKERS.add(worker)
-                worker.finished.connect(
-                    lambda w=worker: (_ORPHAN_PREVIEW_WORKERS.discard(w), w.deleteLater())
-                )
+                if worker not in _ORPHAN_PREVIEW_WORKERS:
+                    worker.setParent(None)
+                    _ORPHAN_PREVIEW_WORKERS.add(worker)
+                    if not worker.isRunning():
+                        _release_orphan_preview_worker(worker)
                 return True
         self._fused_pixmap = None
         self._images = []
