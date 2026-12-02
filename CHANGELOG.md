@@ -25,6 +25,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the current one. OpenFocus B skips frames that cannot contribute to the merge.
 
 ### Fixed
+- Keep Batch Processing responsive when a folder or video is added while an
+  earlier thumbnail is still loading. On a busy machine the finished import
+  worker could be released before the dialog saw it finish, leaving the dialog
+  busy and the later thumbnails never loaded.
 - Finish renders with automatic defect repair when the stack has isolated
   defects but no clusters (or clusters only). The render process failed with
   "cannot mmap an empty file" while returning the empty site list; empty arrays
