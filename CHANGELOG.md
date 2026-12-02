@@ -13,6 +13,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
 ### Changed
+- Read the next aligned frame from the scratch disk while OpenFocus B fuses
+  the current one, when memory allows. The full-frame pass of a 110-frame
+  20-megapixel stack took 36 s instead of 44 s.
 - Optimize StackMFF V4 (`StreamFocusNet` Flash) CUDA inference and fusion: run the FP16 checkpoint directly in pure FP16 with FP32 summary states (`bmm` streaming cross-plane accumulation), add end-to-end GPU luma conversion / fusion (`stream_fuse_v4`) avoiding CPU logits round-trips, enable single-encode feature caching (`all` / `e2_f4`) bounded by WDDM-safe effective free VRAM, expand auto CUDA tile blocks up to `1408` for `>2K` images, allow sub-`2048` whole-frame admission for deep linear-layer CUDA stacks, and avoid redundant crop copies on resident contiguous/strided tiles.
 - Scale camera RAW sensor values and store them as BGR in one compiled pass
   while decoding, about 0.2 s less CPU per 20-megapixel frame with identical

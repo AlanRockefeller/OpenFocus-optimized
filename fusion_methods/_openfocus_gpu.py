@@ -366,6 +366,20 @@ class _PinnedUploader:
             self._dma_events[slot] = None
 
 
+def _read_ahead_item(items, index):
+    """Let the disk start on the next mapped frame while this one is used."""
+    if index < len(items):
+        from core.frame_storage import read_ahead
+        from core.source_frames import mapped_pixels
+        try:
+            pixels = mapped_pixels(items[index])
+            if pixels is not None:
+                read_ahead(pixels)
+        except Exception:
+            # Only a hint: a failure must never stop the pass.
+            get_logger(__name__).debug("frame read-ahead hint failed", exc_info=True)
+
+
 def _iter_prefetched(items, prepare_fn, *, enabled: bool, should_cancel=None,
                      max_in_flight: int = 1):
     """Yield (index, prepare_fn(index, item, cancelled)) with bounded background prefetch."""
@@ -385,6 +399,7 @@ def _iter_prefetched(items, prepare_fn, *, enabled: bool, should_cancel=None,
             _check_cancel(should_cancel)
             result = prepare_fn(index, item, should_cancel)
             _check_cancel(should_cancel)
+            _read_ahead_item(items, index + 1)
             yield index, result
             del result
         return
@@ -422,6 +437,7 @@ def _iter_prefetched(items, prepare_fn, *, enabled: bool, should_cancel=None,
                     while next_submit < total and len(pending) < slots:
                         pending.append(submit_wrapped(pool, next_submit))
                         next_submit += 1
+                    _read_ahead_item(items, index + 1)
                     yield index, result
                     del result
             finally:
