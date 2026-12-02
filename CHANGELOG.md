@@ -11,6 +11,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
+### Changed
+- Run OpenFocus C's pyramid passes as fused native passes on the shared
+  worker pool, with AVX2 kernels and smaller per-row scratch. On a 6-frame
+  24-megapixel 16-bit stack at 2 threads, fusion took 0.73 s instead of
+  1.04 s and peaked about 70 MiB lower, with identical output.
+
 ### Fixed
 - Keep Batch Processing responsive when a folder or video is added while an
   earlier thumbnail is still loading. On a busy machine the finished import
