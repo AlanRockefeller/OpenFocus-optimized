@@ -23,6 +23,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pixels.
 - When memory allows, start reading the next mapped frame while fusion uses
   the current one. OpenFocus B skips frames that cannot contribute to the merge.
+- Warp RGB frames with Lanczos4 interpolation about 1.8x faster on CPUs with
+  AVX2, with identical pixels. On a 110-frame 20-megapixel stack this cuts
+  OpenFocus C fusion from 100 s to 78 s and the OpenFocus B snapshot from
+  129 s to 108 s.
 
 ### Fixed
 - Finish renders with automatic defect repair when the stack has isolated
