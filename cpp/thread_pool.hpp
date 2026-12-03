@@ -236,16 +236,6 @@ inline void parallel_bands(
     check_cancel();
 }
 
-// Worker slots parallel_bands_indexed will use, for sizing per-worker scratch.
-inline int band_workers(int64_t total, int64_t band, int num_threads) {
-    if (total <= 0) {
-        return 1;
-    }
-    const int64_t step = std::max<int64_t>(1, band);
-    const int64_t num_tasks = (total + step - 1) / step;
-    return detail::g_in_pool_worker ? 1 : clamp_threads(num_threads, num_tasks);
-}
-
 template <typename Fn>
 inline void parallel_bands_indexed(
     int64_t total,
@@ -259,7 +249,7 @@ inline void parallel_bands_indexed(
     }
     const int64_t step = std::max<int64_t>(1, band);
     const int64_t num_tasks = (total + step - 1) / step;
-    const int workers = band_workers(total, band, num_threads);
+    const int workers = detail::g_in_pool_worker ? 1 : clamp_threads(num_threads, num_tasks);
 
     auto check_cancel = [cancel_flag]() {
         if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {

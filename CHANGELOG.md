@@ -12,6 +12,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
 ### Changed
+- Reuse source columns when warping RGB frames with Lanczos4 on AVX2 CPUs,
+  with identical pixels. On one 110-frame 20-megapixel stack, OpenFocus C
+  fusion took 78 s instead of 100 s and the OpenFocus B snapshot took 108 s
+  instead of 129 s.
 - Run OpenFocus C's pyramid passes as fused native passes on the shared
   worker pool, with AVX2 kernels and smaller per-row scratch. On a 6-frame
   24-megapixel 16-bit stack at 2 threads, fusion took 0.73 s instead of
@@ -27,17 +31,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   memory for a 24-megapixel stack, with output identical to the CPU path.
 
 ### Fixed
+- Align RAW stacks with ECC from a 16-bit proxy instead of an 8-bit one. A dark
+  linear stack left only a few dozen gray levels in the 8-bit proxy, so frame
+  magnification estimates drifted. On a 110-frame stack the alignment
+  corrected 1.2 % less focus breathing by the last frame, leaving a faint halo
+  of the blurred subject outline around in-focus edges.
 - Scale Bayer RAW files from the lowest of all four channel black levels again.
   Files whose second-green black level was the lowest, such as some OM-1 frames,
   decoded with a one-level-smaller sensor range, shifting every output code
   slightly.
-- Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
-  past the end of the source image, and the native call rejects arrays that are
-  not aligned to their element size.
 - Keep Batch Processing responsive when a folder or video is added while an
   earlier thumbnail is still loading. On a busy machine the finished import
   worker could be released before the dialog saw it finish, leaving the dialog
   busy and the later thumbnails never loaded.
+- Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
+  past the end of the source image, and the native call rejects arrays that
+  are misaligned for their element size.
+- Prevent MinGW builds from crashing when OpenFocus native workers exit after
+  CPU fusion or depth map processing.
 
 ## [2.1.2] - 2026-12-02
 
@@ -64,10 +75,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   defer JIT initialization while native image kernels are available.
 - Offer smaller in-app updates from OpenFocus 2.1.1 on Windows x64, macOS with
   Apple Silicon, and Linux x86-64.
-- Warp RGB frames with Lanczos4 interpolation about 1.8x faster on CPUs with
-  AVX2, with identical pixels. On a 110-frame 20-megapixel stack this cuts
-  OpenFocus C fusion from 100 s to 78 s and the OpenFocus B snapshot from
-  129 s to 108 s.
 
 ### Fixed
 - Stop logging "RAW format 0x4F52 not supported" at error level for every ORF

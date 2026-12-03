@@ -1,6 +1,7 @@
 #include "openfocus_ab.hpp"
 #include "simd_dispatch.hpp"
 #include "thread_pool.hpp"
+#include "thread_scratch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,13 @@ constexpr int64_t kABlendLimit = 65536;
 constexpr int kASaturated = 0;
 constexpr int kASharp = 1;
 constexpr int kABackground = 2;
+
+struct OpenFocusRowScratch {
+    std::vector<uint16_t> depth_first_u16, gray_strip, pooled_detail;
+    std::vector<uint32_t> depth_first_u32, depth_acc;
+    std::vector<int32_t> detail_columns;
+    std::vector<float> resample_row;
+};
 
 constexpr std::array<int64_t, 101> make_activity_reciprocals() {
     std::array<int64_t, 101> arr{};
@@ -718,15 +726,7 @@ void of_burt_laplacian_rows_cpp(const ArrayView& gray, const ArrayView& reduced,
     }
 }
 
-// Per-worker scratch for the OpenFocus A row selection.
-struct SelectAScratch {
-    std::vector<int32_t> response;
-    std::vector<uint16_t> gray_row;
-    std::vector<uint32_t> m0, m1, m2, m3, m4, m5;
-    std::vector<uint32_t> da2, db2, da3, db3, da4, db4, da5, db5, tmp0, tmp1;
-};
-
-static int select_rows_a_with(
+int of_select_rows_a_cpp(
     const ArrayView& image,
     const ArrayView& gray,
     const ArrayView& half_gray,
@@ -738,8 +738,7 @@ static int select_rows_a_with(
     int64_t stop,
     int64_t scale,
     bool first,
-    const ArrayView& background,
-    SelectAScratch& scratch
+    const ArrayView& background
 ) {
     const bool inline_gray = (gray.data == nullptr);
     const int64_t width = inline_gray ? image.shape[1] : gray.shape[1];
@@ -754,6 +753,13 @@ static int select_rows_a_with(
     const int64_t full_pairs = width / 2;
     const bool odd_width = (width & 1) == 1;
 
+    struct SelectAScratch {
+        std::vector<int32_t> response;
+        std::vector<uint16_t> gray_row;
+        std::vector<uint32_t> m0, m1, m2, m3, m4, m5;
+        std::vector<uint32_t> da2, db2, da3, db3, da4, db4, da5, db5, tmp0, tmp1;
+    };
+    auto& scratch = thread_scratch<SelectAScratch>();
 
     auto& response = scratch.response;
     if (response.size() < static_cast<size_t>(width)) {
@@ -1204,26 +1210,6 @@ static int select_rows_a_with(
     return state;
 }
 
-int of_select_rows_a_cpp(
-    const ArrayView& image,
-    const ArrayView& gray,
-    const ArrayView& half_gray,
-    const ArrayView& laplacians,
-    int levels,
-    const ArrayView& best,
-    const ArrayView& output,
-    int64_t start,
-    int64_t stop,
-    int64_t scale,
-    bool first,
-    const ArrayView& background
-) {
-    // Called from Python threads only; pool work passes its own scratch.
-    thread_local SelectAScratch scratch;
-    return select_rows_a_with(image, gray, half_gray, laplacians, levels, best, output,
-                              start, stop, scale, first, background, scratch);
-}
-
 void of_blend_low_response_rows_cpp(
     const ArrayView& output,
     const ArrayView& best,
@@ -1342,8 +1328,9 @@ void of_depth_axis_iir_cpp(
                     return;
                 }
                 const uint32_t t16 = t * 16u;
-                thread_local std::vector<uint16_t> first;
-                thread_local std::vector<uint32_t> acc;
+                auto& scratch = thread_scratch<OpenFocusRowScratch>();
+                auto& first = scratch.depth_first_u16;
+                auto& acc = scratch.depth_acc;
                 const size_t first_sz = static_cast<size_t>(h) * cols;
                 if (first.size() < first_sz) {
                     first.resize(first_sz);
@@ -1483,7 +1470,7 @@ void of_depth_axis_iir_cpp(
             }
             const uint32_t t16 = t * 16u;
             const uint32_t t_plus_q = t + q;
-            thread_local std::vector<uint16_t> first;
+            auto& first = thread_scratch<OpenFocusRowScratch>().depth_first_u16;
             if (first.size() < static_cast<size_t>(w)) {
                 first.resize(static_cast<size_t>(w));
             }
@@ -1514,7 +1501,7 @@ void of_depth_axis_iir_cpp(
                 simd::depth_axis_iir_x_guided_avx2(src, src_sy, guide, guide_sy, out, out_sy, start, stop, w, cnt, tm, tl);
                 return;
             }
-            thread_local std::vector<uint32_t> first;
+            auto& first = thread_scratch<OpenFocusRowScratch>().depth_first_u32;
             if (first.size() < static_cast<size_t>(w)) {
                 first.resize(static_cast<size_t>(w));
             }
@@ -1640,13 +1627,14 @@ void of_detail_rows_cpp(const uint16_t* gray, int64_t g_sy, int64_t gh, int64_t 
     }
 }
 
-static void smooth_detail_rows_with(const ArrayView& detail, const ArrayView& output,
-                                    int64_t start, int64_t stop, std::vector<int32_t>& columns) {
+void of_smooth_detail_rows_cpp(const ArrayView& detail, const ArrayView& output,
+                               int64_t start, int64_t stop) {
     if (start >= stop || detail.shape[0] == 0 || detail.shape[1] == 0) {
         return;
     }
     const int64_t height = detail.shape[0];
     const int64_t width = detail.shape[1];
+    auto& columns = thread_scratch<OpenFocusRowScratch>().detail_columns;
     if (columns.size() < static_cast<size_t>(width)) {
         columns.resize(static_cast<size_t>(width));
     }
@@ -1745,13 +1733,6 @@ static void smooth_detail_rows_with(const ArrayView& detail, const ArrayView& ou
             }
         }
     }
-}
-
-void of_smooth_detail_rows_cpp(const ArrayView& detail, const ArrayView& output,
-                               int64_t start, int64_t stop) {
-    // Called from Python threads only; pool work passes its own scratch.
-    thread_local std::vector<int32_t> columns;
-    smooth_detail_rows_with(detail, output, start, stop, columns);
 }
 
 void of_initialize_detail_rows_cpp(uint16_t* second, int64_t s_sy,
@@ -2023,8 +2004,7 @@ void resample_rows_u16_with_plan(
     const float* h_w, int64_t hw_sy,
     const int32_t* h_cnt,
     const ResampleHorizPlan& plan,
-    int64_t start, int64_t stop,
-    std::vector<float>& row_buf
+    int64_t start, int64_t stop
 ) {
     if (start >= stop || sw <= 0 || ow <= 0) {
         return;
@@ -2032,6 +2012,7 @@ void resample_rows_u16_with_plan(
     const int64_t first = plan.first;
     const int64_t last = plan.last;
 
+    auto& row_buf = thread_scratch<OpenFocusRowScratch>().resample_row;
     if (row_buf.size() < static_cast<size_t>(sw)) {
         row_buf.resize(static_cast<size_t>(sw));
     }
@@ -2128,13 +2109,11 @@ void of_resample_rows_u16_cpp(
         return;
     }
     const ResampleHorizPlan plan = build_resample_horiz_plan(ow, h_idx, hi_sy, h_taps, h_w, hw_sy, h_cnt);
-    // Called from Python threads only; pool work passes its own scratch.
-    thread_local std::vector<float> row_buf;
     resample_rows_u16_with_plan(
         src, s_sy, sw, 0, out, o_sy, ow,
         v_idx, vi_sy, v_w, vw_sy, v_cnt,
         h_idx, hi_sy, h_taps, h_w, hw_sy, h_cnt,
-        plan, start, stop, row_buf);
+        plan, start, stop);
 }
 
 void of_merge_rows_cpp(
@@ -2460,14 +2439,11 @@ void of_a_process_frame_cpp(
     // Step 1: Fused image -> half_gray in L2-sized strips without allocating a full-res (H, W) gray buffer.
     {
         const int h0_threads = (h0 * w0 >= 65536) ? threads : 1;
-        // Per-worker strips owned here: thread_local objects with destructors
-        // on pool threads corrupt the heap at thread exit in MinGW builds.
-        std::vector<std::vector<uint16_t>> strips(band_workers(h0, 64, h0_threads));
-        parallel_bands_indexed(h0, 64, h0_threads, [&](int slot, int64_t start, int64_t stop) {
+        parallel_bands(h0, 64, h0_threads, [&](int64_t start, int64_t stop) {
             const int64_t gy0 = 2 * start;
             const int64_t gy1 = std::min(height, 2 * stop);
             const int64_t g_rows = gy1 - gy0;
-            std::vector<uint16_t>& g_strip = strips[slot];
+            auto& g_strip = thread_scratch<OpenFocusRowScratch>().gray_strip;
             const size_t need = static_cast<size_t>(g_rows) * static_cast<size_t>(width);
             if (g_strip.size() < need) {
                 g_strip.resize(need);
@@ -2552,8 +2528,7 @@ void of_a_process_frame_cpp(
     null_gray.ndim = 2;
     null_gray.itemsize = 2;
 
-    std::vector<SelectAScratch> select_scratch(band_workers(n_slots, 1, threads));
-    parallel_bands_indexed(n_slots, 1, threads, [&](int worker, int64_t s0, int64_t s1) {
+    parallel_bands(n_slots, 1, threads, [&](int64_t s0, int64_t s1) {
         for (int64_t slot = s0; slot < s1; ++slot) {
             const int32_t st = band_state[slot];
             if (st == kASaturated) {
@@ -2568,10 +2543,9 @@ void of_a_process_frame_cpp(
             } else {
                 bg_slice.shape[0] = 0;
             }
-            band_state[slot] = select_rows_a_with(
+            band_state[slot] = of_select_rows_a_cpp(
                 image, null_gray, half_gray, laplacians, levels,
-                best, output, y_start, y_stop, scale, first, bg_slice,
-                select_scratch[worker]);
+                best, output, y_start, y_stop, scale, first, bg_slice);
         }
     });
 }
@@ -2651,14 +2625,7 @@ void of_b_prepare_half_and_detail_cpp(
     const ResampleHorizPlan h_plan = build_resample_horiz_plan(hw, h_idx, hi_sy, h_taps, h_w, hw_sy, h_cnt);
     const int threads = (gh * gw >= 65536) ? std::max(1, num_threads) : 1;
 
-    struct PrepareScratch {
-        std::vector<uint16_t> gray_strip, pooled;
-        std::vector<int32_t> columns;
-        std::vector<float> row_buf;
-    };
-    std::vector<PrepareScratch> scratch(band_workers(hh, 64, threads));
-    parallel_bands_indexed(hh, 64, threads, [&](int slot, int64_t start, int64_t stop) {
-        PrepareScratch& own = scratch[slot];
+    parallel_bands(hh, 64, threads, [&](int64_t start, int64_t stop) {
         int64_t gy0 = gh - 1;
         int64_t gy1 = 0;
         const int64_t d_first = (detail_out != nullptr) ? std::max<int64_t>(0, start - 2) : start;
@@ -2682,7 +2649,8 @@ void of_b_prepare_half_and_detail_cpp(
         gy1 = std::clamp<int64_t>(gy1, gy0, gh - 1) + 1;
         const int64_t g_rows = gy1 - gy0;
 
-        std::vector<uint16_t>& gray_strip = own.gray_strip;
+        auto& scratch = thread_scratch<OpenFocusRowScratch>();
+        auto& gray_strip = scratch.gray_strip;
         const size_t strip_elems = static_cast<size_t>(g_rows) * static_cast<size_t>(gw);
         if (gray_strip.size() < strip_elems) {
             gray_strip.resize(strip_elems);
@@ -2704,7 +2672,7 @@ void of_b_prepare_half_and_detail_cpp(
 
         if (detail_out != nullptr) {
             const int64_t p_rows = d_last - d_first;
-            std::vector<uint16_t>& pooled = own.pooled;
+            auto& pooled = scratch.pooled_detail;
             const size_t pooled_elems = static_cast<size_t>(p_rows) * static_cast<size_t>(hw);
             if (pooled.size() < pooled_elems) {
                 pooled.resize(pooled_elems);
@@ -2732,7 +2700,7 @@ void of_b_prepare_half_and_detail_cpp(
             det_slice.stride[1] = 1;
             det_slice.ndim = 2;
             det_slice.itemsize = 2;
-            smooth_detail_rows_with(pooled_view, det_slice, start - d_first, stop - d_first, own.columns);
+            of_smooth_detail_rows_cpp(pooled_view, det_slice, start - d_first, stop - d_first);
         }
 
         resample_rows_u16_with_plan(
@@ -2740,7 +2708,7 @@ void of_b_prepare_half_and_detail_cpp(
             half_out, ho_sy, hw,
             v_idx, vi_sy, v_w, vw_sy, v_cnt,
             h_idx, hi_sy, h_taps, h_w, hw_sy, h_cnt,
-            h_plan, start, stop, own.row_buf);
+            h_plan, start, stop);
     });
 }
 
@@ -2952,13 +2920,12 @@ void of_resample_u16_parallel_cpp(
     }
     const ResampleHorizPlan plan = build_resample_horiz_plan(ow, h_idx, hi_sy, h_taps, h_w, hw_sy, h_cnt);
     const int threads = (oh * ow >= 65536) ? std::max(1, num_threads) : 1;
-    std::vector<std::vector<float>> row_bufs(band_workers(oh, 64, threads));
-    parallel_bands_indexed(oh, 64, threads, [&](int slot, int64_t s, int64_t e) {
+    parallel_bands(oh, 64, threads, [&](int64_t s, int64_t e) {
         resample_rows_u16_with_plan(
             src, s_sy, sw, 0, out, o_sy, ow,
             v_idx, vi_sy, v_w, vw_sy, v_cnt,
             h_idx, hi_sy, h_taps, h_w, hw_sy, h_cnt,
-            plan, s, e, row_bufs[slot]);
+            plan, s, e);
     });
 }
 
