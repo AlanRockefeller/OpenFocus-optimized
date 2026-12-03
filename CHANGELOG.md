@@ -11,6 +11,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
+### Changed
+- Retouch Auto background reuses the aligned frames the window still keeps
+  from the render instead of decoding and aligning every source again. On a
+  16-frame 20-megapixel ORF stack at 2 threads, frame preparation took 1.1 s
+  instead of 22.6 s and wrote nothing to scratch instead of 1.8 GiB, with
+  identical output. Larger stacks are not kept, so they decode as before.
+- Faithful Auto background decodes its sources ahead on the planned workers
+  when memory allows. On a 52-frame 20-megapixel ORF stack at 2 threads,
+  frame preparation took 68 s instead of 87 s, with identical output.
+
 ## [2.1.3] - 2026-12-03
 
 ### Added
@@ -42,14 +52,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use direct 2D OpenCL kernels for OpenFocus C's pyramid and drop its full-size
   horizontal buffer and one of two filter planes, about 180 MiB less GPU
   memory for a 24-megapixel stack, with output identical to the CPU path.
-- Retouch Auto background reuses the aligned frames the window still keeps
-  from the render instead of decoding and aligning every source again. On a
-  16-frame 20-megapixel ORF stack at 2 threads, frame preparation took 1.1 s
-  instead of 22.6 s and wrote nothing to scratch instead of 1.8 GiB, with
-  identical output. Larger stacks are not kept, so they decode as before.
-- Faithful Auto background decodes its sources ahead on the planned workers
-  when memory allows. On a 52-frame 20-megapixel ORF stack at 2 threads,
-  frame preparation took 68 s instead of 87 s, with identical output.
 
 ### Fixed
 - Keep account refresh off the desktop UI thread and open the matching browser
