@@ -22,6 +22,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   took 0.40 s instead of 0.65 s and the depth map 0.27 s instead of 0.40 s,
   with identical output. A 52-frame 20-megapixel ORF render with OpenFocus B
   spent 2.9 s instead of 3.9 s in full-frame fusion, same output.
+- Use direct 2D OpenCL kernels for OpenFocus C's pyramid and drop its full-size
+  horizontal buffer and one of two filter planes, about 180 MiB less GPU
+  memory for a 24-megapixel stack, with output identical to the CPU path.
 
 ### Fixed
 - Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
