@@ -31,6 +31,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   memory for a 24-megapixel stack, with output identical to the CPU path.
 
 ### Fixed
+- Align RAW stacks with ECC from a 16-bit proxy instead of an 8-bit one. A dark
+  linear stack left only a few dozen gray levels in the 8-bit proxy, so frame
+  magnification estimates drifted. On a 110-frame stack the alignment
+  corrected 1.2 % less focus breathing by the last frame, leaving a faint halo
+  of the blurred subject outline around in-focus edges.
 - Scale Bayer RAW files from the lowest of all four channel black levels again.
   Files whose second-green black level was the lowest, such as some OM-1 frames,
   decoded with a one-level-smaller sensor range, shifting every output code
