@@ -318,11 +318,16 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17,
                 channels = 1 if frame0.ndim == 2 else frame0.shape[2]
                 background_shape = (height, width, channels + 2)
                 background_bytes = height * width * (channels + 2) * 4
+                # Allocate the output and selection first, as the Python path
+                # does, so the background admission counts them; otherwise the
+                # next decode can find its reserved RAM already taken.
+                output = create_frame(frame0.shape, np.uint16)
+                best = create_frame((height, width), np.int32)
                 background = _background_plane(background_shape, background_bytes, frames, workers)
-                if not is_mapped_frame(background):
+                if is_mapped_frame(background):
+                    del output, best
+                else:
                     band = 128
-                    output = create_frame(frame0.shape, np.uint16)
-                    best = create_frame((height, width), np.int32)
                     shapes = _hard_pyramid_shapes((height, width), radius)
                     levels = len(shapes) - 1
                     half_gray = np.empty(shapes[1], np.int32)
