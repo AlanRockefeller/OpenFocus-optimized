@@ -11,7 +11,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
+## [2.1.3] - 2026-12-03
+
+### Added
+- Export the input stack or registered stack as video from **File → Save Stack**.
+- In the source list, drag to select a range, use a selected checkbox or Space
+  to toggle whether those frames participate in rendering, and use Ctrl+Drag
+  to reorder frames.
+- Insert capture dates and times from filenames into labels. Copy selected
+  source paths or reveal the files from the source list.
+
 ### Changed
+- Speed up RAW loading, previews, export, and batch processing while limiting
+  the number of full-size frames held in memory.
+- Improve how the desktop Gallery displays community content and handles links.
 - Reuse source columns when warping RGB frames with Lanczos4 on AVX2 CPUs,
   with identical pixels. On one 110-frame 20-megapixel stack, OpenFocus C
   fusion took 78 s instead of 100 s and the OpenFocus B snapshot took 108 s
@@ -31,11 +44,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   memory for a 24-megapixel stack, with output identical to the CPU path.
 
 ### Fixed
-- Align RAW stacks with ECC from a 16-bit proxy instead of an 8-bit one. A dark
-  linear stack left only a few dozen gray levels in the 8-bit proxy, so frame
-  magnification estimates drifted. On a 110-frame stack the alignment
-  corrected 1.2 % less focus breathing by the last frame, leaving a faint halo
-  of the blurred subject outline around in-focus edges.
+- Keep account refresh off the desktop UI thread and open the matching browser
+  sign-in or email verification flow.
+- Prevent duplicate automatic reports when an import or render fails.
+- Explain when a memory allowance is zero and handle array-backed frames in
+  the render cache and exposure lookup.
 - Scale Bayer RAW files from the lowest of all four channel black levels again.
   Files whose second-green black level was the lowest, such as some OM-1 frames,
   decoded with a one-level-smaller sensor range, shifting every output code
@@ -49,6 +62,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   are misaligned for their element size.
 - Prevent MinGW builds from crashing when OpenFocus native workers exit after
   CPU fusion or depth map processing.
+- Align RAW stacks with ECC from a 16-bit proxy instead of an 8-bit one. A dark
+  linear stack left only a few dozen gray levels in the 8-bit proxy, so frame
+  magnification estimates drifted. On a 110-frame stack the alignment
+  corrected 1.2 % less focus breathing by the last frame, leaving a faint halo
+  of the blurred subject outline around in-focus edges.
+- Use the sensor mosaic budget when preflighting native Fujifilm RAF to DNG
+  conversion, so large RAF files can convert under the available memory limit.
+- Keep enough memory for the next source decode during OpenFocus A fusion.
+  Use disk-backed working buffers when the full native pass would exceed the limit.
+- Include RAW Develop preview refresh diagnostics in the OpenFocus session log.
 
 ## [2.1.2] - 2026-12-02
 
