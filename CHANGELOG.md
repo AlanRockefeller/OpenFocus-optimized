@@ -10,6 +10,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a versioned manifest, a verified download cache, a packer with a metadata
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
+- **File → Open Image Frames** offers one filter per file type (JPEG, TIFF,
+  PNG and others, all raw formats, and each raw format such as ORF or CR2) and remembers the last one chosen, so a folder of camera
+  JPEGs and their raw files can show just one kind for range selection.
 
 ## [2.1.3] - 2026-12-03
 
