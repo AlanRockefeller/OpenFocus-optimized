@@ -11,7 +11,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
 
+## [2.1.3] - 2026-12-03
+
+### Added
+- Export the input stack or registered stack as video from **File → Save Stack**.
+- In the source list, drag to select a range, use a selected checkbox or Space
+  to toggle whether those frames participate in rendering, and use Ctrl+Drag
+  to reorder frames.
+- Insert capture dates and times from filenames into labels. Copy selected
+  source paths or reveal the files from the source list.
+
 ### Changed
+- Speed up RAW loading, previews, export, and batch processing while limiting
+  the number of full-size frames held in memory.
+- Improve how the desktop Gallery displays community content and handles links.
+- Reuse source columns when warping RGB frames with Lanczos4 on AVX2 CPUs,
+  with identical pixels. On one 110-frame 20-megapixel stack, OpenFocus C
+  fusion took 78 s instead of 100 s and the OpenFocus B snapshot took 108 s
+  instead of 129 s.
 - Run OpenFocus C's pyramid passes as fused native passes on the shared
   worker pool, with AVX2 kernels and smaller per-row scratch. On a 6-frame
   24-megapixel 16-bit stack at 2 threads, fusion took 0.73 s instead of
@@ -35,13 +52,34 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame preparation took 68 s instead of 87 s, with identical output.
 
 ### Fixed
-- Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
-  past the end of the source image, and the native call rejects arrays that are
-  not aligned to their element size.
+- Keep account refresh off the desktop UI thread and open the matching browser
+  sign-in or email verification flow.
+- Prevent duplicate automatic reports when an import or render fails.
+- Explain when a memory allowance is zero and handle array-backed frames in
+  the render cache and exposure lookup.
+- Scale Bayer RAW files from the lowest of all four channel black levels again.
+  Files whose second-green black level was the lowest, such as some OM-1 frames,
+  decoded with a one-level-smaller sensor range, shifting every output code
+  slightly.
 - Keep Batch Processing responsive when a folder or video is added while an
   earlier thumbnail is still loading. On a busy machine the finished import
   worker could be released before the dialog saw it finish, leaving the dialog
   busy and the later thumbnails never loaded.
+- Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
+  past the end of the source image, and the native call rejects arrays that
+  are misaligned for their element size.
+- Prevent MinGW builds from crashing when OpenFocus native workers exit after
+  CPU fusion or depth map processing.
+- Align RAW stacks with ECC from a 16-bit proxy instead of an 8-bit one. A dark
+  linear stack left only a few dozen gray levels in the 8-bit proxy, so frame
+  magnification estimates drifted. On a 110-frame stack the alignment
+  corrected 1.2 % less focus breathing by the last frame, leaving a faint halo
+  of the blurred subject outline around in-focus edges.
+- Use the sensor mosaic budget when preflighting native Fujifilm RAF to DNG
+  conversion, so large RAF files can convert under the available memory limit.
+- Keep enough memory for the next source decode during OpenFocus A fusion.
+  Use disk-backed working buffers when the full native pass would exceed the limit.
+- Include RAW Develop preview refresh diagnostics in the OpenFocus session log.
 
 ## [2.1.2] - 2026-12-02
 
@@ -68,10 +106,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   defer JIT initialization while native image kernels are available.
 - Offer smaller in-app updates from OpenFocus 2.1.1 on Windows x64, macOS with
   Apple Silicon, and Linux x86-64.
-- Warp RGB frames with Lanczos4 interpolation about 1.8x faster on CPUs with
-  AVX2, with identical pixels. On a 110-frame 20-megapixel stack this cuts
-  OpenFocus C fusion from 100 s to 78 s and the OpenFocus B snapshot from
-  129 s to 108 s.
 
 ### Fixed
 - Stop logging "RAW format 0x4F52 not supported" at error level for every ORF
