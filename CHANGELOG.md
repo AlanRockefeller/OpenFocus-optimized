@@ -27,6 +27,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   memory for a 24-megapixel stack, with output identical to the CPU path.
 
 ### Fixed
+- Scale Bayer RAW files from the lowest of all four channel black levels again.
+  Files whose second-green black level was the lowest, such as some OM-1 frames,
+  decoded with a one-level-smaller sensor range, shifting every output code
+  slightly.
 - Harden the native Lanczos4 warp: the scalar path no longer steps a pointer
   past the end of the source image, and the native call rejects arrays that are
   not aligned to their element size.
