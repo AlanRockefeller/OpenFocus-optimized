@@ -6,6 +6,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **File → Open Image Frames** offers one filter per file type (JPEG, TIFF,
+  PNG and others, all raw formats, and each raw format such as ORF or CR2)
+  and remembers the last one chosen, so a folder of camera JPEGs and their raw
+  files can show just one kind for range selection.
+- **Match Frame Sizes (Crop Only)** in the Registration selector center-crops
+  the checked frames to a shared size for export as an image stack or video.
+- Stack video export can skip unchecked frames, take every Nth frame, fit a
+  target duration, hold the first and last frames, and repeat playback. It also
+  offers a progress bar and filename timestamps.
+- The video exporter can install or select FFmpeg from its options dialog and
+  offers HEVC, lossless H.264, ProRes 422, and custom CRF or bitrate when the
+  installed encoder supports them.
 - Add developer tooling for sample focus stacks published outside OpenFocus:
   a versioned manifest, a verified download cache, a packer with a metadata
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
@@ -20,6 +32,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Faithful Auto background decodes its sources ahead on the planned workers
   when memory allows. On a 52-frame 20-megapixel ORF stack at 2 threads,
   frame preparation took 68 s instead of 87 s, with identical output.
+
+### Fixed
+- Loading JPEG frames no longer fails with "jpeg8_decode() got an unexpected
+  keyword argument 'scale'" when the installed imagecodecs cannot decode JPEG
+  at reduced scale; previews fall back to Pillow.
+- The source canvas, frame slider and sharpness curve update when source
+  frames are unchecked or checked again.
 
 ## [2.1.3] - 2026-12-03
 

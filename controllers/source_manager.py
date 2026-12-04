@@ -10,10 +10,50 @@ from utils.file_dialogs import FileDialog
 from PyQt6.QtWidgets import QApplication, QListWidgetItem, QMenu, QMessageBox, QDialog
 
 from utils import show_message_box, show_warning_box
-from utils.frame_pixels import window_unavailable
+from utils.frame_pixels import block_signals, window_unavailable
 from ui import styles as ui_styles
 from locales import trans
 from core.algorithms import get_fusion
+
+
+OPEN_FRAMES_FILTER_KEY = "ui/open_frames_filter"
+
+# File types offered on their own in the Open Image Frames picker. A folder
+# holding camera JPEGs next to their raw files can then show one kind only:
+# desktop pickers often describe both as just "Image". Raw files get an entry
+# for all raw formats and one per raw format (ORF, CR2, ...).
+_OPEN_FRAMES_TYPE_FILTERS = (
+    ("JPEG", (".jpg", ".jpeg", ".jpe", ".jfif")),
+    ("TIFF", (".tif", ".tiff", ".tf2", ".tf8", ".btf")),
+    ("PNG", (".png",)),
+    ("HEIF", (".heic", ".heif")),
+    ("WebP", (".webp",)),
+    ("BMP", (".bmp",)),
+)
+
+
+def _name_filter(name: str, suffixes) -> str:
+    return f"{name} ({' '.join(f'*{ext}' for ext in suffixes)})"
+
+
+def open_frames_filters(label: str, formats) -> list:
+    """Name filters for the frame picker: every supported format, one entry
+    per supported file type, all raw formats, each raw format, all files."""
+    from core.image_loader import RAW_FORMATS
+
+    formats = {ext.lower() for ext in formats}
+    filters = [_name_filter(label, sorted(formats))]
+    for name, suffixes in _OPEN_FRAMES_TYPE_FILTERS:
+        suffixes = sorted(formats & set(suffixes))
+        if suffixes:
+            filters.append(_name_filter(name, suffixes))
+    raw = sorted(formats & set(RAW_FORMATS))
+    if raw:
+        filters.append(_name_filter("All RAW", raw))
+        filters.extend(_name_filter(ext[1:].upper(), (ext,)) for ext in raw)
+    filters.append("All Files (*)")
+    return filters
+
 
 _LAZY_IMPORTS = {
     'StackLoadWorker': ('core.workers', 'StackLoadWorker'),
@@ -69,6 +109,8 @@ class LoadOptions:
     reset_scale_factor: float | None = None
     source_exifs: list[bytes] | None = None
     source_icc_profiles: list[bytes] | None = None
+    excluded_frames: set[int] | None = None
+    initial_index: int = 0
 
 
 def _is_output_list_drag(event) -> bool:
@@ -90,6 +132,7 @@ class SourceManager(QObject):
     def __init__(self, window: Any):
         super().__init__()
         self.window = window
+        self._preview_rows = None
         self._review_worker = None
         self._retiring_review_workers = set()
         self._review_action = None
@@ -1169,15 +1212,21 @@ class SourceManager(QObject):
         from utils.settings_store import get_last_dialog_dir, set_last_dialog_dir
         from utils.sorting import natural_sort_key
 
-        image_exts = ' '.join(f'*{ext}' for ext in sorted(ImageStackLoader.SUPPORTED_FORMATS | OME_TIFF_SUFFIXES))
-        paths, _ = FileDialog.getOpenFileNames(
+        from utils.settings_store import get_settings
+
+        filters = open_frames_filters(trans.t("action_open_frames"),
+                                      ImageStackLoader.SUPPORTED_FORMATS | OME_TIFF_SUFFIXES)
+        remembered = str(get_settings().value(OPEN_FRAMES_FILTER_KEY, "") or "")
+        paths, chosen = FileDialog.getOpenFileNames(
             self.window, trans.t("action_open_frames"), get_last_dialog_dir(),
-            f"{trans.t('action_open_frames')} ({image_exts});;All Files (*)",
-            "", FileDialog.Option.HideNameFilterDetails,
+            ";;".join(filters), remembered if remembered in filters else "",
+            FileDialog.Option.HideNameFilterDetails,
         )
         if not paths:
             return
         set_last_dialog_dir(paths[0])
+        if chosen in filters:
+            get_settings().setValue(OPEN_FRAMES_FILTER_KEY, chosen)
         paths = sorted(paths, key=lambda path: natural_sort_key(os.path.basename(path)))
         if self._offer_ome_import(paths):
             return
@@ -1464,7 +1513,7 @@ class SourceManager(QObject):
             window.image_source_paths = paths
             window.image_source_exifs = exifs
             window.image_icc_profiles = profiles
-            window.excluded_frames = set()
+            window.excluded_frames = options.excluded_frames or set()
             window.fusion_masks = {}
             window.exposure_reference_index = None
             window.source_transforms = []
@@ -1481,7 +1530,7 @@ class SourceManager(QObject):
                 "source_px_um": reset_px_um,
                 "linear_dng_metadata": getattr(window, "linear_dng_metadata", None),
             }
-            initial_index = 0
+            initial_index = options.initial_index
 
         window.transform_manager.invalidate_processing_results(
             clear_output_view=True,
@@ -1578,12 +1627,50 @@ class SourceManager(QObject):
 
     def update_slider_range(self) -> None:
         window = self.window
-        if window.stack_images:
-            window.stack_slider.setEnabled(True)
-            window.stack_slider.setRange(0, len(window.stack_images) - 1)
+        self._preview_rows = window.included_indices() if window.stack_images else []
+        with block_signals(window.stack_slider):
+            window.stack_slider.setRange(0, max(0, len(self._preview_rows) - 1))
+            window.stack_slider.setEnabled(bool(self._preview_rows))
+
+    def sync_preview_navigation(self, row: int, *, preserve_selection: bool = False) -> None:
+        """Rebuild the scrubber and keep the current row when it is still included."""
+        self.update_slider_range()
+        rows = self._preview_rows
+        if not rows:
+            self.window.update_source_view(-1)
+            return
+        pos = min(bisect_left(rows, row), len(rows) - 1)
+        if preserve_selection:
+            self.window.update_source_view(rows[pos])
         else:
-            window.stack_slider.setEnabled(False)
-            window.stack_slider.setRange(0, 0)
+            self.show_preview_row(rows[pos])
+
+    def sync_list_from_slider(self, position: int) -> None:
+        rows = self._preview_rows
+        if rows is not None and 0 <= position < len(rows):
+            self.show_preview_row(rows[position])
+
+    def show_preview_row(self, row: int) -> None:
+        """Navigate from a source row without treating it as a scrubber position."""
+        if not self._is_included_row(row):
+            return
+        window = self.window
+        file_list = window.file_list
+        if file_list.currentRow() != row:
+            with block_signals(file_list):
+                file_list.setCurrentRow(row)
+        window.update_source_view(row)
+
+    def sync_preview_position(self, row: int) -> None:
+        window = self.window
+        rows = self._preview_rows
+        if rows is None:
+            rows = window.included_indices()
+        pos = bisect_left(rows, row)
+        if pos < len(rows) and rows[pos] == row:
+            with block_signals(window.stack_slider):
+                window.stack_slider.setValue(pos)
+            window.lbl_stack_info.setText(f"{pos + 1} / {len(rows)}")
 
     def update_file_list(self, filenames, thumbnails) -> None:
         if self._source_hover is None or self._source_hover.view is not self.window.file_list:
@@ -1622,8 +1709,11 @@ class SourceManager(QObject):
         self.refresh_exposure_reference_badge()
 
     def sync_slider_from_list(self, row: int) -> None:
-        if row >= 0:
-            self.window.stack_slider.setValue(row)
+        if self._is_included_row(row):
+            rows = self._preview_rows
+            if rows is None:
+                rows = self.window.included_indices()
+            self.window.stack_slider.setValue(bisect_left(rows, row))
 
     # ------------------------------------------------------------------
     # Context menu & deletions
@@ -2083,7 +2173,7 @@ class SourceManager(QObject):
         )
 
     def on_item_changed(self, item: QListWidgetItem) -> None:
-        """Update participation independently of the highlighted frame."""
+        """Update preview and processing participation after a checkbox change."""
         window = self.window
         row = window.file_list.row(item)
         if row < 0 or row >= len(window.raw_images):
@@ -2201,6 +2291,8 @@ class SourceManager(QObject):
         invalidate_aligned = getattr(window, "_invalidate_aligned_preview", None)
         if callable(invalidate_aligned):
             invalidate_aligned(refresh=True)
+        if hasattr(window, "update_source_view") and hasattr(window, "stack_slider"):
+            self.sync_preview_navigation(window.current_display_index, preserve_selection=True)
         self._refresh_source_count()
         if decorate:
             self.decorate_source_items()
@@ -2210,13 +2302,19 @@ class SourceManager(QObject):
         sync_substack = getattr(window, "_sync_substack_actions", None)
         if callable(sync_substack):
             sync_substack()
+        # Pending previews belong to the previous revision. Refresh scores from
+        # included previews immediately, then schedule anything still missing.
+        from controllers.transform_manager import TransformManager
+        TransformManager._update_sharpness_curve(window)
+        if hasattr(window, '_start_source_previews'):
+            window._skip_redundant_sharpness_sync = True
+            try:
+                window._start_source_previews()
+            finally:
+                window._skip_redundant_sharpness_sync = False
         revision_changed = getattr(window, 'source_revision_changed', None)
         if revision_changed is not None:
             revision_changed.emit()
-        # Inclusion changes the processing revision but leaves the source
-        # frames in place. Replace any preview request invalidated by it.
-        if getattr(window, '_source_preview_workers', None):
-            window._start_source_previews()
         if hasattr(window, "_mark_project_dirty"):
             window._mark_project_dirty()
 
