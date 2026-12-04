@@ -24,6 +24,7 @@ import contextlib
 import os
 import threading
 import time
+import weakref
 
 import numpy as np
 
@@ -100,6 +101,60 @@ def retain_aligned_frames(frames, should_cancel=None, *, limit_bytes=None):
             scratch_bytes=0, pixels=pixels))
         count += 1
     logger.info('retained aligned frames=%d/%d', count, len(frames))
+    return retained
+
+
+# Descriptor -> weak reference to the RetainedFrame that holds its pixels.
+# Render contexts drop retained pixels so their history never pins a mapping;
+# a later reader of the same descriptor (Retouch Auto background) can still
+# borrow the pixels while the window keeps that aligned stack alive.
+_published_retained = weakref.WeakKeyDictionary()
+_published_lock = threading.Lock()
+
+
+def publish_retained_frames(frames, holders=None):
+    """Let later readers of these frames' descriptors borrow their retained pixels.
+
+    ``holders`` (same order) are the RetainedFrames that stay alive for the
+    same pixels, e.g. the window's stack when a render reused its alignment and
+    returned fresh descriptors. A pair is published only when both read the
+    same mapping. Only weak references are kept: publishing never extends a
+    mapping's life.
+    """
+    from core.frame_storage import describe_frame
+    from core.source_frames import RetainedFrame, without_retained_pixels
+
+    frames = list(frames)
+    holders = frames if holders is None else list(holders)
+    if len(holders) != len(frames):
+        return
+    with _published_lock:
+        for frame, holder in zip(frames, holders):
+            if not (isinstance(frame, RetainedFrame) and isinstance(holder, RetainedFrame)):
+                continue
+            if holder is not frame:
+                # The same file, offset, shape and strides: the same pixels.
+                described = describe_frame(frame.pixels)
+                if described is None or described != describe_frame(holder.pixels):
+                    continue
+            _published_retained[without_retained_pixels(frame)] = weakref.ref(holder)
+
+
+def borrow_retained_frame(frame):
+    """The live RetainedFrame published for ``frame``'s descriptor, else ``frame``.
+
+    The borrowed frame resolves to the same pixels as the descriptor and still
+    validates the original source on every access.
+    """
+    try:
+        with _published_lock:
+            ref = _published_retained.get(frame)
+    except TypeError:          # arrays and other unhashable or non-weakref frames
+        return frame
+    retained = None if ref is None else ref()
+    if (retained is None or retained.shape != getattr(frame, 'shape', None)
+            or retained.dtype != getattr(frame, 'dtype', None)):
+        return frame
     return retained
 
 
