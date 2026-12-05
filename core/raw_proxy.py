@@ -270,18 +270,21 @@ def rawpy_openmp_threads(threads: Optional[int] = None) -> Iterator[None]:
         cpu = os.cpu_count() or 1
         threads = max(2, min(4, cpu // 2 if cpu > 2 else cpu))
     threads = max(1, int(threads))
-    if threads < 2:
-        yield
-        return
-    try:
-        from threadpoolctl import ThreadpoolController
+    from core.raw_native_demosaic import native_decode_threads
 
-        controller = ThreadpoolController().select(user_api="openmp")
-    except Exception:
-        yield
-        return
-    with controller.limit(limits=threads):
-        yield
+    with native_decode_threads(threads):
+        if threads < 2:
+            yield
+            return
+        try:
+            from threadpoolctl import ThreadpoolController
+
+            controller = ThreadpoolController().select(user_api="openmp")
+        except Exception:
+            yield
+            return
+        with controller.limit(limits=threads):
+            yield
 
 
 @contextmanager
@@ -291,7 +294,11 @@ def raw_decode_openmp_scope(active_workers: int = 1) -> Iterator[None]:
     workers = max(1, int(active_workers))
     threads = max(1, min(12, cpus // workers))
     if threads < 2:
-        yield
+        # LibRaw is left unlimited here; native demosaics take one thread per worker.
+        from core.raw_native_demosaic import native_decode_threads
+
+        with native_decode_threads(1):
+            yield
         return
     with rawpy_openmp_threads(threads):
         yield
@@ -1270,7 +1277,7 @@ def _probe_linear_proxy_details(path: str):
                 needs_byteswap=needs_byteswap,
             )
             return direct_info, bool(raw_page.is_memmappable), page_dtype, staging_bytes
-    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+    except (tifffile.TiffFileError, OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
         logger.debug("LinearRaw header probe fell back for %s: %s", path, exc, exc_info=True)
         return None
 

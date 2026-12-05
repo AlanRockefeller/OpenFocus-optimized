@@ -1551,8 +1551,7 @@ class DepthMapDialog(QDialog):
         current_alignment = getattr(self.window_main, 'current_alignment_method', lambda: 'none')()
         alignment_steps(current_alignment)
         self.align_combo.setCurrentIndex(self.align_combo.findData(current_alignment))
-        self.registration_parameter_panel = AlgorithmParameterPanel(
-            self, hidden_parameters=('failure_policy',))
+        self.registration_parameter_panel = AlgorithmParameterPanel(self)
         self.registration_parameter_panel.valuesChanged.connect(self._on_registration_parameter_changed)
         form.addRow(self.registration_parameter_panel)
         self._sync_registration_controls()
@@ -2371,8 +2370,10 @@ class DepthMapDialog(QDialog):
             self._registration_drafts[method] = (getter(method) if callable(getter)
                 else desktop_registration_parameters(method))
         specs = registration_parameter_specs(method)
-        self.registration_parameter_panel.set_parameters(specs, self._registration_drafts[method])
-        self.registration_parameter_panel.setVisible(method != 'openfocus' and bool(self.registration_parameter_panel.editors))
+        self.registration_parameter_panel.set_parameters(
+            specs, self._registration_drafts[method],
+            visible_parameters=('failure_policy',) if method == 'openfocus' else None)
+        self.registration_parameter_panel.setVisible(bool(self.registration_parameter_panel.editors))
 
     def _on_alignment_changed(self):
         self._sync_registration_controls()
@@ -2704,6 +2705,19 @@ class DepthMapDialog(QDialog):
         cancelled = self._cancelling or worker._cancelled or worker.request != self._request
         self._cancelling = False
         try:
+            from utils.feature_telemetry import (
+                is_feature_telemetry_enabled,
+                profile_stack_inputs,
+                record_feature_event,
+            )
+            dm_profile = (
+                profile_stack_inputs(
+                    frames=getattr(worker, "_images", None),
+                    paths=getattr(worker, "source_paths", ()),
+                )
+                if is_feature_telemetry_enabled()
+                else {}
+            )
             if not cancelled and outcome is not None and outcome[0] == "ok":
                 self._index01 = outcome[1]
                 self._map_valid_mask = worker.valid_mask
@@ -2734,12 +2748,46 @@ class DepthMapDialog(QDialog):
                     'depth_rendered_preparing' if self._map_rendered else 'depth_ready'))
                 self._fill_textures()
                 self._refresh_preview()
+                record_feature_event(
+                    feature="depth_map",
+                    outcome="success",
+                    source="gui",
+                    fusion_method=getattr(worker, "_method", None),
+                    align_method=self._map_alignment,
+                    **dm_profile,
+                )
             elif cancelled or outcome is not None and outcome == ("failed", "cancelled"):
                 self.status_lbl.setText(trans.t("depth_cancelled"))
+                record_feature_event(
+                    feature="depth_map",
+                    outcome="cancelled",
+                    source="gui",
+                    fusion_method=getattr(worker, "_method", None),
+                    align_method=getattr(worker, "alignment", None),
+                    **dm_profile,
+                )
             elif outcome is not None and outcome[0] == "failed":
                 self.status_lbl.setText(outcome[1])
+                record_feature_event(
+                    feature="depth_map",
+                    outcome="failed",
+                    source="gui",
+                    fusion_method=getattr(worker, "_method", None),
+                    align_method=getattr(worker, "alignment", None),
+                    error_code=outcome[1],
+                    **dm_profile,
+                )
             else:
                 self.status_lbl.setText(trans.t("depth_no_outcome"))
+                record_feature_event(
+                    feature="depth_map",
+                    outcome="failed",
+                    source="gui",
+                    fusion_method=getattr(worker, "_method", None),
+                    align_method=getattr(worker, "alignment", None),
+                    error_code="other",
+                    **dm_profile,
+                )
         finally:
             self._reconcile_controls()
         if worker.request != self._request:
@@ -3423,12 +3471,19 @@ class DepthMapDialog(QDialog):
         if self._closing:
             return
         outcome, self._export_outcome = self._export_outcome, None
+        from utils.feature_telemetry import record_feature_event
         if outcome is not None and outcome[0]:
             self.status_lbl.setText(trans.t("depth_saved").format(path="\n".join(outcome[1]["files"])))
+            record_feature_event(feature="export", outcome="success", source="gui")
         elif outcome is not None and outcome[1] == "cancelled":
             self.status_lbl.setText(trans.t("depth_cancelled"))
+            record_feature_event(feature="export", outcome="cancelled", source="gui")
         else:
             self.status_lbl.setText(outcome[1] if outcome else trans.t("depth_no_outcome"))
+            record_feature_event(
+                feature="export", outcome="failed", source="gui",
+                error_code=(outcome[1] if outcome else "other"),
+            )
         self._cancelling = False
         self._reconcile_controls()
 

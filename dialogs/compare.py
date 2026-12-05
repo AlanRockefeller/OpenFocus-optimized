@@ -3,7 +3,7 @@ import os
 from collections import OrderedDict
 from collections.abc import Mapping
 
-from PyQt6.QtCore import QEvent, QSize, QSignalBlocker, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QEvent, QSize, QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
@@ -201,6 +201,14 @@ class CompareDialog(QDialog):
         self._layout_timer.setSingleShot(True)
         self._layout_timer.timeout.connect(self._refresh_layout)
         self._build_ui()
+        settings = get_settings()
+        geometry = settings.value("compare/geometry")
+        if isinstance(geometry, QByteArray):
+            self.restoreGeometry(geometry)
+        splitter_state = settings.value("compare/splitter")
+        if isinstance(splitter_state, QByteArray):
+            self.split.restoreState(splitter_state)
+            self.split.setChildrenCollapsible(False)
         self._update_source_summary()
         method = (window_main.current_fusion_method()
                   if hasattr(window_main, 'current_fusion_method') else FUSION_DEFAULT)
@@ -416,8 +424,7 @@ class CompareDialog(QDialog):
         root.addWidget(settings)
         self._registration_drafts = {}
         self._editing_alignment = None
-        self.registration_parameter_panel = AlgorithmParameterPanel(
-            self, hidden_parameters=('failure_policy',))
+        self.registration_parameter_panel = AlgorithmParameterPanel(self)
         self.registration_parameter_panel.valuesChanged.connect(self._registration_parameters_changed)
         root.addWidget(self.registration_parameter_panel)
         self._sync_registration_parameters()
@@ -695,8 +702,10 @@ class CompareDialog(QDialog):
         self._editing_alignment = method
         specs = registration_parameter_specs(method)
         with QSignalBlocker(self.registration_parameter_panel):
-            self.registration_parameter_panel.set_parameters(specs, self._registration_drafts[method])
-        self.registration_parameter_panel.setVisible(method != 'openfocus' and bool(self.registration_parameter_panel.editors))
+            self.registration_parameter_panel.set_parameters(
+                specs, self._registration_drafts[method],
+                visible_parameters=('failure_policy',) if method == 'openfocus' else None)
+        self.registration_parameter_panel.setVisible(bool(self.registration_parameter_panel.editors))
         self._shared['registration_parameters'] = dict(self._registration_drafts[method])
 
     def _registration_parameters_changed(self, values):
@@ -2094,7 +2103,12 @@ class CompareDialog(QDialog):
     def done(self, result):
         if self._closing:
             return
-        get_settings().setValue("compare/preview_size", self._detail_size)
+        settings = get_settings()
+        settings.setValue("compare/preview_size", self._detail_size)
+        geometry = self._windowed_geometry if self.isFullScreen() else self.saveGeometry()
+        if geometry is not None:
+            settings.setValue("compare/geometry", geometry)
+        settings.setValue("compare/splitter", self.split.saveState())
         self._closing = True
         self._close_code = result
         self._auto_enabled = False

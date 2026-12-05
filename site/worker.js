@@ -44,6 +44,8 @@ const DOWNLOAD_KINDS = new Set([
 ]);
 const EDGE_CACHE_SECONDS = 300;
 const NO_STORE = "no-store";
+const DOWNLOAD_VERIFICATION_TTL = 24 * 60 * 60;
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const QR_ORIGIN = "https://account.openfocus.top";
 const QR_ROUTES = new Map([
   ["/wechat-group.png", "wechat-group"],
@@ -688,24 +690,80 @@ async function r2Download(request, env, key, name) {
   return new Response(object.body, { status, headers });
 }
 
-function recordWebsiteTraffic(db, ctx, downloadKind) {
+function beijingDay(epochSeconds) {
+  return Math.floor((epochSeconds + 8 * 60 * 60) / (24 * 60 * 60));
+}
+
+function recordWebsiteTraffic(db, ctx, { pageView = false, startedKind, click = false, now = Math.floor(Date.now() / 1000) }) {
   if (!ctx?.waitUntil) return;
-  const now = Math.floor(Date.now() / 1000);
-  const platform = downloadKind?.slice(0, downloadKind.indexOf("-"));
+  const platform = startedKind?.slice(0, startedKind.indexOf("-"));
+  const legacy = pageView || Boolean(startedKind);
+  const write = Promise.resolve().then(() => db.prepare(`INSERT INTO website_traffic_daily
+    (day, page_views, download_starts, windows_downloads, macos_downloads, linux_downloads, download_clicks)
+    VALUES (date(?, 'unixepoch', '+8 hours'), ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(day) DO UPDATE SET page_views = page_views + excluded.page_views,
+    download_starts = download_starts + excluded.download_starts,
+    windows_downloads = COALESCE(windows_downloads + excluded.windows_downloads, windows_downloads, excluded.windows_downloads),
+    macos_downloads = COALESCE(macos_downloads + excluded.macos_downloads, macos_downloads, excluded.macos_downloads),
+    linux_downloads = COALESCE(linux_downloads + excluded.linux_downloads, linux_downloads, excluded.linux_downloads),
+    download_clicks = COALESCE(download_clicks + excluded.download_clicks, download_clicks, excluded.download_clicks)`)
+    .bind(now, Number(pageView), Number(Boolean(startedKind)),
+      legacy ? Number(platform === "windows") : null, legacy ? Number(platform === "macos") : null,
+      legacy ? Number(platform === "linux") : null,
+      pageView || click ? Number(click) : null)
+    .run()).catch(() => {});
   try {
-    ctx.waitUntil(Promise.resolve().then(() => db.prepare(`INSERT INTO website_traffic_daily
-      (day, page_views, download_starts, windows_downloads, macos_downloads, linux_downloads)
-      VALUES (date(?, 'unixepoch', '+8 hours'), ?, ?, ?, ?, ?)
-      ON CONFLICT(day) DO UPDATE SET page_views = page_views + excluded.page_views,
-      download_starts = download_starts + excluded.download_starts,
-      windows_downloads = COALESCE(windows_downloads, 0) + excluded.windows_downloads,
-      macos_downloads = COALESCE(macos_downloads, 0) + excluded.macos_downloads,
-      linux_downloads = COALESCE(linux_downloads, 0) + excluded.linux_downloads`)
-      .bind(now, Number(downloadKind === null), Number(downloadKind !== null),
-        Number(platform === "windows"), Number(platform === "macos"), Number(platform === "linux"))
-      .run()).catch(() => {}));
+    ctx.waitUntil(write);
   } catch {
     // Statistics must not delay or break the page or file response.
+  }
+}
+
+async function handleDownloadVerification(request, url, db, visit) {
+  if (request.method !== "POST") return textResponse("Method Not Allowed", 405, { Allow: "POST" }, request.method);
+  if (url.hostname !== "openfocus.top" || request.headers.get("Origin") !== url.origin || isPrefetch(request)) {
+    return textResponse("Forbidden", 403);
+  }
+  if (!db) return textResponse("Download verification unavailable", 503);
+  const now = Math.floor(Date.now() / 1000);
+  if (visit) {
+    try {
+      if (request.body && await readBoundedText(request, 0) !== "") return textResponse("Unexpected request body", 400);
+      const id = crypto.randomUUID();
+      await db.prepare(`INSERT INTO website_download_verification_visits (id, day, expires_at)
+        VALUES (?, date(?, 'unixepoch', '+8 hours'), ?)`).bind(id, now, now + DOWNLOAD_VERIFICATION_TTL).run();
+      return Response.json({ visit_id: id }, { status: 201, headers: jsonHeaders() });
+    } catch {
+      return textResponse("Download verification unavailable", 503);
+    }
+  }
+
+  if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers.get("Content-Type") || "")) {
+    return textResponse("Expected JSON", 415);
+  }
+  if (!request.body) return textResponse("Invalid receipt", 400);
+  let payload;
+  try {
+    const text = await readBoundedText(request, 128);
+    if (text === null) return textResponse("Request too large", 413);
+    payload = JSON.parse(text);
+  } catch {
+    return textResponse("Invalid receipt", 400);
+  }
+  if (typeof payload?.receipt !== "string" || !UUID_V4.test(payload.receipt) || Object.keys(payload).length !== 2 ||
+      !Number.isSafeInteger(payload.bytes) || payload.bytes <= 0) {
+    return textResponse("Invalid receipt", 400);
+  }
+  try {
+    const accepted = await db.prepare(`UPDATE website_download_verification_attempts SET completed = 1
+      WHERE id = ? AND bytes = ? AND EXISTS (
+        SELECT 1 FROM website_download_verification_visits
+        WHERE id = website_download_verification_attempts.visit_id AND expires_at > ?
+      ) RETURNING id`).bind(payload.receipt.toLowerCase(), payload.bytes, now).first();
+    if (!accepted) return textResponse("Receipt unavailable", 404);
+    return new Response(null, { status: 204, headers: { "Cache-Control": NO_STORE } });
+  } catch {
+    return textResponse("Download verification unavailable", 503);
   }
 }
 
@@ -713,16 +771,15 @@ function isPrefetch(request) {
   return request.headers.get("Sec-Purpose")?.includes("prefetch") || request.headers.get("Purpose") === "prefetch";
 }
 
+function downloadStarted(response) {
+  return response.status === 200 || response.status === 302 ||
+    (response.status === 206 && /^bytes 0-\d+\/\d+$/.test(response.headers.get("Content-Range") || ""));
+}
+
 // Analytics is optional and must never interfere with serving a download.
 function recordDownload(request, response, env, ctx, version, kind, channel, source) {
-  const siteAnalytics = channel === "website" && env?.SITE_ANALYTICS;
-  if ((!siteAnalytics && !env?.ANALYTICS) || request.method !== "GET" || !ctx?.waitUntil) return;
-  if (response.status !== 200 && response.status !== 302 &&
-      !(response.status === 206 && /^bytes 0-\d+\/\d+$/.test(response.headers.get("Content-Range") || ""))) return;
-  if (siteAnalytics && new URL(request.url).hostname === "openfocus.top" && !isPrefetch(request)) {
-    recordWebsiteTraffic(siteAnalytics, ctx, kind);
-  }
-  if (!env.ANALYTICS || typeof version !== "string" || !/^v[0-9A-Za-z._+-]{1,80}$/.test(version)) return;
+  if (!env?.ANALYTICS || request.method !== "GET" || !ctx?.waitUntil || !downloadStarted(response)) return;
+  if (typeof version !== "string" || !/^v[0-9A-Za-z._+-]{1,80}$/.test(version)) return;
   try {
     const operation = Promise.resolve().then(() => env.ANALYTICS.prepare(
       "INSERT INTO download_counts (day, version, kind, channel, source, count) VALUES (date('now'), ?, ?, ?, ?, 1) " +
@@ -770,7 +827,7 @@ async function usageRequest(request, env) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
       Object.keys(payload).sort().join(",") !== "installation_id,platform,version" ||
       typeof payload.installation_id !== "string" ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(payload.installation_id) ||
+      !UUID_V4.test(payload.installation_id) ||
       typeof payload.version !== "string" || !/^[0-9]+(?:\.[0-9]+){1,3}(?:-beta\.[1-9][0-9]*)?$/.test(payload.version) || payload.version.length > 40 ||
       !["windows", "macos", "linux"].includes(payload.platform)) {
     return textResponse("Invalid usage report", 400);
@@ -820,11 +877,50 @@ async function handleDownload(request, env, ctx) {
     return textResponse("Method Not Allowed", 405, { Allow: "GET, HEAD" }, method);
   }
 
-  const kind = new URL(request.url).pathname.slice(DOWNLOAD_PREFIX.length);
+  const url = new URL(request.url);
+  const kind = url.pathname.slice(DOWNLOAD_PREFIX.length);
   if (!DOWNLOAD_KINDS.has(kind)) {
     return textResponse("Unknown download kind", 404, {}, method);
   }
 
+  const db = env?.SITE_ANALYTICS;
+  if (!db || !ctx?.waitUntil || method !== "GET" || url.hostname !== "openfocus.top" || isPrefetch(request)) {
+    return serveLatestDownload(request, env, ctx, method, kind);
+  }
+
+  const range = request.headers.get("Range");
+  const click = range === null || /^\s*bytes\s*=\s*0+\s*-\s*\d*\s*$/i.test(range);
+  const now = click ? Math.floor(Date.now() / 1000) : undefined;
+  const response = await serveLatestDownload(request, env, ctx, method, kind);
+  let startedKind = downloadStarted(response) ? kind : undefined;
+  if (!click && !startedKind) return response;
+  if (click && startedKind) {
+    const startedAt = Math.floor(Date.now() / 1000);
+    if (beijingDay(startedAt) !== beijingDay(now)) {
+      recordWebsiteTraffic(db, ctx, { startedKind, now: startedAt });
+      startedKind = undefined;
+    }
+  }
+
+  recordWebsiteTraffic(db, ctx, { startedKind, click, now });
+  const visit = request.headers.get("X-OpenFocus-Download-Visit");
+  if (range !== null || !UUID_V4.test(visit) || response.status === 304) return response;
+  const length = Number(response.headers.get("Content-Length"));
+  const bytes = response.status === 200 && response.body && Number.isSafeInteger(length) && length > 0 ? length : null;
+  try {
+    const id = crypto.randomUUID();
+    const attempt = await db.prepare(`INSERT INTO website_download_verification_attempts (id, visit_id, day, bytes)
+      SELECT ?, id, date(?, 'unixepoch', '+8 hours'), ? FROM website_download_verification_visits
+      WHERE id = ? AND expires_at > ? RETURNING id`)
+      .bind(id, now, bytes, visit.toLowerCase(), Math.floor(Date.now() / 1000)).first();
+    if (attempt && bytes !== null) response.headers.set("X-OpenFocus-Download-Receipt", id);
+  } catch {
+    // The client can still save the same file when verification storage is unavailable.
+  }
+  return response;
+}
+
+async function serveLatestDownload(request, env, ctx, method, kind) {
   let latest;
   try {
     latest = await stableRelease(ctx, env);
@@ -964,9 +1060,9 @@ function validContributorsPayload(data) {
   return { contributors };
 }
 
-async function readBoundedObjectText(object, maxBytes) {
-  if (typeof object.size === "number" && object.size > maxBytes) return null;
-  const reader = object.body?.getReader();
+async function readBoundedText(source, maxBytes) {
+  if (typeof source.size === "number" && source.size > maxBytes) return null;
+  const reader = source.body?.getReader();
   if (!reader) return null;
   const chunks = [];
   let total = 0;
@@ -1022,7 +1118,7 @@ async function handleContributors(request, env, ctx) {
   }
   let parsed = null;
   try {
-    const raw = await readBoundedObjectText(object, CONTRIBUTORS_MAX_BYTES);
+    const raw = await readBoundedText(object, CONTRIBUTORS_MAX_BYTES);
     if (raw !== null) parsed = validContributorsPayload(JSON.parse(raw));
   } catch {
     parsed = null;
@@ -1052,10 +1148,16 @@ async function handleContributors(request, env, ctx) {
 
 export default {
   async scheduled(_event, env, ctx) {
-    if (!env?.ANALYTICS) return;
-    ctx.waitUntil(Promise.resolve().then(() => env.ANALYTICS.prepare(
-      "DELETE FROM active_installations WHERE day < date('now', '-89 days')"
-    ).run()).catch(() => {}));
+    if (env?.ANALYTICS) {
+      ctx.waitUntil(Promise.resolve().then(() => env.ANALYTICS.prepare(
+        "DELETE FROM active_installations WHERE day < date('now', '-89 days')"
+      ).run()).catch(() => {}));
+    }
+    if (env?.SITE_ANALYTICS) {
+      ctx.waitUntil(Promise.resolve().then(() => env.SITE_ANALYTICS.prepare(
+        "DELETE FROM website_download_verification_visits WHERE expires_at <= ?"
+      ).bind(Math.floor(Date.now() / 1000)).run()).catch(() => {}));
+    }
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1080,6 +1182,9 @@ export default {
     if (url.pathname === "/api/usage") return usageRequest(request, env);
     if (url.pathname === "/api/admin/stats") return adminStats(request, env);
     if (url.pathname === "/api/contributors") return handleContributors(request, env, ctx);
+    if (url.pathname === "/api/download-verification/visit" || url.pathname === "/api/download-verification/complete") {
+      return handleDownloadVerification(request, url, env?.SITE_ANALYTICS, url.pathname.endsWith("/visit"));
+    }
 
 
     if (url.pathname === "/api/updates") {
@@ -1151,7 +1256,7 @@ export default {
     if (env.SITE_ANALYTICS && homepage && url.hostname === "openfocus.top" && method === "GET" &&
         (response.status === 304 || (response.status === 200 && response.headers.get("Content-Type")?.startsWith("text/html"))) &&
         !isPrefetch(request)) {
-      recordWebsiteTraffic(env.SITE_ANALYTICS, ctx, null);
+      recordWebsiteTraffic(env.SITE_ANALYTICS, ctx, { pageView: true });
     }
     if (!languageHeaders) return response;
     const headers = new Headers(response.headers);

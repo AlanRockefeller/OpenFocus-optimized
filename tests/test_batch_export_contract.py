@@ -319,6 +319,39 @@ def test_both_batch_entries_export_same_scaled_16bit_fusion(qapp, tmp_path):
     np.testing.assert_array_equal(normal_pixels, split_pixels)
 
 
+def test_batch_dialog_applies_the_workspace_exposure_reference(qapp, tmp_path):
+    from dialogs.batch import BatchProcessingDialog
+
+    stack = tmp_path / 'stack'
+    stack.mkdir()
+    texture = np.random.default_rng(39).integers(36, 64, size=(54, 72), dtype=np.uint8)
+    image = np.repeat(texture[:, :, None], 3, axis=2)
+    for i, gain in enumerate((1, 2, 3), 1):
+        assert imwrite_auto(str(stack / f'f{i}.png'), image * gain)
+    window = QWidget()
+    window.exposure_reference_index = 2
+    window.use_gpu = False
+    window.current_fusion_method = lambda: 'openfocus_a'
+    window.current_alignment_method = lambda: 'none'
+    dialog = BatchProcessingDialog(window)
+    try:
+        dialog.format_combo.setCurrentText('PNG')
+        dialog.chk_exposure_match.setChecked(True)
+        settings = dialog.get_processing_settings()
+        window.exposure_reference_index = 0
+        worker = BatchWorker([str(stack)], 'custom', str(tmp_path / 'results'), settings,
+                             use_gpu=False, thread_count=1)
+        result = {}
+        worker.finished.connect(result.update)
+        worker.run()
+        assert result['success'] == 1, result['failed']
+        pixels = _read_image_any(result['outputs'][0])
+        assert abs(float(pixels.mean()) - float((image * 3).mean())) < 2
+    finally:
+        dialog.close()
+        window.close()
+
+
 def test_aligned_publication_is_memory_only_and_exports_once(qapp, tmp_path):
     window = host(qapp)
     window.current_folder_path = str(tmp_path)
@@ -353,7 +386,7 @@ def test_save_as_freezes_output_identity_before_dialog(qapp, tmp_path, monkeypat
     assert a.exported and not b.exported
 
 
-def test_export_all_keeps_folder_artifact_and_baked_pixels(qapp, tmp_path, monkeypatch):
+def test_export_records_keeps_folder_artifact_and_baked_pixels(qapp, tmp_path, monkeypatch):
     import controllers.output_manager as module
     window = host(qapp)
     image = np.full((8, 8, 3), 80, np.uint8)
@@ -372,7 +405,8 @@ def test_export_all_keeps_folder_artifact_and_baked_pixels(qapp, tmp_path, monke
     (destination / 'historical_name.png').write_bytes(b'keep')
     monkeypatch.setattr(module.FileDialog, 'getExistingDirectory', lambda *args, **kwargs: str(destination))
     window.label_manager.prepare_bgr_image = lambda *args, **kwargs: pytest.fail('Baked output annotated twice')
-    window.output_manager.export_all_results()
+    manager = window.output_manager
+    assert manager.export_records([manager.record_for_row(0), manager.record_for_row(1)])
     assert (destination / 'historical_name.png').read_bytes() == b'keep'
     assert _read_image_any(str(destination / 'historical_name_2.png'))[0, 0, 0] == 80
     copied = destination / 'source_aligned' / 'img1.png'
@@ -381,6 +415,103 @@ def test_export_all_keeps_folder_artifact_and_baked_pixels(qapp, tmp_path, monke
     if os.name != 'nt':
         assert stat.S_IMODE(copied.stat().st_mode) == 0o600
     assert window.output_list.count() == 2
+
+
+@pytest.mark.parametrize('strip_exif', [False, True], ids=['copy', 'strip-exif'])
+def test_export_all_preserves_saved_jpeg_when_no_rewrite_is_needed(qapp, tmp_path, monkeypatch, strip_exif):
+    from PIL import Image
+    from PyQt6.QtCore import QSettings
+    from controllers.output_manager import FileDialog
+    from utils import settings_store
+
+    settings = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: settings)
+    window = host(qapp)
+    window.strip_exif_on_export = strip_exif
+    settings_store.set_drag_export_format(window, '.jpg')
+    source = tmp_path / 'source'
+    source.mkdir()
+    frame = source / 'frame.jpg'
+    pixels = np.random.default_rng(552).integers(0, 256, (120, 160, 3), dtype=np.uint8)
+    exif = Image.Exif()
+    exif[270] = 'Aligned source description'
+    Image.fromarray(pixels).save(frame, quality=72, exif=exif)
+    window.output_manager.add_batch_aligned_stacks([{
+        'path': str(source), 'files': [str(frame)], 'name': 'source',
+    }])
+    destination = tmp_path / 'export'
+    destination.mkdir()
+    monkeypatch.setattr(FileDialog, 'getExistingDirectory', lambda *_a, **_k: str(destination))
+
+    window.output_manager.export_all_results()
+    exported = destination / 'source_aligned' / frame.name
+    if strip_exif:
+        with Image.open(exported) as written:
+            assert written.format == 'JPEG'
+            assert not written.getexif()
+    else:
+        assert exported.read_bytes() == frame.read_bytes()
+
+
+@pytest.mark.parametrize(('preference', 'suffix', 'encoding'), [
+    (None, '.png', 'PNG'),
+    ('.jpg', '.jpg', 'JPEG'),
+    ('.png', '.png', 'PNG'),
+    ('.webp', '.webp', 'WEBP'),
+    ('.tif', '.tif', 'TIFF'),
+])
+def test_export_all_writes_persisted_format(qapp, tmp_path, monkeypatch, preference, suffix, encoding):
+    from PIL import Image
+    from PyQt6.QtCore import QSettings
+    from controllers.output_manager import FileDialog
+    from utils import settings_store
+
+    settings = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: settings)
+    if preference is not None:
+        settings_store.set_drag_export_format(SimpleNamespace(), preference)
+    window = host(qapp)
+    settings_store.load_drag_export_format(window)
+    image = np.full((16, 16, 3), 80, np.uint8)
+    if preference is None:
+        image = np.full((16, 16, 4), 2000, np.uint16)
+    record = OutputRecord.create(image, 'result', kind='fusion')
+    window.output_manager._insert_output(image, record.label, record)
+    publish_aligned_stack(window, [image], filenames=['frame.png'], label='memory')
+    source = make_stack(tmp_path / 'source', names=('img1.tif', 'img2.tif'), dtype=np.uint8)
+    files = [str(path) for path in sorted(source.iterdir())]
+    window.output_manager.add_batch_aligned_stacks([{'path': str(source), 'files': files, 'name': 'source'}])
+
+    destination = tmp_path / 'export'
+    destination.mkdir()
+    existing_image = destination / f'result{suffix}'
+    existing_image.write_bytes(b'keep')
+    existing_folder = destination / 'source_aligned'
+    existing_folder.mkdir()
+    monkeypatch.setattr(FileDialog, 'getExistingDirectory', lambda *args, **kwargs: str(destination))
+
+    window.output_manager.export_all_results()
+
+    assert existing_image.read_bytes() == b'keep'
+    assert list(existing_folder.iterdir()) == []
+    rendered = destination / f'result_2{suffix}'
+    memory_frame = destination / 'memory_aligned' / f'frame{suffix}'
+    for path in (rendered, memory_frame):
+        with Image.open(path) as written:
+            assert written.format == encoding
+            written.load()
+    for original in sorted(source.iterdir()):
+        path = destination / 'source_aligned_2' / original.name
+        if preference is None:
+            assert path.read_bytes() == original.read_bytes()
+        else:
+            with Image.open(path.with_suffix(suffix)) as written:
+                assert written.format == encoding
+                written.load()
+    if preference is None:
+        for path in (rendered, memory_frame):
+            decoded = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+            np.testing.assert_array_equal(decoded, image)
 
 
 def test_gif_cancel_does_not_replace_previous_file(qapp, tmp_path, monkeypatch):
@@ -406,6 +537,196 @@ def test_gif_cancel_does_not_replace_previous_file(qapp, tmp_path, monkeypatch):
     from core import scratch_registry
     registry = scratch_registry.registry_directory()
     assert [path for path in tmp_path.iterdir() if path != registry] == [destination]
+
+
+@pytest.fixture
+def checked_export_stack(qapp, tmp_path, monkeypatch):
+    from PIL import Image
+    from controllers import export_manager
+    from controllers.label_manager import LabelManager
+    from utils.label_model import Label
+    from utils.validators import LabelAdder, LabelConfig
+
+    window = host(qapp)
+    window.raw_images = tuple(np.full((12, 16, 3), value, np.uint8) for value in (20, 80, 140))
+    window.image_filenames = ['a_page_001.tif', 'b.tif', 'c.tif']
+    window.current_folder_path = str(tmp_path / 'source')
+    window.excluded_frames = {1}
+    window.label_manager = LabelManager(window)
+    identities = window.label_manager.frame_ids('input')
+    exifs = []
+    for name in window.image_filenames:
+        exif = Image.Exif()
+        exif[271] = name
+        exifs.append(exif.tobytes())
+    window.image_source_exifs = exifs
+
+    order = (1, 2, 0)
+    window.registration_results = tuple(window.raw_images[i] for i in order)
+    window.registration_frame_ids = [identities[i] for i in order]
+    window.registration_filenames = [window.image_filenames[i] for i in order]
+    record = OutputRecord.create(None, 'aligned', kind='aligned')
+    record.aligned_frame_ids = tuple(window.registration_frame_ids)
+    record.frame_exif = tuple(exifs[i] for i in order)
+    monkeypatch.setattr(window.export_manager, '_registered_record', lambda: record)
+    monkeypatch.setattr(window.export_manager, 'generate_default_filename', lambda: 'stack')
+
+    for target in ('input', 'registered'):
+        config = LabelConfig()
+        config.target = target
+        config.frame_ids = [identities[2]]
+        window.label_manager.labels.add(Label(config))
+
+    def mark(self, image, index, **kwargs):
+        result = image.copy()
+        result[:3, :3] = 255
+        return result
+
+    monkeypatch.setattr(LabelAdder, 'add_label_to_image', mark)
+    errors = []
+    monkeypatch.setattr(export_manager, '_show_saved_box_with_open_folder', lambda *a: None)
+    monkeypatch.setattr(export_manager, 'show_error_box', lambda *a: errors.append(a[1:]))
+    monkeypatch.setattr(export_manager, 'show_message_box', lambda *a: errors.append(a[1:]))
+    yield window
+    window.close()
+    assert not errors
+
+
+@pytest.mark.parametrize(('target', 'values'), [('input', [20, 140]), ('registered', [140, 20])])
+def test_gif_skips_unchecked_frames_and_keeps_frame_labels(
+        qapp, tmp_path, monkeypatch, checked_export_stack, target, values):
+    from PIL import Image, ImageSequence
+    from controllers import export_manager
+
+    destination = tmp_path / 'checked.gif'
+    duration = SimpleNamespace(exec=lambda: True, get_duration=lambda: 120)
+    monkeypatch.setattr(export_manager, 'DurationDialog', lambda _window: duration)
+    monkeypatch.setattr(export_manager.FileDialog, 'getSaveFileName', lambda *a: (str(destination), ''))
+
+    manager = checked_export_stack.export_manager
+    manager.save_as_gif(target)
+    worker = manager.gif_worker
+    assert worker is not None
+    if not worker.wait(5000):
+        worker.cancel()
+        worker.wait()
+        pytest.fail('GIF export did not finish')
+    qapp.processEvents()
+    with Image.open(destination) as saved:
+        decoded = []
+        for frame in ImageSequence.Iterator(saved):
+            with frame.convert('RGB') as rgb:
+                decoded.append((rgb.getpixel((8, 8))[0], rgb.getpixel((0, 0))[0], frame.info['duration']))
+        assert decoded == [(value, 255 if value == 140 else value, 120) for value in values]
+
+
+@pytest.mark.parametrize(('target', 'indices'), [('input', (0, 2)), ('registered', (2, 0))])
+def test_multipage_tiff_skips_unchecked_frames_and_keeps_page_metadata(
+        tmp_path, monkeypatch, checked_export_stack, target, indices):
+    import tifffile
+    from controllers import export_manager
+
+    window = checked_export_stack
+    destination = tmp_path / 'checked.tif'
+    monkeypatch.setattr(export_manager.FileDialog, 'getSaveFileName', lambda *a: (str(destination), ''))
+
+    window.export_manager.save_stack_as_multipage_tiff(target)
+    with tifffile.TiffFile(destination) as saved:
+        assert len(saved.pages) == len(indices)
+        for page, index in zip(saved.pages, indices):
+            expected = window.raw_images[index].copy()
+            if index == 2:
+                expected[:3, :3] = 255
+            np.testing.assert_array_equal(page.asarray(), expected)
+            assert page.tags[271].value == window.image_filenames[index]
+
+
+def test_input_tiff_proposes_a_name_from_the_exported_pages(tmp_path, monkeypatch, checked_export_stack):
+    from pathlib import Path
+
+    from controllers import export_manager
+
+    window = checked_export_stack
+    manager = window.export_manager
+    generate_filename = export_manager.ExportManager.generate_default_filename.__get__(manager)
+    monkeypatch.setattr(manager, "generate_default_filename", generate_filename)
+    window.output_filename_template = "[FIRST_FILE]_[LAST_FILE]_[FRAMES]_[WIDTH]x[HEIGHT].png"
+    proposed = []
+
+    def choose(_parent, _title, suggestion, _filters):
+        proposed.append(Path(suggestion).name)
+        return "", ""
+
+    monkeypatch.setattr(export_manager.FileDialog, 'getSaveFileName', choose)
+    manager.save_stack_as_multipage_tiff('input')
+    assert proposed == ["a_page_001_c_2_16x12.tif"]
+
+
+@pytest.mark.parametrize(('encoding', 'suffix', 'last_stem'), [
+    ('PNG', '.png', 'c'),
+    ('TIFF', '.tiff', 'frame_0003'),
+])
+def test_processed_input_stack_skips_unchecked_frames_and_keeps_names_and_metadata(
+        tmp_path, monkeypatch, checked_export_stack, encoding, suffix, last_stem):
+    from PIL import Image
+    from controllers import export_manager
+
+    window = checked_export_stack
+    original_names = tuple(window.image_filenames)
+    if encoding == 'TIFF':
+        # A frame without a filename keeps its original number after filtering.
+        window.image_filenames[2] = ''
+    monkeypatch.setattr(export_manager.FileDialog, 'getExistingDirectory', lambda *a: str(tmp_path))
+
+    def choose_encoding(_window, _title, _text, options, default_index, _editable):
+        assert options[default_index] == 'PNG'
+        return encoding, True
+
+    monkeypatch.setattr(export_manager.QInputDialog, 'getItem', choose_encoding)
+    window.export_manager.save_processed_input_stack()
+    files = sorted((tmp_path / 'source_processed').iterdir())
+    assert [file.name for file in files] == ['a_page_001' + suffix, last_stem + suffix]
+    for file, index in zip(files, (0, 2)):
+        expected = window.raw_images[index].copy()
+        if index == 2 and encoding == 'PNG':
+            expected[:3, :3] = 255
+        np.testing.assert_array_equal(_read_image_any(str(file)), expected)
+        with Image.open(file) as saved:
+            assert saved.format == encoding
+            assert saved.getexif()[271] == original_names[index]
+
+
+@pytest.mark.parametrize(('method', 'args', 'action', 'destination'), [
+    ('save_as_gif', ('registered',), 'action_save_gif', 'stack.gif'),
+    ('save_stack_as_multipage_tiff', ('input',), 'action_save_multipage_tiff', 'stack.tif'),
+    ('save_processed_input_stack', (), 'action_save_folder', 'source_processed/old.png'),
+])
+def test_all_unchecked_preserves_existing_stack_export(
+        tmp_path, monkeypatch, checked_export_stack, method, args, action, destination):
+    from controllers import export_manager
+    from locales import trans
+
+    window = checked_export_stack
+    window.excluded_frames = {0, 1, 2}
+    path = tmp_path / destination
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b'previous export')
+    warnings = []
+    monkeypatch.setattr(export_manager, 'show_warning_box', lambda _w, *args: warnings.append(args))
+
+    def unexpected_dialog(*args):
+        pytest.fail('An empty selection opened an export dialog')
+
+    monkeypatch.setattr(export_manager.FileDialog, 'getSaveFileName', unexpected_dialog)
+    monkeypatch.setattr(export_manager.FileDialog, 'getExistingDirectory', unexpected_dialog)
+    monkeypatch.setattr(export_manager, 'DurationDialog', unexpected_dialog)
+    before = set(tmp_path.rglob('*'))
+
+    getattr(window.export_manager, method)(*args)
+
+    assert warnings == [(trans.t(action), trans.t('video_export_no_frames'))]
+    assert path.read_bytes() == b'previous export'
+    assert set(tmp_path.rglob('*')) == before
 
 
 def test_batch_cancellation_keeps_controls_until_worker_finishes(qapp):
@@ -1214,6 +1535,8 @@ def test_historical_aligned_exports_use_each_record_identity(qapp, tmp_path, mon
     config.frame_ids = ['A']
     window.label_manager.labels.add(Label(config))
     frames = [np.zeros((4, 5, 3), np.uint8) for _ in range(2)]
+    window.raw_images = frames
+    window.excluded_frames = {0}
 
     def mark(self, image, index, **kwargs):
         result = image.copy()
