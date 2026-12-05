@@ -39,6 +39,8 @@ from utils.logging_setup import get_logger
 
 logger = get_logger(__name__)
 
+# The identity load_linear_raw reports when no make or model can be read.
+UNIDENTIFIED_CAMERAS = frozenset({("OpenFocus", "Linear RAW")})
 # LibRaw versions whose linear AHD develop the kernel reproduces.
 TESTED_LIBRAW_VERSIONS = frozenset({(0, 22)})
 # rawpy's arm64 LibRaw fuses the CIELab multiply-adds; the kernel keeps them separate, as
@@ -331,12 +333,17 @@ def develop_linear_ahd(raw, path, post_kwargs: dict, libraw_develop: Callable[[]
     native output while LibRaw develops: ``admit_check(extra_bytes)`` must admit LibRaw's
     develop plus that much more, raising ``ResourceLimitError`` when it cannot.
     """
+    # Unidentified cameras share one placeholder name, so a verdict could not be trusted
+    # across them.
+    make, model = (str(part).strip() for part in camera)
+    if not make or not model or (make, model) in UNIDENTIFIED_CAMERAS:
+        return libraw_develop()
     native = _plan_native(raw, path, post_kwargs, is_dng=is_dng, rawpy_module=rawpy_module)
     if native is None:
         return libraw_develop()
     kernel, color, black, cam, table, flip, mosaic = native
     height, width = mosaic.shape
-    key = (str(camera[0]), str(camera[1]), os.path.splitext(os.fspath(path))[1].lower(),
+    key = (make, model, os.path.splitext(os.fspath(path))[1].lower(),
            height, width)
     with _verdict_lock:
         verdict = _verdicts.get(key)
@@ -362,13 +369,18 @@ def develop_linear_ahd(raw, path, post_kwargs: dict, libraw_develop: Callable[[]
     if saw_zero:
         with _verdict_lock:
             _zero_prone.add(key)
+        del out
         return libraw_develop()
     if verdict:
         return out
     reference = libraw_develop()
     same = reference.shape == out.shape and reference.dtype == out.dtype and np.array_equal(reference, out)
     with _verdict_lock:
-        _verdicts.setdefault(key, same)
+        # A mismatch wins over a match recorded by a concurrent first frame.
+        if same:
+            _verdicts.setdefault(key, True)
+        else:
+            _verdicts[key] = False
     if same:
         logger.info("Native AHD demosaic matches LibRaw for %s %s (%dx%d); using it",
                     key[0], key[1], width, height)

@@ -175,7 +175,7 @@ def test_cube_root_table_follows_libraw_formula():
     assert table[-1] == np.float32(1.0)
 
 
-def _develop(path, *, admit_check=lambda n: n):
+def _develop(path, *, admit_check=lambda n: n, camera=("Example", "Camera")):
     with rawpy.imread(str(path)) as raw:
         post_kwargs = _linear_kwargs()
         calls = []
@@ -184,7 +184,7 @@ def _develop(path, *, admit_check=lambda n: n):
             calls.append(1)
             return raw.postprocess(**post_kwargs)
 
-        out = rnd.develop_linear_ahd(raw, path, post_kwargs, libraw, camera=("Example", "Camera"),
+        out = rnd.develop_linear_ahd(raw, path, post_kwargs, libraw, camera=camera,
                                      is_dng=False, rawpy_module=rawpy,
                                      admit_check=admit_check)
     return out, calls
@@ -237,11 +237,56 @@ def test_no_room_to_check_stays_on_libraw(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENFOCUS_NATIVE_AHD", raising=False)
     path = _write_bayer_dng(tmp_path / "a.nef", _scene(40, 56, 1, black=(64,) * 4))
 
+    asked = []
+
     def refuse(extra):
+        asked.append(extra)
         raise ResourceLimitError("no room")
 
     _, calls = _develop(path, admit_check=refuse)
+    # Room for the native output (40 x 56 x 3 uint16) next to LibRaw's develop.
+    assert asked == [40 * 56 * 3 * 2]
     assert calls == [1] and rnd._verdicts == {}
+
+
+@needs_kernel
+@pytest.mark.parametrize("camera", [("OpenFocus", "Linear RAW"), ("", "Camera"), ("Example", " ")])
+def test_unidentified_camera_stays_on_libraw(tmp_path, monkeypatch, camera):
+    rnd.reset_verdicts()
+    monkeypatch.delenv("OPENFOCUS_NATIVE_AHD", raising=False)
+    path = _write_bayer_dng(tmp_path / "a.nef", _scene(40, 56, 1, black=(64,) * 4))
+    _, calls = _develop(path, camera=camera)
+    assert calls == [1] and rnd._verdicts == {}
+
+
+@needs_kernel
+def test_a_mismatch_overrides_a_concurrent_match(tmp_path, monkeypatch):
+    rnd.reset_verdicts()
+    monkeypatch.delenv("OPENFOCUS_NATIVE_AHD", raising=False)
+    real = rnd._native_kernel()
+    key = ("Example", "Camera", ".nef", 40, 56)
+
+    def corrupted(mosaic, color, black, cam, table, flip, out, threads):
+        saw_zero = real(mosaic, color, black, cam, table, flip, out, threads)
+        out[5, 5, 0] ^= 1
+        # Another first frame of the camera finished its check meanwhile and matched.
+        rnd._verdicts[key] = True
+        return saw_zero
+
+    monkeypatch.setattr(rnd, "_native_kernel", lambda: corrupted)
+    _develop(_write_bayer_dng(tmp_path / "a.nef", _scene(40, 56, 1, black=(64,) * 4)))
+    assert rnd._verdicts == {key: False}
+    rnd.reset_verdicts()
+
+
+@needs_kernel
+def test_padded_output_is_refused(tmp_path):
+    path = _write_bayer_dng(tmp_path / "frame.dng", _scene(40, 56, 1, black=(64,) * 4))
+    with rawpy.imread(str(path)) as raw:
+        color, black, cam, flip, mosaic = _native_inputs(raw, path)
+        padded = np.zeros((40, 60, 3), np.uint16)[:, :56]
+        with pytest.raises(TypeError):
+            _kernel(mosaic, color, black, cam, rnd.cube_root_table(), flip, padded, 1)
 
 
 @needs_kernel

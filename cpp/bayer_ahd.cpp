@@ -476,18 +476,20 @@ bool bayer_ahd_linear_u16(const uint16_t* raw, int64_t raw_stride, int height, i
             }
         }
     };
-    helpers.reserve(threads - 1);
+    // Bands whose helper thread could not start run on this thread instead.
+    int launched = 1;
     try {
-        for (int t = 1; t < threads; ++t) {
-            helpers.emplace_back(band, t);
+        helpers.reserve(threads - 1);
+        for (; launched < threads; ++launched) {
+            helpers.emplace_back(band, launched);
         }
     } catch (...) {
-        for (auto& th : helpers) {
-            th.join();
-        }
-        throw;
+        // Out of threads or memory for one: the loop below covers the rest.
     }
     band(0);
+    for (int t = launched; t < threads; ++t) {
+        band(t);
+    }
     for (auto& th : helpers) {
         th.join();
     }

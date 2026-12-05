@@ -1905,7 +1905,7 @@ NB_MODULE(_openfocus_native, m) {
           nb::arg("src"), nb::arg("dst"), nb::arg("num_threads") = 8);
     m.def("bayer_ahd_linear_u16", &bayer_ahd_linear_u16_py,
           nb::arg("raw"), nb::arg("color"), nb::arg("black"), nb::arg("rgb_cam"),
-          nb::arg("cube_root"), nb::arg("flip"), nb::arg("out"), nb::arg("num_threads") = 1);
+          nb::arg("cube_root"), nb::arg("flip"), nb::arg("out").noconvert(), nb::arg("num_threads") = 1);
     m.def("of_develop_linear_u16", &of_develop_linear_u16_py,
           nb::arg("src"), nb::arg("dst"), nb::arg("scale"), nb::arg("matrix"),
           nb::arg("y_start") = 0, nb::arg("y_stop") = -1,
