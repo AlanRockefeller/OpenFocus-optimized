@@ -18,6 +18,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The video exporter can install or select FFmpeg from its options dialog and
   offers HEVC, lossless H.264, ProRes 422, and custom CRF or bitrate when the
   installed encoder supports them.
+- Wipe side A can show an output instead of a source frame, so two renders
+  can be compared directly; both sides name the output they show.
 - Holding Space over the Wipe view shows the side the pointer is not over
   across the whole view, so A and B flip in place at the same zoom and pan;
   releasing returns to the split.

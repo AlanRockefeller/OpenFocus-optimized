@@ -45,7 +45,7 @@ _EN_TOPICS: dict[str, tuple[str, str, str]] = {
     "wipe_compare": (
         "Split-Curtain Compare",
         "Divides the output canvas with a draggable vertical curtain so you can inspect the fused result directly against any original source slice or another rendered output.",
-        "• Drag the vertical handle left or right to sweep across edges and hairs.|• Use the A/B controls below the view to pick which frames are compared.|• Hold Space over the view to show the other side in full and flip between A and B in place.",
+        "• Drag the vertical handle left or right to sweep across edges and hairs.|• Use the A/B controls below the view to pick which frames are compared.|• Set A to Output to compare two renders; hold Space over the view to show the other side in full and flip between A and B in place.",
     ),
     "render_action": (
         "Start Render",
@@ -513,7 +513,7 @@ _ZH_TOPICS: dict[str, tuple[str, str, str]] = {
     "wipe_compare": (
         "分屏对比（卷帘对比）",
         "用可拖动的竖直分界线把中间画布一分为二，让你直观对比融合前后、或两个不同输出版本之间的细节差异。",
-        "• 拖动画面中央的分界线把手，重点检查毛发边缘与暗部过渡是否出现光晕或重影。|• 勾选下方 A/B 联动滑块可随时更换对比帧。|• 在画面上按住空格键可全幅显示另一侧，在原位切换 A 与 B，松开即返回分屏。",
+        "• 拖动画面中央的分界线把手，重点检查毛发边缘与暗部过渡是否出现光晕或重影。|• 勾选下方 A/B 联动滑块可随时更换对比帧。|• 将 A 设为“输出”即可对比两次渲染；在画面上按住空格键可全幅显示另一侧，在原位切换 A 与 B，松开即返回分屏。",
     ),
     "render_action": (
         "开始渲染",

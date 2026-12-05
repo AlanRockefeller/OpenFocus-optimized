@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("PyQt6")
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QCheckBox, QLabel, QListWidget, QSlider
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QLabel, QListWidget, QSlider
 
 from controllers.output_manager import OutputRecord
 from core.render_context import build_render_context
@@ -37,11 +37,20 @@ def _host(records):
         lbl_wipe_left_index=QLabel(), lbl_wipe_right_index=QLabel(),
         wipe_widget=WipeCompareWidget(), output_list=QListWidget(),
         _bgr_to_pixmap=cv2_to_pixmap,
-        _wipe_pixmap=lambda kind, index, image: cv2_to_pixmap(image) if image is not None else None,
+        _wipe_pixmap=lambda kind, index, image, target=None: (
+            host.pixmap_targets.__setitem__(kind, target)
+            or (cv2_to_pixmap(image) if image is not None else None)),
+        pixmap_targets={}, combo_wipe_left_kind=QComboBox(),
     )
+    for kind in ("source", "output"):
+        host.combo_wipe_left_kind.addItem(kind, kind)
     for name in ("_setup_wipe_sliders", "_setup_wipe_left_slider", "_wipe_record", "_wipe_left_index",
                  "_wipe_left_frame", "_wipe_right_index", "_wipe_right_image",
-                 "_wipe_right_shows_registration", "_update_wipe_images"):
+                 "_wipe_right_shows_registration", "_update_wipe_images",
+                 "_wipe_left_is_output", "_wipe_output_count", "_on_wipe_left_kind_changed",
+                 "_wipe_output_image", "_wipe_output_target", "_wipe_output_title",
+                 "_wipe_left_output_row", "_update_wipe_output_images",
+                 "_on_wipe_left_slider_changed"):
         setattr(host, name, MethodType(getattr(OpenFocus, name), host))
     host.chk_wipe_follow_left.setChecked(True)
     host.chk_wipe_follow_right.setChecked(True)
@@ -775,3 +784,83 @@ def test_held_space_over_wipe_peeks_and_release_returns(qapp):
     assert not canvas.space
     wipe.close()
     source.close()
+
+
+def _output_host(qapp, sizes=((80, 60), (80, 60))):
+    colours = ((0, 0, 200), (200, 0, 0), (0, 160, 0))
+    records = []
+    for index, (width, height) in enumerate(sizes):
+        result = np.full((height, width, 3), colours[index], np.uint8)
+        record = _record([result.copy()], result)
+        record.label = f"render_{index}_OpenFocus{'BC'[index % 2]}"
+        records.append(record)
+    host = _host(records)
+    host.combo_wipe_left_kind.setCurrentIndex(1)
+    host._on_wipe_left_kind_changed(1)
+    return host
+
+
+def test_wipe_side_a_can_show_another_output(qapp):
+    host = _output_host(qapp)
+    widget = host.wipe_widget
+    # B follows the selected row 0; A starts on the other output.
+    assert host._wipe_right_index() == 0
+    assert host.slider_wipe_left.value() == 1 and host.slider_wipe_left.isEnabled()
+    assert host.chk_wipe_follow_left.isHidden()
+    assert host.pixmap_targets["left"] == "output"
+    assert _color(widget._left_pixmap).blue() == 200
+    assert _color(widget._right_pixmap).red() == 200
+    assert widget._left_title == "A: Result 2: render_1_OpenFocusC"
+    assert widget._right_title == "B: Result 1: render_0_OpenFocusB"
+    assert host.lbl_wipe_left_index.text() == "Result 2: render_1_OpenFocusC"
+    # Same size: one geometry, so the Space peek flips the two renders.
+    assert not widget._independent and widget._notice == ""
+    assert widget._left_offset == (0, 0) and widget._left_size == (80, 60)
+    from PyQt6.QtCore import QPointF
+    assert widget.begin_peek(QPointF(10, 10))
+    widget.end_peek()
+
+    # The user's slider choice is kept; the same output on both sides is allowed.
+    host.slider_wipe_left.setValue(0)
+    host._on_wipe_left_slider_changed(0)
+    assert _color(widget._left_pixmap).red() == 200
+
+
+def test_wipe_side_a_output_keeps_its_render_when_rows_shift(qapp):
+    host = _output_host(qapp)
+    kept = host._wipe_output_image(1)
+    # A new render is inserted at the top of the Output list.
+    newest = np.full((60, 80, 3), (0, 160, 0), np.uint8)
+    record = _record([newest.copy()], newest)
+    host.output_manager.records.insert(0, record)
+    host.fusion_results.insert(0, newest)
+    host.output_list.insertItem(0, "newest")
+    host._update_wipe_images()
+    assert host.slider_wipe_left.value() == 2
+    assert host._wipe_output_image(2) is kept
+    assert _color(host.wipe_widget._left_pixmap).blue() == 200
+
+
+def test_wipe_side_a_output_of_another_size_is_fitted_separately(qapp):
+    from locales import trans
+    host = _output_host(qapp, sizes=((80, 60), (60, 80)))
+    widget = host.wipe_widget
+    assert widget._independent
+    assert widget._notice == trans.t("wipe_sizes_differ")
+    assert not widget.begin_peek()
+
+
+def test_wipe_side_a_returns_to_its_source_frame(qapp):
+    host = _output_host(qapp)
+    host.slider_wipe_left.setValue(0)
+    host._on_wipe_left_slider_changed(0)
+    host.combo_wipe_left_kind.setCurrentIndex(0)
+    host._on_wipe_left_kind_changed(0)
+    from locales import trans
+    assert not host.chk_wipe_follow_left.isHidden()
+    assert host._wipe_left_frame() is not None
+    assert host.wipe_widget._left_title == "A: " + trans.t("wipe_output_source").format(n=1)
+    # Output mode remembers its own position.
+    host.combo_wipe_left_kind.setCurrentIndex(1)
+    host._on_wipe_left_kind_changed(1)
+    assert host.slider_wipe_left.value() == 0

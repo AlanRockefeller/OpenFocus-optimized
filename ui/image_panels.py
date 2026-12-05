@@ -5,6 +5,7 @@ from PyQt6.QtCore import QEvent, QPointF, QRect, QSignalBlocker, QSize, QTimer, 
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
@@ -206,6 +207,7 @@ class ResultPanel:
     chk_wipe_follow_right: QCheckBox
     slider_wipe_right: QSlider
     lbl_wipe_right_index: QLabel
+    combo_wipe_left_kind: QComboBox = None
     gallery_showcase_page: object = None
 
 
@@ -513,13 +515,17 @@ class _WipeFollowCheckBox(QCheckBox):
             painter.drawControl(QStyle.ControlElement.CE_CheckBox, option)
 
 
+WIPE_LEFT_KINDS = (("source", "wipe_kind_source"), ("output", "wipe_kind_output"))
+
+
 class _WipeBar(QWidget):
     """Two-row A/B wipe controls whose signal lifetime follows the widget."""
 
-    def __init__(self, label_a, label_b, container):
+    def __init__(self, label_a, label_b, container, left_kind=None):
         super().__init__()
         self._label_a = label_a
         self._label_b = label_b
+        self._left_kind = left_kind
         self._container = container
         self.setObjectName("panelControlBar")
         trans.languageChanged.connect(self.retranslate)
@@ -527,6 +533,9 @@ class _WipeBar(QWidget):
     def retranslate(self):
         self._label_a.setText(trans.t('wipe_side_a'))
         self._label_b.setText(trans.t('wipe_side_b'))
+        if self._left_kind is not None:
+            for index, (_kind, key) in enumerate(WIPE_LEFT_KINDS):
+                self._left_kind.setItemText(index, trans.t(key))
         win = self._container.window()
         if getattr(win, 'wipe_active', False) and hasattr(win, '_update_wipe_images'):
             QTimer.singleShot(0, win._update_wipe_images)
@@ -828,22 +837,33 @@ def create_result_panel() -> ResultPanel:
     chk_follow_right, slider_wipe_right, lbl_right_idx, label_b = _make_wipe_group(
         trans.t('wipe_side_b'), trans.t('wipe_follow_latest'))
 
-    wipe_bar = _WipeBar(label_a, label_b, container)
+    # Side A shows a source frame of B's output (default) or any output, so
+    # two renders can be compared directly.
+    combo_left_kind = QComboBox()
+    combo_left_kind.setObjectName("wipeLeftKind")
+    combo_left_kind.setProperty("controlId", "wipe_left_kind")
+    for kind, key in WIPE_LEFT_KINDS:
+        combo_left_kind.addItem(trans.t(key), kind)
+    combo_left_kind.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+
+    wipe_bar = _WipeBar(label_a, label_b, container, combo_left_kind)
     wipe_bar_layout = QVBoxLayout(wipe_bar)
     wipe_bar_layout.setContentsMargins(8, 4, 8, 4)
     wipe_bar_layout.setSpacing(2)
 
-    def _add_side(side_label, follow_chk, frame_slider, index_label):
+    def _add_side(side_label, follow_chk, frame_slider, index_label, kind=None):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(side_label)
+        if kind is not None:
+            row.addWidget(kind)
         row.addWidget(follow_chk)
         row.addWidget(frame_slider, 1)
         row.addWidget(index_label)
         wipe_bar_layout.addLayout(row)
 
-    _add_side(label_a, chk_follow_left, slider_wipe_left, lbl_left_idx)
+    _add_side(label_a, chk_follow_left, slider_wipe_left, lbl_left_idx, combo_left_kind)
     _add_side(label_b, chk_follow_right, slider_wipe_right, lbl_right_idx)
     wipe_bar.setVisible(False)
 
@@ -897,4 +917,5 @@ def create_result_panel() -> ResultPanel:
         chk_wipe_follow_right=chk_follow_right,
         slider_wipe_right=slider_wipe_right,
         lbl_wipe_right_index=lbl_right_idx,
+        combo_wipe_left_kind=combo_left_kind,
     )
