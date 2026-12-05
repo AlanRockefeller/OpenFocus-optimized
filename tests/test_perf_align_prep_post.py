@@ -113,6 +113,49 @@ def test_analytic_render_alignment_mask_all_valid_and_shifted():
     np.testing.assert_array_equal(mask_an, mask_px)
 
 
+def _full_frame_valid_mask(color):
+    """The border flood fill over every pixel, for comparison."""
+    height, width = color.shape[:2]
+    padded = np.full((height + 2, width + 2), 255, np.uint8)
+    black = np.all(color == 0, axis=-1) if color.ndim == 3 else color == 0
+    padded[1:-1, 1:-1] = black * 255
+    cv2.floodFill(padded, None, (0, 0), 127, flags=8)
+    return padded[1:-1, 1:-1] != 127
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_alignment_mask_from_edge_strips_matches_full_flood_fill(seed):
+    from core.render_context import _fill_wall_depth
+    rng = np.random.default_rng(seed)
+    height, width = (int(v) for v in rng.integers(140, 420, 2))
+    image = rng.integers(1, 255, (height, width, 3), dtype=np.uint8)
+    # Interior black blobs, some touching where the fill reaches.
+    for _ in range(30):
+        y, x, r = int(rng.integers(0, height)), int(rng.integers(0, width)), int(rng.integers(0, 5))
+        image[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1] = 0
+    image[int(rng.integers(0, height)), :int(rng.integers(0, width))] = 0
+    turn = cv2.getRotationMatrix2D((width / 2, height / 2), float(rng.uniform(-6, 6)), 1.04)
+    turn[:, 2] += rng.uniform(-25, 25, 2)
+    warped = cv2.warpAffine(image, turn, (width, height), flags=cv2.INTER_NEAREST)
+    for frame in (warped, warped[..., 1], warped[2:-3, 4:-1]):
+        mask = _alignment_valid_mask(frame)
+        assert mask is not None
+        np.testing.assert_array_equal(mask, _full_frame_valid_mask(frame))
+
+
+def test_alignment_mask_strips_keep_interior_black_and_follow_fill_inwards():
+    from core.render_context import _fill_wall_depth
+    image = np.full((300, 400, 3), 90, np.uint16)
+    image[150:170, 200:230] = 0        # interior black stays valid
+    image[10:20, 50:60] = 0            # black inside the strip, touching the fill below
+    turn = cv2.getRotationMatrix2D((200, 150), 2.0, 1.0)
+    turn[:, 2] += (6, 12)
+    warped = cv2.warpAffine(image, turn, (400, 300), flags=cv2.INTER_NEAREST)
+    assert _fill_wall_depth(warped) is not None
+    mask = _alignment_valid_mask(warped)
+    np.testing.assert_array_equal(mask, _full_frame_valid_mask(warped))
+    assert mask[160, 215] and not mask[0, 0]
+
 @pytest.mark.parametrize("workers", [1, 4])
 def test_ecc_progress_callback_and_cancel_before_fallback(workers, monkeypatch):
     rng = np.random.default_rng(33)
