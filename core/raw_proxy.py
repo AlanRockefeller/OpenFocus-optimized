@@ -937,13 +937,14 @@ def decode_raw_luma_proxy(
         build_linear_rawpy_postprocess_kwargs,
         build_rawpy_postprocess_kwargs,
         load_raw_develop_settings,
-        open_raw_with_dng_fallback,
     )
+    from core.raw_sessions import open_unpacked_raw
     from core.resource_policy import raw_decode_bytes, raw_sensor_shape, require_memory
 
     cfg = load_raw_develop_settings()
     try:
-        with open_raw_with_dng_fallback(source.path, cfg, rawpy_module=rawpy) as (raw, opened_path):
+        with open_unpacked_raw(source.path, cfg, rawpy_module=rawpy,
+                               keep_stamp=source.fingerprint) as (raw, opened_path, unpacked, retain):
             _check_cancel(should_cancel)
             sizes = raw.sizes
             oriented_h, oriented_w, orientation = _raw_oriented_shape(sizes)
@@ -959,7 +960,8 @@ def decode_raw_luma_proxy(
             est_out = ((oriented_h + 1) // 2) * ((oriented_w + 1) // 2) * 6
             require_memory(raw_decode_bytes(sensor_w, sensor_h, est_out, file_bytes))
             _check_cancel(should_cancel)
-            raw.unpack()
+            if not unpacked:
+                raw.unpack()
             _check_cancel(should_cancel)
 
             layout = _bayer_rgb_layout(raw)
@@ -1022,6 +1024,9 @@ def decode_raw_luma_proxy(
                     if orientation != 1:
                         green = _apply_orientation_value(green, orientation)
                     _check_cancel(should_cancel)
+                    # Only the sensor was read, so a later full develop of this
+                    # file may start from this session instead of unpacking again.
+                    retain()
                     return green
 
             # Non-Bayer (e.g. X-Trans) or odd-dimension / non-square-pixel fallback:
