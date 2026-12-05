@@ -19,8 +19,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   offers HEVC, lossless H.264, ProRes 422, and custom CRF or bitrate when the
   installed encoder supports them.
 - Wipe side A can show an output, picked by name, instead of a source frame,
-  so two renders can be compared directly; both sides name the output they
-  show.
+  so two renders can be compared directly. Side B is picked by name too: its
+  "Latest result" checkbox and slider become one list whose first entry,
+  "Selected output", follows the Output list as before, and a picked output
+  stays on B when new renders arrive. Both sides name the output they show.
 - Holding Space over the Wipe view shows the side the pointer is not over
   across the whole view, so A and B flip in place at the same zoom and pan;
   releasing returns to the split.

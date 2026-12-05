@@ -204,10 +204,8 @@ class ResultPanel:
     chk_wipe_follow_left: QCheckBox
     slider_wipe_left: QSlider
     lbl_wipe_left_index: QLabel
-    chk_wipe_follow_right: QCheckBox
-    slider_wipe_right: QSlider
-    lbl_wipe_right_index: QLabel
     combo_wipe_left: QComboBox = None
+    combo_wipe_right: QComboBox = None
     gallery_showcase_page: object = None
 
 
@@ -518,11 +516,12 @@ class _WipeFollowCheckBox(QCheckBox):
 class _WipeBar(QWidget):
     """Two-row A/B wipe controls whose signal lifetime follows the widget."""
 
-    def __init__(self, label_a, label_b, container, left_choice=None):
+    def __init__(self, label_a, label_b, container, left_choice=None, right_choice=None):
         super().__init__()
         self._label_a = label_a
         self._label_b = label_b
         self._left_choice = left_choice
+        self._right_choice = right_choice
         self._container = container
         self.setObjectName("panelControlBar")
         trans.languageChanged.connect(self.retranslate)
@@ -532,6 +531,10 @@ class _WipeBar(QWidget):
         self._label_b.setText(trans.t('wipe_side_b'))
         if self._left_choice is not None:
             self._left_choice.setItemText(0, trans.t('wipe_kind_source'))
+        if self._right_choice is not None:
+            self._right_choice.setItemText(0, trans.t('wipe_follow_selected'))
+            self._right_choice.setItemData(
+                0, trans.t('wipe_follow_selected_hint'), Qt.ItemDataRole.ToolTipRole)
         win = self._container.window()
         if getattr(win, 'wipe_active', False) and hasattr(win, '_update_wipe_images'):
             QTimer.singleShot(0, win._update_wipe_images)
@@ -830,43 +833,50 @@ def create_result_panel() -> ResultPanel:
 
     chk_follow_left, slider_wipe_left, lbl_left_idx, label_a = _make_wipe_group(
         trans.t('wipe_side_a'), trans.t('wipe_follow_source'))
-    chk_follow_right, slider_wipe_right, lbl_right_idx, label_b = _make_wipe_group(
-        trans.t('wipe_side_b'), trans.t('wipe_follow_latest'))
+    label_b = QLabel(trans.t('wipe_side_b'))
+    label_b.setObjectName("mutedLabel")
 
-    # Side A shows a source frame of B's output (default) or, picked by name,
-    # any output, so two renders can be compared directly. The main window
-    # lists the outputs after the first entry.
-    combo_left = QComboBox()
-    combo_left.setObjectName("wipeLeftChoice")
-    combo_left.setProperty("controlId", "wipe_left_choice")
-    combo_left.addItem(trans.t('wipe_kind_source'))
-    combo_left.setSizeAdjustPolicy(
-        QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-    combo_left.setMinimumContentsLength(9)
-    # Stretch 0 beside the frame slider's 1: the slider takes the row's spare
-    # width for a source frame; with the slider hidden, the dropdown takes it.
-    combo_left.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    combo_left.view().setTextElideMode(Qt.TextElideMode.ElideMiddle)
+    def _make_wipe_choice(object_name, first_text):
+        """A side's dropdown: one fixed first entry, then the main window
+        lists every output by name, so a side is picked by what it shows."""
+        combo = QComboBox()
+        combo.setObjectName(object_name)
+        combo.setProperty("controlId", object_name)
+        combo.addItem(first_text)
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(9)
+        # Stretch 0 beside A's frame slider (1): the slider takes the row's
+        # spare width for a source frame; otherwise the dropdown takes it.
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        combo.view().setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        return combo
 
-    wipe_bar = _WipeBar(label_a, label_b, container, combo_left)
+    # A: a source frame of B's output (default) or any output, so two renders
+    # can be compared directly. B: the output selected in the Output list
+    # (default) or any output.
+    combo_left = _make_wipe_choice("wipeLeftChoice", trans.t('wipe_kind_source'))
+    combo_right = _make_wipe_choice("wipeRightChoice", trans.t('wipe_follow_selected'))
+    combo_right.setItemData(0, trans.t('wipe_follow_selected_hint'),
+                            Qt.ItemDataRole.ToolTipRole)
+
+    wipe_bar = _WipeBar(label_a, label_b, container, combo_left, combo_right)
     wipe_bar_layout = QVBoxLayout(wipe_bar)
     wipe_bar_layout.setContentsMargins(8, 4, 8, 4)
     wipe_bar_layout.setSpacing(2)
 
-    def _add_side(side_label, follow_chk, frame_slider, index_label, kind=None):
+    def _add_side(side_label, choice, *frame_controls):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(side_label)
-        if kind is not None:
-            row.addWidget(kind)
-        row.addWidget(follow_chk)
-        row.addWidget(frame_slider, 1)
-        row.addWidget(index_label)
+        row.addWidget(choice)
+        for widget in frame_controls:
+            row.addWidget(widget, 1 if isinstance(widget, QSlider) else 0)
         wipe_bar_layout.addLayout(row)
 
-    _add_side(label_a, chk_follow_left, slider_wipe_left, lbl_left_idx, combo_left)
-    _add_side(label_b, chk_follow_right, slider_wipe_right, lbl_right_idx)
+    _add_side(label_a, combo_left, chk_follow_left, slider_wipe_left, lbl_left_idx)
+    _add_side(label_b, combo_right)
     wipe_bar.setVisible(False)
 
     wipe_page = QWidget()
@@ -916,8 +926,6 @@ def create_result_panel() -> ResultPanel:
         chk_wipe_follow_left=chk_follow_left,
         slider_wipe_left=slider_wipe_left,
         lbl_wipe_left_index=lbl_left_idx,
-        chk_wipe_follow_right=chk_follow_right,
-        slider_wipe_right=slider_wipe_right,
-        lbl_wipe_right_index=lbl_right_idx,
         combo_wipe_left=combo_left,
+        combo_wipe_right=combo_right,
     )

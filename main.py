@@ -945,16 +945,13 @@ class OpenFocus(QMainWindow):
         self.chk_wipe_follow_left = result_panel.chk_wipe_follow_left
         self.slider_wipe_left = result_panel.slider_wipe_left
         self.lbl_wipe_left_index = result_panel.lbl_wipe_left_index
-        self.chk_wipe_follow_right = result_panel.chk_wipe_follow_right
-        self.slider_wipe_right = result_panel.slider_wipe_right
-        self.lbl_wipe_right_index = result_panel.lbl_wipe_right_index
+        self.combo_wipe_right = result_panel.combo_wipe_right
         self.combo_wipe_left = result_panel.combo_wipe_left
         self.btn_wipe = result_panel.btn_wipe
         self.btn_wipe.toggled.connect(self.set_wipe_mode)
         self.chk_wipe_follow_left.toggled.connect(self._on_wipe_follow_left_toggled)
         self.slider_wipe_left.valueChanged.connect(self._on_wipe_left_slider_changed)
-        self.chk_wipe_follow_right.toggled.connect(self._on_wipe_follow_right_toggled)
-        self.slider_wipe_right.valueChanged.connect(self._on_wipe_right_slider_changed)
+        self.combo_wipe_right.currentIndexChanged.connect(self._on_wipe_right_changed)
         self.combo_wipe_left.currentIndexChanged.connect(self._on_wipe_left_changed)
 
         self.lbl_source_img.enterPreview.connect(self._on_enter_source_preview)
@@ -4398,19 +4395,19 @@ class OpenFocus(QMainWindow):
         self._update_wipe_images()
 
     def _setup_wipe_sliders(self) -> None:
-        """Size the A/B frame sliders to the current stacks (follow checkboxes
-        keep their state across renders)."""
+        """List the current outputs in both sides' dropdowns and size A's frame
+        slider (each side keeps its choice across renders)."""
         self._setup_wipe_left_slider()
 
-        self.slider_wipe_right.blockSignals(True)
-        # A registration-only render fills registration_results, not
-        # fusion_results — size the slider to whatever B can actually show, or
-        # both halves of the comparison go blank.
-        self._wipe_right_count = len(self.fusion_results) or len(self.registration_results)
-        self.slider_wipe_right.setRange(0, max(0, self._wipe_right_count - 1))
-        self.slider_wipe_right.setEnabled(
-            not self.chk_wipe_follow_right.isChecked() and self._wipe_right_count > 0)
-        self.slider_wipe_right.blockSignals(False)
+    def _wipe_right_follows(self) -> bool:
+        """True when B shows the output selected in the Output list."""
+        combo = getattr(self, "combo_wipe_right", None)
+        return combo is None or combo.currentIndex() <= 0
+
+    def _wipe_output_row(self, key) -> int:
+        """Output-list row of the output with dropdown key ``key``, or -1."""
+        return next((row for row in range(self._wipe_output_count())
+                     if self._wipe_output_key(row) == key), -1)
 
     def _wipe_left_is_output(self) -> bool:
         """True when side A shows an output rather than a source frame."""
@@ -4432,16 +4429,30 @@ class OpenFocus(QMainWindow):
         name = item.text().strip() if item is not None else ""
         return name or trans.t("wipe_result_fmt").format(row + 1)
 
-    def _sync_wipe_left_outputs(self) -> None:
-        """List the outputs, by name, after "Source frame" in A's dropdown."""
-        combo = getattr(self, "combo_wipe_left", None)
-        if combo is None:
-            return
-        count = self._wipe_output_count()
+    def _sync_wipe_choices(self) -> None:
+        """List the outputs, by name, after the first entry of both sides'
+        dropdowns; a side whose output was removed falls back."""
+        # A registration-only render fills registration_results, not
+        # fusion_results; list whatever B can actually show.
         entries = [(self._wipe_output_key(row), self._wipe_output_name(row))
-                   for row in range(count)]
-        if entries == [(combo.itemData(i), combo.itemText(i)) for i in range(1, combo.count())]:
-            return
+                   for row in range(self._wipe_output_count())]
+        # B first, so A's fallback can avoid B's output: B falls back to the
+        # selected output, A to another output than B, else a source frame.
+        self._sync_wipe_choice(getattr(self, "combo_wipe_right", None), entries,
+                               lambda combo: 0)
+        right = self._wipe_output_key(self._wipe_right_index())
+        if self._sync_wipe_choice(
+                getattr(self, "combo_wipe_left", None), entries,
+                lambda combo: next((i for i in range(1, combo.count())
+                                    if combo.itemData(i) != right), 0)):
+            self._show_wipe_left_mode()
+
+    @staticmethod
+    def _sync_wipe_choice(combo, entries, fallback) -> bool:
+        """Refill ``combo`` after its first entry; True when it changed."""
+        if combo is None or entries == [(combo.itemData(i), combo.itemText(i))
+                                        for i in range(1, combo.count())]:
+            return False
         selected = combo.currentData() if combo.currentIndex() > 0 else None
         with QSignalBlocker(combo):
             while combo.count() > 1:
@@ -4450,13 +4461,8 @@ class OpenFocus(QMainWindow):
                 combo.addItem(name, key)
                 combo.setItemData(combo.count() - 1, name, Qt.ItemDataRole.ToolTipRole)
             index = combo.findData(selected) if selected is not None else 0
-            if index < 0:
-                # A's output was removed: show another output than B, if any.
-                right = self._wipe_output_key(self._wipe_right_index())
-                index = next((i for i in range(1, combo.count())
-                              if combo.itemData(i) != right), 0)
-            combo.setCurrentIndex(index)
-        self._show_wipe_left_mode()
+            combo.setCurrentIndex(index if index >= 0 else fallback(combo))
+        return True
 
     def _show_wipe_left_mode(self) -> None:
         """A source frame needs the follow box and frame slider; an output is
@@ -4473,7 +4479,7 @@ class OpenFocus(QMainWindow):
             self._update_wipe_images()
 
     def _setup_wipe_left_slider(self) -> None:
-        self._sync_wipe_left_outputs()
+        self._sync_wipe_choices()
         if self._wipe_left_is_output():
             return
         record = self._wipe_record()
@@ -4509,17 +4515,9 @@ class OpenFocus(QMainWindow):
         self.lbl_wipe_left_index.setText(trans.t("wipe_frame_fmt").format(value + 1))
         self._update_wipe_images()
 
-    def _on_wipe_follow_right_toggled(self, checked: bool) -> None:
-        self.slider_wipe_right.setEnabled(
-            not checked and getattr(self, "_wipe_right_count", 0) > 0)
+    def _on_wipe_right_changed(self, _index: int) -> None:
         if self.wipe_active:
             self._update_wipe_images()
-
-    def _on_wipe_right_slider_changed(self, value: int) -> None:
-        if not self.wipe_active:
-            return
-        self.lbl_wipe_right_index.setText(trans.t("wipe_result_fmt").format(value + 1))
-        self._update_wipe_images()
 
     def _wipe_record(self):
         image = self._wipe_right_image()
@@ -4528,8 +4526,8 @@ class OpenFocus(QMainWindow):
         preview = getattr(self, "_wipe_preview_record", None)
         if preview is not None and preview.image is image:
             return preview
-        row = (self.output_list.currentRow() if self.chk_wipe_follow_right.isChecked()
-               else self.slider_wipe_right.value())
+        row = (self.output_list.currentRow() if self._wipe_right_follows()
+               else self._wipe_right_index())
         record = self.output_manager.record_for_row(row)
         if (record is not None and record.kind == "aligned"
                 and any(frame is image for frame in record.aligned_frames)):
@@ -4570,25 +4568,25 @@ class OpenFocus(QMainWindow):
         return frame
 
     def _wipe_right_index(self) -> int:
-        if self.chk_wipe_follow_right.isChecked():
+        if self._wipe_right_follows():
             if self.fusion_result is not None:
                 return max(0, self.output_list.currentRow())
             if self.registration_results:
                 return max(0, min(self.current_result_index, len(self.registration_results) - 1))
             return 0
-        return self.slider_wipe_right.value()
+        return self._wipe_output_row(self.combo_wipe_right.currentData())
 
     def _wipe_right_image(self):
         """Raw B-side frame; labels and bit-depth conversion happen once, in
         _wipe_pixmap, so the result can be cached by identity."""
-        if self.chk_wipe_follow_right.isChecked():
-            # The most recent render
+        if self._wipe_right_follows():
+            # The output selected in the Output list (a new render selects itself)
             if self.fusion_result is not None:
                 return self.fusion_result
             if self.registration_results:
                 return self.registration_results[self._wipe_right_index()]
             return None
-        return self._wipe_output_image(self.slider_wipe_right.value())
+        return self._wipe_output_image(self._wipe_right_index())
 
     def _wipe_output_image(self, index: int):
         """Pixels of the output in Output-list row ``index`` (either side)."""
@@ -4620,9 +4618,9 @@ class OpenFocus(QMainWindow):
 
     def _wipe_right_shows_registration(self) -> bool:
         """True when B shows a registration result."""
-        if self.chk_wipe_follow_right.isChecked():
+        if self._wipe_right_follows():
             return self.fusion_result is None and bool(self.registration_results)
-        record = self.output_manager.record_for_row(self.slider_wipe_right.value())
+        record = self.output_manager.record_for_row(self._wipe_right_index())
         return bool(record is not None and record.kind == "aligned") or (
             not self.fusion_results and bool(self.registration_results))
 
@@ -4682,14 +4680,7 @@ class OpenFocus(QMainWindow):
         entry = getattr(self, '_wipe_pix_cache', {}).get('right')
         right_native = entry[3] if right_pix is not None and entry is not None else None
         left_title = trans.t("wipe_output_source").format(n=left_idx + 1) if frame is not None else "-"
-        if self.chk_wipe_follow_right.isChecked():
-            # B is the latest render; in a registration-only session that is an
-            # aligned frame, so do not label it "Fusion Result".
-            right_title = (trans.t("wipe_opt_registered")
-                           if self._wipe_right_shows_registration()
-                           else trans.t("wipe_opt_result"))
-        else:
-            right_title = trans.t("wipe_result_fmt").format(self.slider_wipe_right.value() + 1)
+        right_title = self._wipe_right_title()
         record = self._wipe_record()
         independent = bool(frame is not None and record is not None and record.kind == "aligned")
         notices = []
@@ -4709,15 +4700,26 @@ class OpenFocus(QMainWindow):
             independent=independent, notice=notice,
             left_native=left_native, right_native=right_native)
 
-        # Keep the index labels in sync with whatever is being shown
+        # Keep the frame label in sync with whatever is being shown
         self.lbl_wipe_left_index.setText(left_title)
-        self.lbl_wipe_right_index.setText(right_title)
+
+    def _wipe_right_title(self) -> str:
+        if self._wipe_right_follows():
+            # In a registration-only session B is an aligned frame, so do not
+            # label it "Fusion Result"; a result that is not in the Output
+            # list (a preview) has no name to show.
+            if self._wipe_right_shows_registration():
+                return trans.t("wipe_opt_registered")
+            row = self._wipe_right_index()
+            if not (0 <= row < len(self.fusion_results)
+                    and self.fusion_results[row] is self.fusion_result):
+                return trans.t("wipe_opt_result")
+            return self._wipe_output_title(row)
+        return self._wipe_output_title(self._wipe_right_index())
 
     def _wipe_left_output_row(self) -> int:
         """Output-list row of the output chosen for A, or -1."""
-        wanted = self.combo_wipe_left.currentData()
-        return next((row for row in range(self._wipe_output_count())
-                     if self._wipe_output_key(row) == wanted), -1)
+        return self._wipe_output_row(self.combo_wipe_left.currentData())
 
     def _update_wipe_output_images(self) -> None:
         """Side A shows an output: two renders share B's geometry when their
@@ -4734,9 +4736,7 @@ class OpenFocus(QMainWindow):
         entry = cache.get('left')
         left_native = entry[3] if left_pix is not None and entry is not None else None
         left_title = self._wipe_output_title(left_row)
-        right_title = (trans.t("wipe_opt_registered") if self._wipe_right_shows_registration()
-                       and self.chk_wipe_follow_right.isChecked()
-                       else self._wipe_output_title(self._wipe_right_index()))
+        right_title = self._wipe_right_title()
         independent = bool(left_image is not None and right_image is not None
                            and left_image.shape[:2] != right_image.shape[:2])
         self.wipe_widget.set_images(
@@ -4748,8 +4748,6 @@ class OpenFocus(QMainWindow):
             independent=independent,
             notice=trans.t("wipe_sizes_differ") if independent else "",
             left_native=left_native, right_native=right_native)
-        self.lbl_wipe_left_index.setText(left_title)
-        self.lbl_wipe_right_index.setText(right_title)
 
     
     # --- 文件加载功能 ---
@@ -7074,7 +7072,9 @@ class OpenFocus(QMainWindow):
             self.btn_wipe.setToolTip(trans.t('wipe_hint') + '\n' + trans.t('wipe_peek_hint'))
             self.chk_wipe_follow_left.setText(trans.t('wipe_follow_source'))
             self.combo_wipe_left.setItemText(0, trans.t('wipe_kind_source'))
-            self.chk_wipe_follow_right.setText(trans.t('wipe_follow_latest'))
+            self.combo_wipe_right.setItemText(0, trans.t('wipe_follow_selected'))
+            self.combo_wipe_right.setItemData(
+                0, trans.t('wipe_follow_selected_hint'), Qt.ItemDataRole.ToolTipRole)
         if 'usage_opt_in' in getattr(self, 'ui_objs', {}):
             self.ui_objs['usage_opt_in'].setToolTip(trans.t('usage_disclosure'))
         # The tuning knobs live in the Advanced settings page now, so there are

@@ -380,9 +380,9 @@ QComboBox QAbstractItemView {{
     selection-color: {t['accentSoftText']};
     outline: none;
 }}
-/* Wipe side A: the dropdown sits in a row of a checkbox and a slider, so it
-   keeps to their height instead of the button height above. */
-QComboBox#wipeLeftChoice {{
+/* Wipe sides: A's dropdown sits in a row of a checkbox and a slider, so both
+   keep to their height instead of the button height above. */
+QComboBox#wipeLeftChoice, QComboBox#wipeRightChoice {{
     padding: 0px {s['sm']}px;
     padding-right: {s['xl']}px;
     min-height: 0px;

@@ -835,17 +835,19 @@ The Wipe view overlays two images in a single frame with a draggable vertical di
 
 ### Reading the View
 
-- **Side A (left of the divider)**: a source frame — by default it follows the source panel slider
-- **Side B (right of the divider)**: the most recent render
+- **Side A (left of the divider)**: a source frame — by default it follows the source panel slider — or any output
+- **Side B (right of the divider)**: the output selected in the Output list — a new render selects itself — or any output
 - **White divider + round handle**: drag horizontally to move the split
 - Dragging edges that jump across the divider reveals registration errors that are hard to see in side-by-side panels
 
 ### Choosing What to Compare
 
-The bar at the bottom of the compare view has one group per side:
+The bar at the bottom of the compare view has one row per side, each starting with a list:
 
-- **Side A** — check **Follow source** (default) to track the source panel slider, or uncheck it to lock side A to any frame with its own slider
-- **Side B** — check **Latest result** (default) to always show the newest render, or uncheck it to scrub through your output history with its slider
+- **Side A** — **Source frame** (default) shows a source frame of B's output: check **Follow source** to track the source panel slider, or uncheck it to lock side A to any frame with its own slider. Or pick any output by name, for example to compare two fusion methods.
+- **Side B** — **Selected output** (default) shows the output selected in the Output list. Or pick any output by name; it stays on B when new renders arrive.
+
+When both sides show outputs of the same size, they share one geometry. Outputs of different sizes are fitted separately, and Wipe says so.
 
 Both sides update live: new renders, source-slider moves, and frame deletions are reflected immediately.
 
@@ -864,6 +866,7 @@ The compare view shares one transform for both images:
 - **Zoom**: mouse wheel (zooms around the cursor)
 - **Pan**: click and drag anywhere except the divider
 - **Reset**: double-click
+- **Flip**: hold **Space** with the pointer over the view. The side the pointer is not over fills the whole view at the same zoom and pan; release to return to the split. Flipping the same pixels in place makes small shifts, halos and noise changes easy to see.
 
 Wipe mode and ROI mode share the result panel, so entering one exits the other. Clearing the stack also exits wipe mode.
 
