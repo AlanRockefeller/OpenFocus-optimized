@@ -451,6 +451,66 @@ def test_opencv_fallback_and_unavailable_format_error(tmp_path, monkeypatch):
         export_stack_video(frames, str(tmp_path / "nope.webm"), VideoExportOptions(container="webm"))
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_opencv_rejects_unreadable_output_before_publishing(tmp_path, monkeypatch, existing):
+    class UnreadableWriter:
+        def __init__(self, path, *_args):
+            self.path = Path(path)
+
+        def isOpened(self):
+            return True
+
+        def write(self, _frame):
+            pass
+
+        def release(self):
+            self.path.write_bytes(b"truncated video")
+
+    monkeypatch.setattr(cv2, "VideoWriter", UnreadableWriter)
+    dest = tmp_path / "stack.mp4"
+    if existing:
+        dest.write_bytes(b"previous video")
+
+    with pytest.raises(OSError, match="unreadable video"):
+        export_stack_video(_solid_stack(2), str(dest), prefer_ffmpeg=False)
+
+    if existing:
+        assert dest.read_bytes() == b"previous video"
+    else:
+        assert not dest.exists()
+    assert not list(tmp_path.glob(".openfocus-video-*"))
+
+
+def test_opencv_rejects_decodable_output_with_dropped_frames(tmp_path, monkeypatch):
+    open_writer = cv2.VideoWriter
+
+    class DroppingWriter:
+        def __init__(self, *args):
+            self.writer = open_writer(*args)
+            self.first = True
+
+        def isOpened(self):
+            return self.writer.isOpened()
+
+        def write(self, frame):
+            if self.first:
+                self.writer.write(frame)
+                self.first = False
+
+        def release(self):
+            self.writer.release()
+
+    monkeypatch.setattr(cv2, "VideoWriter", DroppingWriter)
+    dest = tmp_path / "stack.avi"
+    dest.write_bytes(b"previous video")
+
+    with pytest.raises(OSError, match="exported 1 of 4 frames"):
+        export_stack_video(_solid_stack(4), str(dest), VideoExportOptions(container="avi"), prefer_ffmpeg=False)
+
+    assert dest.read_bytes() == b"previous video"
+    assert not list(tmp_path.glob(".openfocus-video-*"))
+
+
 def test_webm_falls_back_to_libvpx_when_vp9_missing(tmp_path, monkeypatch):
     if sve.find_ffmpeg_exe() is None:
         pytest.skip("FFmpeg executable not available")
@@ -671,7 +731,8 @@ def test_video_saver_worker_runs_and_emits_signals(qapp, tmp_path):
     assert progress_events and progress_events[-1] == (4, 4)
 
 
-def test_export_manager_save_as_video_and_menu_wiring(qapp, tmp_path, monkeypatch):
+@pytest.mark.parametrize("template_enabled", [False, True])
+def test_export_manager_save_as_video_and_menu_wiring(qapp, tmp_path, monkeypatch, template_enabled):
     from PyQt6.QtCore import QEventLoop
     from PyQt6.QtWidgets import QMainWindow
     from controllers import export_manager as em_mod
@@ -717,6 +778,7 @@ def test_export_manager_save_as_video_and_menu_wiring(qapp, tmp_path, monkeypatc
         "show_compare_dialog", "show_depth_map_dialog", "show_scale_bar_dialog",
         "show_watermark_dialog", "remove_watermark", "remove_scale_bar",
         "show_advanced_settings_dialog", "restore_default_settings", "set_use_gpu",
+        "show_thread_settings", "show_ai_batch_settings",
         "apply_theme", "set_language", "check_for_updates", "install_update_now",
         "show_quick_start", "show_feedback_dialog", "show_contact_info",
         "show_account_dialog",
@@ -747,7 +809,10 @@ def test_export_manager_save_as_video_and_menu_wiring(qapp, tmp_path, monkeypatc
 
         # End-to-end save_as_video("registered") and save_as_video("input")
         win.registration_results = _solid_stack(4, h=64, w=96)
-        win.raw_images = _solid_stack(3, h=64, w=96)
+        win.raw_images = _solid_stack(5, h=64, w=96)
+        win.image_filenames = [f"plane{i + 1}.png" for i in range(5)]
+        win.image_source_paths = [str(tmp_path / "capture.mov")] * 5
+        win.excluded_frames = {0}
 
         saved_boxes: list[tuple[str, str]] = []
         monkeypatch.setattr(
@@ -761,22 +826,37 @@ def test_export_manager_save_as_video_and_menu_wiring(qapp, tmp_path, monkeypatc
 
         class FakeDialog:
             def __init__(self, *args, **kwargs):
-                pass
+                self.stride = 2 if kwargs["target_type"] == "input" else 1
 
             def exec(self):
                 return True
 
             def options(self):
-                return VideoExportOptions(fps=15.0, container="mp4", playback_mode="forward")
+                return VideoExportOptions(fps=15.0, container="mp4", stride=self.stride)
 
         monkeypatch.setattr(em_mod, "StackVideoExportDialog", FakeDialog, raising=False)
 
         for target_type, fname in (("registered", "reg_out.mp4"), ("input", "inp_out.mp4")):
             out_path = tmp_path / fname
+            if target_type == "input":
+                win.output_name_prefix = "scope"
+                if template_enabled:
+                    win.output_filename_template = (
+                        "[SOURCE_FILE_NAME]_[FIRST_FILE]_[LAST_FILE]_[FRAMES]_[WIDTH]x[HEIGHT].tif")
+
+            def choose(_parent, _title, proposed, _filters):
+                if target_type == "input":
+                    name = Path(proposed).name
+                    if template_enabled:
+                        assert name == "scope_capture_plane2_plane4_2_96x64.mp4"
+                    else:
+                        assert name.startswith("Input_Stack_") and name.endswith(".mp4")
+                return str(out_path), "MP4 Video (*.mp4)"
+
             monkeypatch.setattr(
                 em_mod.FileDialog,
                 "getSaveFileName",
-                staticmethod(lambda *a, _p=str(out_path), **k: (_p, "MP4 Video (*.mp4)")),
+                staticmethod(choose),
             )
             loop = QEventLoop()
             manager.save_as_video(target_type=target_type)

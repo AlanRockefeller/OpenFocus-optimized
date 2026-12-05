@@ -491,11 +491,9 @@ class ExportManager:
             if callable(params_getter) and method_id and method_id != "none"
             else {}
         )
-        filenames = (
-            getattr(w, "image_filenames", None)
-            or getattr(w, "image_source_paths", None)
-            or ()
-        )
+        filenames = (context or {}).get("source_files")
+        if filenames is None:
+            filenames = getattr(w, "image_filenames", None) or getattr(w, "image_source_paths", None) or ()
         fusion_img = getattr(w, "fusion_result", None)
         width = height = None
         if fusion_img is not None and hasattr(fusion_img, "shape") and len(fusion_img.shape) >= 2:
@@ -523,6 +521,32 @@ class ExportManager:
             template=template,
             prefix=prefix,
             context=ctx,
+        )
+
+    def _input_stack_filename(self, frames, indices, *, stride: int = 1) -> str:
+        w = self.window
+        if not (getattr(w, "output_filename_template", "") or "").strip():
+            return f"Input_Stack_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+        selected = indices if indices is not None else range(len(frames))
+        last_step = (len(selected) - 1) // stride
+        first, last = selected[0], selected[last_step * stride]
+        paths = getattr(w, "image_source_paths", None) or ()
+        names = getattr(w, "image_filenames", None) or ()
+
+        def source_path(index):
+            return paths[index] if index < len(paths) else ""
+
+        def frame_name(index):
+            return (names[index] if index < len(names) else "") or source_path(index)
+
+        shape = getattr(frames[first], "shape", ())
+        width, height = (int(shape[1]), int(shape[0])) if len(shape) >= 2 else ("", "")
+        return self.generate_default_filename(
+            fusion_method="none", alignment_method="none",
+            context={"source_files": (frame_name(first), frame_name(last)),
+                     "source_file_name": source_path(first), "frames": last_step + 1,
+                     "width": width, "height": height},
         )
 
     def selected_output(self):
@@ -640,7 +664,20 @@ class ExportManager:
     def _layered_tiff_completed(self, success, message):
         if _window_unavailable(self.window):
             return
+        from utils.feature_telemetry import (
+            is_feature_telemetry_enabled,
+            profile_stack_inputs,
+            record_feature_event,
+        )
+        worker = self.layered_worker
+        img = getattr(worker, "image", None)
+        profile = (
+            profile_stack_inputs(frames=[img] if img is not None else ())
+            if is_feature_telemetry_enabled()
+            else {}
+        )
         if success:
+            record_feature_event(feature="export", outcome="success", source="gui", **profile)
             if self._layered_record is not None and self.layered_worker is not None:
                 # Layered output contains the captured pixels without live
                 # labels or scale bars. Compare those against the current
@@ -655,8 +692,13 @@ class ExportManager:
             from utils.output_share import notify_saved_path
             notify_saved_path(self.window, message)
         elif message:
+            record_feature_event(
+                feature="export", outcome="failed", source="gui", error_code=message, **profile
+            )
             show_error_box(self.window, trans.t('action_export_layered_tiff'),
                            f"{trans.t('msg_save_failed_text')}\n{message}")
+        else:
+            record_feature_event(feature="export", outcome="cancelled", source="gui", **profile)
 
     def _layered_tiff_finished(self):
         dialog, self.layered_progress_dialog = self.layered_progress_dialog, None
@@ -779,7 +821,20 @@ class ExportManager:
     def _layered_psd_completed(self, success, message):
         if _window_unavailable(self.window):
             return
+        from utils.feature_telemetry import (
+            is_feature_telemetry_enabled,
+            profile_stack_inputs,
+            record_feature_event,
+        )
+        worker = self.psd_worker
+        img = getattr(worker, "image", None)
+        profile = (
+            profile_stack_inputs(frames=[img] if img is not None else ())
+            if is_feature_telemetry_enabled()
+            else {}
+        )
         if success:
+            record_feature_event(feature="export", outcome="success", source="gui", **profile)
             if self._psd_record is not None and self.psd_worker is not None:
                 self.window.output_manager._mark_record_exported(
                     self._psd_record,
@@ -790,11 +845,16 @@ class ExportManager:
             from utils.output_share import notify_saved_path
             notify_saved_path(self.window, message)
         elif message:
+            record_feature_event(
+                feature="export", outcome="failed", source="gui", error_code=message, **profile
+            )
             show_error_box(
                 self.window,
                 trans.t("action_export_layered_psd"),
                 f"{trans.t('msg_save_failed_text')}\n{message}",
             )
+        else:
+            record_feature_event(feature="export", outcome="cancelled", source="gui", **profile)
 
     def _layered_psd_finished(self):
         dialog, self.psd_progress_dialog = self.psd_progress_dialog, None
@@ -1002,14 +1062,29 @@ class ExportManager:
 
             if not run_pixel_worker(window, title, write_map, progress=progress, cancellable=True):
                 if progress.cancelled:
+                    from utils.feature_telemetry import record_feature_event
+                    record_feature_event(feature="depth_map", outcome="cancelled", source="gui")
                     return
                 raise OSError(trans.t('msg_save_failed_info_write'))
             remember_image_save(path)
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="depth_map",
+                outcome="success",
+                source="gui",
+                fusion_method=getattr(context, "method", None),
+            )
             from utils.output_share import notify_saved_path
             notify_saved_path(window, path)
         except DepthMapCancelled:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(feature="depth_map", outcome="cancelled", source="gui")
             return
         except Exception as exc:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="depth_map", outcome="failed", source="gui", error_code=exc
+            )
             show_error_box(window, trans.t('msg_save_failed_title'),
                            trans.t('msg_save_failed_text'), image_write_error_text(exc))
 
@@ -1187,9 +1262,25 @@ class ExportManager:
             self._safe_export_path(
                 file_path, record.source_paths if record is not None else ())
             if run_pixel_worker(window, trans.t('action_save'), write_result):
+                from utils.feature_telemetry import (
+                    is_feature_telemetry_enabled,
+                    profile_stack_inputs,
+                    record_feature_event,
+                )
+                if is_feature_telemetry_enabled():
+                    record_feature_event(
+                        feature="export",
+                        outcome="success",
+                        source="gui",
+                        **profile_stack_inputs(frames=[result_to_save]),
+                    )
                 from utils.output_share import notify_saved_path
                 notify_saved_path(window, file_path)
             else:
+                from utils.feature_telemetry import record_feature_event
+                record_feature_event(
+                    feature="export", outcome="failed", source="gui", error_code="io_error"
+                )
                 show_message_box(
                     window,
                     trans.t("msg_save_failed_title"),
@@ -1198,6 +1289,8 @@ class ExportManager:
                     QMessageBox.Icon.Critical,
                 )
         except ImageWriteError as exc:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(feature="export", outcome="failed", source="gui", error_code=exc)
             from utils.logging_setup import get_logger
             get_logger(__name__).exception("Image export metadata error: %s", file_path)
             show_message_box(
@@ -1208,6 +1301,8 @@ class ExportManager:
                 QMessageBox.Icon.Critical,
             )
         except cv2.error as exc:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(feature="export", outcome="failed", source="gui", error_code=exc)
             from utils.logging_setup import get_logger
             get_logger(__name__).exception("Image export failed: %s", file_path)
             show_message_box(
@@ -1218,6 +1313,8 @@ class ExportManager:
                 QMessageBox.Icon.Critical,
             )
         except Exception as exc:  # pylint: disable=broad-except
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(feature="export", outcome="failed", source="gui", error_code=exc)
             from utils.logging_setup import get_logger
             get_logger(__name__).exception("Image export failed: %s", file_path)
             show_message_box(
@@ -1267,6 +1364,12 @@ class ExportManager:
                         show_status=True):
         window = self.window
         frames, filenames = tuple(frames), tuple(filenames)
+        checked_indices = _stack_checked_indices(window, frames, target) if target == 'input' else None
+        if checked_indices == ():
+            show_warning_box(window, trans.t('action_save_folder'), trans.t('video_export_no_frames'))
+            return None
+        source_indices = range(len(frames)) if checked_indices is None else checked_indices
+        total = len(source_indices)
         annotate = not baked and not getattr(record, 'annotations_baked', False)
         labels = (labels_snapshot or window.label_manager.snapshot()) if annotate else None
         if labels is not None and getattr(record, 'kind', None) == 'aligned':
@@ -1301,6 +1404,10 @@ class ExportManager:
             if not accepted:
                 return None
         extension = (extension or ('' if baked else 'png')).lstrip('.').lower()
+        strip_exif = bool(getattr(window, 'strip_exif_on_export', False))
+        target_suffix = f'.{extension}'
+        if target_suffix == '.tiff':
+            target_suffix = '.tif'
         if baked and not extension and wm_cfg:
             # The directory has baked annotations but no watermark; re-encode
             # to add the independently tracked mark instead of copying.
@@ -1319,29 +1426,36 @@ class ExportManager:
         metadata = (getattr(record, 'linear_dng_metadata', None) if record is not None
                     else getattr(window, 'linear_dng_metadata', None))
         from utils.frame_pixels import PixelProgress, invoke_pixel_worker
-        cancellable = len(frames) > 1
+        cancellable = total > 1
         if progress is None and cancellable:
             progress = PixelProgress()
         should_cancel = (lambda: progress.cancelled) if progress is not None else None
 
         def write_frames():
             saved = 0
-            total = len(frames)
-            for index, frame in enumerate(frames):
+            for done, index in enumerate(source_indices, start=1):
+                frame = frames[index]
                 if progress is not None and progress.cancelled:
                     break
                 name = frame_export_name(filenames[index] if index < len(filenames) else '', index, extension)
                 from utils.export_paths import publish_unique
                 path = os.path.join(directory, name)
                 try:
-                    if baked and not extension:
+                    copy_original = False
+                    if baked and not wm_cfg:
+                        source_suffix = os.path.splitext(frame)[1].lower()
+                        source_suffix = EXPORT_EXTENSION_ALIASES.get(source_suffix, source_suffix)
+                        if source_suffix == '.tiff':
+                            source_suffix = '.tif'
+                        copy_original = not extension or (not strip_exif and source_suffix == target_suffix)
+                    if copy_original:
                         import shutil
                         path = publish_unique(
                             path, lambda staging: shutil.copy2(frame, staging),
                             should_cancel=should_cancel, preserve_writer_permissions=True)
                         saved += 1
                         if progress is not None:
-                            progress.update(index + 1, total)
+                            progress.update(done, total)
                         continue
                     image = _read_image_any(frame) if baked else resolve_frame(frame, should_cancel=should_cancel)
                     if image is None:
@@ -1359,7 +1473,6 @@ class ExportManager:
                             window, target='source' if target == 'input' else target,
                             record=record, frame_index=index)
                         image = watermark.burn(image, wm_cfg, exif_meta=wm_meta, value=index + 1)
-                    strip_exif = bool(getattr(window, 'strip_exif_on_export', False))
                     frame_exif = b''
                     frame_profile = stored_frame_icc[index] if index < len(stored_frame_icc) else b''
                     if metadata is not None and not baked:
@@ -1387,12 +1500,12 @@ class ExportManager:
                     if progress is None or not progress.cancelled:
                         failures.append(f'{path}: {image_write_error_text(exc)}')
                 if progress is not None:
-                    progress.update(index + 1, total)
+                    progress.update(done, total)
             return saved
         saved = invoke_pixel_worker(
             run_pixel_worker, window, trans.t('action_save'), write_frames,
             progress=progress, cancellable=cancellable)
-        cancelled = progress is not None and progress.cancelled and saved < len(frames)
+        cancelled = progress is not None and progress.cancelled and saved < total
         if cancelled and not saved:
             try:
                 os.rmdir(directory)
@@ -1401,21 +1514,52 @@ class ExportManager:
         if _window_unavailable(window):
             return None
         if cancelled:
+            from utils.feature_telemetry import (
+                is_feature_telemetry_enabled,
+                profile_stack_inputs,
+                record_feature_event,
+            )
+            if is_feature_telemetry_enabled():
+                record_feature_event(
+                    feature="export", outcome="cancelled", source="gui",
+                    **profile_stack_inputs(frames=frames),
+                )
             status_bar = getattr(window, 'statusBar', None)
             if show_status and callable(status_bar) and status_bar() is not None:
                 status_bar().showMessage(trans.t('compare_cancelled'), 8000)
             return None
         if failures:
+            from utils.feature_telemetry import (
+                is_feature_telemetry_enabled,
+                profile_stack_inputs,
+                record_feature_event,
+            )
+            if is_feature_telemetry_enabled():
+                record_feature_event(
+                    feature="export", outcome="failed", source="gui",
+                    error_code=failures[0], **profile_stack_inputs(frames=frames),
+                )
             show_message_box(window, trans.t('msg_save_failed_title'),
-                             trans.t('msg_stack_saved_info').format(saved=saved, total=len(frames), folder=directory),
+                             trans.t('msg_stack_saved_info').format(saved=saved, total=total, folder=directory),
                              '\n'.join(failures), QMessageBox.Icon.Warning)
-        elif show_status:
-            from utils.output_share import show_status_path_message
-            show_status_path_message(
-                window,
-                trans.t('output_save_aligned_done').format(n=saved, path=directory),
-                directory, 9000)
-        return directory if saved == len(frames) and saved else None
+        else:
+            from utils.feature_telemetry import (
+                is_feature_telemetry_enabled,
+                profile_stack_inputs,
+                record_feature_event,
+            )
+            if is_feature_telemetry_enabled():
+                record_feature_event(
+                    feature="export", outcome="success", source="gui",
+                    **profile_stack_inputs(frames=frames),
+                )
+            if show_status:
+                from utils.output_share import show_status_path_message
+                show_status_path_message(
+                    window,
+                    trans.t('output_save_aligned_done').format(n=saved, path=directory),
+                    directory, 9000)
+        return directory if saved == total and saved else None
 
     def _registered_record(self):
         window = self.window
@@ -1449,10 +1593,18 @@ class ExportManager:
             images_to_save = window.raw_images
         images_to_save = tuple(images_to_save)
         record = self._registered_record() if target_type == 'registered' else None
+        checked_indices = _stack_checked_indices(window, images_to_save, target_type, record)
+        if checked_indices == ():
+            show_warning_box(window, trans.t('action_save_gif'), trans.t('video_export_no_frames'))
+            return
+        if checked_indices is not None:
+            images_to_save = tuple(images_to_save[index] for index in checked_indices)
         metadata = (getattr(record, 'linear_dng_metadata', None) if record is not None
                     else getattr(window, 'linear_dng_metadata', None))
         baked = bool(record and record.annotations_baked)
         labels = None if baked else window.label_manager.snapshot()
+        if labels is not None and checked_indices is not None:
+            labels = _SelectedFrameLabels(labels, checked_indices)
         scale_cfg = None if baked else scalebar.export_cfg(
             window, target='source' if target_type == 'input' else 'registered', record=record)
         from utils import watermark
@@ -1506,6 +1658,8 @@ class ExportManager:
             lambda success, msg: self.on_gif_saved(success, msg, duration_ms)
         )
         self.gif_worker.finished.connect(self._gif_thread_finished)
+        import time as _time
+        self._gif_export_started_at = _time.monotonic()
         self.gif_worker.start()
 
     def _cancel_gif(self):
@@ -1528,14 +1682,31 @@ class ExportManager:
             dialog.finish()
             dialog.deleteLater()
 
+        import time as _time
+        started = getattr(self, "_gif_export_started_at", None)
+        self._gif_export_started_at = None
+        elapsed_ms = (
+            int(round((_time.monotonic() - started) * 1000))
+            if started is not None
+            else None
+        )
+
         if _window_unavailable(window):
             return
 
         if message == 'CANCELLED':
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="export", outcome="cancelled", source="gui", duration_ms=elapsed_ms
+            )
             window.statusBar().showMessage(trans.t('compare_cancelled'), 8000)
             return
 
         if success:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="export", outcome="success", source="gui", duration_ms=elapsed_ms
+            )
             _show_saved_box_with_open_folder(
                 window,
                 trans.t("msg_success"),
@@ -1544,6 +1715,14 @@ class ExportManager:
                 message if os.path.exists(str(message or '')) else "",
             )
         else:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="export",
+                outcome="failed",
+                source="gui",
+                duration_ms=elapsed_ms,
+                error_code=message,
+            )
             show_message_box(
                 window,
                 trans.t("msg_error"),
@@ -1578,7 +1757,7 @@ class ExportManager:
             images_to_save = window.raw_images
         images_to_save = tuple(images_to_save)
         record = self._registered_record() if target_type == "registered" else None
-        checked_indices = _video_checked_indices(window, images_to_save, target_type)
+        checked_indices = _stack_checked_indices(window, images_to_save, target_type, record)
         frame_names = tuple(
             getattr(window, "image_filenames", ()) if target_type == "input" else
             (getattr(window, "registration_filenames", ()) or getattr(record, "aligned_names", ()))
@@ -1636,10 +1815,9 @@ class ExportManager:
         if target_type == "registered":
             default_filename = self.generate_default_filename() + spec.extension
         else:
-            default_filename = (
-                f"Input_Stack_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                f"{spec.extension}"
-            )
+            indices = checked_indices if options.skip_unchecked else None
+            default_filename = self._input_stack_filename(
+                images_to_save, indices, stride=options.stride) + spec.extension
 
         ordered_specs = [spec]
         if not lock_container:
@@ -1781,11 +1959,18 @@ class ExportManager:
             return
 
         if message == "CANCELLED":
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(feature="export", outcome="cancelled", source="gui")
             window.statusBar().showMessage(trans.t("compare_cancelled"), 8000)
             return
 
         if success:
+            from utils.feature_telemetry import record_feature_event
             frames = getattr(result, "frame_count", 0) if result is not None else 0
+            record_feature_event(
+                feature="export", outcome="success", source="gui",
+                layer_count=frames if frames else None,
+            )
             fps_val = getattr(result, "fps", 0.0) if result is not None else 0.0
             duration_val = getattr(result, "duration_sec", 0.0) if result is not None else 0.0
             info_text = trans.t("msg_video_saved_info").format(
@@ -1802,6 +1987,10 @@ class ExportManager:
                 message if os.path.exists(str(message or "")) else "",
             )
         else:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="export", outcome="failed", source="gui", error_code=message
+            )
             show_message_box(
                 window,
                 trans.t("msg_error"),
@@ -1811,7 +2000,7 @@ class ExportManager:
             )
 
     def save_stack_as_multipage_tiff(self, target_type: str = "registered") -> None:
-        """Save a whole stack as ONE multi-page TIFF file (16-bit preserved)."""
+        """Save checked stack frames as one multi-page TIFF (16-bit preserved)."""
         window = self.window
         if target_type == "registered":
             if not window.registration_results:
@@ -1826,11 +2015,21 @@ class ExportManager:
                 return
             images = window.raw_images
             label_target = "input"
-            default_name = f"Input_Stack_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.tif"
         images = tuple(images)
         record = self._registered_record() if target_type == 'registered' else None
+        source_count = len(images)
+        checked_indices = _stack_checked_indices(window, images, label_target, record)
+        if checked_indices == ():
+            show_warning_box(window, trans.t('action_save_multipage_tiff'), trans.t('video_export_no_frames'))
+            return
+        if label_target == "input":
+            default_name = self._input_stack_filename(images, checked_indices) + ".tif"
+        if checked_indices is not None:
+            images = tuple(images[index] for index in checked_indices)
         baked = bool(record and record.annotations_baked)
         labels = None if baked else window.label_manager.snapshot()
+        if labels is not None and checked_indices is not None:
+            labels = _SelectedFrameLabels(labels, checked_indices)
         cfg = None if baked else scalebar.export_cfg(
             window, target='source' if label_target == 'input' else 'registered', record=record)
         from utils import watermark
@@ -1858,14 +2057,14 @@ class ExportManager:
             from utils.image_utils import srgb_icc_profile
             from utils.frame_pixels import PixelProgress, invoke_pixel_worker
             frame_exif, frame_icc, source_exif = _stack_frame_metadata(
-                window, record, label_target, len(images))
+                window, record, label_target, source_count)
             profile = (srgb_icc_profile() if metadata is not None else
                        getattr(record, 'icc_profile', b'') or
                        getattr(getattr(record, 'context', None), 'icc_profile', b'') or b'')
             page_metadata = tuple(
                 ((frame_exif[index] or b'') if index < len(frame_exif) else source_exif if index == 0 else b'',
                  profile if metadata is not None or index >= len(frame_icc) else frame_icc[index] or b'')
-                for index in range(len(images)))
+                for index in (range(source_count) if checked_indices is None else checked_indices))
             strip_exif = bool(getattr(window, 'strip_exif_on_export', False))
             progress = PixelProgress() if len(images) > 1 else None
             saved = invoke_pixel_worker(
@@ -1879,6 +2078,16 @@ class ExportManager:
             if _window_unavailable(window):
                 return
             if saved:
+                from utils.feature_telemetry import (
+                    is_feature_telemetry_enabled,
+                    profile_stack_inputs,
+                    record_feature_event,
+                )
+                if is_feature_telemetry_enabled():
+                    record_feature_event(
+                        feature="export", outcome="success", source="gui",
+                        **profile_stack_inputs(frames=images),
+                    )
                 _show_saved_box_with_open_folder(
                     window, trans.t("msg_success"),
                     trans.t("msg_multipage_saved_text"),
@@ -1887,10 +2096,30 @@ class ExportManager:
                     file_path,
                 )
             else:
+                from utils.feature_telemetry import (
+                    is_feature_telemetry_enabled,
+                    profile_stack_inputs,
+                    record_feature_event,
+                )
+                if is_feature_telemetry_enabled():
+                    record_feature_event(
+                        feature="export", outcome="failed", source="gui", error_code="io_error",
+                        **profile_stack_inputs(frames=images),
+                    )
                 show_error_box(window, trans.t("msg_save_failed_title"),
                                trans.t("msg_save_failed_text"),
                                trans.t("msg_save_failed_info_write"))
         except Exception as exc:  # pylint: disable=broad-except
+            from utils.feature_telemetry import (
+                is_feature_telemetry_enabled,
+                profile_stack_inputs,
+                record_feature_event,
+            )
+            if is_feature_telemetry_enabled():
+                record_feature_event(
+                    feature="export", outcome="failed", source="gui", error_code=exc,
+                    **profile_stack_inputs(frames=images),
+                )
             if not _window_unavailable(window):
                 show_error_box(window, trans.t("msg_error"),
                                trans.t("msg_save_failed_text"), image_write_error_text(exc))
@@ -2008,9 +2237,16 @@ class ExportManager:
         if _window_unavailable(window):
             return
         if message == 'CANCELLED':
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(feature="export", outcome="cancelled", source="gui")
             window.statusBar().showMessage(trans.t('compare_cancelled'), 8000)
             return
         if success:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="export", outcome="success", source="gui",
+                layer_count=count if count else None,
+            )
             _show_saved_box_with_open_folder(
                 window,
                 trans.t('msg_success'),
@@ -2019,6 +2255,10 @@ class ExportManager:
                 message if os.path.exists(str(message or '')) else "",
             )
         else:
+            from utils.feature_telemetry import record_feature_event
+            record_feature_event(
+                feature="export", outcome="failed", source="gui", error_code=message
+            )
             show_error_box(
                 window,
                 trans.t('msg_save_failed_title'),
@@ -2051,19 +2291,34 @@ def _show_saved_box_with_open_folder(window, title: str, text: str, info: str,
             reveal_path, parent=window, on_finished=lambda _ok: None)
 
 
-def _video_checked_indices(window, frames, target):
+class _SelectedFrameLabels:
+    """Keep annotation lookups in the original stack order after filtering pixels."""
+
+    def __init__(self, labels, source_indices):
+        self.labels = labels
+        self.source_indices = source_indices
+
+    def prepare_bgr_image(self, target, image, index):
+        return self.labels.prepare_bgr_image(target, image, self.source_indices[index])
+
+
+def _stack_checked_indices(window, frames, target, record=None):
+    """Return frame positions in export order, or None for the entire stack."""
     excluded = getattr(window, "excluded_frames", ())
     if not excluded:
         return None
-    if target == "input":
-        return tuple(index for index in range(len(frames)) if index not in excluded)
+    if target != 'registered':
+        included = tuple(index for index in range(len(frames)) if index not in excluded)
+        return included if len(included) != len(frames) else None
 
     # The current input list can have been reordered since registration.
     frame_ids = getattr(window.label_manager, "frame_ids", None)
     if not callable(frame_ids):
         return None
     input_ids = frame_ids("input")
-    registered_ids = frame_ids("registered")
+    registered_ids = getattr(record, 'aligned_frame_ids', ())
+    if len(registered_ids) != len(frames):
+        registered_ids = frame_ids('registered')
     if len(input_ids) != len(window.raw_images) or len(registered_ids) != len(frames):
         return None
     excluded_ids = {input_ids[i] for i in excluded if 0 <= i < len(input_ids) and input_ids[i]}

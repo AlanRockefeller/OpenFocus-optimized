@@ -9,12 +9,13 @@ import xml.etree.ElementTree as ET
 import pytest
 
 
-def test_site_worker_contract():
+@pytest.mark.parametrize("filename", ["site_worker.test.mjs", "site_verified_save.test.mjs"])
+def test_site_worker_contract(filename):
     node = shutil.which("node")
     if node is None:
-        pytest.skip("Node.js is needed for the site worker tests")
+        pytest.skip("Node.js is needed for the website contract tests")
 
-    test_file = Path(__file__).with_name("site_worker.test.mjs")
+    test_file = Path(__file__).with_name(filename)
     completed = subprocess.run(
         [node, "--test", str(test_file)],
         capture_output=True,
@@ -33,6 +34,7 @@ def built_site(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     site = root / "site"
     site.mkdir(parents=True)
+    shutil.copyfile(original_root / "llms.txt", root / "llms.txt")
     for name in ("template.html", *build_site.PAGE_TEMPLATES.values(),
                  "contributors.json", "style.css", "app.js", "install.ps1"):
         shutil.copyfile(original_root / "site" / name, site / name)

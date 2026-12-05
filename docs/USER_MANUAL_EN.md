@@ -137,15 +137,16 @@ After installation, launch OpenFocus by:
 4. **Python Source**: Run `pip install -r requirements.txt`, then
    `python main.py` in your activated environment
 
-On the welcome screen, choose **Load Demo Stack** to try the bundled photos, or
-**Open workspace** to start with your own. Expand **Settings** to change the
-theme or opt in to beta updates. A fresh profile uses the light theme.
+On the first launch, select **Start 3-day trial** to use the desktop workspace
+offline for 72 hours. The trial continues while OpenFocus is closed. When it
+ends, create an account or sign in to continue. If OpenFocus is still open,
+signing in returns you to the same workspace.
 
-Sign in online once on each device using email, GitHub or Google. A saved local
-session permits offline use until you sign out or remove it. A device that has
-never signed in cannot enter while offline. To sign in, accept the service terms
-and privacy policy; the links are available to review. The **Help** menu shows **Sign in to OpenFocus** or your signed-in
-account. Open it to sign out or securely open your account center in the browser.
+You can sign in online using email, GitHub or Google. Review and accept the
+service terms and privacy policy to sign in. A saved local session permits
+offline use until you sign out or remove it. The **Help** menu shows **Sign in
+to OpenFocus** or your signed-in account. Open it to sign out or securely open
+your account center in the browser.
 After sign-in, automatic error reports are enabled by default unless you
 previously disabled them. Change this under
 **Settings → Advanced Settings → General → Privacy**.
@@ -155,6 +156,10 @@ browser, including while offline. After sign-out or session removal, sign in
 online again. To use an existing browser account, choose the browser sign-in
 button on the account screen. Browser and desktop sessions are separate, so
 signing out here does not sign out the browser.
+
+On the welcome screen, choose **Load Demo Stack** to try the bundled photos, or
+**Open workspace** to start with your own. Expand **Settings** to change the
+theme or opt in to beta updates. A fresh profile uses the light theme.
 
 Current Windows builds reuse one account device slot for the same Windows
 installation. The account service can consolidate older registrations when
@@ -1933,8 +1938,9 @@ block size or overlap, the details also show both original settings.
 4. Click Save
 
 Choose **File → Export All Results to Folder** and select a destination to
-export every output-list entry. Image results are saved as PNG and aligned
-stacks as folders. Existing files and folders are not overwritten.
+export every output-list entry. Export All uses the **Drag-out format** from the
+output list's context menu and saves aligned stacks as folders. Existing files
+and folders are preserved.
 Automatically named exports publish complete files without replacing an existing
 name, including names created concurrently. If safe publication is unavailable,
 the export reports failure and keeps existing files. Explicit **Save As** still
@@ -1952,10 +1958,13 @@ output names.
 ### Exporting All Results
 
 Choose **File → Export All Results to Folder** and select a destination to
-export every entry in the output list. Image results are saved as PNG with
-their current annotations; aligned stack entries are saved as folders. Existing
-files and folders are preserved by giving new exports unique names. OpenFocus
-reports any export failures and warns if the output list is empty.
+export every entry in the output list. Choose JPG, PNG, WebP or TIFF under
+**Drag-out format** in the output list's context menu. Image results include
+their current annotations, and aligned stacks are exported as folders of images
+in the selected format. Until you choose a format, image results and in-memory
+aligned frames export as PNG, and saved aligned folders retain their file formats.
+Existing files and folders are preserved by giving new exports unique names.
+OpenFocus reports export failures and warns if the list is empty.
 
 
 ### Sharing a Result
@@ -1972,7 +1981,6 @@ matching saved file selected. If the result is unsaved, changed or its file is
 missing, it creates a temporary PNG without marking the result saved. Temporary
 files may be removed by the operating system; use **Save As** to keep one.
 Saving a result also copies its actual file path to the clipboard.
-**Create private share link** stays disabled until hosted sharing exists.
 
 ### Drag-out Export Format
 
@@ -2122,6 +2130,7 @@ an input or another output. Batch, grouped and dry-run modes reject this option.
 | `--align-shift-limit` | `openfocus` alignment search range as a fraction of the frame size (default 0.03) |
 | `--alignment-report PATH` | Save per-frame alignment outcomes as JSON for a single, non-grouped render with alignment enabled; batch and grouped renders are not supported |
 | `--exposure-match` | Match mean brightness to the first processed frame before tiling. On by default. Use `--no-exposure-match` to disable. |
+| `--exposure-reference-frame N` | Match exposure to frame `N` of the input stack, numbered from 1 before `--sort`. Requires exposure matching and an ungrouped stack. |
 | `--exposure-match-rgb` | Match each RGB channel independently when exposure matching is on. Off by default. |
 | `--auto-defect-repair` | Repair persistent isolated hot and dead pixels before alignment in ungrouped stacks. Off by default. |
 | `--base-frame` | Optional post-fusion step: match the output's low frequencies to the `last`/`first` frame (`none` default) |

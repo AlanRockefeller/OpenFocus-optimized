@@ -1,11 +1,14 @@
 # Privacy Policy
 
 OpenFocus does not upload your images, file names or project data. Desktop
-usage reporting is enabled by default when no preference exists. An existing
-explicitly disabled preference stays disabled. Change the switch in
-**Settings → Advanced Settings → General → Share usage statistics**, then choose **OK**.
-Cancel, Esc or closing the settings dialog discards the draft. Usage statistics
-are independent of account sign-in and diagnostic reporting.
+usage reporting starts after you have had an opportunity to review it. With no
+saved preference, **Share usage statistics** starts checked on the welcome
+screen. If the welcome screen is skipped, the control remains available in the
+workspace status bar and usage reports wait until you review the choice.
+Previously saved preferences continue to apply. You can also change the switch
+in **Settings → Advanced Settings → General → Share usage statistics**, then
+choose **OK**. Cancel, Esc or closing Advanced Settings discards the draft.
+Usage statistics are independent of account sign-in and diagnostic reporting.
 
 ## Network access
 
@@ -28,24 +31,36 @@ are independent of account sign-in and diagnostic reporting.
   from `account.openfocus.top` without account credentials or an installation
   ID. Only display names approved for public acknowledgment are published.
   The payment QR codes are bundled and available offline.
-- **Usage reporting** — while enabled, the desktop app sends only a
-  randomly generated installation ID, app version and operating system to
+- **Usage reporting** — while enabled, the desktop app sends a randomly
+  generated installation ID, app version and operating system to
   `openfocus.top`, normally no more than once every 24 hours after a successful
-  report. Failed sends are retried while the application remains open. The ID is
-  pseudonymous, not anonymous or derived from hardware. Images, paths, project
-  data, hardware details and diagnostic logs are not part of usage reporting.
-  Turning the setting off deletes the local ID and send timestamp and stops
+  report, to estimate active installations. The installation ID is pseudonymous,
+  not derived from hardware. When usage statistics are enabled, both desktop
+  and CLI runs also send anonymous, non-PII feature and algorithm outcomes to
+  `account.openfocus.top/v1/telemetry/events` — including feature name,
+  outcome, source surface, fusion and alignment algorithm IDs, image
+  dimensions, layer count, format category and bit depth, compute backend, GPU
+  fallback flag, duration, and allowlisted error category, without any account
+  credentials or installation ID. The server immediately aggregates these
+  events into daily bucketed counters and stores no individual event rows.
+  Filenames, folder paths, image pixels, EXIF/camera serials, project data,
+  free-text error messages and diagnostic logs are never part of usage
+  reporting. Turning the setting off immediately clears any buffered telemetry
+  events, deletes the local installation ID and send timestamp, and stops
   future reports; enabling it again creates a new ID. Closing the application
-  also cancels future reports. A request already in flight may still complete.
-- **Account** — desktop use requires an account. Sign in online once in each
+  performs at most one bounded flush of buffered non-PII events (up to 2
+  seconds) and cancels future reports. A request already in flight may still
+  complete.
+- **Account** — the desktop offers an offline three-day trial. OpenFocus stores
+  the trial start locally. When the trial ends, sign in online once in each
   profile. Its saved session permits offline use until sign-out or removal.
-  A profile that has never signed in cannot enter while offline. Email, GitHub or
-  Google sign-in uses your browser and `account.openfocus.top`. The account service
-  receives the verified email and identity needed for sign-in. You can sign out
-  or delete your account. Authentication credentials are stored locally and are not included in
-  diagnostic reports. Signing out also requests server session revocation. If
-  local credential removal fails, the account dialog reports incomplete cleanup
-  and offers a retry; signing out in memory does not erase credentials on disk.
+  Email, GitHub or Google sign-in uses your browser and `account.openfocus.top`.
+  The account service receives the verified email and identity needed for sign-in.
+  You can sign out or delete your account. Authentication credentials are stored
+  locally and are excluded from diagnostic reports. Signing out also requests
+  server session revocation. If local credential removal fails, the account
+  dialog reports incomplete cleanup and offers a retry. Signing out in memory
+  leaves the credentials on disk in that case.
   OpenFocus uses a device ID to recognize desktop registrations and manage
   their sessions. The computer name is a display label. On Windows, installed,
   portable, source and recognized preview builds run by the same user share the
@@ -104,13 +119,30 @@ are independent of account sign-in and diagnostic reporting.
   reports may still be retried. Queue transactions coordinate processes sharing
   the same local profile; a setting change is not broadcast to other running
   processes.
-- **Website downloads** — when download analytics is enabled on the server,
-  the site records aggregate download starts by date, version, asset type,
-  route and source. Retries, scanners and incomplete downloads may be counted.
-  These counts do not identify unique users or completed downloads.
-- **Headless CLI** — makes no network requests.
+- **Website downloads** — when website statistics are enabled, the site keeps
+  daily aggregate homepage views, download starts by package platform and initial
+  stable download requests, including direct requests, retries and failures.
+  Optional detailed statistics group starts by date, version, asset type, route
+  and source. The server does not count the end of a transfer as a completed save.
+  Supported browsers can offer an optional verified save for mirrored packages.
+  This option counts eligible homepage visits and uses a random ID for each such
+  visit and a random receipt ID for each tracked attempt. The IDs are valid for
+  24 hours and expired records are removed by daily cleanup. A save counts only
+  when the browser receives the declared byte count, successfully saves the file
+  and delivers its receipt. Ordinary links, GitHub redirects and resumed requests
+  have no verified save count. This measurement uses no cookies, persistent
+  identifiers or local file paths and does not observe installation.
+- **Headless CLI** — makes no account, update, or active-installation ping
+  requests. When the shared **Share usage statistics** (`usage/enabled`)
+  preference is enabled, completed CLI runs send anonymous non-PII feature and
+  algorithm outcomes (including image dimensions, layer count, format category,
+  compute backend, and duration, which the server immediately aggregates into
+  daily bucketed counters) to `account.openfocus.top/v1/telemetry/events`
+  before exit (bounded to 2 seconds). Turning the setting off also disables CLI
+  telemetry. To disable reporting for a CLI process without changing the saved
+  preference, set `OPENFOCUS_DISABLE_TELEMETRY=1` in its environment.
 
-The headless CLI makes no usage reports. Network requests include standard HTTP
+Network requests include standard HTTP
 headers and network information such as the IP address. Cloudflare may retain
 its own request logs independently of the analytics database.
 
@@ -123,11 +155,14 @@ browser's network settings.
 
 ## Analytics retention
 
-The analytics database stores daily usage records for up to 90 UTC calendar
-days; operational failures can delay deletion. Turning off usage reporting does
-not immediately remove records already received. Aggregated download counts
-are retained until an operator deletes them. See the [website operations
-guide](WEBSITE_OPERATIONS.md#optional-private-analytics) for details.
+The analytics database stores daily active-installation usage records for up to
+90 UTC calendar days, and aggregated daily feature and algorithm telemetry
+counters for up to 180 Beijing calendar days; no individual telemetry event
+rows, IP addresses, user agents or hardware identifiers are stored. Operational
+failures can delay deletion. Turning off usage reporting does not immediately
+remove records already received. Aggregated download counts are retained until
+an operator deletes them. See the [website operations
+guide](WEBSITE_OPERATIONS.md#website-traffic-totals) for details.
 
 Error-report bundles are deleted after 90 days without activity; report index
 records and events are deleted after 180 days. Account deletion removes reports

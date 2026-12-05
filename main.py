@@ -256,6 +256,7 @@ from utils.image_utils import cv2_to_pixmap
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, validate_sharpen_strength
 from utils.platform_utils import get_ui_font_families
 from utils.settings_store import (
+    bind_magnifier_settings,
     load_window_settings,
     save_window_settings,
     get_saved_language,
@@ -702,6 +703,8 @@ class OpenFocus(QMainWindow):
         _apply_application_appearance(self.ui_theme, points)
         from ui.status_bar import WorkspaceStatusBar
         self.setStatusBar(WorkspaceStatusBar(self))
+        from ui.desktop_access import DesktopAccess
+        self._desktop_access = DesktopAccess(self)
         self._account_verify_thread = None
         self._account_session_verified.connect(
             self._on_account_session_verified, Qt.ConnectionType.QueuedConnection
@@ -722,7 +725,8 @@ class OpenFocus(QMainWindow):
         self.render_queue = RenderQueueManager(
             runner=self.render_manager.start_queued_render,
             cancel_runner=self.render_manager.cancel_queued_render,
-            is_pipeline_busy=self.render_manager.is_pipeline_busy,
+            is_pipeline_busy=lambda: (not self._desktop_access.workspace_available()
+                                      or self.render_manager.is_pipeline_busy()),
             parent=self,
         )
         self.render_queue.queue_changed.connect(self._refresh_render_queue_badge)
@@ -740,7 +744,17 @@ class OpenFocus(QMainWindow):
         self.gallery_controller = GalleryController(self)
         from utils.usage_analytics import UsageAnalytics
         from PyQt6.QtCore import QTimer as _QTimer
-        self.usage_analytics = UsageAnalytics(self)
+        self.usage_analytics = UsageAnalytics(self, defer_until_disclosed=True)
+        self._usage_disclosure_button = None
+        if self.usage_analytics.disclosure_pending:
+            button = QPushButton(trans.t('usage_enabled'), self.statusBar())
+            button.setProperty('controlId', 'usage_disclosure')
+            button.setFlat(True)
+            button.setToolTip(trans.t('usage_disclosure'))
+            button.clicked.connect(self.show_quick_start)
+            self.statusBar().add_activity(button)
+            self.usage_analytics.disclosed.connect(button.hide)
+            self._usage_disclosure_button = button
         _QTimer.singleShot(0, self.usage_analytics.start)
         self._developer_grant_revalidated.connect(
             self._on_developer_grant_revalidated, Qt.ConnectionType.QueuedConnection
@@ -888,6 +902,7 @@ class OpenFocus(QMainWindow):
         self._panel_widgets = [source_panel.widget]
         self.lbl_source_title = source_panel.title
         self.lbl_source_img = source_panel.image_label
+        bind_magnifier_settings(self.lbl_source_img, 'source')
         self.exposure_reference_badge = source_panel.exposure_reference_badge
         self.lbl_source_img.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.lbl_source_img.customContextMenuRequested.connect(
@@ -925,6 +940,7 @@ class OpenFocus(QMainWindow):
         self._panel_widgets.append(result_panel.widget)
         self.lbl_result_title = result_panel.title
         self.lbl_result_img = result_panel.image_label
+        bind_magnifier_settings(self.lbl_result_img, 'result')
         self.result_control_bar = result_panel.control_bar
         self.result_slider = result_panel.slider
         self.live_preview_page = result_panel.live_preview_page
@@ -1052,6 +1068,7 @@ class OpenFocus(QMainWindow):
         if getattr(self, "btn_context_help", None) is not None:
             self._context_help_manager.attach_beacon(self.btn_context_help)
             self._mount_context_help_beacon()
+        self.source_revision_changed.connect(self._refresh_live_preview_availability)
         self._refresh_live_preview_availability()
         if hasattr(self, "gallery_controller"):
             self.gallery_controller.attach_ui()
@@ -1274,8 +1291,7 @@ class OpenFocus(QMainWindow):
         self.source_revision_changed.emit()
 
     def _refresh_live_preview_availability(self) -> None:
-        has_stack = (not self.is_crop_only_selected()
-                     and len(getattr(self, "raw_images", None) or []) >= 2)
+        has_stack = not self.is_crop_only_selected() and len(self.included_indices()) >= 2
         btn = getattr(self, "btn_live_preview", None)
         if btn is not None:
             btn.setEnabled(has_stack)
@@ -3359,6 +3375,16 @@ class OpenFocus(QMainWindow):
 
     def _apply_retouch_output(self, base_record, image):
         """Publish the edited buffer; the dialog stays open on failure."""
+        from utils.feature_telemetry import (
+            is_feature_telemetry_enabled,
+            profile_stack_inputs,
+            record_feature_event,
+        )
+        profile = (
+            profile_stack_inputs(frames=[image] if image is not None else ())
+            if is_feature_telemetry_enabled()
+            else {}
+        )
         try:
             self.output_manager.add_retouched_output(base_record, image)
             self.statusBar().showMessage(
@@ -3369,9 +3395,13 @@ class OpenFocus(QMainWindow):
                 recovery.write_snapshot(self)
             except Exception:
                 _log_suppressed("retouch recovery write_snapshot")
+            record_feature_event(feature="retouch", outcome="success", source="gui", **profile)
             return True, ""
         except Exception as exc:  # noqa: BLE001 - reported in the dialog
             _log_suppressed("retouch output publish")
+            record_feature_event(
+                feature="retouch", outcome="failed", source="gui", error_code=exc, **profile
+            )
             return False, str(exc)
 
     def show_advanced_settings_dialog(self) -> None:
@@ -3430,6 +3460,8 @@ class OpenFocus(QMainWindow):
         try:
             with self._restore_scope():
                 restore_default_settings(self)
+                self.lbl_source_img.reset_magnifier_settings()
+                self.lbl_result_img.reset_magnifier_settings()
                 configure_storage_directory(self.storage_directory)
                 self.drag_export_format = '.jpg'
                 self.reset_to_default()
@@ -3458,10 +3490,9 @@ class OpenFocus(QMainWindow):
         from dialogs.compare import CompareDialog
         CompareDialog(self).exec()
 
-    def _cached_live_preview_transforms(self):
-        """Return cached alignment transforms for the current stack when reusable."""
-        raw = getattr(self, "raw_images", None) or []
-        n = len(raw)
+    def _cached_live_preview_transforms(self, included):
+        """Return cached alignment transforms for this ordered selection."""
+        n = len(included)
         if n < 2:
             return None
         manager = getattr(self, "render_manager", None)
@@ -3472,13 +3503,8 @@ class OpenFocus(QMainWindow):
             entries, _names, indices = diagnostic
         except (TypeError, ValueError):
             return None
-        if not entries or len(indices) != n or list(indices) != list(range(n)):
+        if not entries or list(indices) != included:
             return None
-        key = getattr(self, "alignment_request_key", None)
-        if key is not None:
-            current_rev = getattr(self, "source_revision", 0)
-            if key[0] != current_rev:
-                return None
         transforms = [None] * n
         found_any = False
         for entry in entries:
@@ -3495,12 +3521,12 @@ class OpenFocus(QMainWindow):
         """Open or raise the standalone interactive Live Color Preview window."""
         if self.is_crop_only_selected():
             return None
-        raw = getattr(self, "raw_images", None) or []
-        if len(raw) < 2:
+        images, filenames, included = self.effective_stack()
+        if len(images) < 2:
             show_warning_box(self, trans.t("msg_no_images_title"),
                              trans.t("live_preview_need_two_frames"))
             return None
-        if any(image.ndim == 3 and image.shape[2] == 4 for image in raw):
+        if any(image.ndim == 3 and image.shape[2] == 4 for image in images):
             show_warning_box(self, trans.t('msg_warning'),
                              trans.t('transparent_desktop_unsupported').format(path=''))
             return None
@@ -3509,7 +3535,7 @@ class OpenFocus(QMainWindow):
         current_rev = int(getattr(self, "source_revision", 0))
         if existing is not None:
             try:
-                if existing.isVisible() and existing.matches_stack(raw, current_rev):
+                if existing.isVisible() and existing.matches_stack(images, current_rev):
                     existing.raise_()
                     existing.activateWindow()
                     return existing
@@ -3530,31 +3556,22 @@ class OpenFocus(QMainWindow):
         }
         alignment = self.current_alignment_method()
         reg_params = self.registration_parameters_for(alignment)
-        cached_transforms = self._cached_live_preview_transforms()
-        aligned_frames = None
-        if (getattr(self, "is_images_aligned", False)
-                and len(getattr(self, "aligned_images", None) or ()) == len(raw)):
-            aligned_frames = list(self.aligned_images)
-
-        # Infer contiguous front/back substack trim if any frames are excluded.
-        n = len(raw)
-        excluded = set(getattr(self, "excluded_frames", set()) or set())
-        included = [i for i in range(n) if i not in excluded]
-        initial_substack = (0, n - 1)
-        if len(included) >= 2 and included == list(range(included[0], included[-1] + 1)):
-            initial_substack = (included[0], included[-1])
+        cached_transforms = aligned_frames = None
+        if self._has_matching_cached_alignment(included):
+            cached_transforms = self._cached_live_preview_transforms(included)
+            aligned_frames = self.aligned_images
 
         dialog = LivePreviewDialog(
             self,
-            images=list(raw),
-            filenames=list(getattr(self, "image_filenames", None) or []),
+            images=images,
+            filenames=filenames,
+            source_indices=included,
             initial_method=method,
             method_params=method_params,
             alignment_method=alignment,
             registration_params=reg_params,
             cached_transforms=cached_transforms,
             aligned_frames=aligned_frames,
-            initial_substack=initial_substack,
             source_revision=current_rev,
             theme=getattr(self, "ui_theme", "light"),
         )
@@ -3580,8 +3597,21 @@ class OpenFocus(QMainWindow):
             return False
         import time as _time
         from utils.dust_map import apply_flat_field_stack
+        from utils.feature_telemetry import (
+            is_feature_telemetry_enabled,
+            profile_stack_inputs,
+            record_feature_event,
+        )
         from core.resource_policy import ResourceLimitError
         t0 = _time.time()
+        ff_profile = (
+            profile_stack_inputs(
+                frames=self.raw_images,
+                paths=getattr(self, "image_source_paths", ()),
+            )
+            if is_feature_telemetry_enabled()
+            else {}
+        )
         # Apply to COPIES first: the previous order wrote raw_images and only
         # then tried base_images, so a failure on the second call left the
         # stack half-corrected with no way back.
@@ -3607,6 +3637,11 @@ class OpenFocus(QMainWindow):
                 corrected_base = [image for i, image in enumerate(corrected_base)
                                   if i != remove_index]
         except ResourceLimitError as exc:
+            record_feature_event(
+                feature="flat_field", outcome="failed", source="gui",
+                duration_ms=int(round((_time.time() - t0) * 1000)),
+                error_code=exc, **ff_profile,
+            )
             show_warning_box(self, trans.t("msg_error"), str(exc))
             return False
         except (ValueError, MemoryError) as exc:
@@ -3614,10 +3649,24 @@ class OpenFocus(QMainWindow):
             # silently in a Qt slot (the excepthook only writes a crash file).
             import logging
             logging.getLogger("openfocus").warning("flat-field apply failed: %s", exc)
+            record_feature_event(
+                feature="flat_field", outcome="failed", source="gui",
+                duration_ms=int(round((_time.time() - t0) * 1000)),
+                error_code=exc, **ff_profile,
+            )
             show_warning_box(self, trans.t("msg_error"),
                              trans.t("dust_err_not_white"))
             return False
-        self.push_undo()
+        try:
+            self.push_undo()
+        except Exception as exc:
+            if is_feature_telemetry_enabled():
+                record_feature_event(
+                    feature="flat_field", outcome="failed", source="gui",
+                    duration_ms=int(round((_time.time() - t0) * 1000)),
+                    error_code=exc, **ff_profile,
+                )
+            raise
         self.raw_images = corrected_raw
         if corrected_base is not None:
             self.base_images = corrected_base
@@ -3651,6 +3700,12 @@ class OpenFocus(QMainWindow):
         self.statusBar().showMessage(
             trans.t('dust_applied').format(n=len(self.raw_images),
                                            t=_time.time() - t0), 5000)
+        if is_feature_telemetry_enabled():
+            record_feature_event(
+                feature="flat_field", outcome="success", source="gui",
+                duration_ms=int(round((_time.time() - t0) * 1000)),
+                **ff_profile,
+            )
         return True
 
     def show_quick_start(self) -> None:
@@ -4638,6 +4693,7 @@ class OpenFocus(QMainWindow):
         if error is None and getattr(self, '_account_client', None) is None:
             self._account_client = client
             if client.is_signed_in() and not getattr(self, '_shutting_down', False):
+                self._desktop_access.remember_account()
                 should_verify = True
                 from dialogs.account import enable_disclosed_reports
                 from utils.report_client import ReportError
@@ -4737,6 +4793,7 @@ class OpenFocus(QMainWindow):
             return
         self._refresh_account_action()
         self.account_session_changed.emit(client)
+        self._desktop_access.check_soon()
 
     def _refresh_account_action(self) -> None:
         client = getattr(self, '_account_client', None)
@@ -4749,6 +4806,7 @@ class OpenFocus(QMainWindow):
         if client is not None and getattr(client, 'logout_cleanup_pending', False):
             text = trans.t('account_cleanup_pending')
         elif client is not None and client.is_signed_in():
+            self._desktop_access.remember_account()
             user = client.current_user() or {}
             email = user.get('email') or user.get('name') or trans.t('account_title')
             text = trans.t('account_signed_in').format(email=email)
@@ -4762,7 +4820,7 @@ class OpenFocus(QMainWindow):
             text, Qt.TextElideMode.ElideRight, 360).replace('&', '&&'))
 
     def _require_account(self) -> bool:
-        """Allow a saved local session, otherwise require an interactive sign-in."""
+        """Restore the local account before admitting a signed-in user or guest."""
         from PyQt6.QtCore import QEventLoop, QTimer
 
         # The local restore normally completes while the workspace is being
@@ -4778,33 +4836,11 @@ class OpenFocus(QMainWindow):
             finally:
                 self.account_session_loaded.disconnect(loop.quit)
                 timer.stop()
-        client = getattr(self, '_account_client', None)
-        if client is not None and client.is_signed_in():
-            return True
-        from dialogs.account import AccountDialog
-        while not getattr(self, '_shutting_down', False):
-            result = AccountDialog(self, required=True).exec()
-            client = getattr(self, '_account_client', None)
-            if client is not None and client.is_signed_in():
-                return True
-            if result != QDialog.DialogCode.Accepted:
-                return False
-        return False
+        return self._desktop_access.admit()
 
     def show_account_dialog(self) -> None:
-        """Manage the account and require another sign-in after sign-out."""
-        from dialogs.account import AccountDialog
-        AccountDialog(self).exec()
-        gallery = getattr(self, 'gallery_controller', None)
-        if gallery is not None:
-            gallery.sync_account_session(getattr(self, '_account_client', None))
-        while not getattr(self, '_shutting_down', False):
-            if self._require_account():
-                if gallery is not None:
-                    gallery.sync_account_session(getattr(self, '_account_client', None))
-                return
-            if self.close():
-                return
+        """Manage sign-in without leaving an active trial."""
+        self._desktop_access.manage_account()
 
     def open_account_center(self, initial_tab: int = 0):
         """Open the Account Center dialog (0: My Account, 1: Message Box)."""
@@ -5986,36 +6022,18 @@ class OpenFocus(QMainWindow):
                 import_mode=import_mode,
             )
 
-    def show_tile_settings(self):
-        """显示 Tile 设置对话框"""
-        from dialogs.settings import TileSettingsDialog
-        dialog = TileSettingsDialog(self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            # 设置已由对话框写回到 self 属性；可在此处触发必要的刷新
-            self.refresh_algorithm_parameters()
-            # 如果需要，可以在右侧面板或其它地方反映设置变化
-            return True
-        return False
-
-    def show_registration_settings(self):
-        """显示配准设置对话框，允许用户修改 downscale_width"""
-        from dialogs import RegistrationSettingsDialog
-        dialog = RegistrationSettingsDialog(self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            # 值已写回到 self.reg_downscale_width
-            return True
-        return False
-
     def show_thread_settings(self):
         """显示线程数设置对话框"""
         from dialogs import ThreadSettingsDialog
         dialog = ThreadSettingsDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
         dialog.exec()
 
     def show_ai_batch_settings(self):
         """显示 StackMFF V3 批量大小设置对话框"""
         from dialogs.settings import AIBatchSettingsDialog
         dialog = AIBatchSettingsDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
         dialog.exec()
 
     def rotate_stack(self, rotation_code):
@@ -6209,6 +6227,8 @@ class OpenFocus(QMainWindow):
                 event.ignore()
                 return
         self._shutting_down = True
+        from PyQt6.QtCore import QTimer
+
         opened_dialogs = self._opened_dialogs
         render_queue = getattr(self, 'render_queue', None)
         if not frozen_windows:
@@ -6354,7 +6374,6 @@ class OpenFocus(QMainWindow):
             if not frozen_windows:
                 self._freeze_for_shutdown(approved_state)
             if timer is None:
-                from PyQt6.QtCore import QTimer
                 timer = self._shutdown_timer = QTimer(self)
                 timer.setSingleShot(True)
                 timer.timeout.connect(self.close)
@@ -6476,6 +6495,8 @@ class OpenFocus(QMainWindow):
 
         recovery.mark_clean_exit()
         self._shutdown_complete = True
+        app = QApplication.instance()
+        had_tray = isinstance(app, OpenFocusApplication) and app.close_tray_icon()
 
         log_action("shutdown.completed", elapsed_ms=round(
             (perf_counter() - shutdown_started) * 1000, 3))
@@ -6489,6 +6510,8 @@ class OpenFocus(QMainWindow):
         if getattr(self, '_context_help_manager', None) is not None:
             self._context_help_manager.uninstall()
         super().closeEvent(event)
+        if had_tray and not self.isVisible() and app.quitOnLastWindowClosed():
+            QTimer.singleShot(0, app.quit)
 
     # --- Language ---
     
@@ -6930,8 +6953,10 @@ class OpenFocus(QMainWindow):
             self.btn_wipe.setToolTip(trans.t('wipe_hint'))
             self.chk_wipe_follow_left.setText(trans.t('wipe_follow_source'))
             self.chk_wipe_follow_right.setText(trans.t('wipe_follow_latest'))
-        if 'usage_opt_in' in getattr(self, 'ui_objs', {}):
-            self.ui_objs['usage_opt_in'].setToolTip(trans.t('usage_disclosure'))
+        usage_button = getattr(self, '_usage_disclosure_button', None)
+        if usage_button is not None:
+            usage_button.setText(trans.t('usage_enabled'))
+            usage_button.setToolTip(trans.t('usage_disclosure'))
         # The tuning knobs live in the Advanced settings page now, so there are
         # no menu actions to retranslate here.
         if getattr(self, 'lbl_depth_smooth', None) is not None:
@@ -6976,14 +7001,14 @@ if __name__ == "__main__":
     if (user_data_dir() / 'reports' / 'reports.json').exists():
         schedule_report_retries(window)
 
-    # An existing local session is sufficient offline; a new profile must sign in.
+    # Establish desktop access before publishing the control channel or opening files.
     _quit_on_last_window = app.quitOnLastWindowClosed()
     app.setQuitOnLastWindowClosed(False)
     try:
-        _signed_in = window._require_account()
+        _admitted = window._require_account()
     finally:
         app.setQuitOnLastWindowClosed(_quit_on_last_window)
-    if not _signed_in or getattr(window, '_shutting_down', False):
+    if not _admitted or getattr(window, '_shutting_down', False):
         app.aboutToQuit.emit()
         window.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -7020,6 +7045,12 @@ if __name__ == "__main__":
             return False
         if paths:
             app.queue_import(paths, explorer=explorer, request_path=request_path)
+        if not window._desktop_access.workspace_available():
+            modal = app.activeModalWidget()
+            if modal is not None:
+                modal.raise_()
+                modal.activateWindow()
+            return True
         window.show()
         window.raise_()
         window.activateWindow()
@@ -7142,6 +7173,7 @@ if __name__ == "__main__":
             source = getattr(window, "source_manager", None)
             if (getattr(window, "_shutting_down", False)
                     or getattr(window, "_close_confirmation_active", False)
+                    or not window.isVisible()
                     or QApplication.activeModalWidget() is not None
                     or QApplication.activePopupWidget() is not None
                     or getattr(window, "raw_images", None)
