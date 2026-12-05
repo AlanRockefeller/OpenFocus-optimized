@@ -341,10 +341,14 @@ def test_pin_markers_can_be_hidden_and_shown(viewer, qapp):
     QTest.keyClick(canvas, Qt.Key.Key_P)
     assert canvas.pin_mode and not canvas.pins_visible
 
-    # Placing a new pin shows the markers again.
+    # Placing a new pin shows the markers again, also after H hid all labels.
+    QTest.keyClick(canvas, Qt.Key.Key_P)  # leave pin mode
+    QTest.keyClick(canvas, Qt.Key.Key_H)
+    assert not canvas.labels_visible
     viewer.add_pin(20, 20)
-    assert canvas.pins_visible and not box.isChecked()
+    assert canvas.pins_visible and canvas.labels_visible and not box.isChecked()
     assert len(viewer.record.pins) == 2
+    assert canvas.pin_at(center) == pid
 
 
 def test_text_fields_keep_their_keys(viewer):

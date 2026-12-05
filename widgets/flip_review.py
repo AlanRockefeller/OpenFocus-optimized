@@ -1549,7 +1549,8 @@ class FlipReviewViewer(QWidget):
             return None
         pid = self.record.add_pin(x, y, self.current_cid)
         self.set_pin_mode(False)
-        # A new pin is shown, even when the markers were hidden.
+        # A new pin is shown, even when the markers or all labels (H) were hidden.
+        self.canvas.labels_visible = True
         self.set_pins_visible(True)
         self.selected_pin = pid
         self._record_changed()
