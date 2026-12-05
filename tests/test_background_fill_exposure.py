@@ -25,6 +25,28 @@ def test_integer_matching_reproduces_float32_reference(dtype, layout):
     np.testing.assert_array_equal(_apply_match_gains(frame, gains), reference * gains)
 
 
+class _ReadOnlySelections(np.ndarray):
+    """Selections stay read-only, as NumPy 1.x gives them from a read-only memory map."""
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if isinstance(result, np.ndarray):
+            result.flags.writeable = False
+        return result
+
+
+def test_small_sample_medians_accept_read_only_selections():
+    rng = np.random.default_rng(12)
+    frame = rng.integers(0, 65535, size=(120, 150, 3), dtype=np.uint16)
+    sample = np.zeros(frame.shape[:2], bool)
+    sample[10:60, 20:90] = True            # fewer pixels than histogram bins
+    count = np.count_nonzero(sample)
+    read_only = frame.view(_ReadOnlySelections)
+    read_only.flags.writeable = False
+    assert not read_only[..., 0][sample].flags.writeable
+    expected = [np.median(frame[..., c][sample]) for c in range(3)]
+    np.testing.assert_array_equal(_match_medians(read_only, sample, count), expected)
+
 def test_range_reports_each_completed_frame_and_preserves_warp_fill():
     rng = np.random.default_rng(519)
     frames = [rng.random((77, 105, 3), dtype=np.float32) for _ in range(3)]
