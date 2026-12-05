@@ -25,6 +25,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
 
 ### Changed
+- Linear RAW decoding demosaics Bayer frames with a native AHD kernel that
+  produces exactly the samples LibRaw's AHD develop produces, in about a third
+  of the time on one thread (0.28 s instead of 0.91 s for a 20-megapixel
+  frame) and without LibRaw's four-channel working image. The first frame of
+  each camera and sensor size is developed both ways and compared; any
+  difference keeps that camera on LibRaw. DNG files, frames with zero samples,
+  other demosaic choices, untested LibRaw versions, machines other than x86-64
+  and `OPENFOCUS_NATIVE_AHD=0` also use LibRaw.
 - Retouch Auto background reuses the aligned frames the window still keeps
   from the render instead of decoding and aligning every source again. On a
   16-frame 20-megapixel ORF stack at 2 threads, frame preparation took 1.1 s
