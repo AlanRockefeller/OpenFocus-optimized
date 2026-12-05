@@ -796,15 +796,17 @@ def load_linear_raw(path, scale_factor=1.0, *, before_decode=None, develop_setti
         RawDevelopSettings,
         build_linear_rawpy_postprocess_kwargs,
         load_raw_develop_settings,
-        open_raw_with_dng_fallback,
     )
+    from core.raw_sessions import open_unpacked_raw
     fallback_cfg = (
         develop_settings.normalized()
         if isinstance(develop_settings, RawDevelopSettings)
         else load_raw_develop_settings()
     )
     try:
-        with open_raw_with_dng_fallback(path, fallback_cfg, rawpy_module=rawpy) as (raw, opened_path):
+        # Inside a render, alignment may already have unpacked this file.
+        with open_unpacked_raw(path, fallback_cfg, rawpy_module=rawpy) as (
+                raw, opened_path, unpacked, _retain):
             sizes = raw.sizes
             from core.resource_policy import raw_sensor_shape, raw_decode_bytes
             height, width = raw_sensor_shape(sizes)
@@ -814,7 +816,8 @@ def load_linear_raw(path, scale_factor=1.0, *, before_decode=None, develop_setti
             # RawPy's sensor properties implicitly unpack, so admit that allocation
             # before inspecting the mosaic or choosing a postprocess route.
             require_memory(width * height * 8)
-            raw.unpack()
+            if not unpacked:
+                raw.unpack()
             # Bayer half-size decoding combines each sensor block before demosaic.
             # Other mosaics and LinearRaw DNGs keep the full-resolution path, as
             # do odd sizes: the block on an odd edge is incomplete and decodes

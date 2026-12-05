@@ -180,6 +180,25 @@ def memory_budget_bytes() -> int:
     return ram_ceiling(probe_memory())
 
 
+def _yield_kept_raw_sessions(native_codes: bool) -> None:
+    """Size fusion as if alignment had kept no unpacked RAW sessions.
+
+    OpenFocus A/B/C develop each kept session instead of unpacking its file
+    again, so they keep the sessions their frame RAM budget does not need;
+    their main plan and RAW prefetch depth release more if they would differ.
+    Other methods size themselves from memory in more places, so they release
+    every kept session before planning.
+    """
+    from core import raw_sessions
+    from core import resource_policy as policy
+
+    if not native_codes:
+        raw_sessions.release_all()
+        return
+    raw_sessions.match_plan(lambda extra: policy.frame_ram_budget(
+        raw_sessions.with_kept_memory(policy.probe_memory(), extra)))
+
+
 # Bound OpenCV's internal parallelism as soon as this module is imported:
 # every fusion goes through it, and the default (thread per core + OpenCL)
 # multiplied the peak working set by ~8x. See utils.memory.
@@ -417,16 +436,31 @@ def _prepare_raw_prefetch_sources(
         if requested_thread_count:
             max_depth = min(max_depth, max(1, int(requested_thread_count)))
 
-        budget = memory_budget_bytes()
+        from core import raw_sessions
+        from core import resource_policy as policy
+
         slot_cost = max(per_slot + decode_workspace, 64 * 1024 * 1024)
-        avail = max(0, budget - min(512 * 1024 * 1024, budget // 4))
-        depth = min(max_depth, len(targets), max(1, avail // slot_cost))
-        while depth > 1:
-            try:
-                require_memory(depth * max(slot_cost, 1), user_limit=budget)
-                break
-            except ResourceLimitError:
-                depth -= 1
+
+        def depth_for(extra):
+            if extra:
+                budget = policy.ram_ceiling(raw_sessions.with_kept_memory(policy.probe_memory(), extra))
+            else:
+                budget = memory_budget_bytes()
+            avail = max(0, budget - min(512 * 1024 * 1024, budget // 4))
+            depth = min(max_depth, len(targets), max(1, avail // slot_cost))
+            while depth > 1:
+                try:
+                    require_memory(depth * max(slot_cost, 1),
+                                   raw_sessions.with_kept_memory(policy.probe_resources(), extra),
+                                   user_limit=budget)
+                    break
+                except ResourceLimitError:
+                    depth -= 1
+            return depth
+
+        # Kept RAW sessions must not lower the prefetch depth.
+        depth = raw_sessions.match_plan(depth_for)
+        log_debug('raw_prefetch_depth', depth=depth, frames=len(targets), slot_bytes=slot_cost)
         omp_single = min(4, max(1, int(requested_thread_count or 4)))
 
     omp_workers = min(8, depth * 3) if not use_gpu else depth * 2
@@ -1210,6 +1244,7 @@ class MultiFocusFusion:
             if 'block_size' in kwargs:
                 kwargs['block_size'] = max(2, int(kwargs['block_size']))
         native_codes = self.algorithm in ('openfocus_a', 'openfocus_b', 'openfocus_c')
+        _yield_kept_raw_sessions(native_codes)
         streaming_sources = self.descriptor.streaming_sources
         native_neural_tiles = False
         if streaming_sources and isinstance(input_source, str) and os.path.isdir(input_source):
@@ -1810,12 +1845,27 @@ class MultiFocusFusion:
                     outer_tasks=count if spec.parallel_frames else 1, **estimates,
                 )
                 try:
-                    plan = policy.plan_execution(
-                        workload,
-                        preference=self.resource_preference,
-                        user_threads=kwargs.get('thread_count'),
-                        ram_budget_override=memory_budget_bytes(),
-                    )
+                    from core import raw_sessions
+
+                    def plan_for(extra, workload=workload):
+                        if not extra:
+                            return policy.plan_execution(
+                                workload,
+                                preference=self.resource_preference,
+                                user_threads=kwargs.get('thread_count'),
+                                ram_budget_override=memory_budget_bytes(),
+                            )
+                        return policy.plan_execution(
+                            workload,
+                            snapshot=raw_sessions.with_kept_memory(policy.probe_resources(), extra),
+                            preference=self.resource_preference,
+                            user_threads=kwargs.get('thread_count'),
+                            ram_budget_override=policy.ram_ceiling(
+                                raw_sessions.with_kept_memory(policy.probe_memory(), extra)),
+                        )
+
+                    plan = raw_sessions.match_plan(
+                        plan_for, key=lambda plan: (plan.workers, plan.native_threads, plan.max_in_flight))
                 except policy.ResourceLimitError:
                     # Resizing keeps both the source and resized planes in RAM.
                     if (img_resize is not None or not openfocus_native_family

@@ -781,8 +781,8 @@ def _read_raw(path: str, scale_factor: float = 1.0, *, settings=None) -> Optiona
         RawDevelopSettings,
         build_rawpy_postprocess_kwargs,
         load_raw_develop_settings,
-        open_raw_with_dng_fallback,
     )
+    from core.raw_sessions import open_unpacked_raw
     from core.resource_policy import ResourceLimitError, raw_sensor_shape, raw_decode_bytes, require_memory
     from utils.performance_profile import current as current_profile
     profile = current_profile()
@@ -794,7 +794,8 @@ def _read_raw(path: str, scale_factor: float = 1.0, *, settings=None) -> Optiona
     try:
         # Opening a pathname lets LibRaw read directly; rawpy.imread(file)
         # first copies the entire encoded RAW into a Python bytes object.
-        with open_raw_with_dng_fallback(path, cfg, rawpy_module=rawpy) as (raw, opened_path):
+        # Inside a render, alignment may already have unpacked this file.
+        with open_unpacked_raw(path, cfg, rawpy_module=rawpy) as (raw, opened_path, unpacked, _retain):
             sizes = raw.sizes
             sensor_height, sensor_width = raw_sensor_shape(sizes)
             width, height = sizes.width, sizes.height
@@ -808,8 +809,9 @@ def _read_raw(path: str, scale_factor: float = 1.0, *, settings=None) -> Optiona
             output_scale = scale_factor if 0 < scale_factor < 1 else 1
             output = max(1, int(width * output_scale)) * max(1, int(height * output_scale)) * 6
             require_memory(raw_decode_bytes(sensor_width, sensor_height, output, os.path.getsize(opened_path)))
-            with profile.stage('raw.unpack'):
-                raw.unpack()
+            if not unpacked:
+                with profile.stage('raw.unpack'):
+                    raw.unpack()
             half_size = _raw_half_size(raw, scale_factor)
             cam_wb = getattr(raw, "camera_whitebalance", None) if cfg.wb_mode == "custom" else None
             post_kwargs = build_rawpy_postprocess_kwargs(
