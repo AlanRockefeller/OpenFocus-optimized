@@ -31,8 +31,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame) and without LibRaw's four-channel working image. The first frame of
   each camera and sensor size is developed both ways and compared; any
   difference keeps that camera on LibRaw. DNG files, frames with zero samples,
-  other demosaic choices, untested LibRaw versions and
-  `OPENFOCUS_NATIVE_AHD=0` also use LibRaw.
+  other demosaic choices, untested LibRaw versions, machines other than x86-64
+  and `OPENFOCUS_NATIVE_AHD=0` also use LibRaw.
 - Retouch Auto background reuses the aligned frames the window still keeps
   from the render instead of decoding and aligning every source again. On a
   16-frame 20-megapixel ORF stack at 2 threads, frame preparation took 1.1 s
