@@ -941,7 +941,6 @@ ZH = {
     "wipe_hint": "A/B 划分对比：拖动分割线比较两图，滚轮缩放，双击复位",
     "wipe_peek_hint": "在视图上按住空格键可全幅显示另一侧，松开即返回分屏",
     "wipe_kind_source": "源帧",
-    "wipe_kind_output": "输出",
     "wipe_sizes_differ": "A 与 B 尺寸不同，已分别适配显示。",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",

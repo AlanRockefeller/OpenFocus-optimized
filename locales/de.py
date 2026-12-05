@@ -913,7 +913,6 @@ PACK = {
     "wipe_hint": "A/B-Wischvergleich: Trenner ziehen zum Vergleichen, Mausrad zum Zoomen, Doppelklick zum Zurücksetzen",
     "wipe_peek_hint": "Leertaste über der Ansicht halten, um die andere Seite ganz zu zeigen; loslassen kehrt zurück",
     "wipe_kind_source": "Quellbild",
-    "wipe_kind_output": "Ausgabe",
     "wipe_sizes_differ": "A und B sind unterschiedlich groß; beide werden getrennt eingepasst.",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",

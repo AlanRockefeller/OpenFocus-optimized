@@ -40,14 +40,15 @@ def _host(records):
         _wipe_pixmap=lambda kind, index, image, target=None: (
             host.pixmap_targets.__setitem__(kind, target)
             or (cv2_to_pixmap(image) if image is not None else None)),
-        pixmap_targets={}, combo_wipe_left_kind=QComboBox(),
+        pixmap_targets={}, combo_wipe_left=QComboBox(),
     )
-    for kind in ("source", "output"):
-        host.combo_wipe_left_kind.addItem(kind, kind)
+    host.combo_wipe_left.addItem("source")
     for name in ("_setup_wipe_sliders", "_setup_wipe_left_slider", "_wipe_record", "_wipe_left_index",
                  "_wipe_left_frame", "_wipe_right_index", "_wipe_right_image",
                  "_wipe_right_shows_registration", "_update_wipe_images",
-                 "_wipe_left_is_output", "_wipe_output_count", "_on_wipe_left_kind_changed",
+                 "_wipe_left_is_output", "_wipe_output_count", "_on_wipe_left_changed",
+                 "_wipe_output_key", "_wipe_output_name", "_sync_wipe_left_outputs",
+                 "_show_wipe_left_mode",
                  "_wipe_output_image", "_wipe_output_target", "_wipe_output_title",
                  "_wipe_left_output_row", "_update_wipe_output_images",
                  "_on_wipe_left_slider_changed"):
@@ -786,7 +787,7 @@ def test_held_space_over_wipe_peeks_and_release_returns(qapp):
     source.close()
 
 
-def _output_host(qapp, sizes=((80, 60), (80, 60))):
+def _output_host(qapp, sizes=((80, 60), (80, 60)), left_row=1):
     colours = ((0, 0, 200), (200, 0, 0), (0, 160, 0))
     records = []
     for index, (width, height) in enumerate(sizes):
@@ -795,24 +796,44 @@ def _output_host(qapp, sizes=((80, 60), (80, 60))):
         record.label = f"render_{index}_OpenFocus{'BC'[index % 2]}"
         records.append(record)
     host = _host(records)
-    host.combo_wipe_left_kind.setCurrentIndex(1)
-    host._on_wipe_left_kind_changed(1)
+    _choose_left(host, left_row + 1)
     return host
+
+
+def _choose_left(host, index):
+    host.combo_wipe_left.setCurrentIndex(index)
+    host._on_wipe_left_changed(index)
+
+
+def test_wipe_side_a_lists_the_outputs_by_name(qapp):
+    from locales import trans
+    host = _output_host(qapp)
+    combo = host.combo_wipe_left
+    assert [combo.itemText(i) for i in range(combo.count())] == [
+        "source", "render_0_OpenFocusB", "render_1_OpenFocusC"]
+    assert combo.itemData(1) == host.output_manager.records[0].output_id
+    # Picking an output by name hides the source-frame controls.
+    for widget in (host.chk_wipe_follow_left, host.slider_wipe_left,
+                   host.lbl_wipe_left_index):
+        assert widget.isHidden()
+    _choose_left(host, 0)
+    for widget in (host.chk_wipe_follow_left, host.slider_wipe_left,
+                   host.lbl_wipe_left_index):
+        assert not widget.isHidden()
+    assert host.wipe_widget._left_title == "A: " + trans.t("wipe_output_source").format(n=1)
 
 
 def test_wipe_side_a_can_show_another_output(qapp):
     host = _output_host(qapp)
     widget = host.wipe_widget
-    # B follows the selected row 0; A starts on the other output.
+    # B follows the selected row 0; A shows the output picked for it.
     assert host._wipe_right_index() == 0
-    assert host.slider_wipe_left.value() == 1 and host.slider_wipe_left.isEnabled()
-    assert host.chk_wipe_follow_left.isHidden()
+    assert host._wipe_left_output_row() == 1
     assert host.pixmap_targets["left"] == "output"
     assert _color(widget._left_pixmap).blue() == 200
     assert _color(widget._right_pixmap).red() == 200
     assert widget._left_title == "A: Result 2: render_1_OpenFocusC"
     assert widget._right_title == "B: Result 1: render_0_OpenFocusB"
-    assert host.lbl_wipe_left_index.text() == "Result 2: render_1_OpenFocusC"
     # Same size: one geometry, so the Space peek flips the two renders.
     assert not widget._independent and widget._notice == ""
     assert widget._left_offset == (0, 0) and widget._left_size == (80, 60)
@@ -820,25 +841,52 @@ def test_wipe_side_a_can_show_another_output(qapp):
     assert widget.begin_peek(QPointF(10, 10))
     widget.end_peek()
 
-    # The user's slider choice is kept; the same output on both sides is allowed.
-    host.slider_wipe_left.setValue(0)
-    host._on_wipe_left_slider_changed(0)
+    # The same output on both sides is allowed.
+    _choose_left(host, 1)
     assert _color(widget._left_pixmap).red() == 200
+
+
+def _insert_render(host, colour=(0, 160, 0), label="newest"):
+    newest = np.full((60, 80, 3), colour, np.uint8)
+    record = _record([newest.copy()], newest)
+    record.label = label
+    host.output_manager.records.insert(0, record)
+    host.fusion_results.insert(0, newest)
+    host.output_list.insertItem(0, label)
+    host.output_list.setCurrentRow(0)  # a finished render becomes B's latest
+    host.refresh_wipe_controls = MethodType(OpenFocus.refresh_wipe_controls, host)
+    host.refresh_wipe_controls()
+    return record
 
 
 def test_wipe_side_a_output_keeps_its_render_when_rows_shift(qapp):
     host = _output_host(qapp)
     kept = host._wipe_output_image(1)
     # A new render is inserted at the top of the Output list.
-    newest = np.full((60, 80, 3), (0, 160, 0), np.uint8)
-    record = _record([newest.copy()], newest)
-    host.output_manager.records.insert(0, record)
-    host.fusion_results.insert(0, newest)
-    host.output_list.insertItem(0, "newest")
-    host._update_wipe_images()
-    assert host.slider_wipe_left.value() == 2
+    _insert_render(host)
+    assert host.combo_wipe_left.currentText() == "render_1_OpenFocusC"
+    assert host.combo_wipe_left.count() == 4
+    assert host._wipe_left_output_row() == 2
     assert host._wipe_output_image(2) is kept
     assert _color(host.wipe_widget._left_pixmap).blue() == 200
+
+
+def test_wipe_side_a_moves_off_a_removed_output(qapp):
+    host = _output_host(qapp, left_row=1)
+    # Delete A's output: A shows another output than B rather than nothing.
+    del host.output_manager.records[1]
+    del host.fusion_results[1]
+    host.output_list.takeItem(1)
+    _insert_render(host)
+    assert host._wipe_left_is_output()
+    assert host._wipe_left_output_row() == 1  # render_0, not B's newest
+    host.output_manager.records[:] = host.output_manager.records[:1]
+    del host.fusion_results[1:]
+    host.output_list.takeItem(1)
+    host.refresh_wipe_controls()
+    # Only B's output is left: A goes back to a source frame.
+    assert not host._wipe_left_is_output()
+    assert not host.slider_wipe_left.isHidden()
 
 
 def test_wipe_side_a_output_of_another_size_is_fitted_separately(qapp):
@@ -852,15 +900,10 @@ def test_wipe_side_a_output_of_another_size_is_fitted_separately(qapp):
 
 def test_wipe_side_a_returns_to_its_source_frame(qapp):
     host = _output_host(qapp)
+    host.chk_wipe_follow_left.setChecked(False)
     host.slider_wipe_left.setValue(0)
-    host._on_wipe_left_slider_changed(0)
-    host.combo_wipe_left_kind.setCurrentIndex(0)
-    host._on_wipe_left_kind_changed(0)
+    _choose_left(host, 0)
     from locales import trans
     assert not host.chk_wipe_follow_left.isHidden()
     assert host._wipe_left_frame() is not None
     assert host.wipe_widget._left_title == "A: " + trans.t("wipe_output_source").format(n=1)
-    # Output mode remembers its own position.
-    host.combo_wipe_left_kind.setCurrentIndex(1)
-    host._on_wipe_left_kind_changed(1)
-    assert host.slider_wipe_left.value() == 0

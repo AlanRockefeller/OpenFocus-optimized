@@ -913,7 +913,6 @@ PACK = {
     "wipe_hint": "Comparaison A/B par balayage : faites glisser le séparateur pour comparer, molette pour zoomer, double-clic pour réinitialiser",
     "wipe_peek_hint": "Maintenez Espace au-dessus de la vue pour afficher l'autre côté en entier ; relâchez pour revenir",
     "wipe_kind_source": "Image source",
-    "wipe_kind_output": "Sortie",
     "wipe_sizes_differ": "A et B n'ont pas la même taille ; chacune est ajustée séparément.",
     "wipe_side_a": "A :",
     "wipe_side_b": "B :",

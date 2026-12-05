@@ -913,7 +913,6 @@ PACK = {
     "wipe_hint": "A/B 와이프 비교: 구분선을 끌어 비교하고, 휠로 확대하며, 더블클릭으로 초기화",
     "wipe_peek_hint": "보기 위에서 Space 키를 누르고 있으면 다른 쪽을 전체로 표시하고, 놓으면 돌아갑니다",
     "wipe_kind_source": "원본 프레임",
-    "wipe_kind_output": "출력",
     "wipe_sizes_differ": "A와 B의 크기가 달라 각각 따로 맞춰 표시합니다.",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",

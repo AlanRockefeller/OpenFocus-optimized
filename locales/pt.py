@@ -913,7 +913,6 @@ PACK = {
     "wipe_hint": "Comparação cortina A/B: arraste o divisor para comparar, use a roda para zoom, clique duas vezes para redefinir",
     "wipe_peek_hint": "Mantenha Espaço pressionado sobre a vista para mostrar o outro lado por inteiro; solte para voltar",
     "wipe_kind_source": "Quadro de origem",
-    "wipe_kind_output": "Saída",
     "wipe_sizes_differ": "A e B têm tamanhos diferentes; cada um é ajustado separadamente.",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",

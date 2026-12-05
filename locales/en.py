@@ -946,7 +946,6 @@ EN = {
     "wipe_hint": "A/B wipe compare: drag the divider to compare, wheel to zoom, double-click to reset",
     "wipe_peek_hint": "Hold Space over the view to show the other side in full; release to return",
     "wipe_kind_source": "Source frame",
-    "wipe_kind_output": "Output",
     "wipe_sizes_differ": "A and B have different sizes; each is fitted separately.",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",

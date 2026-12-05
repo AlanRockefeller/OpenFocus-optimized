@@ -913,7 +913,6 @@ PACK = {
     "wipe_hint": "A/B-vegvergelijking: sleep de scheiding om te vergelijken, scrollwiel om te zoomen, dubbelklik om te resetten",
     "wipe_peek_hint": "Houd Spatie ingedrukt boven de weergave om de andere kant volledig te tonen; loslaten om terug te keren",
     "wipe_kind_source": "Bronbeeld",
-    "wipe_kind_output": "Uitvoer",
     "wipe_sizes_differ": "A en B verschillen in grootte; elk wordt apart passend gemaakt.",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",

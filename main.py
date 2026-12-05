@@ -948,14 +948,14 @@ class OpenFocus(QMainWindow):
         self.chk_wipe_follow_right = result_panel.chk_wipe_follow_right
         self.slider_wipe_right = result_panel.slider_wipe_right
         self.lbl_wipe_right_index = result_panel.lbl_wipe_right_index
-        self.combo_wipe_left_kind = result_panel.combo_wipe_left_kind
+        self.combo_wipe_left = result_panel.combo_wipe_left
         self.btn_wipe = result_panel.btn_wipe
         self.btn_wipe.toggled.connect(self.set_wipe_mode)
         self.chk_wipe_follow_left.toggled.connect(self._on_wipe_follow_left_toggled)
         self.slider_wipe_left.valueChanged.connect(self._on_wipe_left_slider_changed)
         self.chk_wipe_follow_right.toggled.connect(self._on_wipe_follow_right_toggled)
         self.slider_wipe_right.valueChanged.connect(self._on_wipe_right_slider_changed)
-        self.combo_wipe_left_kind.currentIndexChanged.connect(self._on_wipe_left_kind_changed)
+        self.combo_wipe_left.currentIndexChanged.connect(self._on_wipe_left_changed)
 
         self.lbl_source_img.enterPreview.connect(self._on_enter_source_preview)
         self.lbl_source_img.leavePreview.connect(self._on_leave_source_preview)
@@ -4413,41 +4413,68 @@ class OpenFocus(QMainWindow):
         self.slider_wipe_right.blockSignals(False)
 
     def _wipe_left_is_output(self) -> bool:
-        combo = getattr(self, "combo_wipe_left_kind", None)
-        return combo is not None and combo.currentData() == "output"
+        """True when side A shows an output rather than a source frame."""
+        combo = getattr(self, "combo_wipe_left", None)
+        return combo is not None and combo.currentIndex() > 0
 
     def _wipe_output_count(self) -> int:
         return len(self.fusion_results) or len(self.registration_results)
 
-    def _on_wipe_left_kind_changed(self, _index: int) -> None:
-        """Switch side A between a source frame of B's output and any output.
+    def _wipe_output_key(self, row: int):
+        """Stable identity of an Output-list row, so A keeps its output when
+        new renders are inserted above it."""
+        record = self.output_manager.record_for_row(row) if self.fusion_results else None
+        output_id = getattr(record, "output_id", None)
+        return output_id if output_id is not None else f"row:{row}"
 
-        Each kind keeps its own slider position; an output on A starts on a
-        different output than B shows.
-        """
+    def _wipe_output_name(self, row: int) -> str:
+        item = self.output_list.item(row) if hasattr(self, "output_list") else None
+        name = item.text().strip() if item is not None else ""
+        return name or trans.t("wipe_result_fmt").format(row + 1)
+
+    def _sync_wipe_left_outputs(self) -> None:
+        """List the outputs, by name, after "Source frame" in A's dropdown."""
+        combo = getattr(self, "combo_wipe_left", None)
+        if combo is None:
+            return
+        count = self._wipe_output_count()
+        entries = [(self._wipe_output_key(row), self._wipe_output_name(row))
+                   for row in range(count)]
+        if entries == [(combo.itemData(i), combo.itemText(i)) for i in range(1, combo.count())]:
+            return
+        selected = combo.currentData() if combo.currentIndex() > 0 else None
+        with QSignalBlocker(combo):
+            while combo.count() > 1:
+                combo.removeItem(1)
+            for key, name in entries:
+                combo.addItem(name, key)
+                combo.setItemData(combo.count() - 1, name, Qt.ItemDataRole.ToolTipRole)
+            index = combo.findData(selected) if selected is not None else 0
+            if index < 0:
+                # A's output was removed: show another output than B, if any.
+                right = self._wipe_output_key(self._wipe_right_index())
+                index = next((i for i in range(1, combo.count())
+                              if combo.itemData(i) != right), 0)
+            combo.setCurrentIndex(index)
+        self._show_wipe_left_mode()
+
+    def _show_wipe_left_mode(self) -> None:
+        """A source frame needs the follow box and frame slider; an output is
+        picked by name in the dropdown, which then takes the whole row."""
         output = self._wipe_left_is_output()
-        positions = self.__dict__.setdefault("_wipe_left_positions", {})
-        positions["output" if not output else "source"] = self.slider_wipe_left.value()
-        if output and "output" not in positions:
-            count = self._wipe_output_count()
-            right = self._wipe_right_index()
-            positions["output"] = right + 1 if right + 1 < count else max(0, right - 1)
-        self.chk_wipe_follow_left.setVisible(not output)
-        self._wipe_left_output_id = None
+        for widget in (self.chk_wipe_follow_left, self.slider_wipe_left,
+                       self.lbl_wipe_left_index):
+            widget.setVisible(not output)
+
+    def _on_wipe_left_changed(self, _index: int) -> None:
+        self._show_wipe_left_mode()
         self._setup_wipe_left_slider()
-        self.slider_wipe_left.blockSignals(True)
-        self.slider_wipe_left.setValue(positions.get("output" if output else "source", 0))
-        self.slider_wipe_left.blockSignals(False)
         if self.wipe_active:
             self._update_wipe_images()
 
     def _setup_wipe_left_slider(self) -> None:
+        self._sync_wipe_left_outputs()
         if self._wipe_left_is_output():
-            count = self._wipe_output_count()
-            self.slider_wipe_left.blockSignals(True)
-            self.slider_wipe_left.setRange(0, max(0, count - 1))
-            self.slider_wipe_left.setEnabled(count > 0)
-            self.slider_wipe_left.blockSignals(False)
             return
         record = self._wipe_record()
         context = record.context if record is not None else None
@@ -4478,9 +4505,8 @@ class OpenFocus(QMainWindow):
         if not self.wipe_active:
             return
         if self._wipe_left_is_output():
-            self._wipe_left_output_id = None  # the user picked this row
-        else:
-            self.lbl_wipe_left_index.setText(trans.t("wipe_frame_fmt").format(value + 1))
+            return  # the slider is hidden; A's output comes from the dropdown
+        self.lbl_wipe_left_index.setText(trans.t("wipe_frame_fmt").format(value + 1))
         self._update_wipe_images()
 
     def _on_wipe_follow_right_toggled(self, checked: bool) -> None:
@@ -4585,8 +4611,9 @@ class OpenFocus(QMainWindow):
     def _wipe_output_title(self, index: int) -> str:
         """``Result n: name`` so both sides say which output they show."""
         title = trans.t("wipe_result_fmt").format(index + 1)
-        item = self.output_list.item(index) if hasattr(self, "output_list") else None
-        name = item.text().strip() if item is not None else ""
+        name = self._wipe_output_name(index)
+        if name == title:
+            return title
         if len(name) > 40:
             name = f"{name[:17]}…{name[-22:]}"
         return f"{title}: {name}" if name else title
@@ -4687,22 +4714,10 @@ class OpenFocus(QMainWindow):
         self.lbl_wipe_right_index.setText(right_title)
 
     def _wipe_left_output_row(self) -> int:
-        """A's output row; A stays on its output when new renders shift the rows."""
-        row = self.slider_wipe_left.value()
-        wanted = getattr(self, "_wipe_left_output_id", None)
-        if wanted is not None and self.fusion_results:
-            for candidate in range(self.output_list.count()):
-                record = self.output_manager.record_for_row(candidate)
-                if record is not None and getattr(record, "output_id", None) == wanted:
-                    row = candidate
-                    break
-            if row != self.slider_wipe_left.value():
-                self.slider_wipe_left.blockSignals(True)
-                self.slider_wipe_left.setValue(row)
-                self.slider_wipe_left.blockSignals(False)
-        record = self.output_manager.record_for_row(row) if self.fusion_results else None
-        self._wipe_left_output_id = getattr(record, "output_id", None)
-        return row
+        """Output-list row of the output chosen for A, or -1."""
+        wanted = self.combo_wipe_left.currentData()
+        return next((row for row in range(self._wipe_output_count())
+                     if self._wipe_output_key(row) == wanted), -1)
 
     def _update_wipe_output_images(self) -> None:
         """Side A shows an output: two renders share B's geometry when their
@@ -7058,9 +7073,7 @@ class OpenFocus(QMainWindow):
             self.btn_wipe.setText(trans.t('btn_wipe'))
             self.btn_wipe.setToolTip(trans.t('wipe_hint') + '\n' + trans.t('wipe_peek_hint'))
             self.chk_wipe_follow_left.setText(trans.t('wipe_follow_source'))
-            from ui.image_panels import WIPE_LEFT_KINDS
-            for _index, (_kind, _key) in enumerate(WIPE_LEFT_KINDS):
-                self.combo_wipe_left_kind.setItemText(_index, trans.t(_key))
+            self.combo_wipe_left.setItemText(0, trans.t('wipe_kind_source'))
             self.chk_wipe_follow_right.setText(trans.t('wipe_follow_latest'))
         if 'usage_opt_in' in getattr(self, 'ui_objs', {}):
             self.ui_objs['usage_opt_in'].setToolTip(trans.t('usage_disclosure'))

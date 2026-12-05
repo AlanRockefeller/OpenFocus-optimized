@@ -913,7 +913,6 @@ PACK = {
     "wipe_hint": "Confronto A/B: trascina il divisore per confrontare, usa la rotella per lo zoom, doppio clic per reimpostare",
     "wipe_peek_hint": "Tieni premuto Spazio sulla vista per mostrare l'altro lato per intero; rilascia per tornare",
     "wipe_kind_source": "Fotogramma sorgente",
-    "wipe_kind_output": "Output",
     "wipe_sizes_differ": "A e B hanno dimensioni diverse; ciascuna è adattata separatamente.",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",
