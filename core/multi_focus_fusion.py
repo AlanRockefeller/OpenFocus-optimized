@@ -413,7 +413,8 @@ def _prepare_raw_prefetch_sources(
         omp_single = 2 if (h * w >= 30_000_000 and use_gpu) else 3 if use_gpu else 4
     else:
         max_depth = 2 if (h * w >= 30_000_000 and use_gpu) else 3
-        if requested_thread_count is not None:
+        # Zero selects automatic threads; only a positive count caps the depth.
+        if requested_thread_count:
             max_depth = min(max_depth, max(1, int(requested_thread_count)))
 
         budget = memory_budget_bytes()
