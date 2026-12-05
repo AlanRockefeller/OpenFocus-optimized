@@ -4,7 +4,8 @@ import cv2
 import numpy as np
 import pytest
 
-from core.background_fill import _apply_match_gains, _match_medians, _u16, recorded_range
+from core.background_fill import (_apply_match_gains, _match_medians, _sample_histograms, _u16,
+                                  recorded_range)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
@@ -24,6 +25,27 @@ def test_integer_matching_reproduces_float32_reference(dtype, layout):
     gains = np.array([0.8927963, 1.0018321, 1.2472357], np.float32)
     np.testing.assert_array_equal(_apply_match_gains(frame, gains), reference * gains)
 
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("layout", ["gray", "bgr"])
+def test_medians_from_a_superset_minus_its_outside_pixels_match_direct_counts(dtype, layout):
+    rng = np.random.default_rng(73)
+    shape = (263, 311) if layout == "gray" else (263, 311, 3)
+    image = rng.integers(0, np.iinfo(dtype).max, size=shape, dtype=dtype)
+    band = rng.random(shape[:2]) < 0.6
+    valid = np.ones(shape[:2], bool)
+    valid[:17] = False
+    valid[:, -29:] = False
+    sample = band & valid
+    count = np.count_nonzero(sample)
+    direct = _match_medians(image, sample, count)
+    subtracted = _match_medians(image, sample, count,
+                                superset=(_sample_histograms(image, band), band & ~valid))
+    np.testing.assert_array_equal(subtracted, direct)
+    reference = _u16(image).astype(np.float32)
+    reference = reference if reference.ndim == 3 else reference[..., None]
+    expected = [np.median(reference[..., min(c, reference.shape[2] - 1)][sample]) for c in range(3)]
+    np.testing.assert_array_equal(direct, expected)
 
 def test_range_reports_each_completed_frame_and_preserves_warp_fill():
     rng = np.random.default_rng(519)

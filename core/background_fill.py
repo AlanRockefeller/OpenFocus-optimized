@@ -1813,17 +1813,40 @@ def _u16(img: np.ndarray) -> np.ndarray:
     return np.clip(_to16f(img), 0, 65535).astype(np.uint16)
 
 
-def _match_medians(image, sample, count):
-    """Exact channel medians in uint16 intensity units on a nonempty mask."""
+def _sample_histograms(image, sample):
+    """Per-channel calcHist counts of the masked pixels, read from the mask's bounding box."""
+    levels = 256 if image.dtype == np.uint8 else 65536
+    channels = 1 if image.ndim == 2 else 3
+    x, y, w, h = cv2.boundingRect(sample.view(np.uint8))
+    if not w:
+        return [np.zeros((levels, 1), np.float32) for _ in range(channels)]
+    box = np.s_[y:y + h, x:x + w]
+    pixels, mask = image[box], sample[box].view(np.uint8)
+    return [cv2.calcHist([pixels], [c], mask, [levels], [0, levels]) for c in range(channels)]
+
+
+def _match_medians(image, sample, count, *, superset=None):
+    """Exact channel medians in uint16 intensity units on a nonempty mask.
+
+    superset, when given, is (counts, outside): _sample_histograms of a mask
+    that contains `sample`, and the pixels of that mask outside `sample`. The
+    histograms then come from subtracting the counts of `outside`, which is
+    exact while every count stays within float32's consecutive integers."""
     levels = 256 if image.dtype == np.uint8 else 65536
     result = np.empty(3, np.float32)
     channels = 1 if image.ndim == 2 else 3
+    hists = None
+    # calcHist returns float32 counts. Above its consecutive-integer
+    # limit, or for a tiny sample, partition the selected values instead.
+    if levels <= count <= 1 << 24:
+        if superset is not None:
+            counts, outside = superset
+            hists = [a - b for a, b in zip(counts, _sample_histograms(image, outside))]
+        else:
+            hists = _sample_histograms(image, sample)
     for c in range(channels):
-        # calcHist returns float32 counts. Above its consecutive-integer
-        # limit, or for a tiny sample, partition the selected values instead.
-        if levels <= count <= 1 << 24:
-            hist = cv2.calcHist([image], [c], sample.view(np.uint8), [levels], [0, levels])
-            cumulative = hist.cumsum(dtype=np.int64)
+        if hists is not None:
+            cumulative = hists[c].cumsum(dtype=np.int64)
             middle = cumulative.searchsorted(((count + 1) // 2, count // 2 + 1))
             result[c] = (middle[0] + middle[1]) * 0.5
         else:
@@ -2196,14 +2219,16 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
     band_count = np.count_nonzero(band)
     target_pixels = fused if fused.dtype == np.uint8 else fused16
     band_target = None
+    band_counts = None
     frame_gains = {}
 
     def matching_inputs(k, frame, mask):
-        nonlocal band_target
+        nonlocal band_target, band_counts
         if frame.dtype not in (np.uint8, np.uint16):
             frame = _u16(frame)
         if k not in frame_gains:
             sample, count = band, band_count
+            within_band = False
             if mask is not None:
                 sample = band & mask
                 count = np.count_nonzero(sample)
@@ -2212,12 +2237,22 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
                     count = np.count_nonzero(sample)
                 elif count == band_count:
                     sample = band
+                else:
+                    within_band = True
             if not count:
                 raise BackgroundFillError(f"frame {k + 1} has no valid background pixels")
             if sample is band:
                 if band_target is None:
                     band_target = _match_medians(target_pixels, band, band_count)
                 target = band_target
+            elif within_band and band_count <= 1 << 24:
+                # Each frame's alignment border removes only a few band
+                # pixels: subtract their counts from the band's instead of
+                # counting the rest of the band again.
+                if band_counts is None:
+                    band_counts = _sample_histograms(target_pixels, band)
+                target = _match_medians(target_pixels, sample, count,
+                                        superset=(band_counts, band & ~mask))
             else:
                 target = _match_medians(target_pixels, sample, count)
             medians = _match_medians(frame, sample, count)

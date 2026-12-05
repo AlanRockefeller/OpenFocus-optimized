@@ -192,14 +192,59 @@ def _alignment_valid_mask(image: np.ndarray, *, should_cancel=None) -> Optional[
     padded[0, :] = padded[-1, :] = 255
     padded[:, 0] = padded[:, -1] = 255
     zero = padded[1:-1, 1:-1]
-    if (color.ndim == 2 or color.shape[2] == 3) and color.dtype in (np.uint8, np.uint16, np.float32, np.float64):
-        cv2.inRange(color, (0,) * (1 if color.ndim == 2 else 3),
-                    (0,) * (1 if color.ndim == 2 else 3), dst=zero)
-    else:
-        zero[:] = (np.all(color == 0, axis=2) if color.ndim == 3 else color == 0) * 255
+    depth = _fill_wall_depth(color)
+    if depth is None:
+        _mark_black(color, zero)
+        cv2.floodFill(padded, None, (0, 0), 127, flags=8)
+        _check_cancel(should_cancel)
+        return zero != 127
+    # No black pixel on the rectangle outline `depth` pixels inside the edges,
+    # so the fill stops there: only the strips outside it need marking, and
+    # everything from the outline inwards is valid.
+    top, bottom, left, right = depth, height - depth, depth, width - depth
+    strips = (np.s_[:top], np.s_[bottom:], np.s_[top:bottom, :left], np.s_[top:bottom, right:])
+    for strip in strips:
+        _mark_black(color[strip], zero[strip])
+    zero[top, left:right] = zero[bottom - 1, left:right] = 0
+    zero[top:bottom, left] = zero[top:bottom, right - 1] = 0
     cv2.floodFill(padded, None, (0, 0), 127, flags=8)
     _check_cancel(should_cancel)
-    return zero != 127
+    valid = np.ones((height, width), np.bool_)
+    for strip in strips:
+        np.not_equal(zero[strip], 127, out=valid[strip])
+    return valid
+
+
+def _is_black(color):
+    return np.all(color == 0, axis=-1) if color.ndim == 3 else color == 0
+
+
+def _mark_black(color, dst):
+    """Write 255 where every channel is zero and 0 elsewhere."""
+    if (color.ndim == 2 or color.shape[2] == 3) and color.dtype in (np.uint8, np.uint16, np.float32, np.float64):
+        cv2.inRange(color, (0,) * (1 if color.ndim == 2 else 3),
+                    (0,) * (1 if color.ndim == 2 else 3), dst=dst)
+    else:
+        dst[:] = _is_black(color) * 255
+
+
+def _fill_wall_depth(color, first=32):
+    """Smallest tried depth whose inner rectangle outline has no black pixel.
+
+    A flood fill from the edges moves one row or column per step, so it must
+    cross that outline to reach anything inside it. Returns None when no tried
+    depth leaves an interior worth skipping."""
+    height, width = color.shape[:2]
+    depth = first
+    while 4 * depth <= min(height, width):
+        bottom, right = height - depth - 1, width - depth - 1
+        if not (_is_black(color[depth, depth:right + 1]).any()
+                or _is_black(color[bottom, depth:right + 1]).any()
+                or _is_black(color[depth + 1:bottom, depth]).any()
+                or _is_black(color[depth + 1:bottom, right]).any()):
+            return depth
+        depth *= 2
+    return None
 
 
 @dataclass(frozen=True)
