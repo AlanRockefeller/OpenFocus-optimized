@@ -1191,17 +1191,22 @@ class OpenFocus(QMainWindow):
         if etype == self._KEY_RELEASE:
             if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
                 wipe = getattr(self, 'wipe_widget', None)
-                if wipe is not None and wipe.end_peek():
-                    return True
+                peeked = wipe is not None and wipe.end_peek()
                 if hasattr(self, 'lbl_source_img') and self.lbl_source_img:
                     self.lbl_source_img.set_space_pressed(False)
                 if hasattr(self, 'lbl_result_img') and self.lbl_result_img:
                     self.lbl_result_img.set_space_pressed(False)
+                return peeked
             return False
 
         key = event.key()
         if key not in (Qt.Key.Key_Space, Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             return False
+        wipe = getattr(self, 'wipe_widget', None)
+        if key == Qt.Key.Key_Space and wipe is not None and wipe.peek_side():
+            # The held Space belongs to the Wipe peek until it is released,
+            # also after the pointer leaves the view.
+            return True
 
         # Never intercept keys meant for another window, modal/popup, or text input.
         if (not self.isActiveWindow()
@@ -1228,12 +1233,9 @@ class OpenFocus(QMainWindow):
             # Hold Space over Wipe: show the side the pointer is not over across
             # the whole view. Pointing at the view decides, even when a list has
             # the keyboard focus (the view itself never takes it).
-            wipe = getattr(self, 'wipe_widget', None)
-            if wipe is not None and wipe.isVisible() and wipe.underMouse():
-                if event.isAutoRepeat():
-                    return bool(wipe.peek_side())
-                if wipe.begin_peek():
-                    return True
+            if (wipe is not None and not event.isAutoRepeat() and wipe.isVisible()
+                    and wipe.underMouse() and wipe.begin_peek()):
+                return True
             if isinstance(focus, QAbstractItemView):
                 return False
             handled = False

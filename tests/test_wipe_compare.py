@@ -704,7 +704,8 @@ def test_wipe_peek_ends_when_it_no_longer_applies(qapp):
                 lambda: widget.set_comparison_enabled(True),
                 lambda: widget.set_images(widget._left_pixmap, widget._right_pixmap,
                                           independent=True),
-                lambda: QApplication.sendEvent(widget, QEvent(QEvent.Type.ActivationChange))):
+                # A child widget sees WindowDeactivate when its window loses focus.
+                lambda: QApplication.sendEvent(widget, QEvent(QEvent.Type.WindowDeactivate))):
         widget.set_images(_peek_widget()._left_pixmap, _peek_widget()._right_pixmap)
         widget.show()
         assert widget.begin_peek(QPointF(180, 110))
@@ -724,12 +725,22 @@ def test_held_space_over_wipe_peeks_and_release_returns(qapp):
         def isVisible(self):
             return True
 
+    class Canvas:
+        space = False
+        def set_space_pressed(self, pressed):
+            self.space = pressed
+        def isVisible(self):
+            return True
+        def underMouse(self):
+            return not wipe.hovered
+
     wipe = Wipe()
     wipe.resize(220, 220)
     source = _peek_widget()
     wipe.set_images(source._left_pixmap, source._right_pixmap)
+    canvas = Canvas()
     focus = QListWidget()  # a list keeps the focus; pointing at Wipe decides
-    host = SimpleNamespace(wipe_widget=wipe, lbl_source_img=None, lbl_result_img=None,
+    host = SimpleNamespace(wipe_widget=wipe, lbl_source_img=canvas, lbl_result_img=None,
                            _KEY_PRESS=QEvent.Type.KeyPress, _KEY_RELEASE=QEvent.Type.KeyRelease,
                            isActiveWindow=lambda: True, focusWidget=lambda: focus)
     event_filter = MethodType(OpenFocus.eventFilter, host)
@@ -746,9 +757,21 @@ def test_held_space_over_wipe_peeks_and_release_returns(qapp):
     assert wipe.peek_side() == side
     assert event_filter(None, key(QEvent.Type.KeyRelease))
     assert wipe.peek_side() == ""
-    # Not over Wipe: Space is left to the focused list.
+    # The pointer leaves Wipe mid-hold: repeats still belong to the peek,
+    # not to the canvas under the pointer or the focused list.
+    assert event_filter(None, key(QEvent.Type.KeyPress))
     wipe.hovered = False
+    assert event_filter(None, key(QEvent.Type.KeyPress, repeat=True))
+    assert not canvas.space and wipe.peek_side()
+    assert event_filter(None, key(QEvent.Type.KeyRelease))
+    assert wipe.peek_side() == "" and not canvas.space
+    # Not over Wipe: Space is left to the focused list (the list keeps the
+    # focus, so the canvas does not start panning either).
     assert not event_filter(None, key(QEvent.Type.KeyPress))
     assert wipe.peek_side() == ""
+    # A canvas Space-pan that started elsewhere still ends on release.
+    canvas.space = True
+    assert not event_filter(None, key(QEvent.Type.KeyRelease))
+    assert not canvas.space
     wipe.close()
     source.close()

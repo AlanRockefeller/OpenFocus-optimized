@@ -290,7 +290,7 @@ class WipeCompareWidget(QWidget):
         if event.type() in (QEvent.Type.Polish, QEvent.Type.StyleChange):
             # The stylesheet can clear this flag, but paintEvent fills the canvas.
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        elif event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+        elif event.type() == QEvent.Type.WindowDeactivate:
             # The Space release goes to another window after a switch.
             self.end_peek()
         return handled
