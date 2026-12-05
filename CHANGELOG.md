@@ -34,6 +34,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame preparation took 68 s instead of 87 s, with identical output.
 
 ### Fixed
+- Auto background no longer stops with "partition array is read-only" under
+  NumPy 1.x when only a small background area is left for brightness matching
+  and the aligned frames are read-only memory maps.
 - Loading JPEG frames no longer fails with "jpeg8_decode() got an unexpected
   keyword argument 'scale'" when the installed imagecodecs cannot decode JPEG
   at reduced scale; previews fall back to Pillow.
