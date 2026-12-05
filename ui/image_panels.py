@@ -761,7 +761,7 @@ def create_result_panel() -> ResultPanel:
     wipe_btn = QPushButton(trans.t('btn_wipe'))
     wipe_btn.setObjectName("panelToggle")
     wipe_btn.setCheckable(True)
-    wipe_btn.setToolTip(trans.t('wipe_hint'))
+    wipe_btn.setToolTip(trans.t('wipe_hint') + '\n' + trans.t('wipe_peek_hint'))
     title_layout.addWidget(title)
     title_layout.addStretch()
     title_layout.addWidget(wipe_btn)

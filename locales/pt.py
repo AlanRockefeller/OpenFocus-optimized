@@ -911,6 +911,7 @@ PACK = {
     "tour_step6_shortcuts": "Atalhos: Ctrl+O Abrir pasta · Ctrl+S Salvar · Ctrl+E Comparar · Espaço Mover · Ctrl+Z Desfazer",
     "menu_drag_format_hint": "Formato de imagem usado ao arrastar resultados para fora do aplicativo",
     "wipe_hint": "Comparação cortina A/B: arraste o divisor para comparar, use a roda para zoom, clique duas vezes para redefinir",
+    "wipe_peek_hint": "Mantenha Espaço pressionado sobre a vista para mostrar o outro lado por inteiro; solte para voltar",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",
     "wipe_opt_source_current": "Origem: quadro atual",

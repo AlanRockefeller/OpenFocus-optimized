@@ -621,3 +621,134 @@ def test_wipe_current_source_and_output_detail_keep_decorations(qapp, monkeypatc
     assert left[0] is pixels and all(left[1][k] is None for k in ('labels', 'scale_cfg', 'watermark_cfg'))
     assert right[1]['labels'] is None and right[1]['scale_cfg'] is None
     assert right[1]['watermark_cfg'] == mark
+
+
+def _peek_widget(**options):
+    from PyQt6.QtGui import QColor, QPixmap
+    left, right = QPixmap(100, 100), QPixmap(100, 100)
+    left.fill(QColor("red"))
+    right.fill(QColor("blue"))
+    widget = WipeCompareWidget()
+    widget.resize(220, 220)
+    widget.set_images(left, right, "A: left", "B: right", **options)
+    return widget
+
+
+def test_wipe_peek_flips_the_whole_view_in_place(qapp):
+    from PyQt6.QtCore import QPointF
+    widget = _peek_widget()
+    widget._zoom = 1.5
+    widget._pan = QPointF(6, -4)
+    widget._divider_ratio = 0.3
+    split = widget.grab()
+    assert _canvas_color(split, 40, 110).red() > 200
+    assert _canvas_color(split, 180, 110).blue() > 200
+
+    # Pointer over B: A fills the view.
+    assert widget.begin_peek(QPointF(180, 110))
+    assert widget.peek_side() == "left"
+    peek = widget.grab()
+    assert _canvas_color(peek, 40, 110).red() > 200
+    assert _canvas_color(peek, 180, 110).red() > 200
+    # Divider drag is off while peeking; panning still works.
+    assert not widget._near_divider(QPointF(widget._divider_x(), 110))
+    assert widget.end_peek() and widget.peek_side() == ""
+    assert not widget.end_peek()
+
+    # Pointer over A: B fills the view.
+    assert widget.begin_peek(QPointF(10, 110))
+    assert widget.peek_side() == "right"
+    peek = widget.grab()
+    assert _canvas_color(peek, 40, 110).blue() > 200
+    assert _canvas_color(peek, 180, 110).blue() > 200
+    widget.end_peek()
+
+    # Zoom, pan and divider are untouched: the split comes back as it was.
+    assert (widget._zoom, widget._pan, widget._divider_ratio) == (1.5, QPointF(6, -4), 0.3)
+    assert widget.grab().toImage() == split.toImage()
+    widget.close()
+
+
+def test_wipe_peek_keeps_the_hidden_sides_detail(qapp, monkeypatch):
+    from PyQt6.QtCore import QPointF
+    widget = _peek_widget()
+    released = []
+    # A side painted without needing detail releases a held viewport.
+    widget._right_regions.viewport = object()
+    monkeypatch.setattr(widget._right_regions, "release", lambda: released.append("right"))
+    widget.begin_peek(QPointF(180, 110))
+    widget.grab()
+    assert released == []
+    widget.close()
+
+
+@pytest.mark.parametrize("case", ["independent", "comparison off", "one image"])
+def test_wipe_peek_needs_two_images_in_one_geometry(qapp, case):
+    from PyQt6.QtCore import QPointF
+    widget = _peek_widget(independent=case == "independent")
+    if case == "comparison off":
+        widget.set_comparison_enabled(False)
+    elif case == "one image":
+        widget.set_images(None, widget._right_pixmap)
+    assert not widget.begin_peek(QPointF(180, 110))
+    assert widget.peek_side() == ""
+    widget.close()
+
+
+def test_wipe_peek_ends_when_it_no_longer_applies(qapp):
+    from PyQt6.QtCore import QEvent, QPointF
+    from PyQt6.QtWidgets import QApplication
+    widget = _peek_widget()
+    widget.show()
+    for end in (lambda: widget.hide(), lambda: widget.clear(),
+                lambda: widget.set_comparison_enabled(True),
+                lambda: widget.set_images(widget._left_pixmap, widget._right_pixmap,
+                                          independent=True),
+                lambda: QApplication.sendEvent(widget, QEvent(QEvent.Type.ActivationChange))):
+        widget.set_images(_peek_widget()._left_pixmap, _peek_widget()._right_pixmap)
+        widget.show()
+        assert widget.begin_peek(QPointF(180, 110))
+        end()
+        assert widget.peek_side() == "", end
+    widget.close()
+
+
+def test_held_space_over_wipe_peeks_and_release_returns(qapp):
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QKeyEvent
+
+    class Wipe(WipeCompareWidget):
+        hovered = True
+        def underMouse(self):
+            return self.hovered
+        def isVisible(self):
+            return True
+
+    wipe = Wipe()
+    wipe.resize(220, 220)
+    source = _peek_widget()
+    wipe.set_images(source._left_pixmap, source._right_pixmap)
+    focus = QListWidget()  # a list keeps the focus; pointing at Wipe decides
+    host = SimpleNamespace(wipe_widget=wipe, lbl_source_img=None, lbl_result_img=None,
+                           _KEY_PRESS=QEvent.Type.KeyPress, _KEY_RELEASE=QEvent.Type.KeyRelease,
+                           isActiveWindow=lambda: True, focusWidget=lambda: focus)
+    event_filter = MethodType(OpenFocus.eventFilter, host)
+
+    def key(kind, repeat=False):
+        return QKeyEvent(kind, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, "", repeat)
+
+    assert event_filter(None, key(QEvent.Type.KeyPress))
+    side = wipe.peek_side()
+    assert side
+    assert event_filter(None, key(QEvent.Type.KeyPress, repeat=True))
+    assert wipe.peek_side() == side
+    assert not event_filter(None, key(QEvent.Type.KeyRelease, repeat=True))
+    assert wipe.peek_side() == side
+    assert event_filter(None, key(QEvent.Type.KeyRelease))
+    assert wipe.peek_side() == ""
+    # Not over Wipe: Space is left to the focused list.
+    wipe.hovered = False
+    assert not event_filter(None, key(QEvent.Type.KeyPress))
+    assert wipe.peek_side() == ""
+    wipe.close()
+    source.close()

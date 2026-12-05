@@ -911,6 +911,7 @@ PACK = {
     "tour_step6_shortcuts": "Sneltoetsen: Ctrl+O Map openen · Ctrl+S Opslaan · Ctrl+E Vegen · Spatie Pannen · Ctrl+Z Ongedaan maken",
     "menu_drag_format_hint": "Beeldformaat dat wordt gebruikt als je resultaten uit de app sleept",
     "wipe_hint": "A/B-vegvergelijking: sleep de scheiding om te vergelijken, scrollwiel om te zoomen, dubbelklik om te resetten",
+    "wipe_peek_hint": "Houd Spatie ingedrukt boven de weergave om de andere kant volledig te tonen; loslaten om terug te keren",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",
     "wipe_opt_source_current": "Bron: huidig frame",

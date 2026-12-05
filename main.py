@@ -1190,6 +1190,9 @@ class OpenFocus(QMainWindow):
             return False
         if etype == self._KEY_RELEASE:
             if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+                wipe = getattr(self, 'wipe_widget', None)
+                if wipe is not None and wipe.end_peek():
+                    return True
                 if hasattr(self, 'lbl_source_img') and self.lbl_source_img:
                     self.lbl_source_img.set_space_pressed(False)
                 if hasattr(self, 'lbl_result_img') and self.lbl_result_img:
@@ -1222,6 +1225,15 @@ class OpenFocus(QMainWindow):
                         return True
 
         if key == Qt.Key.Key_Space:
+            # Hold Space over Wipe: show the side the pointer is not over across
+            # the whole view. Pointing at the view decides, even when a list has
+            # the keyboard focus (the view itself never takes it).
+            wipe = getattr(self, 'wipe_widget', None)
+            if wipe is not None and wipe.isVisible() and wipe.underMouse():
+                if event.isAutoRepeat():
+                    return bool(wipe.peek_side())
+                if wipe.begin_peek():
+                    return True
             if isinstance(focus, QAbstractItemView):
                 return False
             handled = False
@@ -6927,7 +6939,7 @@ class OpenFocus(QMainWindow):
         # Wipe controls are created outside ui_objs; retranslate them here
         if hasattr(self, 'btn_wipe'):
             self.btn_wipe.setText(trans.t('btn_wipe'))
-            self.btn_wipe.setToolTip(trans.t('wipe_hint'))
+            self.btn_wipe.setToolTip(trans.t('wipe_hint') + '\n' + trans.t('wipe_peek_hint'))
             self.chk_wipe_follow_left.setText(trans.t('wipe_follow_source'))
             self.chk_wipe_follow_right.setText(trans.t('wipe_follow_latest'))
         if 'usage_opt_in' in getattr(self, 'ui_objs', {}):

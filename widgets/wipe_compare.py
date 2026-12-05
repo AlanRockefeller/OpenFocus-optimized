@@ -2,14 +2,17 @@
 
 Both images share the same zoom/pan transform, so misalignments across the
 divider are directly visible. Wheel zooms around the cursor, dragging pans,
-dragging the divider (or the handle) changes the split position.
+dragging the divider (or the handle) changes the split position. A peek
+(``begin_peek``/``end_peek``, held Space in the main window) shows the side
+the pointer is not over across the whole view, so the same pixels flip
+between A and B in place.
 """
 from itertools import chain
 import math
 from typing import Optional
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QWidget
 
 DIVIDER_HIT_RADIUS = 10
@@ -141,6 +144,7 @@ class WipeCompareWidget(QWidget):
         self._left_title: str = ""
         self._right_title: str = ""
         self._divider_ratio: float = 0.5  # divider x as a fraction of widget width
+        self._peek: str = ""  # "", "left", "right": side shown across the whole view
         self._zoom: float = 1.0
         self._pan = QPointF(0, 0)
         self._drag_mode: str = ""  # "", "divider", "pan"
@@ -200,12 +204,15 @@ class WipeCompareWidget(QWidget):
         self._right_size = right_size
         self._independent = independent
         self._notice = notice
+        if self._peek and not self._can_peek():
+            self._peek = ""
         self._clamp_pan()
         self.update()
 
     def set_comparison_enabled(self, enabled: bool) -> None:
         """Switch between the adjusted image and the draggable comparison."""
         self._comparison_enabled = bool(enabled)
+        self._peek = ""
         if not enabled:
             self._left_regions.release()
         self._drag_mode = ""
@@ -222,8 +229,46 @@ class WipeCompareWidget(QWidget):
     def has_images(self) -> bool:
         return self._left_pixmap is not None and self._right_pixmap is not None
 
+    # --- peek ---
+
+    def _can_peek(self) -> bool:
+        # Independent sides are fitted to their own halves; across the whole
+        # view they would be re-fitted and the pixels would move.
+        return self._comparison_enabled and not self._independent and self.has_images()
+
+    def peek_side(self) -> str:
+        """The side shown across the whole view: "", "left" or "right"."""
+        return self._peek
+
+    def begin_peek(self, pos: Optional[QPointF] = None) -> bool:
+        """Show the side the pointer is not over across the whole view.
+
+        Zoom, pan and the divider are kept, so ``end_peek`` returns to the
+        same split. Returns False when there is nothing to flip.
+        """
+        if self._peek:
+            return True
+        if not self._can_peek():
+            return False
+        if pos is None:
+            pos = QPointF(self.mapFromGlobal(QCursor.pos()))
+        self._peek = "right" if pos.x() < self._divider_x() else "left"
+        if self._drag_mode == "divider":
+            self._drag_mode = ""
+            self.unsetCursor()
+        self.update()
+        return True
+
+    def end_peek(self) -> bool:
+        if not self._peek:
+            return False
+        self._peek = ""
+        self.update()
+        return True
+
     def clear(self) -> None:
         self.cancel_regions()
+        self._peek = ""
         self._left_pixmap = None
         self._right_pixmap = None
         self._left_title = ""
@@ -245,10 +290,14 @@ class WipeCompareWidget(QWidget):
         if event.type() in (QEvent.Type.Polish, QEvent.Type.StyleChange):
             # The stylesheet can clear this flag, but paintEvent fills the canvas.
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        elif event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            # The Space release goes to another window after a switch.
+            self.end_peek()
         return handled
 
     def hideEvent(self, event):
         self._detail_timer.stop()
+        self._peek = ""
         self._drag_mode = ""
         self.unsetCursor()
         self._interactive_detail = False
@@ -315,6 +364,10 @@ class WipeCompareWidget(QWidget):
     def _regions(self):
         if not self._comparison_enabled:
             return ((self._right_pixmap, (0, 0), self._right_size, self.rect()),)
+        if self._peek == "left":
+            return ((self._left_pixmap, self._left_offset, self._left_size, self.rect()),)
+        if self._peek == "right":
+            return ((self._right_pixmap, (0, 0), self._right_size, self.rect()),)
         divider = int(self._divider_x())
         return ((self._left_pixmap, self._left_offset, self._left_size,
                  QRect(0, 0, divider, self.height())),
@@ -376,8 +429,14 @@ class WipeCompareWidget(QWidget):
             return
 
         divider_x = self._divider_x()
-        sides = ((self._left_regions, self._right_regions) if self._comparison_enabled
-                 else (self._right_regions,))
+        # A peek paints one side and leaves the other's detail tiles in place,
+        # so the split comes back sharp.
+        if self._peek:
+            sides = (self._left_regions if self._peek == "left" else self._right_regions,)
+        elif self._comparison_enabled:
+            sides = (self._left_regions, self._right_regions)
+        else:
+            sides = (self._right_regions,)
         statuses = []
         for side, (pixmap, offset, size, clip_rect) in zip(sides, self._regions()):
             image_rect = self._image_rect(pixmap, offset, size, clip_rect)
@@ -397,7 +456,10 @@ class WipeCompareWidget(QWidget):
                 statuses.append(f'{prefix}: {message}')
             painter.restore()
 
-        if self._comparison_enabled and self.has_images():
+        if self._peek:
+            self._draw_title_chip(painter, self._left_title if self._peek == "left"
+                                  else self._right_title, left=self._peek == "left")
+        elif self._comparison_enabled and self.has_images():
             # A dark outline keeps the divider visible over both light and dark images.
             painter.setPen(QPen(QColor(0, 0, 0, 170), 4))
             painter.drawLine(QPointF(divider_x, 0), QPointF(divider_x, self.height()))
@@ -413,7 +475,9 @@ class WipeCompareWidget(QWidget):
                 painter.drawLine(tip, QPointF(divider_x + direction * 3, handle_y - 3))
                 painter.drawLine(tip, QPointF(divider_x + direction * 3, handle_y + 3))
             self._draw_title_chip(painter, self._left_title, left=True)
-        self._draw_title_chip(painter, self._right_title, left=False)
+            self._draw_title_chip(painter, self._right_title, left=False)
+        else:
+            self._draw_title_chip(painter, self._right_title, left=False)
         notice = '\n'.join(filter(None, [self._notice, *statuses]))
         if notice:
             flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
@@ -493,7 +557,7 @@ class WipeCompareWidget(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position()
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._comparison_enabled and abs(pos.x() - self._divider_x()) <= DIVIDER_HIT_RADIUS:
+            if self._near_divider(pos):
                 self._drag_mode = "divider"
                 self._last_pos = pos
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -510,12 +574,13 @@ class WipeCompareWidget(QWidget):
             if self._drag_mode == "pan":
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
         else:
-            near_divider = (self._comparison_enabled
-                            and abs(pos.x() - self._divider_x()) <= DIVIDER_HIT_RADIUS)
-            self.setCursor(
-                Qt.CursorShape.SizeHorCursor if near_divider else Qt.CursorShape.OpenHandCursor
-            )
+            self.setCursor(Qt.CursorShape.SizeHorCursor if self._near_divider(pos)
+                           else Qt.CursorShape.OpenHandCursor)
         super().mouseMoveEvent(event)
+
+    def _near_divider(self, pos: QPointF) -> bool:
+        return (self._comparison_enabled and not self._peek
+                and abs(pos.x() - self._divider_x()) <= DIVIDER_HIT_RADIUS)
 
     def _drag_to(self, pos: QPointF) -> None:
         if self._drag_mode == "divider":
@@ -546,12 +611,8 @@ class WipeCompareWidget(QWidget):
             self._flush_detail_requests()
         elif self._drag_mode:
             return super().mouseReleaseEvent(event)
-        pos = event.position()
-        near_divider = (self._comparison_enabled
-                        and abs(pos.x() - self._divider_x()) <= DIVIDER_HIT_RADIUS)
-        self.setCursor(
-            Qt.CursorShape.SizeHorCursor if near_divider else Qt.CursorShape.OpenHandCursor
-        )
+        self.setCursor(Qt.CursorShape.SizeHorCursor if self._near_divider(event.position())
+                       else Qt.CursorShape.OpenHandCursor)
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802

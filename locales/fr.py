@@ -911,6 +911,7 @@ PACK = {
     "tour_step6_shortcuts": "Raccourcis : Ctrl+O Ouvrir · Ctrl+S Enregistrer · Ctrl+E Comparer · Espace Déplacer · Ctrl+Z Annuler",
     "menu_drag_format_hint": "Format d'image utilisé lors du glisser-déposer des résultats hors de l'application",
     "wipe_hint": "Comparaison A/B par balayage : faites glisser le séparateur pour comparer, molette pour zoomer, double-clic pour réinitialiser",
+    "wipe_peek_hint": "Maintenez Espace au-dessus de la vue pour afficher l'autre côté en entier ; relâchez pour revenir",
     "wipe_side_a": "A :",
     "wipe_side_b": "B :",
     "wipe_opt_source_current": "Source : image actuelle",

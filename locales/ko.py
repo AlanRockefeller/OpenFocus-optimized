@@ -911,6 +911,7 @@ PACK = {
     "tour_step6_shortcuts": "단축키: Ctrl+O 폴더 열기 · Ctrl+S 저장 · Ctrl+E 비교 · Space 화면 이동 · Ctrl+Z 실행 취소",
     "menu_drag_format_hint": "앱에서 결과를 끌어낼 때 사용하는 이미지 형식",
     "wipe_hint": "A/B 와이프 비교: 구분선을 끌어 비교하고, 휠로 확대하며, 더블클릭으로 초기화",
+    "wipe_peek_hint": "보기 위에서 Space 키를 누르고 있으면 다른 쪽을 전체로 표시하고, 놓으면 돌아갑니다",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",
     "wipe_opt_source_current": "원본: 현재 프레임",

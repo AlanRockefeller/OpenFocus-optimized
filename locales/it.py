@@ -911,6 +911,7 @@ PACK = {
     "tour_step6_shortcuts": "Scorciatoie: Ctrl+O Apri cartella · Ctrl+S Salva · Ctrl+E Confronta · Spazio Panoramica · Ctrl+Z Annulla",
     "menu_drag_format_hint": "Formato immagine usato quando si trascinano i risultati fuori dall'app",
     "wipe_hint": "Confronto A/B: trascina il divisore per confrontare, usa la rotella per lo zoom, doppio clic per reimpostare",
+    "wipe_peek_hint": "Tieni premuto Spazio sulla vista per mostrare l'altro lato per intero; rilascia per tornare",
     "wipe_side_a": "A:",
     "wipe_side_b": "B:",
     "wipe_opt_source_current": "Sorgente: frame corrente",
