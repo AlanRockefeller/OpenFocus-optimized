@@ -2141,8 +2141,13 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *,
     # the soft frame looks worse than the stack; the far frame keeps it.
     free = max(1.0 - float(sub_half.mean()), 1e-6)
     recorded_share = float(protected.mean() - sub_half.mean()) / free
+    # A scene the soft frame already finds ground-level (subject and recorded
+    # detail past `max_subject`) stays as stacked: judged with the far frame
+    # instead, a grass stack fell just under the limit and took the far
+    # frame, which darkened the gaps between the blades.
+    ground_level = float(protected.mean()) > max_subject
     if preset == "auto" and background_frame is None and recorded_share > AUTO_SHARP_SHARE \
-            and far_end != k_soft:
+            and far_end != k_soft and not ground_level:
         k_bg, used = far_end, "sharp"
         protected = protect(k_bg, gray_fused, gray_fused_median)
     fused_bg = gray_fused * (frame_medians[k_bg] / max(float(gray_fused_median), 1e-6))
