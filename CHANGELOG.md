@@ -26,6 +26,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 - With automatic threads, the default, methods A and C decode upcoming camera
   RAW frames ahead again instead of one frame at a time.
+- Auto background no longer stops with "partition array is read-only" under
+  NumPy 1.x when only a small background area is left for brightness matching
+  and the aligned frames are read-only memory maps.
 
 ## [2.1.6] - 2026-12-08
 
