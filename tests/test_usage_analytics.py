@@ -37,8 +37,10 @@ def setup(qapp, tmp_path, monkeypatch):
     return reporter, settings, calls, now
 
 
-@pytest.mark.parametrize("previous", [None, False])
+@pytest.mark.parametrize('previous', [None, True, False])
 def test_window_startup_respects_saved_reporting_preference(qapp, tmp_path, monkeypatch, previous):
+    from PyQt6.QtWidgets import QPushButton
+
     from main import OpenFocus
     from utils import settings_store
 
@@ -52,10 +54,16 @@ def test_window_startup_respects_saved_reporting_preference(qapp, tmp_path, monk
     window = OpenFocus()
     try:
         qapp.processEvents()
-        assert window.usage_analytics.enabled() is (previous is None)
+        expected_enabled = previous is not False
+        assert window.usage_analytics.enabled() is expected_enabled
         assert 'usage_opt_in' not in window.ui_objs
-        assert settings.contains(usage.ID_KEY) is (previous is None)
-        if previous is None:
+        assert not hasattr(window, '_usage_disclosure_button')
+        assert not any(
+            btn.property('controlId') == 'usage_disclosure'
+            for btn in window.statusBar().findChildren(QPushButton)
+        )
+        assert settings.contains(usage.ID_KEY) is expected_enabled
+        if expected_enabled:
             _wait_for(qapp, lambda: len(calls) == 1)
         else:
             assert not calls
@@ -64,6 +72,55 @@ def test_window_startup_respects_saved_reporting_preference(qapp, tmp_path, monk
         window.close()
         window.deleteLater()
         qapp.processEvents()
+
+
+def test_upgraded_profile_without_welcome_reports_default_on_without_status_button(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QPushButton
+
+    from main import OpenFocus
+    from utils import settings_store
+
+    settings = QSettings(str(tmp_path / 'upgraded-profile.ini'), QSettings.Format.IniFormat)
+    settings.setValue('ui/first_run_done', '1')
+    monkeypatch.setattr(settings_store, '_settings_singleton', settings)
+    monkeypatch.setattr(usage, '_platform', lambda: 'linux')
+    calls = []
+    monkeypatch.setattr(usage, '_send', lambda payload: calls.append(payload) or True)
+    window = OpenFocus()
+    try:
+        window.show()
+        qapp.processEvents()
+        assert not hasattr(window, '_usage_disclosure_button')
+        assert not any(
+            btn.property('controlId') == 'usage_disclosure'
+            for btn in window.statusBar().findChildren(QPushButton)
+        )
+        assert window.usage_analytics.enabled() is True
+        _wait_for(qapp, lambda: len(calls) == 1)
+        assert settings.contains(usage.ID_KEY)
+    finally:
+        window._force_quit = True
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_welcome_dialog_does_not_gate_usage_reporting(setup):
+    from PyQt6.QtWidgets import QWidget
+
+    from dialogs.welcome import WelcomeDialog
+
+    reporter, _settings, _calls, _now = setup
+    host = QWidget()
+    host.usage_analytics = reporter
+    welcome = WelcomeDialog(host, main_window=host)
+    try:
+        assert not hasattr(welcome, 'chk_usage')
+        assert reporter.enabled() is True
+    finally:
+        welcome.close()
+        reporter.shutdown()
+        host.deleteLater()
 
 
 def test_default_on_persists_identity_and_payload_is_minimal(setup):

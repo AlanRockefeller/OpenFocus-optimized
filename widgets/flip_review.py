@@ -376,6 +376,7 @@ class FlipCanvas(QWidget):
         self.current_cid = None
         self.selected_pin = None
         self.labels_visible = True
+        self.pins_visible = True
         self.help_visible = False
         self.pin_mode = False
         self._drag_from = None
@@ -459,7 +460,7 @@ class FlipCanvas(QWidget):
         level = self._choose_level()
         if level is not None and self.image_size is not None:
             self._paint_image(painter, level)
-            if self.labels_visible:
+            if self.labels_visible and self.pins_visible:
                 self._paint_pins(painter)
         elif self.message:
             painter.setPen(QColor(theme["textMuted"]))
@@ -616,7 +617,7 @@ class FlipCanvas(QWidget):
 
     # -- interaction --
     def pin_at(self, pos: QPointF) -> Optional[str]:
-        if not self.labels_visible:
+        if not (self.labels_visible and self.pins_visible):
             return None
         for pin in reversed(self.pins):
             x, y = self.to_logical(*self.view.image_to_view(pin["x"] + 0.5, pin["y"] + 0.5))
@@ -855,6 +856,12 @@ class ReviewPanel(QScrollArea):
         pin_buttons.addWidget(self.pin_add_button)
         pin_buttons.addWidget(self.pin_remove_button)
         pins_layout.addLayout(pin_buttons)
+        self.pins_hide_box = QCheckBox(text("pins_hide"))
+        self.pins_hide_box.setObjectName("flipReviewPinsHide")
+        self.pins_hide_box.setToolTip(text("pins_hide_tip"))
+        self.pins_hide_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.pins_hide_box.toggled.connect(lambda hide: viewer.set_pins_visible(not hide))
+        pins_layout.addWidget(self.pins_hide_box)
         layout.addWidget(pins_box)
 
         set_box = QGroupBox(text("set_comment"))
@@ -992,6 +999,9 @@ class ReviewPanel(QScrollArea):
         self.pin_add_button.blockSignals(True)
         self.pin_add_button.setChecked(viewer.canvas.pin_mode)
         self.pin_add_button.blockSignals(False)
+        self.pins_hide_box.blockSignals(True)
+        self.pins_hide_box.setChecked(not viewer.canvas.pins_visible)
+        self.pins_hide_box.blockSignals(False)
 
     def show_mismatch(self, message: Optional[str]) -> None:
         self.mismatch_box.setVisible(bool(message))
@@ -1539,6 +1549,9 @@ class FlipReviewViewer(QWidget):
             return None
         pid = self.record.add_pin(x, y, self.current_cid)
         self.set_pin_mode(False)
+        # A new pin is shown, even when the markers or all labels (H) were hidden.
+        self.canvas.labels_visible = True
+        self.set_pins_visible(True)
         self.selected_pin = pid
         self._record_changed()
         if not self.panel.isVisible():
@@ -1577,6 +1590,17 @@ class FlipReviewViewer(QWidget):
         self.panel.pin_add_button.setChecked(enabled)
         self.panel.pin_add_button.blockSignals(False)
         self.canvas.update()
+
+    def set_pins_visible(self, visible: bool) -> None:
+        """Show or hide the pin markers on the image; the pins themselves stay."""
+        self.canvas.pins_visible = bool(visible)
+        self.panel.pins_hide_box.blockSignals(True)
+        self.panel.pins_hide_box.setChecked(not self.canvas.pins_visible)
+        self.panel.pins_hide_box.blockSignals(False)
+        self.canvas.update()
+
+    def toggle_pins(self) -> None:
+        self.set_pins_visible(not self.canvas.pins_visible)
 
     def set_blind(self, enabled: bool) -> None:
         if self.record is None:
@@ -1751,7 +1775,10 @@ class FlipReviewViewer(QWidget):
         elif key == Qt.Key.Key_R:
             self.set_reference()
         elif key == Qt.Key.Key_P:
-            self.set_pin_mode(not self.canvas.pin_mode)
+            if shift:
+                self.toggle_pins()
+            else:
+                self.set_pin_mode(not self.canvas.pin_mode)
         elif key == Qt.Key.Key_N:
             self.toggle_panel()
         elif key == Qt.Key.Key_C:

@@ -148,7 +148,9 @@ Prawy panel zawiera parametry i listy:
 - **Ustawienia**: ustawienia zaawansowane (Ogólne, Fuzja, Rejestracja, Uruchamianie i aktualizacje), akceleracja GPU, motyw, język
 - **Pomoc**: Wyślij opinię (diagnostyka i logi), kontakt, przewodnik szybkiego startu, sprawdzanie aktualizacji i instalacja gotowej aktualizacji
 
-**Narzędzia → Połącz obrazy…** otwiera osobny obszar roboczy dla już pofuzjowanych obszarów mikroskopu i panoram fotograficznych; nie zmienia bieżącego stosu. Karta **Asystent projektu** grupuje import, wyrównywanie i punkty kontrolne, **Obrazy źródłowe** zawiera listę, siatkę i ręczne rozmieszczenie, a **Edytor panoramy** zawiera ustawienia szwów, mieszania, ekspozycji/koloru, wyjścia, odwzorowania, aparatu i HDR oraz nakładki podglądu. Użyj **Dodaj pliki…**, **Otwórz folder** lub **Dodaj wyniki…**, aby skopiować wybrane wyniki bieżącej sesji, albo przeciągnij pliki lub foldery na listę bądź obszar roboczy. Import folderu obejmuje tylko obsługiwane pliki bezpośrednio w nim, bez podfolderów. Import zachowuje naturalną kolejność nazw, pomija powtórzone ścieżki i dodaje każdą stronę wielostronicowego TIFF jako osobny obraz. Wybierz obraz i naciśnij Delete lub Backspace, aby usunąć go z obszaru roboczego bez kasowania pliku.
+Łączenie obrazów jest domyślnie wyłączone. Wybierz **Ustawienia → Ustawienia zaawansowane… → Ogólne → Włącz funkcje eksperymentalne** i kliknij **OK**.
+
+**Narzędzia → Połącz obrazy (funkcja eksperymentalna)** otwiera osobny obszar roboczy dla już pofuzjowanych obszarów mikroskopu i panoram fotograficznych; nie zmienia bieżącego stosu. Karta **Asystent projektu** grupuje import, wyrównywanie i punkty kontrolne, **Obrazy źródłowe** zawiera listę, siatkę i ręczne rozmieszczenie, a **Edytor panoramy** zawiera ustawienia szwów, mieszania, ekspozycji/koloru, wyjścia, odwzorowania, aparatu i HDR oraz nakładki podglądu. Użyj **Dodaj pliki…**, **Otwórz folder** lub **Dodaj wyniki…**, aby skopiować wybrane wyniki bieżącej sesji, albo przeciągnij pliki lub foldery na listę bądź obszar roboczy. Import folderu obejmuje tylko obsługiwane pliki bezpośrednio w nim, bez podfolderów. Import zachowuje naturalną kolejność nazw, pomija powtórzone ścieżki i dodaje każdą stronę wielostronicowego TIFF jako osobny obraz. Wybierz obraz i naciśnij Delete lub Backspace, aby usunąć go z obszaru roboczego bez kasowania pliku.
 
 **Wyrównaj automatycznie** szuka wspólnych cech na ograniczonych miniaturach (piksele zamaskowane i przezroczyste są pomijane) i dopasowuje każde połączone nakładanie. Tryb płaski szacuje obrót, skalę i przesunięcie; tryb panoramy dopasowuje też model aparatu i obiektywu. Obrazy bez wystarczającej liczby wspólnych cech pozostają oznaczone jako niedopasowane. W trybie płaskim przeciągnij je lub wpisz X/Y w pikselach, skalę w procentach i obrót w stopniach, także współrzędne wyliczone ze znanego stolika. Treść obrazu nie pozwala wywnioskować położenia obszaru bez cech i bez nakładania, a automatyczne dopasowanie nie jest kalibracją fizyczną. Dla zadeklarowanej siatki stolika ustaw wiersze, kolumny, kolejność zdjęć, kierunek, narożnik początkowy i szacowane nakładanie, a następnie naciśnij **Zastosuj pozycje siatki**. Liczba komórek musi równać się liczbie obrazów, a siatka działa tylko w trybie płaskim. Zmiana kontrolek nie przesuwa bieżących pozycji do chwili zastosowania, które je zastępuje i czyści połączenia dopasowania. Przed zapisem sprawdź każde nakładanie i dostosuj X/Y, skalę i obrót.
 
@@ -203,7 +205,7 @@ Szablon przetwarzania przenosi wyłącznie ustawienia, nigdy ścieżki do źród
 
 ### Stos demonstracyjny
 
-W oknie powitalnym jest przycisk **Wczytaj stos demonstracyjny**: sześć dołączonych zdjęć z prawdziwego stosu ostrości, dzięki czemu można od razu wypróbować cały przepływ bez własnych obrazów. Przydaje się też do sprawdzenia instalacji.
+Przycisk **Wczytaj stos demonstracyjny** w oknie powitalnym przy pierwszym użyciu pobiera 29 zdjęć z serii ostrości o rozdzielczości 2048 × 1536. Pobrane zdjęcia są dostępne offline.
 
 ### Krzywa ostrości
 
@@ -295,7 +297,7 @@ Kliknij **Sprawdź klatki** pod nagłówkiem listy źródeł, aby znaleźć sąs
 - **Powiększanie/zmniejszanie**: kółko nad źródłem lub wynikiem, również z wciśniętym `Ctrl`
 - **Lupa**: przytrzymaj lewy przycisk; kółko zmienia powiększenie, a `Ctrl` + kółko rozmiar kwadratu. Każdy panel pamięta własny rozmiar
 - **Dopasowanie do okna**: kliknij środkowym przyciskiem
-- **Przesuwanie**: przeciągnij prawym przyciskiem albo przytrzymaj Spację i przeciągnij lewym
+- Aby **przesunąć** dowolny z dwóch obrazów, przytrzymaj spację i przeciągnij lewym przyciskiem myszy. Obraz źródłowy można też przeciągać prawym przyciskiem. Kliknięcie obrazu wynikowego prawym przyciskiem otwiera jego menu.
 
 Dla dużych obrazów źródłowych lupa zaczyna od natywnego 100%; procent oznacza piksele urządzenia na piksel oryginału. Główny widok osiąga 800%. Stosy JPEG i RAW otwierają się z ograniczonymi podglądami, gdy są dostępne. Gdy potrzeba szczegółów, zadanie w tle wczytuje oryginalne piksele i przekazuje tylko widoczny obszar. Wybrany oryginał pozostaje dostępny do ponownego oglądania; zmiana lub wyczyszczenie źródła go zwalnia. Pierwsze dekodowanie nadal wymaga odpowiedniej ilości RAM i może trwać dłużej niż otwarcie podglądu.
 

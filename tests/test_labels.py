@@ -98,6 +98,91 @@ def edit_dialog(monkeypatch, manager, callback):
     manager.show_add_label_dialog()
 
 
+def test_label_preview_slider_links_controls_and_coalesces_scrubs(manager, monkeypatch):
+    from PyQt6.QtTest import QSignalSpy, QTest
+
+    window = manager.window
+    pixels = [np.full((120, 180, 3), value, np.uint8) for value in (24, 64, 128, 192)]
+    window.raw_images = pixels * 512
+    window.image_filenames = [f"frame-{i}.tif" for i in range(len(window.raw_images))]
+    window.image_source_paths = [f"/stack/{name}" for name in window.image_filenames]
+    window.current_display_index = 1
+    window.registration_results = pixels[:3]
+    window.current_result_index = 2
+    record = SimpleNamespace(output_id="output", image=pixels[0], label="Output", kind="fusion")
+    window.output_manager = SimpleNamespace(record_for_item=lambda item: item)
+    window.output_list = SimpleNamespace(currentItem=lambda: record)
+    manager.labels.add(caption())
+
+    def edit(dialog):
+        slider, spin = manager._preview_slider, manager._preview_index
+        total = len(window.raw_images)
+        layout = slider.parentWidget().layout()
+        assert layout.indexOf(slider) > layout.indexOf(manager.preview.parentWidget()) >= 0
+        assert slider.accessibleName() == trans.t("label_preview_frame")
+        assert (slider.value(), spin.value(), slider.maximum()) == (2, 2, total)
+        assert manager._preview_total.text() == f"/ {total}"
+
+        manager._range_mode.setCurrentIndex(manager._range_mode.findData("custom"))
+        manager.range_edit.setText(f"2-{total}")
+        rendered = []
+        set_preview = manager.preview.set_preview
+
+        def capture(frame, config, index, **kwargs):
+            rendered.append((kwargs["target"], index))
+            return set_preview(frame, config, index, **kwargs)
+
+        monkeypatch.setattr(manager.preview, "set_preview", capture)
+        timer = QSignalSpy(manager._preview_scrub_timer.timeout)
+        slider.setSliderDown(True)
+        slider.setSliderPosition(1)
+        assert spin.value() == 1 and not manager._preview_prev.isEnabled()
+        assert timer.wait(1000)
+        assert rendered == [("input", 0)]
+        assert manager.preview._rendered.toImage().pixelColor(0, 0).red() == 24
+        for frame in range(2, total + 1):
+            slider.setSliderPosition(frame)
+        assert spin.value() == total and not manager._preview_next.isEnabled()
+        assert rendered == [("input", 0)]
+        assert timer.wait(1000)
+        assert rendered == [("input", 0), ("input", total - 1)]
+        assert manager.preview._rendered.toImage().pixelColor(0, 0).red() == 192
+        slider.setSliderDown(False)
+
+        manager._preview_prev.click()
+        assert slider.value() == spin.value() == total - 1
+        spin.setValue(9)
+        manager._preview_next.click()
+        assert slider.value() == spin.value() == 10
+        assert rendered[-1] == ("input", 9)
+
+        slider.setValue(11)
+        manager.target_stack_combo.setCurrentIndex(manager.target_stack_combo.findData("registered"))
+        assert slider.value() == spin.value() == slider.maximum() == 3
+        assert manager._preview_total.text() == "/ 3"
+        assert rendered[-1] == ("registered", 2)
+        slider.setValue(1)
+        manager.target_stack_combo.setCurrentIndex(manager.target_stack_combo.findData("output"))
+        assert slider.value() == spin.value() == slider.maximum() == 1
+        assert manager._preview_total.text() == "/ 1"
+        assert not any(w.isEnabled() for w in (slider, spin, manager._preview_prev, manager._preview_next))
+        assert rendered[-1] == ("output", 0)
+        window.output_list.currentItem = lambda: None
+        manager._on_target_changed()
+        assert manager._preview_total.text() == "/ 0"
+        assert manager.preview._source is None
+        assert not manager._preview_scrub_timer.isActive()
+
+        manager.target_stack_combo.setCurrentIndex(manager.target_stack_combo.findData("input"))
+        slider.setValue(11)
+        assert manager._preview_scrub_timer.isActive()
+        dialog.reject()
+
+    edit_dialog(monkeypatch, manager, edit)
+    QTest.qWait(40)
+    assert manager._preview_slider is None
+
+
 def test_apply_commits_all_edits_once_before_closing(manager, monkeypatch):
     first = caption(text="first")
     manager.labels.add(first)
@@ -395,6 +480,17 @@ def test_label_preview_develops_linear_pixels_before_drawing(qapp):
     preview.deleteLater()
 
 
+def _wire_output(window, record, *, selected=True):
+    item = object()
+    state = [item if selected else None]
+    window.output_list = SimpleNamespace(currentItem=lambda: state[0], count=lambda: 1)
+    window.output_manager = SimpleNamespace(
+        record_for_item=lambda value: record if value is item else None,
+        record_for_row=lambda _row: record,
+    )
+    return item, state
+
+
 def _visible_preview_rgb(preview):
     pixmap = preview.pixmap()
     assert pixmap is not None and not pixmap.isNull()
@@ -428,12 +524,7 @@ def test_label_manager_preview_uses_each_sources_linear_metadata(manager, qapp,
         record_image, "historical",
         context=SimpleNamespace(linear_dng_metadata=record_meta,
                                 source_paths=()))
-    item = object()
-    manager.window.output_list = SimpleNamespace(currentItem=lambda: item,
-                                                 count=lambda: 1)
-    manager.window.output_manager = SimpleNamespace(
-        record_for_item=lambda selected: record if selected is item else None,
-        record_for_row=lambda _row: record)
+    _wire_output(manager.window, record)
     colors = {}
 
     def edit(_dialog):
@@ -482,12 +573,7 @@ def test_registered_preview_tracks_selected_history(manager, qapp, monkeypatch, 
     if mode == "context":
         record.linear_dng_metadata = None
     record.annotations_baked = mode == "baked"
-    item = object()
-    selected = [None]
-    manager.window.output_list = SimpleNamespace(currentItem=lambda: selected[0], count=lambda: 1)
-    manager.window.output_manager = SimpleNamespace(
-        record_for_item=lambda value: record if value is item else None,
-        record_for_row=lambda _row: record)
+    item, selected = _wire_output(manager.window, record, selected=False)
     colors = {}
 
     def edit(_dialog):
@@ -539,12 +625,7 @@ def test_label_manager_preview_does_not_develop_baked_output(manager, qapp,
         context=SimpleNamespace(linear_dng_metadata=metadata,
                                 source_paths=()))
     record.annotations_baked = True
-    item = object()
-    manager.window.output_list = SimpleNamespace(currentItem=lambda: item,
-                                                 count=lambda: 1)
-    manager.window.output_manager = SimpleNamespace(
-        record_for_item=lambda selected: record if selected is item else None,
-        record_for_row=lambda _row: record)
+    _wire_output(manager.window, record)
     colors = {}
 
     def edit(_dialog):
@@ -783,3 +864,27 @@ def test_pending_label_fit_uses_latest_edit_during_fusion(manager, qapp, monkeyp
         release.set()
         owner.join(2)
     assert manager.labels.get(label.label_id).config.format == 'original'
+
+
+@pytest.mark.parametrize("spec, idx, expected", [
+    ("All", 0, True), ("All", 99, True), ("", 5, True), (None, 5, True), ("all", 3, True),
+    ("3-7", 2, True), ("3-7", 6, True), ("3-7", 1, False), ("3-7", 7, False),
+    ("7-3", 2, True), ("7-3", 6, True), ("7-3", 1, False),
+    ("1,4,9", 0, True), ("1,4,9", 3, True), ("1,4,9", 8, True), ("1,4,9", 1, False),
+    ("1-3,7", 0, True), ("1-3,7", 6, True), ("1-3,7", 3, False),
+    ("abc", 5, False), ("x,y", 5, False),
+    ("2", 1, True), ("2", 0, False), ("2", 2, False),
+])
+def test_label_range_matching(spec, idx, expected):
+    assert bool(LabelAdder._index_in_range(spec, idx)) is expected
+
+
+def test_label_range_validation_and_all_flags():
+    parsed = parse_label_range("3-5,x")
+    assert not parsed.valid
+    assert parsed.error == "range_not_a_number"
+    assert not parsed.matches(2)
+    for spec in ("0", "-2", "1-0", "1,,3"):
+        assert not parse_label_range(spec).valid, spec
+    for spec in ("All", "", "all"):
+        assert parse_label_range(spec).all_frames

@@ -1,0 +1,24 @@
+# OpenFocus
+
+> OpenFocus is an open-source focus stacking application (Apache License 2.0) for desktop and command-line use. It aligns and combines photos or video frames taken at different focus distances into one all-in-focus image for macro photography, microscopy, and industrial inspection.
+
+OpenFocus includes 11 fusion methods (classical OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT, and neural StackMFF V1–V4), 5 alignment modes, interactive Live Preview, 16-bit end-to-end processing with OME-TIFF and ICC color management, calibrated 3D depth surfaces with interactive HTML5/OBJ/float32-TIFF export, per-frame exclusion masks, source-locked retouching, stack video export, batch/watch-folder processing, and a headless CLI on PyPI (`openfocus`) with reusable recipes.
+
+## Get OpenFocus
+
+- [Official website and desktop downloads](https://openfocus.top/#download)
+- [简体中文官网与下载](https://openfocus.top/zh/#download)
+- [OpenFocus CLI on PyPI](https://pypi.org/project/openfocus/)
+- [GitHub releases and release notes](https://github.com/Xinzhe99/OpenFocus/releases)
+
+## Documentation
+
+- [English user manual and CLI reference](https://raw.githubusercontent.com/Xinzhe99/OpenFocus/main/docs/USER_MANUAL_EN.md)
+- [简体中文用户手册](https://raw.githubusercontent.com/Xinzhe99/OpenFocus/main/docs/USER_MANUAL_ZH.md)
+- [Fusion methods](https://raw.githubusercontent.com/Xinzhe99/OpenFocus/main/docs/FUSION_METHODS.md)
+- [Privacy policy](https://openfocus.top/privacy/)
+
+## Source and support
+
+- [Source repository](https://github.com/Xinzhe99/OpenFocus)
+- [Issue tracker](https://github.com/Xinzhe99/OpenFocus/issues)

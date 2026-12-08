@@ -116,7 +116,7 @@ Na de installatie start je OpenFocus als volgt:
 2. **macOS**: open `OpenFocus.app` vanuit Programma's
 3. **Python-broncode**: voer `pip install -r requirements.txt` uit en start daarna `python main.py` in je geactiveerde omgeving
 
-De eerste start opent het welkomstvenster, waar je het thema kiest en de meegeleverde demostapel kunt laden. Een fris profiel gebruikt standaard het lichte thema; de keuze wordt onthouden.
+De eerste start opent het welkomstvenster, waar je het thema kiest en de demostapel kunt laden. Een fris profiel gebruikt standaard het lichte thema; de keuze wordt onthouden.
 
 ### Snelstartprocedure
 
@@ -166,7 +166,9 @@ De menubalk bovenaan biedt toegang tot alle functies:
 - **Instellingen**: geavanceerde instellingen (Algemeen, Fusie, Registratie, Opstarten en updates), GPU-versnelling, thema en taal
 - **Help**: snelstartgids, Feedback versturen (diagnostiek en logboeken), contact en updatecontrole
 
-**Extra → Afbeeldingen samenvoegen…** opent een aparte werkruimte voor al gefuseerde microscoopgebieden en camerapanorama's; de huidige stapel wordt niet gewijzigd. Het tabblad **Projectassistent** bundelt importeren, uitlijnen en controlepunten, **Bronafbeeldingen** bevat de lijst, het raster en handmatige plaatsing, **Panorama-editor** bevat naad-, meng-, belichtings-/kleur-, uitvoer-, projectie-, camera- en HDR-instellingen plus voorbeeldoverlays. Gebruik **Bestanden toevoegen…**, **Map openen** of **Resultaten toevoegen…** om gekozen resultaten van de huidige sessie te kopiëren, of sleep bestanden of mappen naar de lijst of het canvas. Mapimport bevat alleen ondersteunde bestanden direct in de map, geen submappen. Import volgt de natuurlijke bestandsnaamvolgorde, negeert dubbele paden en voegt elke pagina van een meerdelige TIFF als afzonderlijke afbeelding toe. Selecteer een afbeelding en druk op Delete of Backspace om deze uit de werkruimte te verwijderen zonder het bestand te wissen.
+Afbeeldingen samenvoegen is standaard uitgeschakeld. Selecteer **Instellingen → Geavanceerde instellingen… → Algemeen → Experimentele functies inschakelen** en klik op **OK**.
+
+**Extra → Afbeeldingen samenvoegen (experimenteel)** opent een aparte werkruimte voor al gefuseerde microscoopgebieden en camerapanorama's; de huidige stapel wordt niet gewijzigd. Het tabblad **Projectassistent** bundelt importeren, uitlijnen en controlepunten, **Bronafbeeldingen** bevat de lijst, het raster en handmatige plaatsing, **Panorama-editor** bevat naad-, meng-, belichtings-/kleur-, uitvoer-, projectie-, camera- en HDR-instellingen plus voorbeeldoverlays. Gebruik **Bestanden toevoegen…**, **Map openen** of **Resultaten toevoegen…** om gekozen resultaten van de huidige sessie te kopiëren, of sleep bestanden of mappen naar de lijst of het canvas. Mapimport bevat alleen ondersteunde bestanden direct in de map, geen submappen. Import volgt de natuurlijke bestandsnaamvolgorde, negeert dubbele paden en voegt elke pagina van een meerdelige TIFF als afzonderlijke afbeelding toe. Selecteer een afbeelding en druk op Delete of Backspace om deze uit de werkruimte te verwijderen zonder het bestand te wissen.
 
 **Automatisch uitlijnen** zoekt gedeelde kenmerken op begrensde miniaturen (gemaskeerde en transparante pixels worden genegeerd) en past elke verbonden overlap aan. De vlakke modus schat rotatie, schaal en translatie; de panoramamodus past ook het camera- en lensmodel aan. Afbeeldingen zonder genoeg gemeenschappelijke kenmerken blijven als niet-gekoppeld gemarkeerd. Sleep ze in de vlakke modus of voer X/Y in pixels, schaal in procenten en rotatie in graden in, inclusief coördinaten uit een bekend objecttafeltje. Beeldinhoud kan de positie van een kenmerkloos, niet-overlappend gebied niet afleiden, en automatische koppeling is geen fysieke kalibratie. Voor een opgegeven tafelraster stelt u rijen, kolommen, opnamevolgorde, richting, beginhoek en geschatte overlap in en drukt u op **Rasterposities toepassen**. Het celaantal moet gelijk zijn aan het aantal afbeeldingen en rasterplaatsing geldt alleen in de vlakke modus. Besturingselementen wijzigen verplaatst huidige posities niet vóór Toepassen, dat ze vervangt en koppelingsverbindingen wist. Controleer elke overlap en pas X/Y, schaal en rotatie aan vóór het opslaan.
 
@@ -220,7 +222,7 @@ Een verwerkingssjabloon bevat instellingen, nooit bronpaden. **Bestand → Verwe
 
 ### Demostapel
 
-Het welkomstvenster biedt **Demostapel laden**: zes meegeleverde voorbeeldfoto's uit een echte focusstapel, zodat je de volledige workflow meteen zonder eigen afbeeldingen kunt uitproberen. Ook handig om een installatie te controleren.
+**Demostapel laden** downloadt bij het eerste gebruik 29 foto's uit een focusreeks op 2048 × 1536. Daarna zijn de foto's offline beschikbaar.
 
 ### Scherptecurve
 
@@ -315,7 +317,7 @@ Klik onder de kop van de bronlijst op **Beelden controleren** om aangrenzende fr
 - **In-/uitzoomen**: muiswiel boven bron of resultaat, ook met `Ctrl` ingedrukt
 - **Loep**: houd de linkermuisknop vast; het wiel wijzigt de vergroting en `Ctrl` + wiel de grootte van het vierkant. Elk paneel onthoudt zijn eigen grootte
 - **Aan venster aanpassen**: klik met de middelste muisknop
-- **Pannen**: sleep met rechts of houd Spatie vast en sleep met links
+- Om een van beide afbeeldingen te **pannen**, houd je de spatiebalk ingedrukt en sleep je met de linkermuisknop. De bronafbeelding kun je ook verslepen met de rechtermuisknop. Klik met de rechtermuisknop op de resultaatafbeelding om het menu te openen.
 
 Bij grote bronafbeeldingen begint de loep op de oorspronkelijke 100%; het percentage geeft apparaatpixels per originele pixel aan. De hoofdweergave bereikt 800%. JPEG- en RAW-stapels openen waar mogelijk met begrensde voorvertoningen. Voor nadere inspectie laadt een achtergrondtaak de originele pixels en levert alleen het zichtbare gebied. Het geselecteerde origineel blijft beschikbaar voor herhaald bekijken; wisselen of wissen geeft het vrij. De eerste decodering vraagt nog steeds voldoende RAM en kan langer duren dan het openen van de voorvertoning.
 
