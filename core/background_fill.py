@@ -1078,15 +1078,36 @@ def _u16(img: np.ndarray) -> np.ndarray:
     return np.clip(_to16f(img), 0, 65535).astype(np.uint16)
 
 
-def _match_medians(image, sample, count):
-    """Exact channel medians in uint16 intensity units on a nonempty mask."""
+def _sample_histograms(image, sample):
+    """Per-channel calcHist counts of the masked pixels, read from the mask's bounding box."""
+    levels, channels = 256 if image.dtype == np.uint8 else 65536, 1 if image.ndim == 2 else 3
+    x, y, w, h = cv2.boundingRect(sample.view(np.uint8))
+    if not w:
+        return [np.zeros((levels, 1), np.float32) for _ in range(channels)]
+    pixels, mask = image[y:y + h, x:x + w], sample[y:y + h, x:x + w].view(np.uint8)
+    return [cv2.calcHist([pixels], [c], mask, [levels], [0, levels]) for c in range(channels)]
+
+
+def _match_medians(image, sample, count, *, superset=None):
+    """Exact channel medians in uint16 intensity units on a nonempty mask.
+
+    superset, when given, is (counts, outside): _sample_histograms of a mask
+    containing `sample`, and that mask's pixels outside `sample`. Subtracting
+    the counts of `outside` is exact while counts stay within float32's
+    consecutive integers."""
     levels = 256 if image.dtype == np.uint8 else 65536
     result = np.empty(3, np.float32)
     channels = 1 if image.ndim == 2 else 3
+    hists = None
+    if levels <= count <= 1 << 24:
+        if superset is not None:
+            counts, outside = superset
+            hists = [a - b for a, b in zip(counts, _sample_histograms(image, outside))]
+        else:
+            hists = _sample_histograms(image, sample)
     for c in range(channels):
-        if levels <= count <= 1 << 24:
-            hist = cv2.calcHist([image], [c], sample.view(np.uint8), [levels], [0, levels])
-            middle = hist.cumsum(dtype=np.int64).searchsorted(((count + 1) // 2, count // 2 + 1))
+        if hists is not None:
+            middle = hists[c].cumsum(dtype=np.int64).searchsorted(((count + 1) // 2, count // 2 + 1))
             result[c] = (middle[0] + middle[1]) * 0.5
         else:
             channel = image if image.ndim == 2 else image[..., c]
@@ -1353,23 +1374,31 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *, pres
     if band.sum() < _area(10000):
         band = dist > margin + feather
     band_count, target_pixels, band_target, frame_gains = np.count_nonzero(band), (fused if fused.dtype == np.uint8 else fused16), None, {}
+    band_counts = None
     def matching_inputs(k, frame, mask):
-        nonlocal band_target
+        nonlocal band_target, band_counts
         if frame.dtype not in (np.uint8, np.uint16):
             frame = _u16(frame)
         if k not in frame_gains:
-            sample, count = band, band_count
+            sample, count, within_band = band, band_count, False
             if mask is not None:
                 sample = band & mask
                 if (count := np.count_nonzero(sample)) < _area(64):
                     sample, count = (~sub) & mask, np.count_nonzero((~sub) & mask)
                 elif count == band_count:
                     sample = band
+                else:
+                    within_band = True
             if not count:
                 raise BackgroundFillError(f"frame {k + 1} has no valid background pixels")
             if sample is band:
                 band_target = band_target if band_target is not None else _match_medians(target_pixels, band, band_count)
                 target = band_target
+            elif within_band and band_count <= 1 << 24:
+                # A frame's alignment border removes only a few band pixels:
+                # subtract their counts from the band's instead of recounting.
+                band_counts = band_counts if band_counts is not None else _sample_histograms(target_pixels, band)
+                target = _match_medians(target_pixels, sample, count, superset=(band_counts, band & ~mask))
             else:
                 target = _match_medians(target_pixels, sample, count)
             medians = _match_medians(frame, sample, count)
