@@ -46,6 +46,14 @@ def _state(path):
     return state
 
 
+@pytest.fixture
+def saved_project(tmp_path):
+    doc, record, direct, _ = _session(tmp_path)
+    path = tmp_path / 'repair.ofproj'
+    retouch_project.save_retouch_project(doc, record, path)
+    return path, _state(path), direct
+
+
 def _asset(path, relative):
     return Path(str(path) + '.sources') / relative
 
@@ -97,6 +105,34 @@ def test_project_preserves_reusable_references_and_processed_source_geometry(tmp
     np.testing.assert_array_equal(restored.source_pixels(0), direct)
 
 
+def test_project_keeps_registered_source_coverage_after_materialization(tmp_path):
+    from core import registration
+    from core.render_context import build_render_context
+    from core.source_frames import process_frame
+
+    pixels = np.zeros((24, 32, 3), np.uint8)
+    pixels[8:16, 16:24] = 90
+    base = np.full_like(pixels, 190)
+    fingerprint = registration._perspective_source(pixels, pixels, None)
+    matrix = (1., 0., 4., 0., 1., 0., 0., 0., 1.)
+    frame = process_frame(pixels, registration.PerspectiveWarp(fingerprint, matrix, '<f8', (32, 24)))
+    context = build_render_context([frame], base, aligned=True)
+    doc = RetouchDocument(base, context)
+    _stroke(doc, 8, 10)
+    path = tmp_path / 'registered.ofproj'
+    retouch_project.save_retouch_project(doc, OutputRecord.create(base, 'stack.png', context=context), path)
+    state = _state(path)
+    assert 'asset' in state['frame_order'][0]
+
+    reopened, _, _ = retouch_project.load_retouch_project(path, state)
+    np.testing.assert_array_equal(reopened.result(), doc.result())
+    mask = reopened.mask_for(0)
+    assert not mask[:, :4].any() and mask[:, 4:].all()
+    assert not reopened.begin_stroke(3, 20)
+    _stroke(reopened, 8, 20)
+    assert tuple(reopened.result()[20, 8]) == (0, 0, 0)
+
+
 def test_retouch_project_round_trips_provenance_and_reuses_restored_source(tmp_path):
     from utils.standalone_retouch import load_standalone_retouch
 
@@ -133,11 +169,8 @@ def test_retouch_project_round_trips_provenance_and_reuses_restored_source(tmp_p
     assert saved['retouch_session']['context'] == state['retouch_session']['context']
 
 
-def test_retouch_project_accepts_legacy_context_without_provenance(tmp_path):
-    doc, record, direct, _ = _session(tmp_path)
-    path = tmp_path / 'repair.ofproj'
-    retouch_project.save_retouch_project(doc, record, path)
-    state = _state(path)
+def test_retouch_project_accepts_legacy_context_without_provenance(saved_project):
+    path, state, direct = saved_project
     metadata = state['retouch_session']['context']
     for key in ('parameters', 'source_indices', 'source_revision', 'source_content_revision',
                 'parent_output_id', 'created_at'):
@@ -154,22 +187,16 @@ def test_retouch_project_accepts_legacy_context_without_provenance(tmp_path):
     ('source_content_revision', '9'), ('parent_output_id', []), ('created_at', float('inf')),
     ('parameters', {'selected_retouch_sources': 'yes'}), ('parameters', {'strength': [float('nan')]}),
 ])
-def test_retouch_project_rejects_invalid_provenance(tmp_path, key, value):
-    doc, record, _, _ = _session(tmp_path)
-    path = tmp_path / 'repair.ofproj'
-    retouch_project.save_retouch_project(doc, record, path)
-    state = _state(path)
+def test_retouch_project_rejects_invalid_provenance(saved_project, key, value):
+    path, state, _ = saved_project
     state['retouch_session']['context'][key] = value
     with pytest.raises(ValueError, match='Invalid retouch project context'):
         retouch_project.validate_retouch_project_state(path, state)
 
 
 @pytest.mark.parametrize('part', ['base', 'frame', 'checkpoint'])
-def test_reopen_rejects_same_length_asset_corruption(tmp_path, part):
-    doc, record, _, _ = _session(tmp_path)
-    path = tmp_path / 'repair.ofproj'
-    retouch_project.save_retouch_project(doc, record, path)
-    state = _state(path)
+def test_reopen_rejects_same_length_asset_corruption(saved_project, part):
+    path, state, _ = saved_project
     payload = (state['frame_order'][1] if part == 'frame' else state['retouch_session'][part])
     asset = _asset(path, payload['asset'])
     with asset.open('r+b') as stream:
@@ -257,8 +284,8 @@ def _drive_workspace(qapp, window, enter, actions):
     assert visited, 'The retouch workspace did not open'
 
 
-@pytest.mark.parametrize('entry', ['file_menu', 'external_file'])
-def test_desktop_save_close_open_and_continue_brushing(qapp, tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize('entry, display_name', [('file_menu', 'Repaired stack'), ('external_file', '')])
+def test_desktop_save_close_open_and_continue_brushing(qapp, tmp_path, monkeypatch, entry, display_name):
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QMessageBox
@@ -271,6 +298,7 @@ def test_desktop_save_close_open_and_continue_brushing(qapp, tmp_path, monkeypat
     try:
         doc, record, _, _ = _session(tmp_path)
         del doc
+        record.display_name = display_name
         window.output_manager._publish_output_transaction(record)
         path = tmp_path / 'repair.ofproj'
         saved = {}
@@ -319,10 +347,18 @@ def test_desktop_save_close_open_and_continue_brushing(qapp, tmp_path, monkeypat
         _drive_workspace(qapp, window,
                          lambda: window.show_retouch_dialog(window.output_list.item(0)), save_workspace)
         assert str(path) in window.recent_projects
+        session = _state(path)['retouch_session']
+        assert session['label'] == record.label
+        if display_name:
+            assert session['display_name'] == display_name
+        else:
+            assert 'display_name' not in session
 
         def restore_workspace(dialog):
             assert dialog.lbl_unsaved.text() == ''
             assert dialog.btn_apply.isEnabled()
+            assert dialog.lbl_result_header.toolTip() == (display_name or record.label)
+            assert dialog.record.label == record.label
             np.testing.assert_array_equal(dialog.doc.base, record.image)
             np.testing.assert_array_equal(dialog.doc.result(), saved['current'])
             click(dialog.btn_redo)

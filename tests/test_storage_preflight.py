@@ -459,6 +459,70 @@ def test_small_render_never_prompts(window, fake_worker, monkeypatch):
     assert fake_worker.created[0].storage_directory is None
 
 
+@pytest.mark.parametrize('threads', [0, 7])
+def test_compute_preferences_from_menu_reach_normal_render(window, qapp, monkeypatch, threads):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QDialog
+    from core.render_process import RenderProcessWorker
+    from dialogs.advanced_settings import AdvancedSettingsDialog
+    from locales import trans
+    from ui.control_surface import find_action
+    from utils.settings_store import get_settings, load_window_settings
+
+    action = find_action(window, 'action_advanced_settings')
+    menu_actions = window.ui_objs['menu_settings'].actions()
+    assert action in menu_actions
+    assert all(item.objectName() not in {'action_thread_settings', 'action_ai_batch_settings'}
+               for item in menu_actions)
+
+    def edit_preferences(expected, new_values=None, accept=False):
+        seen = []
+
+        def interact():
+            dialog = qapp.activeModalWidget()
+            if not isinstance(dialog, AdvancedSettingsDialog):
+                if isinstance(dialog, QDialog):
+                    dialog.reject()
+                return
+            page = next(dialog.tabs.widget(i) for i in range(dialog.tabs.count())
+                        if dialog.tabs.tabText(i) == trans.t('group_fusion'))
+            dialog.tabs.setCurrentWidget(page)
+            spins = dialog.spin_threads, dialog.spin_batch_size
+            seen.append(tuple(spin.value() for spin in spins if page.isAncestorOf(spin)))
+            if new_values is not None:
+                for spin, value in zip(spins, new_values):
+                    spin.setValue(value)
+            (dialog._settings_ok if accept else dialog._settings_cancel).click()
+            if dialog.isVisible():
+                dialog.reject()
+
+        QTimer.singleShot(0, interact)
+        action.trigger()
+        assert seen == [expected]
+
+    settings = get_settings()
+    settings.setValue('rendering/thread_count', 3)
+    load_window_settings(window)
+    edit_preferences((3, 2), (threads, 5))
+    assert (window.thread_count, window.ai_batch_size) == (3, 2)
+    assert settings.value('rendering/thread_count', type=int) == 3
+    assert not settings.contains('rendering/ai_batch_size')
+    edit_preferences((3, 2), (threads, 5), accept=True)
+    assert settings.value('rendering/thread_count', type=int) == threads
+    assert settings.value('rendering/ai_batch_size', type=int) == 5
+
+    window.thread_count, window.ai_batch_size = 1, 1
+    load_window_settings(window)
+    edit_preferences((threads, 5))
+
+    # Stop at the worker launch boundary so the test needs no model or GPU.
+    started = []
+    monkeypatch.setattr(RenderProcessWorker, 'start', lambda worker: started.append(worker))
+    assert window.render_manager.start_render() == 'started'
+    worker, = started
+    assert (worker.thread_count, worker.ai_batch_size) == (threads, 5)
+
+
 @pytest.mark.parametrize('language', ['en', 'zh', 'ja', 'es', 'de', 'fr', 'ru', 'ko', 'pt', 'it', 'nl', 'pl'])
 def test_neutral_storage_warning_displays_localized_upper_bound(window, monkeypatch, language):
     from locales import trans
@@ -530,6 +594,38 @@ def test_delayed_storage_preflight_rejects_stale_or_cancelled_request(
     assert not fake_worker.created
     assert manager._pending_storage is None
     assert manager.last_state == ('cancelled' if change == 'cancel' else 'discarded')
+
+
+def test_queued_preflight_completion_is_discarded_when_window_is_destroyed(qapp, monkeypatch, tmp_path):
+    from controllers import render_manager
+    from tests.test_control_channel import _destroy_main_window, _new_main_window
+    from tests.test_substacks_and_stack_outputs import _load_substack_files, _set_combo_by_data
+
+    probes = []
+    monkeypatch.setattr(frame_storage, 'automatic_preflight_may_block', lambda: True)
+    monkeypatch.setattr(render_manager._StorageProbe, 'start', lambda probe, estimate: probes.append(probe))
+    window = _new_main_window(qapp, tmp_path, monkeypatch)
+    manager = window.render_manager
+    completions = []
+    try:
+        _load_substack_files(window, tmp_path / 'sources', 4)
+        _set_combo_by_data(window.combo_fusion, 'openfocus_b')
+        _set_combo_by_data(window.combo_align, 'none')
+        assert manager.start_render(interactive=False, confirmed=True) == 'preflight'
+        manager.set_storage_completion(completions.append)
+        probe, = probes
+        delete_later = window.deleteLater
+
+        def complete_before_deletion():
+            probe.completed.emit(_assessment('ok'))
+            delete_later()
+
+        # Queue the result after close() drains shutdown work, but before DeferredDelete.
+        monkeypatch.setattr(window, 'deleteLater', complete_before_deletion)
+    finally:
+        _destroy_main_window(qapp, window, shutdown_timeout=5)
+    assert completions == ['cancelled']
+    assert manager.last_storage_assessment is None
 
 
 def test_cpu_confirmation_is_not_repeated_after_storage_preflight(window, fake_worker, monkeypatch, qapp):

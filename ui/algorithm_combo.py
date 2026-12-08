@@ -1,13 +1,15 @@
-"""Shared fusion method families and dropdown presentation."""
+"""Shared alignment and fusion dropdown presentation."""
 import importlib.util
 
 from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, Qt
 from PyQt6.QtGui import QBrush, QFont, QPalette
-from PyQt6.QtWidgets import QComboBox, QToolTip
+from PyQt6.QtWidgets import QToolTip
 
-from core.algorithms import FUSION_DEFAULT, FUSION_FAMILY_ORDER, fusion_algorithms, get_fusion
-from core.experimental import (alignment_is_experimental, alignment_is_locked,
-                               experimental_enabled, legacy_enabled)
+from core.algorithms import (
+    CROP_ONLY_ALIGNMENT, FUSION_DEFAULT, FUSION_FAMILY_ORDER, fusion_algorithms, get_fusion,
+    registration_algorithms,
+)
+from core.experimental import alignment_is_legacy, alignment_lock_hint_key, experimental_enabled, legacy_enabled
 from locales import trans
 
 _FAMILY_LABEL_KEYS = {
@@ -25,12 +27,12 @@ class _LockedItemHint(QObject):
 
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.ToolTip):
-            position = event.position().toPoint() if hasattr(event, 'position') else event.pos()
-            index = self.combo.view().indexAt(position)
+            pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+            index = self.combo.view().indexAt(pos)
             hint = index.data(_LOCKED_HINT_ROLE) if index.isValid() else None
             if hint:
-                global_pos = event.globalPosition().toPoint() if hasattr(event, 'globalPosition') else event.globalPos()
-                QToolTip.showText(global_pos, hint, watched)
+                gpos = event.globalPosition().toPoint() if hasattr(event, 'globalPosition') else event.globalPos()
+                QToolTip.showText(gpos, hint, watched)
                 return True
         return super().eventFilter(watched, event)
 
@@ -39,7 +41,6 @@ def _install_locked_item_hint(combo):
     if not hasattr(combo, '_experimental_hint_filter'):
         combo._experimental_hint_filter = _LockedItemHint(combo)
         combo.view().viewport().installEventFilter(combo._experimental_hint_filter)
-
 
 
 def _package_available(name):
@@ -61,12 +62,9 @@ def fusion_unavailable_reason(spec, ai_available):
 def fusion_lock_reason(spec, window, ai_available=None):
     """Explain every condition preventing a desktop user from running this method."""
     dependency = fusion_unavailable_reason(spec, ai_available)
-    if spec.legacy:
-        opt_in = trans.t('legacy_locked_hint') if not legacy_enabled(window) else ''
-    elif spec.experimental and not experimental_enabled(window):
-        opt_in = trans.t('experimental_locked_hint')
-    else:
-        opt_in = ''
+    opt_in = (trans.t('legacy_locked_hint') if spec.legacy and not legacy_enabled(window)
+              else trans.t('experimental_locked_hint') if not spec.legacy and spec.experimental and not experimental_enabled(window)
+              else '')
     return '\n\n'.join(filter(None, (opt_in, dependency)))
 
 
@@ -81,47 +79,85 @@ def visible_fusion_algorithms(window=None, *, specs=None, include_current=None):
     """Return registered fusion algorithms visible in the Desktop UI."""
     all_specs = fusion_algorithms() if specs is None else specs
     show_legacy = legacy_enabled(window)
-    return tuple(
-        spec for spec in all_specs
-        if not spec.legacy or show_legacy or (include_current is not None and spec.id == include_current)
-    )
+    return tuple(s for s in all_specs
+                 if not s.legacy or show_legacy or (include_current is not None and s.id == include_current))
 
 
 def desktop_fusion_lock_reason(window, method):
     if method is None or method == 'none':
         return ''
-    return fusion_lock_reason(get_fusion(method), window,
-                              getattr(window, '_stackmff_available', None))
+    return fusion_lock_reason(get_fusion(method), window, getattr(window, '_stackmff_available', None))
 
-def apply_method_availability(combo, specs, window, *, alignment=False,
-                              ai_available=None, recommended=None):
-    """Update labels and disabled explanations without changing the selection."""
+
+def desktop_alignment_lock_reason(window, method):
+    key = alignment_lock_hint_key(window, method)
+    return trans.t(key) if key else ''
+
+
+def alignment_label(spec):
+    label = trans.t(spec.label_key)
+    if spec.legacy:
+        return f"{label} ({trans.t('legacy_label')})"
+    return f"{label} ({trans.t('experimental_label')})" if spec.experimental else label
+
+
+def _drop_unselected_archived_alignment(combo, window):
+    if legacy_enabled(window):
+        return
+    with QSignalBlocker(combo):
+        for index in reversed(range(combo.count())):
+            if index != combo.currentIndex() and alignment_is_legacy(combo.itemData(index)):
+                combo.removeItem(index)
+
+
+def fill_alignment_combo(combo, window=None, *, include_current=None, crop_only=False, recommended=None):
+    """Rebuild the visible methods, preserving or including a saved selection."""
+    current = combo.currentData()
+    keep = include_current if include_current is not None else current
+    show_legacy = legacy_enabled(window)
+    if not hasattr(combo, '_alignment_archive_connected'):
+        combo.activated.connect(lambda: _drop_unselected_archived_alignment(combo, window))
+        combo._alignment_archive_connected = True
     _install_locked_item_hint(combo)
-    model = combo.model()
+    with QSignalBlocker(combo):
+        combo.clear()
+        for spec in registration_algorithms():
+            if spec.legacy and not show_legacy and spec.id != keep:
+                continue
+            combo.addItem(alignment_label(spec), spec.id)
+            _set_method_availability(
+                combo, combo.count() - 1, spec, desktop_alignment_lock_reason(window, spec.id), recommended)
+        if crop_only:
+            combo.addItem(trans.t('action_center_crop_stack'), CROP_ONLY_ALIGNMENT)
+            combo.setItemData(combo.count() - 1, trans.t('action_center_crop_stack_hint'), Qt.ItemDataRole.ToolTipRole)
+        if (index := combo.findData(current)) >= 0:
+            combo.setCurrentIndex(index)
+
+
+def apply_alignment_availability(combo, window, *, recommended=None):
+    for spec in registration_algorithms():
+        if (index := combo.findData(spec.id)) >= 0:
+            combo.setItemText(index, alignment_label(spec))
+            _set_method_availability(combo, index, spec, desktop_alignment_lock_reason(window, spec.id), recommended)
+
+
+def _set_method_availability(combo, index, spec, reason, recommended):
+    if spec.id == recommended:
+        combo.setItemText(index, f"{combo.itemText(index)} ({trans.t('recommended')})")
+    combo.setItemData(index, reason or None, _LOCKED_HINT_ROLE)
+    if (item := combo.model().item(index)) is not None:
+        item.setEnabled(not reason)
+    hint = trans.t(spec.hint_key) if spec.hint_key else ''
+    combo.setItemData(index, '\n\n'.join(t for t in (hint, reason) if t), Qt.ItemDataRole.ToolTipRole)
+
+
+def apply_method_availability(combo, specs, window, *, ai_available=None, recommended=None):
+    """Update fusion labels and disabled explanations without changing the selection."""
+    _install_locked_item_hint(combo)
     for spec in specs:
-        index = combo.findData(spec.id)
-        if index < 0:
-            continue
-        if alignment:
-            label = trans.t(spec.label_key)
-            if alignment_is_experimental(spec.id):
-                label += f" ({trans.t('experimental_label')})"
-        else:
-            label = fusion_label(spec)
-        if spec.id == recommended:
-            label += f" ({trans.t('recommended')})"
-        combo.setItemText(index, label)
-        if alignment:
-            reason = trans.t('experimental_locked_hint') if alignment_is_locked(window, spec.id) else ''
-        else:
-            reason = fusion_lock_reason(spec, window, ai_available)
-        combo.setItemData(index, reason or None, _LOCKED_HINT_ROLE)
-        item = model.item(index)
-        if item is not None:
-            item.setEnabled(not reason)
-        hint = trans.t(spec.hint_key) if spec.hint_key else ''
-        combo.setItemData(index, '\n\n'.join(text for text in (hint, reason) if text),
-                          Qt.ItemDataRole.ToolTipRole)
+        if (index := combo.findData(spec.id)) >= 0:
+            combo.setItemText(index, fusion_label(spec))
+            _set_method_availability(combo, index, spec, fusion_lock_reason(spec, window, ai_available), recommended)
 
 
 def selected_item_enabled(combo):
@@ -130,11 +166,10 @@ def selected_item_enabled(combo):
     return item is not None and item.isEnabled()
 
 
-
 def fusion_method_groups(specs=None):
     """Yield localized family headers and methods in registry order."""
     groups = {family: [] for family in FUSION_FAMILY_ORDER}
-    for spec in fusion_algorithms() if specs is None else specs:
+    for spec in (fusion_algorithms() if specs is None else specs):
         groups[spec.family].append(spec)
     for family, members in groups.items():
         if members:
@@ -145,8 +180,6 @@ def _add_header(combo, label):
     combo.addItem(label, None)
     item = combo.model().item(combo.count() - 1)
     item.setEnabled(False)
-    # Section labels sit a step below the method text so the list stays
-    # readable instead of shouting each header at full size.
     font = QFont(combo.font())
     if font.pointSizeF() > 0:
         font.setPointSizeF(max(6.0, font.pointSizeF() - 1.0))
@@ -154,35 +187,28 @@ def _add_header(combo, label):
         font.setPixelSize(max(6, font.pixelSize() - 1))
     font.setBold(False)
     item.setFont(font)
-    palette = combo.palette()
-    item.setForeground(QBrush(palette.color(
-        QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text)))
+    item.setForeground(QBrush(combo.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text)))
 
 
 def fill_fusion_combo(combo, specs=None, *, none_label=None, none_hint=None,
                       window=None, include_current=None):
     """Rebuild a method combo with family headers; preserves the selection."""
     current = combo.currentData()
-    filtered_specs = visible_fusion_algorithms(
-        window, specs=specs,
-        include_current=include_current if include_current is not None else current,
-    )
+    filtered = visible_fusion_algorithms(
+        window, specs=specs, include_current=include_current if include_current is not None else current)
     with QSignalBlocker(combo):
         combo.clear()
         if none_label:
             combo.addItem(trans.t(none_label), 'none')
             if none_hint:
-                combo.setItemData(combo.count() - 1, trans.t(none_hint),
-                                  Qt.ItemDataRole.ToolTipRole)
-        for label, members in fusion_method_groups(filtered_specs):
+                combo.setItemData(combo.count() - 1, trans.t(none_hint), Qt.ItemDataRole.ToolTipRole)
+        for label, members in fusion_method_groups(filtered):
             _add_header(combo, label)
             for spec in members:
                 combo.addItem(fusion_label(spec), spec.id)
                 if spec.hint_key:
-                    combo.setItemData(combo.count() - 1, trans.t(spec.hint_key),
-                                      Qt.ItemDataRole.ToolTipRole)
-        default = 'none' if none_label else FUSION_DEFAULT
-        index = combo.findData(current if current is not None else default)
+                    combo.setItemData(combo.count() - 1, trans.t(spec.hint_key), Qt.ItemDataRole.ToolTipRole)
+        index = combo.findData(current if current is not None else ('none' if none_label else FUSION_DEFAULT))
         if index >= 0:
             combo.setCurrentIndex(index)
 

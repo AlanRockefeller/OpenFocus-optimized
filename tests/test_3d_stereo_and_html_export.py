@@ -5,13 +5,17 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
+import shutil
+import subprocess
 
 import cv2
 import numpy as np
 from PIL import Image
 import pytest
 
+from core import html_animation_export as exporter
 from core.html_animation_export import (
     HtmlAnimationExportCancelled,
     HtmlAnimationOptions,
@@ -30,6 +34,52 @@ from core.stereo_3d_export import (
     synthesize_stereo_views,
     turntable_camera_angles,
 )
+from tests._support import wait_until
+
+
+def _extract_html_data(html_doc: str) -> dict:
+    match = re.search(r"var DATA = (\{.*?\});", html_doc)
+    assert match is not None
+    return json.loads(match.group(1).replace("<\\/", "</"))
+
+
+def _assert_offline_and_valid_js(html_doc: str, tmp_path, filename: str) -> None:
+    lower = html_doc.lower()
+    assert "http://" not in lower and "https://" not in lower
+    match = re.search(r"<script>\s*(.*?)\s*</script>", html_doc, re.S)
+    assert match is not None
+    node_exe = shutil.which("node")
+    if node_exe is not None:
+        js_path = tmp_path / filename
+        js_path.write_text(match.group(1), encoding="utf-8")
+        proc = subprocess.run([node_exe, "--check", str(js_path)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def _read_video_frames(path: str) -> list[np.ndarray]:
+    cap = cv2.VideoCapture(path)
+    try:
+        assert cap.isOpened()
+        frames = []
+        while (result := cap.read())[0]:
+            frames.append(result[1])
+        return frames
+    finally:
+        cap.release()
+
+
+def _mouse_event(etype, pos, btn, btns, mod=None):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QMouseEvent
+    return QMouseEvent(etype, pos, btn, btns, Qt.KeyboardModifier.NoModifier if mod is None else mod)
+
+
+@pytest.fixture
+def restore_theme():
+    from ui.styles import CURRENT_THEME, set_current_theme
+    prev = CURRENT_THEME
+    yield
+    set_current_theme(prev)
 
 
 def _synthetic_stack(n: int = 5, h: int = 96, w: int = 128) -> list[np.ndarray]:
@@ -152,6 +202,191 @@ def test_html_animation_export_cancellation():
         )
 
 
+def test_html_animation_selected_planes_match_payload_and_size(tmp_path):
+    from core.html_animation_export import encode_frame_data_uri, estimate_html_animation_size
+
+    frames = _synthetic_stack(n=6)
+    labels = ["First", "Deuxième", "</script>", ""]
+    opts = HtmlAnimationOptions(max_width=80, image_format="jpeg", quality=77, fps=19,
+                                frame_range=(1, 5), title="Vue rapprochée", language="fr",
+                                include_fused_frame=True)
+    steps = []
+    path = tmp_path / "range.html"
+    export_html_animation(path, frames, labels=labels, fused_image=frames[0], options=opts,
+                          progress_callback=lambda i, n: steps.append((i, n)))
+    html = path.read_text("utf-8")
+    payload = _extract_html_data(html)
+    assert [frame["label"] for frame in payload["frames"]] == ["Deuxième", "</script>", "Plane 4", "Plane 5"]
+    expected_uris = [encode_frame_data_uri(frame, max_width=80, quality=77, image_format="jpeg")[0]
+                     for frame in frames[1:5]]
+    assert [frame["src"] for frame in payload["frames"]] == expected_uris
+    assert payload["fused"]["src"] not in expected_uris
+    assert payload["fps"] == 19
+    assert re.search(r'id="scrubber"[^>]+min="0" max="3"[^>]+aria-label="Curseur du plan de mise au point"', html)
+    assert steps == [(i, 5) for i in range(1, 6)]
+    assert estimate_html_animation_size(frames, labels=labels, fused_image=frames[0], options=opts) == path.stat().st_size
+
+
+def test_html_animation_long_size_sample_is_bounded(tmp_path, monkeypatch):
+    frames = _synthetic_stack(n=93, h=120, w=180)
+    options = HtmlAnimationOptions(frame_range=(5, 89), quality=91)
+    path = tmp_path / "long.html"
+    export_html_animation(path, frames, options=options, max_workers=2)
+
+    encode_frame = exporter._encode_frame
+    sampled = []
+
+    def track(frame, *args):
+        sampled.append(frame)
+        return encode_frame(frame, *args)
+
+    monkeypatch.setattr(exporter, "_encode_frame", track)
+    estimate = exporter.estimate_html_animation_size(frames, options=options)
+    actual = path.stat().st_size
+    assert abs(estimate - actual) <= actual * 0.30
+    assert 1 < len(sampled) <= 13
+    assert all(any(frame is selected for selected in frames[5:89]) for frame in sampled)
+
+
+def test_html_animation_cancelled_range_preserves_destination(tmp_path):
+    path = tmp_path / "existing.html"
+    path.write_text("existing viewer", encoding="utf-8")
+    steps = []
+    with pytest.raises(HtmlAnimationExportCancelled):
+        export_html_animation(path, _synthetic_stack(n=6), options=HtmlAnimationOptions(frame_range=(2, 5)),
+                              progress_callback=lambda i, n: steps.append((i, n)),
+                              should_cancel=lambda: bool(steps), max_workers=1)
+    assert steps == [(1, 3)]
+    assert path.read_text("utf-8") == "existing viewer"
+    assert set(tmp_path.iterdir()) == {path}
+
+
+def test_html_animation_dialog_range_and_accepted_settings(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from dialogs import html_animation
+
+    settings_path = str(tmp_path / "viewer.ini")
+
+    def open_settings():
+        return QSettings(settings_path, QSettings.Format.IniFormat)
+
+    monkeypatch.setattr(html_animation, "get_settings", open_settings)
+    frames = _synthetic_stack(n=6)
+    sources = {"registered": (frames[:4], (), None), "input": (frames, (), None)}
+    dlg = html_animation.HtmlAnimationDialog(sources=sources)
+    defaults = dlg.options()
+    assert (defaults.max_width, defaults.quality, defaults.fps, defaults.frame_range) == (1280, 85, 10, (0, 4))
+    dlg.first_frame.setValue(2)
+    dlg.last_frame.setValue(3)
+    assert dlg.options().frame_range == (1, 3)
+    dlg.source_combo.setCurrentIndex(dlg.source_combo.findData("input"))
+    assert dlg.options().frame_range == (0, 6)
+    dlg.last_frame.setValue(2)
+    dlg.first_frame.setValue(5)
+    assert dlg.options().frame_range == (4, 5)
+    dlg.width_combo.setCurrentIndex(dlg.width_combo.findData(0))
+    dlg.quality_slider.setValue(92)
+    dlg.fps_spin.setValue(24)
+    dlg.accept()
+
+    reopened = html_animation.HtmlAnimationDialog(sources=sources)
+    saved = reopened.options()
+    assert (saved.max_width, saved.quality, saved.fps, saved.frame_range) == (0, 92, 24, (0, 4))
+    reopened.fps_spin.setValue(14)
+    reopened.reject()
+    assert open_settings().value("html_animation/fps", type=int) == 24
+
+
+def test_html_animation_dialog_discards_obsolete_estimates(qapp, monkeypatch):
+    from threading import Event
+
+    from PyQt6.QtCore import QLocale
+    from dialogs import html_animation
+    from locales import trans
+
+    started, release = Event(), Event()
+    cancelled = []
+
+    def estimate(_frames, *, options, should_cancel, **_):
+        if options.frame_range == (0, 4):
+            cancelled.append(should_cancel)
+            started.set()
+            assert release.wait(2)
+        return 4200 if options.frame_range == (0, 4) else 8200
+
+    monkeypatch.setattr(html_animation, "estimate_html_animation_size", estimate)
+    dlg = html_animation.HtmlAnimationDialog(sources={"input": (_synthetic_stack(n=4), (), None)})
+    dlg.show()
+    try:
+        for close in (False, True):
+            started.clear()
+            release.clear()
+            dlg.last_frame.setValue(4)
+            wait_until(started.is_set, qapp=qapp)
+            obsolete = dlg._estimate
+            if close:
+                dlg.close()
+            else:
+                dlg.last_frame.setValue(2)
+            current_text = dlg.size_estimate.text()
+            assert cancelled[-1]()
+            release.set()
+            obsolete.result(timeout=2)
+            if close:
+                qapp.processEvents()
+                assert dlg.size_estimate.text() == current_text
+            else:
+                size = QLocale(trans.current_lang).formattedDataSize(8200, 1)
+                text = trans.t("html_anim_estimated_size").format(size=size)
+                wait_until(lambda: dlg.size_estimate.text() == text, qapp=qapp)
+    finally:
+        release.set()
+        dlg.close()
+
+
+def test_html_animation_estimate_cache_avoids_reencoding_on_metadata_edits(qapp, monkeypatch):
+    from dialogs import html_animation
+
+    frames = _synthetic_stack(n=8, h=64, w=96)
+    fused = frames[4]
+    encode_calls = []
+    orig_encode = exporter._encode_frame
+
+    def count_encode(frame, *args, **kwargs):
+        encode_calls.append(id(frame))
+        return orig_encode(frame, *args, **kwargs)
+
+    monkeypatch.setattr(exporter, "_encode_frame", count_encode)
+    cache = {}
+    opts_a = HtmlAnimationOptions(max_width=80, quality=85, image_format="webp",
+                                  include_fused_frame=True, title="Alpha", fps=10.0,
+                                  ping_pong=True, show_footer=True)
+    opts_b = HtmlAnimationOptions(max_width=80, quality=85, image_format="webp",
+                                  include_fused_frame=True, title="Beta Title", fps=24.0,
+                                  ping_pong=False, show_footer=False)
+    size_a = exporter.estimate_html_animation_size(frames, fused_image=fused, options=opts_a, cache=cache)
+    initial_calls = len(encode_calls)
+    assert initial_calls > 0
+
+    # Metadata-only edits reuse cached encoded frame bytes with ZERO _encode_frame calls
+    # and match an uncached fresh computation to the exact byte.
+    size_b = exporter.estimate_html_animation_size(frames, fused_image=fused, options=opts_b, cache=cache)
+    assert len(encode_calls) == initial_calls
+    uncached_b = exporter.estimate_html_animation_size(frames, fused_image=fused, options=opts_b)
+    assert size_b == uncached_b
+    assert size_a != size_b
+
+    dlg = html_animation.HtmlAnimationDialog(sources={"input": (frames, (), None)}, fused_image=fused)
+    try:
+        assert dlg.frame_count.objectName() == "mutedLabel"
+        assert dlg.size_estimate.objectName() == "mutedLabel"
+        assert not hasattr(html_animation, "_estimate_pool")
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+
+
+
 # ---------------------------------------------------------------------------
 # 2. Stereoscopic 3D Synthesis: Anaglyph & Side-by-Side Stereo Pair
 # ---------------------------------------------------------------------------
@@ -239,12 +474,13 @@ def test_turntable_gif_export(tmp_path):
     target = tmp_path / "turntable.gif"
     opts = TurntableOptions(
         output_format="gif",
-        width=200,
-        height=150,
-        frame_count=8,
-        fps=10,
+        width=201,
+        height=151,
+        frame_count=12,
+        fps=31,
         motion_mode="rock_25",
         render_mode="shaded_clay",
+        pan=(0.08, -0.04),
     )
     progress = []
     written = export_turntable_video(
@@ -253,78 +489,161 @@ def test_turntable_gif_export(tmp_path):
         texture,
         options=opts,
         progress_callback=lambda i, n: progress.append((i, n)),
+        strict_container=True,
     )
     assert written == str(target)
     assert target.exists() and target.stat().st_size > 1000
-    assert progress[-1] == (8, 8)
+    assert progress == [(index, 12) for index in range(1, 13)]
 
     with Image.open(target) as gif:
         assert getattr(gif, "is_animated", False)
-        assert gif.n_frames == 8
-        assert gif.size == (200, 150)
+        assert gif.n_frames == 12
+        assert gif.size == (201, 151)
+        for index in range(gif.n_frames):
+            gif.seek(index)
+            assert gif.info["duration"] == 30  # GIF stores delays in 10 ms units.
+        gif.seek(0)
+        rgb = np.asarray(gif.convert("RGB"))
+    centered = render_heightfield(height, texture, opts.width, opts.height,
+                                  mesh_step=opts.mesh_step, render_mode=opts.render_mode)
+    source_mask = np.any(centered != centered[0, 0], axis=2)
+    exported_mask = np.any(rgb != rgb[0, 0], axis=2)
+    assert np.argwhere(exported_mask).mean(axis=0) == pytest.approx(
+        np.argwhere(source_mask).mean(axis=0) + [-6, 12], abs=0.5)
 
 
-def test_turntable_mp4_export(tmp_path):
+def test_turntable_gif_keeps_identical_frames(tmp_path):
+    height, texture = _synthetic_surface(48, 64)
+    target = tmp_path / "identical.gif"
+    opts = TurntableOptions(output_format="gif", width=101, height=81, frame_count=12,
+                            fps=50, pan=(10.0, 10.0))
+    export_turntable_video(target, height, texture, options=opts, strict_container=True)
+
+    with Image.open(target) as gif:
+        assert gif.n_frames == 12
+        for index in range(gif.n_frames):
+            gif.seek(index)
+            assert gif.info["duration"] == 20
+            assert gif.convert("RGB").getextrema() == tuple((c, c) for c in opts.background_rgb)
+
+
+@pytest.mark.parametrize("output_format", ["mp4", "avi"])
+def test_turntable_video_export(tmp_path, output_format):
     height, texture = _synthetic_surface(64, 80)
-    target = tmp_path / "turntable.mp4"
+    target = tmp_path / f"turntable.{output_format}"
     opts = TurntableOptions(
-        output_format="mp4",
-        width=240,
-        height=180,
-        frame_count=10,
-        fps=20,
+        output_format=output_format,
+        width=242,
+        height=178,
+        frame_count=12,
+        fps=29,
         motion_mode="turntable_360",
         render_mode="textured_wireframe",
     )
-    written = export_turntable_video(str(target), height, texture, options=opts)
-    assert written.endswith((".mp4", ".avi"))
+    written = export_turntable_video(str(target), height, texture, options=opts, strict_container=True)
+    assert written == str(target)
+    with target.open("rb") as video:
+        header = video.read(12)
+    if output_format == "avi":
+        assert header[:4] == b"RIFF" and header[8:] == b"AVI "
+    else:
+        assert header[4:8] == b"ftyp"
     cap = cv2.VideoCapture(written)
     try:
         assert cap.isOpened()
+        assert cap.get(cv2.CAP_PROP_FPS) == pytest.approx(29)
         frames = []
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
             frames.append(frame)
-        assert len(frames) == 10
-        assert frames[0].shape == (180, 240, 3)
+        assert len(frames) == 12
+        assert all(frame.shape == (178, 242, 3) for frame in frames)
         # Camera actually rotated between frame 0 and frame 3
         assert np.mean(np.abs(frames[0].astype(np.float32) - frames[3].astype(np.float32))) > 1.0
     finally:
         cap.release()
 
 
-def test_turntable_export_cancellation_and_angles(tmp_path):
+@pytest.mark.parametrize("output_format", ["gif", "mp4", "avi"])
+def test_turntable_export_cancellation_and_angles(tmp_path, output_format):
     height, texture = _synthetic_surface(48, 64)
-    opts = TurntableOptions(output_format="gif", width=160, height=120, frame_count=12, motion_mode="orbit_pitch")
+    opts = TurntableOptions(output_format=output_format, width=160, height=120,
+                            frame_count=12, motion_mode="orbit_pitch")
     y0, p0 = turntable_camera_angles(0, opts)
     y3, p3 = turntable_camera_angles(3, opts)
     assert y3 != y0 and p3 != p0
 
-    target = tmp_path / "cancelled.gif"
-    calls = 0
-
-    def cancel():
-        nonlocal calls
-        calls += 1
-        return calls >= 2
-
+    target = tmp_path / f"cancelled.{output_format}"
+    target.write_bytes(b"existing export")
+    progress = []
     with pytest.raises(Stereo3DExportCancelled):
-        export_turntable_video(str(target), height, texture, options=opts, should_cancel=cancel)
-    assert not target.exists()
+        export_turntable_video(
+            target, height, texture, options=opts, max_workers=4, strict_container=True,
+            progress_callback=lambda index, _: progress.append(index),
+            should_cancel=lambda: len(progress) == 3,
+        )
+    assert progress == [1, 2, 3]
+    assert target.read_bytes() == b"existing export"
+    assert set(tmp_path.iterdir()) == {target}
+
+
+@pytest.mark.parametrize("output_format", ["gif", "mp4"])
+@pytest.mark.parametrize(("pitch", "motion"), [
+    (135.0, "rock_25"), (179.0, "turntable_360"), (-179.0, "orbit_pitch"),
+])
+def test_turntable_first_frame_matches_the_desktop_past_a_pole(qapp, tmp_path, output_format, pitch, motion):
+    from widgets.depth_surface import DepthSurface
+
+    height = np.full((48, 64), 0.5, np.float32)
+    texture = np.empty((48, 64, 3), np.uint8)
+    texture[:24] = (12, 24, 235)
+    texture[24:] = (12, 235, 24)
+    surface = DepthSurface()
+    surface.resize(200, 150)
+    surface.set_surface(height, texture)
+    surface.set_camera_state(0.0, pitch, 1.0, (0.08, -0.04))
+    _, desktop = surface._rasterise_with_buf("#12161b", "#4c8dff", mesh_step=40)
+    yaw, view_pitch, zoom = surface.camera_state()
+
+    options = TurntableOptions(output_format=output_format, width=200, height=150,
+                               frame_count=4, motion_mode=motion, start_yaw=yaw,
+                               base_pitch=view_pitch, zoom=zoom, pan=surface.pan_offset())
+    written = export_turntable_video(str(tmp_path / f"turntable.{output_format}"),
+                                     height, texture, options=options, max_workers=1)
+    if output_format == "gif":
+        with Image.open(written) as image:
+            first = np.asarray(image.convert("RGB"))
+    else:
+        capture = cv2.VideoCapture(written)
+        try:
+            ok, frame = capture.read()
+            assert ok
+        finally:
+            capture.release()
+        first = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    def red_minus_green_y(rgb):
+        difference = rgb[:, :, 0].astype(np.int16) - rgb[:, :, 1]
+        red_y = np.nonzero(difference > 25)[0]
+        green_y = np.nonzero(difference < -25)[0]
+        assert red_y.size and green_y.size
+        return red_y.mean() - green_y.mean()
+
+    assert red_minus_green_y(desktop) > 0
+    assert red_minus_green_y(first) > 0
 
 
 # ---------------------------------------------------------------------------
 # 4. Upgraded DepthSurface Multi-Light + Render Modes in Light & Dark Themes
 # ---------------------------------------------------------------------------
 
-def test_depth_surface_render_modes_and_lighting_in_themes(qapp):
-    from ui.styles import CURRENT_THEME, get_theme_style, set_current_theme
+def test_depth_surface_render_modes_and_lighting_in_themes(qapp, restore_theme):
+    from ui.styles import get_theme_style, set_current_theme
     from utils.image_utils import pixmap_to_cv2
     from widgets.depth_surface import DepthSurface
 
-    prev_theme = CURRENT_THEME
     height, texture = _synthetic_surface(80, 100)
     surface = DepthSurface()
     surface.resize(420, 320)
@@ -355,7 +674,6 @@ def test_depth_surface_render_modes_and_lighting_in_themes(qapp):
         img_b = pixmap_to_cv2(surface.grab())
         assert np.mean(np.abs(img_a.astype(float) - img_b.astype(float))) > 2.0
     finally:
-        set_current_theme(prev_theme)
         surface.close()
         surface.deleteLater()
         qapp.processEvents()
@@ -398,14 +716,13 @@ def test_html_animation_dialog_and_menu_wiring(qapp):
         qapp.processEvents()
 
 
-def test_depth_dialog_upgraded_3d_controls_and_themes(qapp, tmp_path, monkeypatch):
+def test_depth_dialog_upgraded_3d_controls_and_themes(qapp, tmp_path, monkeypatch, restore_theme):
     from PyQt6.QtCore import QSettings
     from PyQt6.QtWidgets import QWidget
     import dialogs.depthmap as dm
     from core.algorithms import resolve_fusion_parameters, resolve_registration_parameters
-    from ui.styles import CURRENT_THEME, get_theme_style, set_current_theme
+    from ui.styles import get_theme_style, set_current_theme
 
-    prev_theme = CURRENT_THEME
     settings = QSettings(str(tmp_path / "depth-3d-prefs.ini"), QSettings.Format.IniFormat)
     monkeypatch.setattr(dm, "get_settings", lambda: settings)
 
@@ -451,7 +768,6 @@ def test_depth_dialog_upgraded_3d_controls_and_themes(qapp, tmp_path, monkeypatc
             qapp.processEvents()
             assert dialog.surface.lighting().key_azimuth == pytest.approx(315.0)
     finally:
-        set_current_theme(prev_theme)
         dialog.reject()
         win.close()
         win.deleteLater()
@@ -465,8 +781,6 @@ def test_depth_dialog_upgraded_3d_controls_and_themes(qapp, tmp_path, monkeypatc
 
 def test_html_animation_parallel_frame_ordering_and_canvas_ux(tmp_path):
     """Parallel ThreadPoolExecutor encoding must preserve exact frame order & viewer UX."""
-    import json as _json
-
     n_frames = 14
     h, w = 96, 128
     # Each frame has a distinct uniform RGB color so any reordering is immediately caught.
@@ -510,10 +824,7 @@ def test_html_animation_parallel_frame_ordering_and_canvas_ux(tmp_path):
     assert progress_seen == [(i, n_frames + 1) for i in range(1, n_frames + 2)]
     assert html_parallel == html_serial
 
-    # Extract embedded JSON payload and verify exact frame order & decoded color parity
-    m = re.search(r"var DATA = (\{.*?\});\n", html_parallel)
-    assert m is not None
-    payload = _json.loads(m.group(1).replace("<\\/", "</"))
+    payload = _extract_html_data(html_parallel)
     assert len(payload["frames"]) == n_frames
     assert [f["label"] for f in payload["frames"]] == labels
     assert payload["fused"] is not None
@@ -609,54 +920,26 @@ def test_depth_surface_adaptive_lod_and_release_refine(qapp):
         full_prep = surf._prepared_cache[(80, False)]
 
         # Mouse press + move enters interactive LOD with lower mesh_step
-        press = QMouseEvent(
-            QMouseEvent.Type.MouseButtonPress,
-            QPointF(100.0, 100.0),
-            Qt.MouseButton.LeftButton,
-            Qt.MouseButton.LeftButton,
-            Qt.KeyboardModifier.NoModifier,
-        )
-        surf.mousePressEvent(press)
+        left = Qt.MouseButton.LeftButton
+        surf.mousePressEvent(_mouse_event(QMouseEvent.Type.MouseButtonPress, QPointF(100.0, 100.0), left, left))
         assert surf.is_interactive()
         lod_step = surf._interactive_mesh_step()
         assert lod_step < 80
 
-        move1 = QMouseEvent(
-            QMouseEvent.Type.MouseMove,
-            QPointF(130.0, 110.0),
-            Qt.MouseButton.NoButton,
-            Qt.MouseButton.LeftButton,
-            Qt.KeyboardModifier.NoModifier,
-        )
-        surf.mouseMoveEvent(move1)
+        surf.mouseMoveEvent(_mouse_event(QMouseEvent.Type.MouseMove, QPointF(130.0, 110.0), Qt.MouseButton.NoButton, left))
         img_drag1 = surf._render_cached("#12161b", "#4c8dff", "#4c8dff")
         assert img_drag1 is not None
         assert (lod_step, False) in surf._prepared_cache
-        lod_prep = surf._prepared_cache[(lod_step, False)]
-        lod_normals_before = lod_prep._normals
+        lod_normals_before = surf._prepared_cache[(lod_step, False)]._normals
 
         # Second drag angle reuses the exact same cached normals without recomputation
-        move2 = QMouseEvent(
-            QMouseEvent.Type.MouseMove,
-            QPointF(165.0, 125.0),
-            Qt.MouseButton.NoButton,
-            Qt.MouseButton.LeftButton,
-            Qt.KeyboardModifier.NoModifier,
-        )
-        surf.mouseMoveEvent(move2)
+        surf.mouseMoveEvent(_mouse_event(QMouseEvent.Type.MouseMove, QPointF(165.0, 125.0), Qt.MouseButton.NoButton, left))
         img_drag2 = surf._render_cached("#12161b", "#4c8dff", "#4c8dff")
         assert img_drag2 is not None
         assert surf._prepared_cache[(lod_step, False)]._normals is lod_normals_before
 
         # Mouse release exits interactive mode and immediately refines at full detail
-        release = QMouseEvent(
-            QMouseEvent.Type.MouseButtonRelease,
-            QPointF(165.0, 125.0),
-            Qt.MouseButton.LeftButton,
-            Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,
-        )
-        surf.mouseReleaseEvent(release)
+        surf.mouseReleaseEvent(_mouse_event(QMouseEvent.Type.MouseButtonRelease, QPointF(165.0, 125.0), left, Qt.MouseButton.NoButton))
         assert not surf.is_interactive()
         assert surf._cache is None
         img_refined = surf._render_cached("#12161b", "#4c8dff", "#4c8dff")
@@ -676,6 +959,85 @@ def test_depth_surface_adaptive_lod_and_release_refine(qapp):
     finally:
         surf.close()
         surf.deleteLater()
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_depth_surface_drag_renders_continuously_through_pole(qapp, direction):
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from widgets.depth_surface import DepthSurface
+
+    surface = DepthSurface()
+    surface.resize(480, 360)
+    surface.set_surface(*_synthetic_surface(240, 320))
+    surface.set_camera_state(-35.0, direction * 88.8, 1.0)
+    left = Qt.MouseButton.LeftButton
+    start = QPointF(200, 180)
+    try:
+        qapp.sendEvent(surface, _mouse_event(QMouseEvent.Type.MouseButtonPress, start, left, left))
+        previous_mask = None
+        for step in range(3):
+            point = start + QPointF(0, direction * 2 * step)
+            qapp.sendEvent(surface, _mouse_event(QMouseEvent.Type.MouseMove, point, Qt.MouseButton.NoButton, left))
+            assert surface.camera_state()[1] == pytest.approx(direction * (88.8 + 1.2 * step))
+            _, rgb = surface._rasterise_with_buf("#12161b", "#4c8dff", mesh_step=30, fast_fill=True)
+            mask = np.any(rgb != rgb[0, 0], axis=2)
+            assert mask.sum() > 700
+            if previous_mask is not None:
+                assert np.count_nonzero(mask ^ previous_mask) < 0.5 * previous_mask.sum()
+            previous_mask = mask
+        qapp.sendEvent(surface, _mouse_event(QMouseEvent.Type.MouseButtonRelease, point, left, Qt.MouseButton.NoButton))
+    finally:
+        surface.deleteLater()
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize("gesture", ["middle", "shift"])
+def test_depth_surface_pan_and_lighting_survive_reopening(qapp, tmp_path, monkeypatch, gesture):
+    from PyQt6.QtCore import QPointF, QSettings, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from dialogs import depthmap
+
+    path = str(tmp_path / "depthmap.ini")
+    settings = QSettings(path, QSettings.Format.IniFormat)
+    monkeypatch.setattr(depthmap, "get_settings", lambda: settings)
+    dialog = depthmap.DepthMapDialog()
+    try:
+        surface = dialog.surface
+        surface.resize(480, 360)
+        surface.set_camera_state(-24.0, 115.0, 1.3)
+        dialog.detail_slider.setValue(75)
+        dialog.light_azimuth_slider.setValue(240)
+        dialog.light_elevation_slider.setValue(40)
+        dialog.light_key_slider.setValue(90)
+        dialog.light_fill_slider.setValue(35)
+        dialog.light_ambient_slider.setValue(45)
+        button, modifier = (Qt.MouseButton.MiddleButton, Qt.KeyboardModifier.NoModifier) if gesture == "middle" else (
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)
+        start, end = QPointF(200, 180), QPointF(236, 162)
+        qapp.sendEvent(surface, _mouse_event(QMouseEvent.Type.MouseButtonPress, start, button, button, modifier))
+        qapp.sendEvent(surface, _mouse_event(QMouseEvent.Type.MouseMove, end, Qt.MouseButton.NoButton, button, modifier))
+        qapp.sendEvent(surface, _mouse_event(QMouseEvent.Type.MouseButtonRelease, end, button, Qt.MouseButton.NoButton, modifier))
+        assert surface.camera_state() == (-24.0, 115.0, 1.3)
+        assert surface.pan_offset() == pytest.approx((0.1, -0.05))
+    finally:
+        dialog.reject()
+    settings.sync()
+    settings = QSettings(path, QSettings.Format.IniFormat)
+    reopened = depthmap.DepthMapDialog()
+    try:
+        assert reopened.surface.camera_state() == (-24.0, 115.0, 1.3)
+        assert reopened.surface.pan_offset() == pytest.approx((0.1, -0.05))
+        assert reopened.detail_slider.value() == 75
+        lighting = reopened.surface.lighting()
+        assert (lighting.key_azimuth, lighting.key_elevation, lighting.key_intensity,
+                lighting.fill_intensity, lighting.ambient) == pytest.approx((240, 40, 0.9, 0.35, 0.45))
+        reopened.btn_surface_reset.click()
+        assert reopened.surface.camera_state() == (-35.0, 45.0, 1.0)
+        assert reopened.surface.pan_offset() == (0.0, 0.0)
+    finally:
+        reopened.reject()
         qapp.processEvents()
 
 
@@ -737,11 +1099,6 @@ def test_parallel_turntable_matches_serial_order(tmp_path):
 
 def test_html_animation_includes_desktop_parity_loupe_and_valid_js(tmp_path):
     """Exported HTML5 viewer embeds a self-contained magnifier loupe with valid JS and zero external URLs."""
-    import re
-    import shutil
-    import subprocess
-    from core.html_animation_export import HtmlAnimationOptions, build_html_animation
-
     frames = [
         np.full((90, 120, 3), (30 + i * 50, 100, 200), dtype=np.uint8)
         for i in range(3)
@@ -753,7 +1110,6 @@ def test_html_animation_includes_desktop_parity_loupe_and_valid_js(tmp_path):
         options=HtmlAnimationOptions(max_width=120, include_fused_frame=True),
     )
 
-    assert "http://" not in html_doc and "https://" not in html_doc
     for token in (
         'id="btnLoupe"',
         'id="btnLoupeShape"',
@@ -764,23 +1120,10 @@ def test_html_animation_includes_desktop_parity_loupe_and_valid_js(tmp_path):
         "LOUPE_MAX_SIZE",
     ):
         assert token in html_doc
-
-    match = re.search(r"<script>\s*(.*?)\s*</script>", html_doc, re.S)
-    assert match is not None
-    node_exe = shutil.which("node")
-    if node_exe is not None:
-        js_path = tmp_path / "viewer.js"
-        js_path.write_text(match.group(1), encoding="utf-8")
-        proc = subprocess.run([node_exe, "--check", str(js_path)], capture_output=True, text=True)
-        assert proc.returncode == 0, proc.stderr
+    _assert_offline_and_valid_js(html_doc, tmp_path, "viewer.js")
 
 
 def test_html_animation_defaults_to_app_language_and_embeds_12_lang_switcher(qapp, tmp_path, monkeypatch):
-    import json
-    import re
-    import shutil
-    import subprocess
-    from core.html_animation_export import HtmlAnimationOptions, build_html_animation
     from core.html_viewer_i18n import HTML_ANIM_VIEWER_I18N, SUPPORTED_VIEWER_LANGS
     from dialogs.html_animation import HtmlAnimationDialog
     from locales import trans
@@ -802,47 +1145,31 @@ def test_html_animation_defaults_to_app_language_and_embeds_12_lang_switcher(qap
     )
     assert '<html lang="zh"' in html_doc
     assert 'id="selLang"' in html_doc
-    m = re.search(r"var DATA = (\{.*?\});", html_doc)
-    assert m is not None
-    payload = json.loads(m.group(1).replace("<\\/", "</"))
+    payload = _extract_html_data(html_doc)
     assert payload["lang"] == "zh"
     assert set(payload["langNames"]) == set(SUPPORTED_VIEWER_LANGS)
     assert set(payload["i18n"]) == set(SUPPORTED_VIEWER_LANGS)
     assert payload["i18n"]["zh"]["loupeBtn"] == HTML_ANIM_VIEWER_I18N["zh"]["loupeBtn"]
-
-    match = re.search(r"<script>\s*(.*?)\s*</script>", html_doc, re.S)
-    assert match is not None
-    node_exe = shutil.which("node")
-    if node_exe is not None:
-        js_path = tmp_path / "viewer_i18n.js"
-        js_path.write_text(match.group(1), encoding="utf-8")
-        proc = subprocess.run([node_exe, "--check", str(js_path)], capture_output=True, text=True)
-        assert proc.returncode == 0, proc.stderr
+    _assert_offline_and_valid_js(html_doc, tmp_path, "viewer_i18n.js")
 
 
-@pytest.mark.parametrize('collision', ['source', 'existing', 'race', 'free'])
+@pytest.mark.parametrize('collision', ['source', 'existing', 'race', 'free', 'strict'])
 def test_turntable_video_container_fallback_never_replaces_derived_target(tmp_path, monkeypatch, collision):
     from pathlib import Path
     from core import stereo_3d_export as stereo
 
     requested, derived = tmp_path / 'clip.mp4', tmp_path / 'clip.avi'
-    if collision in ('source', 'existing'):
+    if collision in ('source', 'existing', 'strict'):
         derived.write_bytes(b'existing clip')
 
-    class VideoWriter:
-        def __init__(self, path, *_):
-            self.path = Path(path)
+    video_writer = cv2.VideoWriter
 
-        def isOpened(self):
-            return self.path.suffix == '.avi'
+    def unavailable_mp4(path, *args):
+        if Path(path).suffix == '.mp4':
+            path = str(tmp_path / 'missing' / Path(path).name)
+        return video_writer(path, *args)
 
-        def write(self, _):
-            self.path.write_bytes(b'encoded clip')
-
-        def release(self):
-            pass
-
-    monkeypatch.setattr(stereo.cv2, 'VideoWriter', VideoWriter)
+    monkeypatch.setattr(stereo.cv2, 'VideoWriter', unavailable_mp4)
     if collision == 'race':
         monkeypatch.setattr(stereo, 'apply_default_mode', lambda *_: derived.write_bytes(b'existing clip'))
     height, texture = _synthetic_surface(12, 16)
@@ -850,11 +1177,16 @@ def test_turntable_video_container_fallback_never_replaces_derived_target(tmp_pa
 
     def export():
         return export_turntable_video(requested, height, texture, options=opts, max_workers=1,
-                                      protected_sources=(derived,) if collision == 'source' else ())
+                                      protected_sources=(derived,) if collision == 'source' else (),
+                                      strict_container=collision == 'strict')
 
     if collision == 'free':
         assert export() == str(derived)
-        assert derived.read_bytes() == b'encoded clip'
+        assert [f.shape for f in _read_video_frames(str(derived))] == [(128, 128, 3)] * 4
+    elif collision == 'strict':
+        with pytest.raises(RuntimeError, match='codec .* available for MP4'):
+            export()
+        assert derived.read_bytes() == b'existing clip'
     else:
         with pytest.raises(ValueError if collision == 'source' else FileExistsError):
             export()
@@ -875,8 +1207,72 @@ def test_turntable_gif_suffix_change_preserves_existing_artifact(tmp_path, monke
     assert set(tmp_path.iterdir()) == {derived}
 
 
+@pytest.mark.parametrize(("filename", "width", "message"), [
+    ("clip.avi", 128, r"must end in \.mp4"),
+    ("clip.mp4", 129, "even width and height"),
+])
+def test_turntable_strict_rejects_incompatible_path_or_size(tmp_path, filename, width, message):
+    target = tmp_path / filename
+    target.write_bytes(b"existing export")
+    height, texture = _synthetic_surface(48, 64)
+    opts = TurntableOptions(width=width, height=128, frame_count=12)
+    with pytest.raises(ValueError, match=message):
+        export_turntable_video(target, height, texture, options=opts, strict_container=True)
+    assert target.read_bytes() == b"existing export"
+    assert set(tmp_path.iterdir()) == {target}
+
+
+@pytest.mark.parametrize(("damage", "message"), [
+    ("short", "exported 1 of 12 frames"),
+    ("empty", "unreadable video"),
+    ("dimensions", "exported 64×64 video instead of 66×68"),
+    ("extra", "exported more than 12 frames"),
+])
+def test_turntable_rejects_incomplete_staged_video(tmp_path, monkeypatch, damage, message):
+    open_writer = cv2.VideoWriter
+    target = tmp_path / "existing.avi"
+    size = (66, 68)
+    original = open_writer(str(target), cv2.VideoWriter_fourcc(*"MJPG"), 24, size)
+    try:
+        assert original.isOpened()
+        for index in range(7):
+            original.write(np.full((68, 66, 3), 40 + index, np.uint8))
+    finally:
+        original.release()
+    previous = target.read_bytes()
+
+    class StagingWriter:
+        def __init__(self, path, fourcc, fps, size):
+            self.writer = open_writer(path, fourcc, fps, (64, 64) if damage == "dimensions" else size)
+            self.attempts = 0
+
+        def isOpened(self):
+            return self.writer.isOpened()
+
+        def write(self, frame):
+            self.attempts += 1
+            if damage == "empty" or (damage == "short" and self.attempts > 1):
+                return
+            if damage == "dimensions":
+                frame = cv2.resize(frame, (64, 64))
+            self.writer.write(frame)
+            if damage == "extra" and self.attempts == 12:
+                self.writer.write(frame)
+
+        def release(self):
+            self.writer.release()
+
+    monkeypatch.setattr(cv2, "VideoWriter", StagingWriter)
+    height, texture = _synthetic_surface(48, 64)
+    options = TurntableOptions(output_format="avi", width=size[0], height=size[1], frame_count=12)
+    with pytest.raises(OSError, match=message):
+        export_turntable_video(target, height, texture, options=options, strict_container=True)
+    assert target.read_bytes() == previous
+    assert set(tmp_path.iterdir()) == {target}
+
+
 def test_html_original_size_admits_before_encoding_and_preserves_existing_file(tmp_path, monkeypatch):
-    from core import html_animation_export as exporter, resource_policy
+    from core import resource_policy
 
     target = tmp_path / 'stack.html'
     target.write_bytes(b'existing viewer')
@@ -891,8 +1287,7 @@ def test_html_original_size_admits_before_encoding_and_preserves_existing_file(t
 
 
 def test_html_export_streams_to_staging_with_budgeted_workers(tmp_path, monkeypatch):
-    import json
-    from core import html_animation_export as exporter, resource_policy
+    from core import resource_policy
 
     frames = tuple(np.full((64, 96, 3), i, np.uint8) for i in range(10))
     options = HtmlAnimationOptions(max_width=0, include_fused_frame=True)
@@ -924,7 +1319,7 @@ def test_html_export_streams_to_staging_with_budgeted_workers(tmp_path, monkeypa
     assert workers == [2]
     assert len(written_bytes) == len(frames) + 1
     html_text = target.read_text('utf-8')
-    payload = json.loads(re.search(r'var DATA = (\{.*?\});', html_text).group(1))
+    payload = _extract_html_data(html_text)
     assert [entry['label'] for entry in payload['frames']] == labels
     assert payload['fused']['src'] == uri
     assert html_text.count('</script>') == 1

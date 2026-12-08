@@ -13,10 +13,12 @@ pytest.importorskip("PyQt6")
 from PyQt6.QtCore import Qt, QThread
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QProgressBar,
+    QSlider,
     QWidget,
 )
 
@@ -93,6 +95,7 @@ def test_add_batch_outputs_and_export_records_collapse_into_single_worker_run(qa
     window.fusion_results = []
     window.fusion_result = None
     window.result_control_bar = QWidget(window)
+    window.result_slider = QSlider(window)
     window.lbl_result_img = SimpleNamespace(clear=lambda: None, setText=lambda _t: None,
                                             set_display_pixmap=lambda _p: None)
     window.lbl_result_info = SimpleNamespace(setText=lambda _t: None)
@@ -162,9 +165,9 @@ def test_aligned_stack_click_uses_loading_title_not_retouch(qapp, tmp_path, monk
     window.fusion_results = []
     window.fusion_result = None
     window.registration_results = []
-    from PyQt6.QtWidgets import QSlider
     window.result_slider = QSlider(window)
     window.result_control_bar = QWidget(window)
+    window.lbl_result_info = QLabel(window)
     manager = OutputManager(window)
     window.output_manager = manager
     monkeypatch.setattr(manager, "show_registration_result", lambda _idx: None)
@@ -331,7 +334,10 @@ def test_drag_cleanup_waits_for_native_handoff(qapp, tmp_path, monkeypatch, butt
     monkeypatch.setattr(output_list_mod, 'QDrag', Drag)
     if button_released:
         buttons = iter((Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
-        monkeypatch.setattr(output_list_mod, 'QApplication', SimpleNamespace(mouseButtons=lambda: next(buttons)))
+        monkeypatch.setattr(output_list_mod, 'QApplication', SimpleNamespace(
+            mouseButtons=lambda: next(buttons),
+            keyboardModifiers=lambda: Qt.KeyboardModifier.NoModifier,
+        ))
     widget.startDrag(Qt.DropAction.CopyAction)
     assert not path.exists()
 
@@ -502,4 +508,64 @@ def test_main_window_ignores_drops_from_its_own_output_list(qapp, tmp_path, monk
         assert SourceManager.can_accept_drag(manager, event)
     finally:
         output_list.deleteLater()
+        qapp.processEvents()
+
+
+def test_mixed_image_drop_reports_skipped_items_and_decode_errors(qapp, tmp_path, monkeypatch):
+    from controllers import source_manager
+    from core import resource_policy
+    from tests.test_control_channel import _destroy_main_window, _new_main_window, wait_until
+
+    snapshot = resource_policy.ResourceSnapshot(available_ram=4 << 30, total_ram=8 << 30)
+    monkeypatch.setattr(resource_policy, "probe_memory", lambda: snapshot)
+    dialogs = []
+    monkeypatch.setattr(source_manager, "show_warning_box", lambda *args: dialogs.append(args[1:]))
+    monkeypatch.setattr(source_manager, "show_message_box", lambda *args: dialogs.append(args[1:]))
+    image = tmp_path / "valid.png"
+    assert cv2.imwrite(str(image), np.zeros((48, 64, 3), np.uint8))
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"bad image")
+    ignored = tmp_path / "notes.txt"
+    ignored.touch()
+    directory = tmp_path / "stack"
+    directory.mkdir()
+    event, calls = _drag_event(None, [str(path) for path in (image, ignored, corrupt, directory)])
+    window = _new_main_window(qapp, tmp_path, monkeypatch)
+    window.set_language("en")
+    monkeypatch.setattr(window.source_manager, "_ask_load_scale", lambda **kwargs: 1.0)
+    try:
+        window.source_manager.handle_drop_event(event)
+        assert calls == ["accept"]
+        assert wait_until(lambda: window.source_manager._load_worker is None)
+        assert not dialogs
+        assert len(window.raw_images) == 1
+        notice = window.statusBar().currentMessage()
+        assert "Skipped 2 dropped" in notice
+        assert "1 unreadable file" in notice
+    finally:
+        _destroy_main_window(qapp, window)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_unimported_drop_keeps_existing_feedback(qapp, tmp_path, monkeypatch, cancelled):
+    from controllers import source_manager
+
+    window = QMainWindow()
+    manager = source_manager.SourceManager(window)
+    image = tmp_path / "valid.png"
+    image.touch()
+    ignored = tmp_path / "notes.txt"
+    ignored.touch()
+    warnings = []
+    monkeypatch.setattr(manager, "_ask_load_scale", lambda **kwargs: None)
+    monkeypatch.setattr(source_manager, "show_warning_box", lambda *args: warnings.append(args[-1]))
+    paths = [str(ignored), str(image)] if cancelled else [str(ignored)]
+    event, calls = _drag_event(None, paths)
+    try:
+        manager.handle_drop_event(event)
+        assert calls == ["ignore"]
+        assert window.statusBar().currentMessage() == ""
+        assert warnings == ([] if cancelled else [trans.t("msg_drop_no_supported_images_text")])
+    finally:
+        window.deleteLater()
         qapp.processEvents()

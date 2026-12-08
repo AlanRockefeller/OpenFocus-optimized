@@ -19,13 +19,12 @@ QtTest = pytest.importorskip("PyQt6.QtTest")
 QEvent = QtCore.QEvent
 QPoint = QtCore.QPoint
 QPointF = QtCore.QPointF
+QRectF = QtCore.QRectF
 QSize = QtCore.QSize
 Qt = QtCore.Qt
 QKeyEvent = QtGui.QKeyEvent
-QKeySequence = QtGui.QKeySequence
 QMouseEvent = QtGui.QMouseEvent
 QPixmap = QtGui.QPixmap
-QShortcut = QtGui.QShortcut
 QAbstractItemView = QtWidgets.QAbstractItemView
 QApplication = QtWidgets.QApplication
 QLabel = QtWidgets.QLabel
@@ -274,6 +273,10 @@ def test_auto_scroll_timer_activates_outside_viewport_and_stops_on_release(qapp)
 
 def test_standard_single_shift_ctrl_click_and_delete_shortcut(qapp, monkeypatch):
     window, manager, view = _make_source_setup(8)
+    manager.bind_source_actions(view)
+    QApplication.setActiveWindow(view)
+    view.setFocus()
+    qapp.processEvents()
 
     # Single click row 1.
     p1 = _item_body_pos(view, 1)
@@ -318,9 +321,19 @@ def test_standard_single_shift_ctrl_click_and_delete_shortcut(qapp, monkeypatch)
     )
     assert sorted(view.row(i) for i in view.selectedItems()) == [1, 3, 4, 6]
 
-    # Ctrl+A selects all rows.
-    view.selectAll()
+    current_row = view.currentRow()
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    QTest.keyClick(view, Qt.Key.Key_I, ctrl)
+    assert manager._selected_source_rows() == {0, 2, 5, 7}
+    assert view.currentRow() == current_row
+    assert window.excluded_frames == set() and window._undo_calls == []
+
+    QTest.keyClick(view, Qt.Key.Key_A, ctrl)
     assert sorted(view.row(i) for i in view.selectedItems()) == list(range(8))
+    QTest.keyClick(view, Qt.Key.Key_I, ctrl)
+    assert not view.selectedItems()
+    QTest.keyClick(view, Qt.Key.Key_I, ctrl)
+    assert manager._selected_source_rows() == set(range(8))
 
     # Right-click preserves multi-selection and triggers context menu policy.
     view.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, _item_body_pos(view, 2)))
@@ -362,11 +375,11 @@ def test_standard_single_shift_ctrl_click_and_delete_shortcut(qapp, monkeypatch)
     )
     assert sorted(view.row(i) for i in view.selectedItems()) == [2, 3, 4]
 
-    delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), view)
-    delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-    delete_shortcut.activated.connect(manager.delete_selected_source_images)
+    monkeypatch.setattr(QMessageBox, 'exec', lambda _self: QMessageBox.StandardButton.Cancel)
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert len(window.raw_images) == 8 and window._undo_calls == []
     monkeypatch.setattr(QMessageBox, "exec", lambda _self: QMessageBox.StandardButton.Yes)
-    delete_shortcut.activated.emit()
+    QTest.keyClick(view, Qt.Key.Key_Delete)
     assert len(window.raw_images) == 5
     assert [os.path.basename(n) for n in window.image_filenames] == [
         "frame_0000.png",
@@ -705,6 +718,8 @@ def test_combined_source_tooltip_survives_stack_load_and_language_switch(control
                 assert expected_include in text
                 assert expected_exclude in text
                 assert expected_review in text
+                assert trans.t('source_invert_selection') in text
+                assert trans.t('source_remove_selected') in text
             # Re-running refresh_review_text (triggered on stack load / check changes)
             # must preserve both the interaction hint and shortcut lines.
             window.source_manager.refresh_review_text()
@@ -713,6 +728,134 @@ def test_combined_source_tooltip_survives_stack_load_and_language_switch(control
     finally:
         trans.set_language(prev_lang)
         window.update_ui_text()
+
+
+def test_source_stepping_follows_checked_visible_rows(qapp, control_window):
+    import numpy as np
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QLineEdit
+    from controllers.source_manager import LoadOptions
+
+    window = control_window
+    frames = [np.full((160, 240, 3), row * 30, np.uint8) for row in range(7)]
+    names = [f"frame{row}.tif" for row in range(len(frames))]
+    window.image_loader.image_paths = names
+    window.source_manager._apply_load_options(LoadOptions(1.0, names, frames, frames))
+    view, slider, canvas = window.file_list, window.stack_slider, window.lbl_source_img
+    for row in (1, 4):
+        view.item(row).setCheckState(Qt.CheckState.Unchecked)
+    view.item(3).setHidden(True)
+    window.activateWindow()
+
+    def focus(widget):
+        widget.setFocus()
+        qapp.processEvents()
+        assert widget.hasFocus()
+
+    def wheel(widget, delta):
+        pos = widget.rect().center()
+        qapp.sendEvent(widget, QWheelEvent(
+            QPointF(pos), QPointF(widget.mapToGlobal(pos)), QPoint(), QPoint(0, delta),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False))
+
+    def at(row, position):
+        assert window.current_display_index == view.currentRow() == row
+        assert slider.value() == position
+
+    focus(view)
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    at(2, 1)
+    QTest.keyClick(view, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+    assert window.current_display_index == 2
+    wheel(view.viewport(), -60)
+    at(2, 1)
+    wheel(view.viewport(), -60)
+    at(5, 3)
+    wheel(view.viewport(), -480)
+    at(6, 4)
+    focus(slider)
+    for _ in range(8):
+        QTest.keyClick(slider, Qt.Key.Key_Left)
+    at(0, 0)
+    for _ in range(8):
+        wheel(slider, -120)
+    at(6, 4)
+    for _ in range(8):
+        wheel(slider, 120)
+    at(0, 0)
+
+    zoom_before = canvas.view_zoom_state()[0]
+    wheel(canvas, 120)
+    assert canvas.view_zoom_state()[0] > zoom_before
+    at(0, 0)
+
+    editor = QLineEdit(window)
+    editor.show()
+    focus(editor)
+    editor.setText("abc")
+    QTest.keyClick(editor, Qt.Key.Key_Left)
+    assert editor.cursorPosition() == 2
+    wheel(slider, -120)
+    wheel(view.viewport(), -120)
+    at(0, 0)
+    editor.hide()
+
+    focus(view)
+    QTest.keyClick(view, Qt.Key.Key_Space)
+    assert view.item(0).checkState() == Qt.CheckState.Unchecked
+    for row in (2, 3, 5, 6):
+        view.item(row).setCheckState(Qt.CheckState.Unchecked)
+    assert not slider.isEnabled()
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    wheel(view.viewport(), -120)
+    assert window.current_display_index == -1
+
+    view.item(0).setCheckState(Qt.CheckState.Checked)
+    view.item(5).setCheckState(Qt.CheckState.Checked)
+    view.insertItem(0, view.takeItem(5))
+    window.source_manager.apply_list_order()
+    focus(view)
+    QTest.keyClick(view, Qt.Key.Key_Up)
+    at(0, 0)
+    assert window.image_filenames[window.current_display_index] == names[5]
+    QTest.keyClick(view, Qt.Key.Key_Down)
+    at(1, 1)
+    assert window.image_filenames[window.current_display_index] == names[0]
+
+
+def test_delete_respects_source_list_focus_with_canvas_roi(qapp, control_window, monkeypatch):
+    window = control_window
+    view = window.file_list
+    canvas = window.lbl_source_img
+    names = ['a.png', 'b.png', 'c.png']
+    window.raw_images = [np.full((64, 96, 3), i, dtype=np.uint8) for i in range(len(names))]
+    window.base_images = list(window.raw_images)
+    window.image_filenames = names
+    window.image_source_paths = [''] * len(names)
+    assert window.transform_manager.reload_image_stack(initial_index=0)
+    canvas.roi_mode = True
+    roi = QRectF(8, 8, 32, 24)
+    canvas.set_roi_rect(roi)
+    confirmations = []
+
+    def cancel_delete(box):
+        confirmations.append(box.text())
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, 'exec', cancel_delete)
+    QApplication.setActiveWindow(window)
+    view.setFocus()
+    qapp.processEvents()
+    QTest.mouseMove(canvas, canvas.rect().center())
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert len(confirmations) == 1 and canvas.get_roi_rect() == roi
+
+    canvas.setFocus()
+    qapp.processEvents()
+    QTest.keyClick(canvas, Qt.Key.Key_Delete)
+    assert len(confirmations) == 1 and canvas.get_roi_rect() is None
+    assert window.image_filenames == names
 
 
 def test_real_window_1000_frames_swipe_select_and_batch_check_performance(control_window):
@@ -726,7 +869,7 @@ def test_real_window_1000_frames_swipe_select_and_batch_check_performance(contro
     frame = np.zeros((16, 16, 3), dtype=np.uint8)
     window.raw_images = [frame] * count
     window.base_images = [frame] * count
-    window.stack_images = [frame] * count
+    window.stack_images = [None] * count
     window.image_filenames = list(names)
     window.image_source_paths = [f"/stack/{n}" for n in names]
     window.image_source_exifs = [b""] * count
