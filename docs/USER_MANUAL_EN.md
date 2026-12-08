@@ -157,7 +157,7 @@ online again. To use an existing browser account, choose the browser sign-in
 button on the account screen. Browser and desktop sessions are separate, so
 signing out here does not sign out the browser.
 
-On the welcome screen, choose **Load Demo Stack** to try the bundled photos, or
+On the welcome screen, choose **Load Demo Stack** to download sample photos, or
 **Open workspace** to start with your own. Expand **Settings** to change the
 theme or opt in to beta updates. A fresh profile uses the light theme.
 
@@ -234,7 +234,7 @@ Results with automatic repair data can export a defect map in source coordinates
 can export a color PNG or a 32-bit floating-point TIFF of the original normalized focus positions.
 The TIFF stores positions from 0 to 1 in processing order and uses NaN for invalid pixels.
 
-Open **Tools → Stitch Images…** to arrange and blend images or import a calibrated microscope scan.
+**Tools → Stitch Images (Experimental)** is disabled by default. In **Settings → Advanced Settings… → General**, check **Enable experimental features** and click **OK**. Open the stitching workspace to arrange and blend images or import a calibrated microscope scan.
 
 The **Project assistant** tab gathers import, alignment and control points;
 **Source images** holds the list, grid and manual placement; **Panorama editor**
@@ -468,16 +468,17 @@ do include a defect-mask path plus a fingerprint.
 
 ### Demo Stack
 
-The welcome dialog offers **Load Demo Stack**: six bundled sample photos
-from a real focus stack, so you can try the full workflow immediately
-without your own images. Also handy for verifying an installation.
+**Load Demo Stack** in the welcome dialog downloads 29 focus-stack photographs
+at 2048 × 1536 on first use. The downloaded frames are available offline.
 
 ### Sharpness Curve
 
-A small curve above the source navigation slider shows the per-frame
-sharpness (normalized). Out-of-focus frames appear as dips marked with a
-red dot. Click anywhere on the curve to jump to that frame; hovering
-shows the frame number.
+A small curve above the source navigation slider shows relative sharpness for
+included frames. Hover for the source row, filename and sharpness score, or
+click to jump to the frame. In stacks with at least four included frames, red
+dots mark scores below the threshold, which defaults to 35% of the peak.
+Right-click the curve to adjust the threshold for the current session or export
+the plotted scores and source-frame identities to CSV.
 
 ### Multi-page TIFF Stacks
 
@@ -493,7 +494,7 @@ writes the entire stack back into a single `.tif`, preserving 16-bit depth.
 
 Scale bar labels use true bold glyphs when the chosen font family provides them; otherwise a readable font from the same family is used.
 
-Tools → Scale Bar… configures a scale bar burned into exported images.
+Tools → Scale Bar configures a scale bar burned into exported images.
 The pixel size (µm/px) is auto-detected from TIFF or Linear DNG metadata —
 ImageJ's `unit=micron` convention, OME-TIFF's `PhysicalSizeX`, or an explicit
 centimetre resolution unit — so microscopy stacks (including multi-page
@@ -574,7 +575,7 @@ reason instead of writing a file without the mark.
 
 ### Depth Map (Focus Position)
 
-**Tools → Depth Map…** estimates focus positions using the selected method's
+**Tools → Depth Map** estimates focus positions using the selected method's
 activity measure. This is not a measured surface or an exact pixel-source map:
 pyramid/wavelet methods estimate activity and the StackMFF variants report an
 estimated frame position. Choose either the current checked frames or the selected output's
@@ -807,12 +808,16 @@ Clearing the stack removes review status. Load at least two frames to start anot
 ### Zooming and Panning
 
 - **Zoom In/Out**: Mouse wheel over the source or result image, including with `Ctrl` held
-- **Result zoom controls**: In the single-result view, use **−** and **+** below the image (or focus a button with Tab and press Space). The value is relative to the fit-to-window size; the buttons are disabled when no result is displayed or the corresponding limit is reached. Zooming keeps the view centre in place where pan bounds allow.
-- **Magnifier**: Hold the left mouse button over either image. While holding it,
-  use the wheel to change magnification or `Ctrl` + wheel to resize the square.
-  The size is retained between presses, independently for each panel.
+- **Result zoom controls**: In the single-result view, use **−** and **+** below
+  the image (or focus a button with Tab and press Space). At 100%, one image
+  pixel corresponds to one physical screen pixel, even when the view uses a
+  reduced preview. Click the percentage to switch between 1:1 and Fit to
+  Window. The zoom buttons are disabled when no result is displayed or the
+  corresponding limit is reached. Zooming keeps the view centre in place
+  where pan bounds allow.
+- **Magnifier.** Press and hold the left mouse button or touchpad without moving. Once the magnifier appears, drag to inspect another spot. Use the wheel to change magnification or `Ctrl` + wheel to resize the square. Each canvas remembers its own size.
 - **Fit to Window**: Middle-click the image
-- **Pan**: Right-drag or hold Space and left-drag
+- **Pan.** Drag either image with the primary button or scroll with two fingers. Holding Space while the pointer is over the canvas readies it for immediate dragging. Right-drag also pans the source image. The result supports dragging with both mouse buttons, and a single right-click opens its menu.
 
 For large source images, the magnifier starts at native 100%; its percentage
 describes device pixels per original pixel. The main view can reach 800%.
@@ -866,8 +871,8 @@ proportions, and Wipe reports that the crop position is unknown.
 
 The compare view shares one transform for both images:
 
-- **Zoom**: mouse wheel (zooms around the cursor)
-- **Pan**: click and drag anywhere except the divider
+- **Zoom** with the mouse wheel or `Ctrl` + touchpad scroll, around the cursor.
+- **Pan** with a two-finger scroll or by dragging anywhere outside the divider.
 - **Reset**: double-click
 
 Wipe mode and ROI mode share the result panel, so entering one exits the other. Clearing the stack also exits wipe mode.
@@ -883,6 +888,11 @@ The details also identify GPU-assisted ECC resizing and registration reused
 from the session or cache.
 
 ### Registration Methods
+
+The workspace shows **No alignment**, **ECC**, and **Match Frame Sizes (Crop Only)** by default.
+For **Homography**, **OpenFocus alignment**, or **Homography → ECC**, go to
+**Settings → Advanced Settings → General**, check **Enable legacy features**, and click **OK**.
+An older project or template keeps its saved alignment choice and parameters. Its archived method stays locked until you enable legacy features. Turning legacy features off while the workspace uses an archived method switches that workspace to ECC.
 
 #### ECC (Enhanced Correlation Coefficient)
 
@@ -1107,9 +1117,7 @@ Each neural tile uses every frame. Source frames and alignment scratch can be di
   a saved level is fractional, the field shows the nearest integer and its tooltip
   gives the exact value. Rendering and saving use that value until you edit Smoothing.
 
-ECC remains the default registration method for A/B/C even when experimental
-features are enabled. OpenFocus alignment is used when explicitly selected;
-saved explicit choices are preserved when allowed by the experimental setting.
+ECC is the default registration method for A/B/C. OpenFocus alignment is available after enabling legacy features.
 
 Each method remembers its own settings. For example, use `--method openfocus_b
 --param radius=8 --param smoothing=4 --param feather=3` in the CLI. Existing
@@ -1180,7 +1188,7 @@ filename stems are retained, with the extension of the format you select.
 | OpenFocus B | Depends on stack | Depends on stack | Depth-guided blending of neighboring frames |
 | OpenFocus C | Depends on stack | Depends on stack | Source blending using the final depth map |
 
-Open **Tools → Compare methods…** to adjust several methods independently.
+Open **Tools → Compare methods** to adjust several methods independently.
 Each method's name, parameter labels and controls stay together when the window
 narrows. Changes update the preview automatically. **ROI preview (fast)** fuses
 the selected area with surrounding context; **Full-image fusion** checks the
@@ -1477,9 +1485,7 @@ needs to be decoded, the Fit image stays visible while the decode waits.
 ## 11. Settings and Configuration
 
 In **Settings → Advanced Settings → General**, **Enable experimental features**
-unlocks experimental fusion and registration methods. **Enable legacy features**
-unlocks StackMFF V1–V3. OpenFocus remembers both preferences and checks the
-method's dependencies when it starts a job.
+unlocks experimental fusion methods. **Enable legacy features** unlocks StackMFF V1–V3 and archived alignment methods. OpenFocus remembers both preferences and checks the method's dependencies when it starts a job.
 
 **Settings → Theme → Follow system** updates the interface when the operating system changes between light and dark. **Settings → Font size** offers Small (9 pt), Medium (10 pt), and Large (13 pt). **Custom…** previews 8–18 pt alongside the default before applying the size.
 

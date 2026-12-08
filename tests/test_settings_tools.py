@@ -325,7 +325,7 @@ def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings
 def test_registration_page_fits_collapsed_and_expanded_controls(qapp, settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
-    settings_window.experimental_features = True
+    settings_window.legacy_features = True
     dialog = AdvancedSettingsDialog(settings_window)
     try:
         dialog.show()
@@ -352,7 +352,7 @@ def test_collapsing_optional_settings_preserves_edits(settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
     from locales import trans
 
-    settings_window.experimental_features = True
+    settings_window.legacy_features = True
     settings_window.current_fusion_method = lambda: 'stackmffv3'
     dialog = AdvancedSettingsDialog(settings_window)
     dialog.show()
@@ -412,7 +412,7 @@ def test_invalid_collapsed_sensor_control_is_revealed(settings_window, tmp_path)
     dialog.deleteLater()
 
 
-def test_hidden_preferences_are_untouched_on_apply(settings_window):
+def test_apply_preserves_hidden_and_unedited_preferences(settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
     previous = dict(collect_alignment_report=True, align_cache_enabled=False, profile_performance=True,
@@ -422,9 +422,9 @@ def test_hidden_preferences_are_untouched_on_apply(settings_window):
     dialog = AdvancedSettingsDialog(settings_window)
     removed = ('chk_collect_alignment_report', 'btn_alignment_report', 'chk_align_cache',
                'btn_clear_align_cache', 'combo_align_failure', 'chk_profile_performance',
-               'btn_performance_report', 'chk_debug_logging', 'btn_open_logs', 'spin_threads',
-               'spin_ai_batch')
+               'btn_performance_report', 'chk_debug_logging', 'btn_open_logs')
     assert not any(hasattr(dialog, name) for name in removed)
+    assert (dialog.spin_threads.value(), dialog.spin_batch_size.value()) == (256, 7)
     dialog.output_prefix.setText('series')
     dialog._apply()
     assert dialog.result() == QDialog.DialogCode.Accepted
@@ -582,7 +582,7 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
     store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
     monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
     window = settings_window
-    window.experimental_features = True
+    window.legacy_features = True
     window._registration_parameters_by_method = {
         'openfocus': {'max_shift_ratio': .12, 'reference_frame': 4, 'failure_policy': 'fail'},
         'ecc': {'failure_policy': 'continue'},
@@ -636,12 +636,96 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
     assert restored._registration_parameters_by_method['ecc']['failure_policy'] == 'continue'
 
 
+def test_ecc_advanced_settings_persist_and_reach_opencv(settings_window, qapp, tmp_path, monkeypatch):
+    import cv2
+    from PyQt6.QtCore import QSettings
+    from core.registration import ImageRegistration
+    from dialogs.advanced_settings import AdvancedSettingsDialog
+    from utils import settings_store
+
+    store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
+    window = settings_window
+    window.persist_settings = lambda: settings_store.save_parameter_memories(window)
+    dialog = AdvancedSettingsDialog(window)
+    dialog.show()
+    dialog.tabs.setCurrentIndex(2)
+    dialog.ecc_registration_disclosure.click()
+    qapp.processEvents()
+    panel = dialog.ecc_registration_panel
+    assert panel.isVisible()
+    assert panel.values() == {'iterations': 50, 'epsilon': 1e-4}
+    panel.editors['iterations'].setValue(1)
+    panel.editors['epsilon'].setValue(0.002)
+    dialog._apply()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    store.sync()
+    reloaded = QSettings(store.fileName(), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: reloaded)
+    restored = SimpleNamespace()
+    settings_store.load_parameter_memories(restored)
+    values = restored._registration_parameters_by_method['ecc']
+    assert values['iterations'] == 1
+    assert values['epsilon'] == 0.002
+
+    solver = cv2.findTransformECC
+    calls = []
+
+    def record(*args):
+        result = solver(*args)
+        calls.append((args[4], result[1].copy()))
+        return result
+
+    monkeypatch.setattr(cv2, 'findTransformECC', record)
+    frame = np.random.default_rng(34).integers(0, 256, (128, 160), dtype=np.uint8)
+    shifted = cv2.warpAffine(frame, np.float32([[1, 0, 1.4], [0, 1, -0.8]]), (160, 128),
+                             borderMode=cv2.BORDER_REFLECT)
+    frames = [cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) for image in (frame, shifted)]
+    for parameters in ({}, {'iterations': 50, 'epsilon': 1e-4}, values):
+        registration = ImageRegistration(method='ecc', parameters=parameters, accelerate_ecc=False)
+        registration.process(frames, thread_count=1)
+
+    flags = cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT
+    assert [criteria for criteria, _ in calls] == [(flags, 50, 1e-4)] * 2 + [(flags, 1, 0.002)]
+    np.testing.assert_array_equal(calls[0][1], calls[1][1])
+    assert not np.array_equal(calls[0][1], calls[2][1])
+
+
+def test_export_copy_path_setting_is_a_draft_and_persists(settings_window, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from dialogs.advanced_settings import AdvancedSettingsDialog
+    from utils import settings_store
+
+    store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
+    window = settings_window
+    window.persist_settings = lambda: settings_store.save_window_settings(window)
+    settings_store.load_window_settings(window)
+    dialog = AdvancedSettingsDialog(window)
+    combo = dialog.combo_export_copy_path
+    assert combo.currentData() == 'default'
+    combo.setCurrentIndex(combo.findData('always'))
+    dialog.reject()
+    assert window.export_copy_path == 'default'
+
+    dialog = AdvancedSettingsDialog(window)
+    combo = dialog.combo_export_copy_path
+    combo.setCurrentIndex(combo.findData('never'))
+    dialog._apply()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    reloaded = QSettings(store.fileName(), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: reloaded)
+    restored = SimpleNamespace()
+    settings_store.load_window_settings(restored)
+    assert restored.export_copy_path == 'never'
+
+
 def test_openfocus_advanced_invalid_and_save_failure_roll_back(settings_window):
     from core.algorithms import desktop_registration_parameters
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
     window = settings_window
-    window.experimental_features = True
+    window.legacy_features = True
     original = {'openfocus': {'reference_frame': 3}, 'ecc': {'failure_policy': 'continue'}}
     window._registration_parameters_by_method = original
     window.current_alignment_method = lambda: 'ecc'
@@ -1247,6 +1331,8 @@ def test_restore_preferences_keeps_workspace_and_user_data(qapp, tmp_path, monke
     settings.setValue('depthmap/custom_schemes', 'my palette')
     settings.setValue('ui/source_magnifier_size', 640.0)
     settings.setValue('ui/result_magnifier_zoom', 3.25)
+    settings.setValue('depthmap/surface_view', {'camera': [-25, 115, 1.2], 'detail': 80})
+    settings.setValue('ui/wipe_divider_ratio', 0.63)
     settings.setValue('ui/last_image_save_dir', str(tmp_path))
     settings.setValue('usage/enabled', False)
     settings.setValue('updates/auto_download', False)
@@ -1266,6 +1352,8 @@ def test_restore_preferences_keeps_workspace_and_user_data(qapp, tmp_path, monke
     assert settings.value('depthmap/custom_schemes') == 'my palette'
     assert not settings.contains('ui/source_magnifier_size')
     assert not settings.contains('ui/result_magnifier_zoom')
+    assert not settings.contains('depthmap/surface_view')
+    assert not settings.contains('ui/wipe_divider_ratio')
     assert settings.value('ui/last_image_save_dir') == str(tmp_path)
     assert not settings.value('usage/enabled', type=bool)
     assert not settings.value('updates/auto_download', type=bool)
@@ -1605,3 +1693,58 @@ def test_render_settings_apply_and_discard_workspace_draft(qapp, tmp_path, monke
     finally:
         _destroy_main_window(qapp, window)
 
+
+def test_restore_default_settings_clears_overnight_keys_and_has_last_stack_validates(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from utils import settings_store as store
+
+    settings = QSettings(str(tmp_path / "reset.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(store, "get_settings", lambda: settings)
+
+    # Corrupt or empty LAST_STACK_KEY payloads must NOT make has_last_stack() return True.
+    settings.setValue(store.LAST_STACK_KEY, {"kind": "frames", "paths": []})
+    assert not store.has_last_stack()
+    settings.setValue(store.LAST_STACK_KEY, "corrupt-value")
+    assert not store.has_last_stack()
+    settings.setValue(store.LAST_STACK_KEY, {"kind": "folder", "path": str(tmp_path)})
+    assert store.has_last_stack()
+
+    overnight_keys = {
+        "html_animation/max_width": 1920,
+        "html_animation/quality": 90,
+        "html_animation/fps": 24,
+        "depthmap/stereo/anaglyph": "{}",
+        "depthmap/stereo/stereo_pair": "{}",
+        "export/turntable/format": "gif",
+        "export/turntable/mp4": {"fps": 30},
+        "export/turntable/avi": {"fps": 24},
+        "export/turntable/gif": {"fps": 12},
+        "export/video_max_edge": 1080,
+        "export/video_resolution": "1080p",
+        "export/video_codec": "h264",
+        "export/gif_duration_ms": 120,
+        "export/gif_resolution": 800,
+        "retouch/depth_colormap": "viridis",
+        "retouch/depth_opacity_percent": 75,
+        "compare/geometry": b"geom",
+        "compare/splitter": b"split",
+        "depthmap/mesh_export_format": "stl",
+        "depthmap/calibrations": "[[\"abc\",{\"z_step\":2.0}]]",
+        "depthmap/calibration/legacydeadbeef": {"z_step": 1.0},
+        "watch_folder/methods_by_pair": "{}",
+        "watch_folder/expected_frames": 12,
+        "ui/open_video_filter": "MP4 (*.mp4)",
+    }
+    for k, v in overnight_keys.items():
+        settings.setValue(k, v)
+
+    window = SimpleNamespace(
+        _fusion_parameters_by_method={},
+        _registration_parameters_by_method={},
+        _brightness_by_method={},
+    )
+    store.restore_default_settings(window)
+
+    for k in (*overnight_keys, store.LAST_STACK_KEY):
+        assert not settings.contains(k), f"Expected reset to clear {k}"
+    assert not store.has_last_stack()

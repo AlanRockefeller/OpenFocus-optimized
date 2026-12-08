@@ -18,9 +18,6 @@ from core.control.protocol import (
 
 _QT_APP = None
 
-# Arguments that name a filesystem target. They are resolved on the caller's
-# side: the GUI's working directory is unrelated to the shell that sent the
-# request.
 _PATH_ARG_KEYS = ("path", "folder", "video", "file", "output", "output_dir")
 _PATH_LIST_KEYS = ("files", "folders")
 
@@ -41,8 +38,6 @@ def _resolve_paths(args, cmd=None):
     for key in _PATH_ARG_KEYS:
         if key in resolved:
             if key == "path" and widget_path:
-                # ui.* commands address a widget ("main/btn_render"), not a
-                # file; making it absolute destroyed the path.
                 continue
             resolved[key] = absolute(resolved[key])
     for key in _PATH_LIST_KEYS:
@@ -63,60 +58,76 @@ def _qt_core():
     return instance
 
 
+def _connect_socket(socket, socket_name, timeout, verb="connect to"):
+    socket.setReadBufferSize(MAX_LINE + 1)
+    socket.connectToServer(socket_name)
+    if not socket.waitForConnected(int(timeout * 1000)):
+        raise ControlError(
+            "not_running",
+            f"Could not {verb} {socket_name}: {socket.errorString()}",
+            "The GUI may have exited; launch it with `openfocus gui`.",
+        )
+
+
+def _exchange(socket, buffer, cmd, args, token, request_id, timeout, timeout_hint, on_reset=None):
+    from PyQt6.QtNetwork import QLocalSocket
+
+    def fail(message, hint=None, reset=True):
+        if reset and on_reset is not None:
+            on_reset()
+        raise ControlError("internal", message, hint)
+
+    payload = request_payload(cmd, _resolve_paths(args, cmd), token=token, request_id=request_id)
+    if socket.write(encode(payload)) < 0 or (
+        socket.bytesToWrite() and not socket.waitForBytesWritten(int(timeout * 1000))
+    ):
+        fail(f"Could not send {cmd}")
+    deadline = time.monotonic() + timeout
+    while True:
+        if b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            if len(line) > MAX_LINE:
+                fail("Response is too large")
+            if not line.strip():
+                continue
+            response = decode(line)
+            if str(response.get("id")) != request_id:
+                continue
+            return response, buffer
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"Timed out waiting for {cmd}", timeout_hint)
+        if (
+            not socket.bytesAvailable()
+            and not socket.waitForReadyRead(int(remaining * 1000) + 1)
+            and not socket.bytesAvailable()
+        ):
+            if socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                fail("The GUI closed the connection", reset=False)
+            continue
+        buffer += bytes(socket.read(MAX_LINE + 1 - len(buffer)))
+        if len(buffer) > MAX_LINE and b"\n" not in buffer:
+            fail("Response is too large")
+
+
 def request(cmd, args=None, *, timeout=60.0, discovery=None, token=None):
     """Send one command and return its parsed response."""
     try:
         from PyQt6.QtNetwork import QLocalSocket
-    except ImportError as exc:  # headless wheel without the Qt runtime
+    except ImportError as exc:
         raise _no_pyqt_error(exc) from None
 
     discovery = discovery or read_discovery()
     _qt_core()
     socket = QLocalSocket()
-    socket.setReadBufferSize(MAX_LINE + 1)
-    socket.connectToServer(discovery["socket"])
-    if not socket.waitForConnected(int(timeout * 1000)):
-        raise ControlError(
-            "not_running",
-            f"Could not connect to {discovery['socket']}: {socket.errorString()}",
-            "The GUI may have exited; launch it with `openfocus gui`.")
+    _connect_socket(socket, discovery["socket"], timeout)
     request_id = f"{os.getpid()}-{time.monotonic_ns()}"
-    payload = request_payload(cmd, _resolve_paths(args, cmd),
-                              token=token or discovery.get("token"),
-                              request_id=request_id)
     try:
-        if socket.write(encode(payload)) < 0 or (
-                socket.bytesToWrite() and not socket.waitForBytesWritten(int(timeout * 1000))):
-            raise ControlError("internal", "Could not send the request")
-        buffer = b""
-        deadline = time.monotonic() + timeout
-        while True:
-            if b"\n" in buffer:
-                line, buffer = buffer.split(b"\n", 1)
-                if len(line) > MAX_LINE:
-                    raise ControlError("internal", "Response is too large")
-                if not line.strip():
-                    continue
-                response = decode(line)
-                # A late reply to an earlier, abandoned request must not be
-                # mistaken for this command's result.
-                if str(response.get("id")) != request_id:
-                    continue
-                return response
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ControlError(
-                    "internal", f"Timed out waiting for {cmd}",
-                    "Increase --timeout; a modal dialog may be waiting for input.")
-            if (not socket.bytesAvailable()
-                    and not socket.waitForReadyRead(int(remaining * 1000) + 1)
-                    and not socket.bytesAvailable()):
-                if socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
-                    raise ControlError("internal", "The GUI closed the connection")
-                continue
-            buffer += bytes(socket.read(MAX_LINE + 1 - len(buffer)))
-            if len(buffer) > MAX_LINE and b"\n" not in buffer:
-                raise ControlError("internal", "Response is too large")
+        response, _ = _exchange(
+            socket, b"", cmd, args, token or discovery.get("token"), request_id, timeout,
+            "Increase --timeout; a modal dialog may be waiting for input.",
+        )
+        return response
     finally:
         socket.abort()
 
@@ -171,7 +182,6 @@ def _launch_command(socket_name=None, paths=()):
                 "The pip wheel is headless-only: install the desktop build "
                 "or run from a source checkout.")
         command = [sys.executable, str(entry)]
-    # Control starts automatically with the desktop application.
     if socket_name:
         command.extend(["--control-socket", socket_name])
     command.extend(os.path.abspath(os.path.expanduser(str(path))) for path in paths)
@@ -194,7 +204,7 @@ def launch_gui(socket_name=None, timeout=45.0, paths=(), *, env=None, process_fa
         before = None
     creation = 0
     if sys.platform == "win32":
-        creation = 0x00000008 | 0x00000200  # DETACHED_PROCESS | NEW_GROUP
+        creation = 0x00000008 | 0x00000200
     if override:
         child_env["OPENFOCUS_CONTROL_FILE"] = str(path)
     launch_cwd = (str(Path(sys.executable).resolve().parent)
@@ -219,8 +229,6 @@ def launch_gui(socket_name=None, timeout=45.0, paths=(), *, env=None, process_fa
                 fresh = before is None or path.stat().st_mtime_ns != before
                 if matching and fresh:
                     return payload
-                # A second GUI process forwards paths to the existing instance
-                # and exits without rewriting its discovery file.
                 if matching and process.poll() == 0:
                     if require_ok(request("ping", discovery=payload, timeout=2)).get("pong"):
                         return payload
@@ -254,7 +262,7 @@ class Session:
     def __init__(self, *, discovery=None, timeout=60.0):
         try:
             from PyQt6.QtNetwork import QLocalSocket
-        except ImportError as exc:  # headless wheel without the Qt runtime
+        except ImportError as exc:
             raise _no_pyqt_error(exc) from None
 
         if not isinstance(discovery, dict):
@@ -264,14 +272,7 @@ class Session:
         self._sequence = 0
         _qt_core()
         self.socket = QLocalSocket()
-        self.socket.setReadBufferSize(MAX_LINE + 1)
-        self.socket.connectToServer(self.discovery["socket"])
-        if not self.socket.waitForConnected(int(timeout * 1000)):
-            raise ControlError(
-                "not_running",
-                f"Could not connect to {self.discovery['socket']}: "
-                f"{self.socket.errorString()}",
-                "The GUI may have exited; launch it with `openfocus gui`.")
+        _connect_socket(self.socket, self.discovery["socket"], timeout)
         self.buffer = b""
 
     def _ensure_connected(self, timeout):
@@ -279,67 +280,30 @@ class Session:
 
         if self.socket.state() == QLocalSocket.LocalSocketState.ConnectedState:
             return
-        # A timed-out request may still be queued on the pipe; start clean so
-        # the next command cannot read the previous reply.
-        self.socket.abort()
-        self.buffer = b""
-        self.socket.connectToServer(self.discovery["socket"])
-        if not self.socket.waitForConnected(int(timeout * 1000)):
-            raise ControlError(
-                "not_running",
-                f"Could not reconnect to {self.discovery['socket']}: "
-                f"{self.socket.errorString()}",
-                "The GUI may have exited; launch it with `openfocus gui`.")
+        self._reset()
+        _connect_socket(self.socket, self.discovery["socket"], timeout, verb="reconnect to")
 
     def _reset(self):
         self.buffer = b""
         self.socket.abort()
 
     def request(self, cmd, args=None, *, timeout=None):
-        from PyQt6.QtNetwork import QLocalSocket
-
         timeout = self.timeout if timeout is None else timeout
         self._ensure_connected(timeout)
         self._sequence += 1
         request_id = f"{os.getpid()}-{self._sequence}"
-        payload = request_payload(
-            cmd, _resolve_paths(args, cmd), token=self.discovery.get("token"),
-            request_id=request_id)
-        if self.socket.write(encode(payload)) < 0 or (
-                self.socket.bytesToWrite() and not self.socket.waitForBytesWritten(int(timeout * 1000))):
-            self._reset()
-            raise ControlError("internal", f"Could not send {cmd}")
-        deadline = time.monotonic() + timeout
-        while True:
-            if b"\n" in self.buffer:
-                line, self.buffer = self.buffer.split(b"\n", 1)
-                if len(line) > MAX_LINE:
-                    self._reset()
-                    raise ControlError("internal", "Response is too large")
-                if not line.strip():
-                    continue
-                response = decode(line)
-                if str(response.get("id")) != request_id:
-                    continue  # reply to an abandoned request
-                return response
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._reset()
-                raise ControlError(
-                    "internal", f"Timed out waiting for {cmd}",
-                    "Check ui.context; the GUI may be in a modal dialog. "
-                    "The socket was reset and the next request reconnects.")
-            if (not self.socket.bytesAvailable()
-                    and not self.socket.waitForReadyRead(int(remaining * 1000) + 1)
-                    and not self.socket.bytesAvailable()):
-                if self.socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
-                    self.buffer = b""
-                    raise ControlError("internal", "The GUI closed the connection")
-                continue
-            self.buffer += bytes(self.socket.read(MAX_LINE + 1 - len(self.buffer)))
-            if len(self.buffer) > MAX_LINE and b"\n" not in self.buffer:
-                self._reset()
-                raise ControlError("internal", "Response is too large")
+        try:
+            response, self.buffer = _exchange(
+                self.socket, self.buffer, cmd, args, self.discovery.get("token"),
+                request_id, timeout,
+                "Check ui.context; the GUI may be in a modal dialog. "
+                "The socket was reset and the next request reconnects.",
+                on_reset=self._reset,
+            )
+            return response
+        except ControlError:
+            self.buffer = b""
+            raise
 
     def call(self, cmd, args=None, *, timeout=None):
         return require_ok(self.request(cmd, args, timeout=timeout))
@@ -379,15 +343,18 @@ def tool_session(timeout=60.0, launch=False, allow_existing=False,
 
         root = Path(tempfile.mkdtemp(prefix="openfocus-tool-"))
         settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
-        settings.setValue("ui/first_run_done", "1")
-        settings.setValue("updates/last_check_epoch", 9999999999)
-        settings.setValue("ui/ask_load_scale", False)
-        settings.setValue("rendering/use_gpu", False)
-        settings.setValue("rendering/ai_cpu_warning_dismissed", True)
-        settings.setValue("ui/experimental_features", True)
-        settings.setValue("account/intro_version", app_display_version())
-        settings.setValue(REPORTS_AUTO_SEND_KEY, False)
-        settings.setValue(ENABLED_KEY, False)
+        for key, value in (
+            ("ui/first_run_done", "1"),
+            ("updates/last_check_epoch", 9999999999),
+            ("ui/ask_load_scale", False),
+            ("rendering/use_gpu", False),
+            ("rendering/ai_cpu_warning_dismissed", True),
+            ("ui/experimental_features", True),
+            ("account/intro_version", app_display_version()),
+            (REPORTS_AUTO_SEND_KEY, False),
+            (ENABLED_KEY, False),
+        ):
+            settings.setValue(key, value)
         settings.sync()
         if settings.status() != QSettings.Status.NoError:
             shutil.rmtree(root)
@@ -397,9 +364,8 @@ def tool_session(timeout=60.0, launch=False, allow_existing=False,
         env["OPENFOCUS_CONTROL_FILE"] = str(root / "control.json")
         env["OPENFOCUS_INSTANCE_NAME"] = f"OpenFocus-tool-instance-{root.name}"
         env.pop("OPENFOCUS_LOG_DIR", None)
-        socket_name = f"OpenFocus-tool-control-{root.name}"
-        if os.name == 'posix':
-            socket_name = f"/tmp/ofc-{root.name}"
+        socket_name = (f"/tmp/ofc-{root.name}" if os.name == "posix"
+                       else f"OpenFocus-tool-control-{root.name}")
         private_account = TokenStore(profile=root)
         launched = False
         try:

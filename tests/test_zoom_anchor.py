@@ -138,8 +138,8 @@ class TestMagnifierZoomAnchor:
             label.close()
 
     def test_touchpad_two_finger_scroll_pans_without_zooming(self, qapp, monkeypatch):
-        import widgets.magnifier_label as ml
-        monkeypatch.setattr(ml, "_platform_name", lambda: "windows")
+        import widgets.canvas_input as canvas_input
+        monkeypatch.setattr(canvas_input, "_platform_name", lambda: "windows")
         label = self._label(qapp)
         try:
             label._zoom_factor = 2.0
@@ -156,7 +156,6 @@ class TestMagnifierZoomAnchor:
     def test_x11_touchpad_scroll_without_pixel_deltas_pans(self, qapp):
         # X11 reports touchpad scrolling as angle deltas from a TouchPad
         # device, with no pixel deltas and no scroll phase.
-        from widgets.magnifier_label import ANGLE_UNITS_PER_PIXEL
         label = self._label(qapp)
         device = _touchpad()
         try:
@@ -166,7 +165,7 @@ class TestMagnifierZoomAnchor:
             before_pan = QPointF(label._pan_offset)
             _send_wheel(label, QPointF(200, 150), -48, angle_x=36, device=device)
             assert label._zoom_factor == before_zoom
-            assert label._pan_offset == before_pan + QPointF(36, -48) / ANGLE_UNITS_PER_PIXEL
+            assert label._pan_offset == before_pan + QPointF(18, -24)
             # Ctrl still zooms from the same device.
             _send_wheel(label, QPointF(200, 150), 24, control=True, device=device)
             assert label._zoom_factor > before_zoom
@@ -175,8 +174,8 @@ class TestMagnifierZoomAnchor:
 
     def test_x11_touchpad_pan_ignores_unreliable_pixel_deltas(self, qapp, monkeypatch):
         # On xcb Qt's pixel deltas are driver-specific; angle deltas are used.
-        import widgets.magnifier_label as ml
-        monkeypatch.setattr(ml, "_platform_name", lambda: "xcb")
+        import widgets.canvas_input as canvas_input
+        monkeypatch.setattr(canvas_input, "_platform_name", lambda: "xcb")
         label = self._label(qapp)
         try:
             label._zoom_factor = 2.0
@@ -184,7 +183,7 @@ class TestMagnifierZoomAnchor:
             before_pan = QPointF(label._pan_offset)
             _send_wheel(label, QPointF(200, 150), -48, pixels=QPoint(300, -200), angle_x=36,
                         phase=Qt.ScrollPhase.ScrollUpdate)
-            assert label._pan_offset == before_pan + QPointF(36, -48) / ml.ANGLE_UNITS_PER_PIXEL
+            assert label._pan_offset == before_pan + QPointF(18, -24)
         finally:
             label.close()
 
@@ -207,6 +206,60 @@ class TestMagnifierZoomAnchor:
             assert label._zoom_factor > before
         finally:
             label.close()
+
+
+@pytest.mark.parametrize("canvas", ["source", "wipe", "method-reference", "method-result"])
+def test_pixel_only_touchpad_pan_and_ctrl_zoom(qapp, monkeypatch, canvas):
+    from widgets import canvas_input
+    from widgets.compare_canvas import SourceCanvas
+    from widgets.magnifier_label import MagnifierLabel
+    from widgets.wipe_compare import WipeCompareWidget
+
+    monkeypatch.setattr(canvas_input, "_platform_name", lambda: "windows")
+    pixmap = QPixmap(800, 600)
+    pixmap.fill()
+    if canvas == "source":
+        widget = MagnifierLabel()
+        widget.set_display_pixmap(pixmap)
+        map_point = widget._map_from_base
+        selection = widget.get_roi_rect
+    elif canvas == "wipe":
+        widget = WipeCompareWidget()
+        widget.set_images(pixmap, pixmap)
+
+        def map_point(pt):
+            target = widget._target_rect()
+            return target.topLeft() + pt * (target.width() / 800)
+
+        def selection():
+            return widget._divider_ratio
+    else:
+        widget = SourceCanvas("Comparison")
+        widget.set_region_enabled(canvas == "method-reference")
+        widget.set_pixmap(pixmap)
+        map_point = widget.image_to_widget
+        selection = widget.region
+    widget.resize(400, 300)
+    widget.show()
+    qapp.processEvents()
+    try:
+        origin = QPointF(0, 0)
+        x_edge = QPointF(800, 0)
+        before = map_point(origin)
+        original_width = map_point(x_edge).x() - before.x()
+        original_selection = selection()
+        pos = QPointF(200, 150)
+        _send_wheel(widget, pos, 0, pixels=QPoint(24, -18), phase=Qt.ScrollPhase.ScrollUpdate)
+        after_pan = map_point(origin)
+        assert after_pan == before + QPointF(24, -18)
+        assert map_point(x_edge).x() - after_pan.x() == pytest.approx(original_width)
+        assert selection() == original_selection
+
+        _send_wheel(widget, pos, 0, pixels=QPoint(0, 18), control=True, phase=Qt.ScrollPhase.ScrollUpdate)
+        assert map_point(x_edge).x() - map_point(origin).x() > original_width
+        assert selection() == original_selection
+    finally:
+        widget.close()
 
 
 class TestWipeZoomAnchor:
@@ -274,7 +327,59 @@ sip.delete(second.widget)
     assert result.returncode == 0, result.stderr
 
 
-class TestResultZoomBar:
+class TestCanvasZoomBar:
+    @pytest.mark.parametrize("panel_name", ["source", "result"])
+    @pytest.mark.parametrize("dpr", [1.0, 2.0])
+    def test_readout_uses_actual_source_pixels(self, qapp, monkeypatch, dpr, panel_name):
+        from locales import trans
+        from ui.image_panels import _ResultZoomBar, create_result_panel, create_source_panel
+
+        panel = (create_source_panel if panel_name == "source" else create_result_panel)()
+        label = panel.image_label
+        bar = panel.widget.findChild(_ResultZoomBar)
+        readout = bar._zoom_level
+        for direction, button in (("in", bar._zoom_in), ("out", bar._zoom_out)):
+            key = f"{panel_name}_zoom_{direction}"
+            expected = trans.t(key)
+            assert expected != key
+            assert button.toolTip() == button.accessibleName() == expected
+        monkeypatch.setattr(label, "devicePixelRatioF", lambda: dpr)
+
+        def assert_readout(expected):
+            assert readout.text() == expected
+            assert readout.toolTip() == trans.t(f"{panel_name}_zoom_level").format(zoom=expected)
+            assert readout.accessibleName() == readout.toolTip()
+
+        try:
+            panel.widget.resize(640, 480)
+            panel.widget.show()
+            qapp.processEvents()
+
+            preview = QPixmap(800, 600)
+            preview.fill(Qt.GlobalColor.black)
+            label.set_display_pixmap(preview, source_size=(3200, 2400))
+            qapp.processEvents()
+            fit_scale = min(label.width() / 3200, label.height() / 2400)
+            fit_percent = f"{fit_scale * dpr * 100:.0f}%"
+            assert bar._zoom_fit.isChecked()
+            assert_readout(fit_percent)
+
+            readout.click()
+            assert bar._zoom_100.isChecked()
+            assert_readout("100%")
+
+            readout.click()
+            assert bar._zoom_fit.isChecked()
+            assert_readout(fit_percent)
+
+            label.clear()
+            assert not readout.isEnabled()
+            assert readout.text() == "—"
+            assert readout.toolTip() == trans.t(f"{panel_name}_zoom_empty")
+            assert readout.accessibleName() == readout.toolTip()
+        finally:
+            panel.widget.close()
+
     def test_100_percent_fit_slider_and_theme(self, qapp):
         from ui.image_panels import _ResultZoomBar, apply_panel_theme, create_result_panel
 
@@ -336,3 +441,87 @@ class TestResultZoomBar:
                 assert not bar._zoom_fit.icon().isNull()
         finally:
             panel.widget.close()
+
+
+def test_actual_pixels_shortcut_follows_workspace_focus(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QAction, QKeySequence, QShortcut
+    from PyQt6.QtTest import QSignalSpy, QTest
+    from PyQt6.QtWidgets import QLineEdit
+    from main import OpenFocus
+    from tests.test_control_channel import _destroy_main_window, _new_main_window
+
+    monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async", lambda self: None)
+    monkeypatch.setattr(OpenFocus, "_probe_device_kind_async", lambda self: None)
+    window = _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=False)
+    source, result = window.lbl_source_img, window.lbl_result_img
+    key = Qt.Key.Key_1
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    sequence = QKeySequence("Ctrl+1")
+    try:
+        assert all(sequence not in action.shortcuts()
+                   for action in window.findChildren(QAction)
+                   if action.shortcutContext() != Qt.ShortcutContext.WidgetShortcut)
+        assert all(sequence not in shortcut.keys()
+                   for shortcut in window.findChildren(QShortcut)
+                   if shortcut.context() != Qt.ShortcutContext.WidgetShortcut)
+
+        def press_key(target, pressed_key=key, modifiers=ctrl):
+            target.setFocus()
+            assert qapp.focusWidget() is target
+            QTest.keyClick(window.windowHandle(), pressed_key, modifiers)
+            qapp.processEvents()
+
+        window.activateWindow()
+        qapp.processEvents()
+        preview = QPixmap(800, 600)
+        preview.fill(Qt.GlobalColor.darkGray)
+        for canvas in (source, result):
+            canvas.set_display_pixmap(preview, source_size=(3200, 2400))
+        qapp.processEvents()
+
+        QTest.mouseClick(source, Qt.MouseButton.LeftButton, pos=source.rect().center())
+        assert qapp.focusWidget() is source
+        QTest.keyClick(window.windowHandle(), key, ctrl)
+        assert source.actual_zoom_percent() == pytest.approx(100.0)
+        assert result.view_zoom_state()[0] == pytest.approx(1.0)
+
+        source.zoom_to_fit()
+        press_key(result)
+        assert result.actual_zoom_percent() == pytest.approx(100.0)
+        assert source.view_zoom_state()[0] == pytest.approx(1.0)
+        result.zoom_to_fit()
+
+        editor = QLineEdit(window)
+        window.statusBar().addPermanentWidget(editor)
+        press_key(editor, modifiers=Qt.KeyboardModifier.NoModifier)
+        press_key(editor)
+        assert editor.text() == "1"
+        assert source.view_zoom_state()[0] == result.view_zoom_state()[0] == 1.0
+
+        source.roi_mode = True
+        roi = QRectF(1400, 1000, 400, 400)
+        source.set_roi_rect(roi)
+        press_key(source)
+        assert source.actual_zoom_percent() == pytest.approx(100.0)
+        assert source.get_roi_rect() == roi
+        press_key(source, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier)
+        assert source.get_roi_rect() is None
+        source.roi_mode = False
+        source.zoom_to_fit()
+
+        window.view_stack.setCurrentIndex(1)
+        wipe = window.wipe_widget
+        wipe.set_images(preview, preview)
+        divider_moved = QSignalSpy(wipe.dividerRatioChanged)
+        press_key(wipe)
+        assert not divider_moved
+        assert source.view_zoom_state()[0] == result.view_zoom_state()[0] == 1.0
+        press_key(source)
+        assert source.actual_zoom_percent() == pytest.approx(100.0)
+        assert result.view_zoom_state()[0] == 1.0
+        assert not divider_moved
+        press_key(wipe, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier)
+        assert len(divider_moved) == 1
+    finally:
+        _destroy_main_window(qapp, window)

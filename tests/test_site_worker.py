@@ -41,7 +41,8 @@ def built_site(tmp_path, monkeypatch):
     installer = (original_root / "site" / "install.sh").read_text(encoding="utf-8")
     (site / "install.sh").write_bytes(installer.replace("\n", "\r\n").encode("utf-8"))
     for name in ("OpenFocus.png", "ui.png", "benchmark.png",
-                 "readme/method-comparison_poster.jpg", "readme/retouch_poster.jpg"):
+                 "readme/method-comparison_poster.jpg", "readme/retouch_poster.jpg",
+                 "readme/depth_poster.jpg"):
         target = root / "assets" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original_root / "assets" / name, target)
@@ -91,14 +92,18 @@ const fs = require('fs'), vm = require('vm'), assert = require('assert');
 const template = fs.readFileSync(process.argv[1], 'utf8');
 const head = template.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
 const app = fs.readFileSync(process.argv[2], 'utf8');
-const buttonCode = app.slice(0, app.indexOf('  // The navigation download')) + '})();';
 function page(saved, blocked, systemDark) {
   const store = new Map(saved ? [['theme', saved]] : []);
   const media = {matches: systemDark, addEventListener: (_, fn) => media.change = fn};
   const root = {dataset: {}, classList: {add() {}}};
   const meta = {};
   const button = {dataset: {}, addEventListener: (_, fn) => button.click = fn};
-  const document = {documentElement: root, querySelector: s => s === '#theme' ? button : meta};
+  const elements = new Map([['#theme', button], ['meta[name="theme-color"]', meta]]);
+  const document = {
+    documentElement: root,
+    querySelector: selector => elements.get(selector) ?? null,
+    querySelectorAll: () => [],
+  };
   const localStorage = {
     getItem: k => { if (blocked) throw Error('blocked'); return store.get(k) || null; },
     setItem: (k, v) => { if (blocked) throw Error('blocked'); store.set(k, v); }
@@ -106,7 +111,7 @@ function page(saved, blocked, systemDark) {
   const context = {document, localStorage, matchMedia: () => media, window: {}};
   vm.runInNewContext(head, context);
   assert.equal('enhanced' in button.dataset, false);
-  vm.runInNewContext(buttonCode, context);
+  vm.runInNewContext(app, context);
   assert.equal('enhanced' in button.dataset, true);
   return {root, meta, media, store, button, win: context.window};
 }

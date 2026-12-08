@@ -5,12 +5,13 @@ import cv2
 import numpy as np
 from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QRect, Qt
 from PyQt6.QtGui import QImage, QImageReader, QPainter, QPixmap
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QLabel, QScrollArea, QWidget
 
 from dialogs import _community_download as downloads
 from locales import trans
 from ui import styles
-from utils.design_tokens import FONT, RADIUS, SPACE, WEIGHT, palette
+from ui._qt_builders import button_bar, make_card, make_vbox
+from utils.design_tokens import RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
 
 
 def _colors(dialog):
@@ -19,6 +20,7 @@ def _colors(dialog):
 
 def apply_community_theme(dialog):
     colors = _colors(dialog)
+    f = ui_font_sizes(styles.CURRENT_FONT_SIZE)
     dialog.setStyleSheet(f"""
         QDialog#communityDialog, QWidget#communityContent, QScrollArea#communityScroll {{
             background: {colors['bg']};
@@ -29,11 +31,11 @@ def apply_community_theme(dialog):
             border-radius: {RADIUS['lg']}px;
         }}
         QLabel#communityTitle {{
-            font-size: {FONT['display']}pt; font-weight: {WEIGHT['bold']};
+            font-size: {f['display']}pt; font-weight: {WEIGHT['bold']};
             color: {colors['text']};
         }}
         QLabel#communitySection {{
-            font-size: {FONT['subtitle']}pt; font-weight: {WEIGHT['semibold']};
+            font-size: {f['subtitle']}pt; font-weight: {WEIGHT['semibold']};
             color: {colors['text']};
         }}
         QLabel#communityMuted {{ color: {colors['textMuted']}; }}
@@ -60,41 +62,26 @@ def community_body(dialog, title, intro, *, width, height):
     dialog.setObjectName('communityDialog')
     apply_community_theme(dialog)
 
-    root = QVBoxLayout(dialog)
-    root.setContentsMargins(SPACE['xl'], SPACE['lg'], SPACE['xl'], SPACE['lg'])
-    root.setSpacing(SPACE['md'])
+    root = make_vbox(dialog, margins=(SPACE['xl'], SPACE['lg'], SPACE['xl'], SPACE['lg']), spacing=SPACE['md'])
     scroll = QScrollArea()
     scroll.setObjectName('communityScroll')
     scroll.setFrameShape(QFrame.Shape.NoFrame)
     scroll.setWidgetResizable(True)
     content = QWidget()
     content.setObjectName('communityContent')
-    body = QVBoxLayout(content)
-    body.setContentsMargins(0, 0, 0, 0)
-    body.setSpacing(SPACE['md'])
+    body = make_vbox(content, margins=0, spacing=SPACE['md'])
     body.addWidget(community_label(title, 'title'))
     body.addWidget(community_label(intro, 'muted'))
     scroll.setWidget(content)
     root.addWidget(scroll, 1)
 
-    footer = QHBoxLayout()
-    footer.addStretch()
-    close = QPushButton(trans.t('btn_close'))
-    close.setMinimumWidth(96)
-    close.setAutoDefault(False)
-    close.clicked.connect(dialog.accept)
-    footer.addWidget(close)
+    footer, _ = button_bar(((trans.t('btn_close'), dialog.accept, {'min_width': 96, 'auto_default': False}),))
     root.addLayout(footer)
     return scroll, body
 
 
 def community_card():
-    card = QFrame()
-    card.setObjectName('communityCard')
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(*([SPACE['lg']] * 4))
-    layout.setSpacing(SPACE['sm'])
-    return card, layout
+    return make_card('communityCard', margins=SPACE['lg'], spacing=SPACE['sm'])
 
 
 def community_label(text, role=''):
@@ -138,8 +125,7 @@ def show_community_dialog(parent, dialog_type):
 class _QrLabel(QLabel):
     def __init__(self, title, slot, size):
         super().__init__()
-        self._code = None
-        self._ratio = None
+        self._code = self._ratio = None
         self.setObjectName(slot)
         self.setAccessibleName(title)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -165,22 +151,18 @@ class _QrLabel(QLabel):
         image, source = self._code
         self._ratio = self.devicePixelRatioF()
         side = round(self.width() * self._ratio)
-        # Reserve at least four modules of white space even for a 21-module QR.
         code_side = side * 7 // 10
         inset = (side - code_side) // 2
-        target = QRect(inset, inset, code_side, code_side)
         pixmap = QPixmap(side, side)
         pixmap.fill(Qt.GlobalColor.white)
         painter = QPainter(pixmap)
-        painter.drawImage(target, image, source)
+        painter.drawImage(QRect(inset, inset, code_side, code_side), image, source)
         painter.end()
         pixmap.setDevicePixelRatio(self._ratio)
         self.setPixmap(pixmap)
 
 
 def _qr_region(image):
-    # Published artwork is upright with light or transparent padding. Measure
-    # the dark pattern on white, but draw the original pixels to keep its logo.
     if image.hasAlphaChannel():
         opaque = QImage(image.size(), QImage.Format.Format_RGB32)
         opaque.fill(Qt.GlobalColor.white)
@@ -192,8 +174,7 @@ def _qr_region(image):
     bits = gray.constBits()
     bits.setsize(gray.sizeInBytes())
     rows = np.frombuffer(bits, dtype=np.uint8).reshape(gray.height(), gray.bytesPerLine())
-    mask = cv2.inRange(rows[:, :gray.width()], 0, 191)
-    return QRect(*cv2.boundingRect(mask))
+    return QRect(*cv2.boundingRect(cv2.inRange(rows[:, :gray.width()], 0, 191)))
 
 
 def add_published_qr(dialog, column, requests, title, slot, size):
@@ -223,16 +204,13 @@ def add_published_qr(dialog, column, requests, title, slot, size):
             buffer = QBuffer(encoded)
             buffer.open(QIODevice.OpenModeFlag.ReadOnly)
             reader = QImageReader(buffer, b'png')
-            dimensions = reader.size()
-            if (1 <= dimensions.width() <= downloads.QR_MAX_DIMENSION
-                    and 1 <= dimensions.height() <= downloads.QR_MAX_DIMENSION):
+            dims = reader.size()
+            if 1 <= dims.width() <= downloads.QR_MAX_DIMENSION and 1 <= dims.height() <= downloads.QR_MAX_DIMENSION:
                 image = reader.read()
-                if not image.isNull():
-                    region = _qr_region(image)
-                    if not region.isEmpty():
-                        qr.set_code(image, region)
-                        status.hide()
-                        return
+                if not image.isNull() and not (region := _qr_region(image)).isEmpty():
+                    qr.set_code(image, region)
+                    status.hide()
+                    return
         status.setText(trans.t('community_qr_unpublished' if code == 404 else 'community_qr_unavailable'))
 
     def load():
@@ -243,7 +221,6 @@ def add_published_qr(dialog, column, requests, title, slot, size):
         qr.hide()
         status.setText(trans.t('community_qr_loading'))
         status.show()
-        requests.get(url, 'image/png', downloads.QR_MAX_BYTES,
-                     lambda code, data: display(request, code, data))
+        requests.get(url, 'image/png', downloads.QR_MAX_BYTES, lambda code, data: display(request, code, data))
 
     return load

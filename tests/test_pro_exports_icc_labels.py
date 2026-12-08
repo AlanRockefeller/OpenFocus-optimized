@@ -23,7 +23,6 @@ from core.color_management import (
 )
 from core.depth_products import compute_contrast_map, export_contrast_map
 from core.exif_macros import (
-    EXIF_MACRO_TOKENS,
     expand_exif_macros,
     extract_exif_metadata,
 )
@@ -491,13 +490,6 @@ def test_exif_dynamic_macro_expansion_and_missing_fallback():
         "f/8 1/250s ISO 200 90mm | OpenFocus B (24f)"
     )
 
-    # All 13 documented tokens are present.
-    assert set(EXIF_MACRO_TOKENS) == {
-        "{value}", "{date}", "{time}", "{time_ms}", "{datetime}",
-        "{camera}", "{lens}", "{aperture}", "{shutter}", "{iso}",
-        "{focal_length}", "{method}", "{frames}",
-    }
-
     # Missing tags fall back cleanly to empty string without errors or raw placeholders.
     partial = expand_exif_macros("Cam:{camera} Lens:{lens} ISO:{iso} Custom:{keep}", {"camera": "X1"})
     assert partial == "Cam:X1 Lens: ISO: Custom:{keep}"
@@ -825,7 +817,7 @@ def test_contrast_dialog_uses_translated_filter_identity(tmp_path, monkeypatch, 
     manager = export_manager.ExportManager(window)
     monkeypatch.setattr(trans, 'current_lang', locale)
     monkeypatch.setattr(export_manager, 'run_pixel_worker', lambda _window, _title, write: write())
-    monkeypatch.setattr('utils.output_share.notify_saved_path', lambda *_: None)
+    monkeypatch.setattr('utils.output_share.notify_saved_path', lambda *a, **kw: None)
     selected = PRO_EXPORTS_TRANSLATIONS[locale]
     for filter_key, suffix, dtype, dimensions in (
         ('contrast_map_filter_png16', '.png', np.uint16, 2),

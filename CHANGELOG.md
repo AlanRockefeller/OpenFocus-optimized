@@ -6,14 +6,75 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Add developer tooling for sample focus stacks published outside OpenFocus:
+  a versioned manifest, a verified download cache, a packer with a metadata
+  check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
+- Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
+  Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
+
+## [2.1.6] - 2026-12-08
+
+### Added
+- Frame sliders in the label, scale bar, and watermark preview dialogs let
+  you inspect a different source frame without leaving the dialog.
+
+### Changed
+- Drag the source or result image to pan. Hold still to open the magnifier.
+  On supported touchpads, two-finger scrolling pans the main canvases, Wipe,
+  and Method Compare. Hold Ctrl while scrolling to zoom.
+- The downsampling preview draws the resized image inside the original frame
+  and shows how many pixels will be retained.
+- Confirmation dialogs use a consistent button order and highlight the
+  affirmative action.
+- Wipe opens with more room for the comparison and keeps image dragging
+  available away from the divider.
+- Secondary registration methods are available under **Archived features**.
+  The default selector keeps No Alignment, ECC, and Crop Only.
+- Enable **Tools → Stitch Images (Experimental)** and `dialog.open mosaic`
+  through **Enable experimental features** in Advanced Settings.
+- Processing thread limits and AI batch size are under Advanced Settings.
+  The Tools menu and fusion and registration help use simpler wording.
+- Eligible OpenFocus 2.1.5 installations can update in the app with a smaller
+  download on Windows x64, macOS with Apple silicon, and Linux x86-64.
+  OpenFocus downloads the full package when the incremental update is unavailable
+  or incompatible.
+
+### Fixed
+- Preserve genuine black pixels in registered Retouch source frames and keep
+  the Retouch workspace layout stable as the pointer moves.
+- Show source previews while progressive JPEG stacks load.
+- Keep Wipe's native detail loading status off the image.
+
+## [2.1.5] - 2026-12-08
+
+### Added
+- The desktop app shows service announcements and release recommendations.
+  Signed-in users can review and accept updated terms when the service requires it.
+
+### Changed
+- Eligible OpenFocus 2.1.4 installations can use an incremental in-app update
+  on Windows x64, macOS Apple Silicon, and Linux x86-64. OpenFocus downloads
+  the full package when the incremental update is unavailable or incompatible.
+
+### Fixed
+- Show a crash report prompt once per incident and stop prompting about older
+  crashes after a normal exit.
+
+## [2.1.4] - 2026-12-07
+
+### Added
 - First-time desktop users can start a three-day trial and work offline. When
   the trial ends, create an account or sign in to continue in the workspace.
 - **File → Open Image Frames** offers one filter per file type (JPEG, TIFF,
   PNG and others, all raw formats, and each raw format such as ORF or CR2)
   and remembers the last one chosen, so a folder of camera JPEGs and their raw
   files can show just one kind for range selection.
+- Reopen the last source stack or a saved selection of frames in its original
+  order, with the confirmed RAW import mode and scale.
 - **File → Open Video** remembers the last accepted file type filter across
   restarts and language changes.
+- **Ctrl+I** inverts the selected rows in the source list. The list tooltip
+  shows the shortcuts for inverting and removing selected frames.
 - **Match Frame Sizes (Crop Only)** in the Registration selector center-crops
   the checked frames to a shared size for export as an image stack or video.
 - Stack video export can skip unchecked frames, take every Nth frame, fit a
@@ -24,29 +85,53 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The video exporter can install or select FFmpeg from its options dialog and
   offers HEVC, lossless H.264, ProRes 422, and custom CRF or bitrate when the
   installed encoder supports them.
+- Set a custom long-edge limit when exporting the input or registered stack
+  as a video. The dialog previews the encoded dimensions.
+- Export stack videos from the CLI. GIF, HTML animation and 3D turntable
+  exports offer frame, size or timing controls suited to their formats.
+- Export depth meshes as binary STL and review stereo images before saving.
+  Depth measurement restores calibration for the same stack and supports
+  editing measurement coordinates.
+- Preserve queued renders and substack plans across restarts. Batch processing,
+  the Batch Image Converter and Watch Folder can retry failed work. Watch
+  Folder can also wait for an expected number of stable frames.
 - The Windows notification area icon opens a menu for showing or hiding the
   workspace, opening image frames or a folder, and exiting OpenFocus.
 - Open fusion and alignment help beside their workspace selectors.
+- Text labels and watermarks can insert the image filename, a compact capture
+  date, and the capture time in hours and minutes.
 - Set desktop processing thread count and StackMFF V3 batch size from Settings.
-- Change usage reporting from the first-run welcome screen. CLI help shows the
-  `OPENFOCUS_DISABLE_TELEMETRY` switch for a single process.
-- Add developer tooling for sample focus stacks published outside OpenFocus:
-  a versioned manifest, a verified download cache, a packer with a metadata
-  check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
-- Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
-  Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
+- Search Advanced Settings and export or import a portable settings profile.
+  Usage reporting stays configurable in Advanced Settings. CLI help documents
+  the `OPENFOCUS_DISABLE_TELEMETRY` switch for a single process.
 
 ### Changed
+- **Load Demo Stack** downloads 29 photographs at 2048 × 1536 on first use
+  and keeps them for offline use. The example photographs are credited to
+  ©悦悦GAKU.
 - When only part of an image drop is imported, the status bar reports how many
   dropped items were skipped.
+- Frame review findings appear with image and camera details when hovering
+  over a source row.
 - **Export All** honors the output format explicitly selected in the output menu.
 - Method Comparison restores its window size and the reference/result divider
   when reopened.
 - The source and result magnifiers remember their size and magnification across
   desktop sessions.
+- The workspace remembers the Wipe comparison divider position. Focus the
+  divider and press Left or Right to move it one pixel at a time.
+- Zoom the source canvas using the same controls as the result view. Inspect
+  per-frame sharpness scores and export them to CSV. Result details show the
+  selected output's method, dimensions and elapsed time when available.
 - Retouch Auto background can reuse aligned frames that are still available
   from a render. Faithful mode decodes upcoming frames in parallel when memory
   allows.
+- Hold Ctrl and scroll over the Retouch filmstrip to resize its thumbnails.
+  Retouch remembers the selected size.
+- Configure the Retouch undo memory budget, inspect checkpoints before
+  restoring them, and choose the depth overlay palette and opacity.
+- Auto background reports disk storage, on-demand decoding, and a switch from
+  GPU to CPU when they occur. Memory errors include recovery guidance.
 - Linear RAW decoding demosaics Bayer frames with a native AHD kernel that
   produces exactly the samples LibRaw's AHD develop produces, in about a third
   of the time on one thread (0.28 s instead of 0.91 s for a 20-megapixel
@@ -55,8 +140,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   difference keeps that camera on LibRaw. DNG files, frames with zero samples,
   other demosaic choices, untested LibRaw versions, machines other than x86-64
   and `OPENFOCUS_NATIVE_AHD=0` also use LibRaw.
+- Inspect developed RAW pixels at 1:1 scale with background loading.
+- Rotate the desktop 3D depth surface through every angle. Pan with the middle
+  mouse button or Shift+drag. The dialog remembers the view, detail, and lights.
+  Turntable and interactive HTML exports open with the same orientation.
+- Stack video export shows why compatible codecs are unavailable and refreshes
+  the list when you change FFmpeg settings.
+- Resume interrupted application update downloads and verify the completed
+  file. Supported v2.1.3 desktop builds can update using a smaller download
+  on Windows x64, macOS Apple Silicon and Linux x86-64.
+- Refresh the README and website demos and document the Apache-2.0 terms for
+  OpenFocus and the StackMFF models distributed by the project.
 
 ### Fixed
+- The result zoom button, tooltip, and screen reader label all report the same
+  image-pixel percentage, including on high-DPI displays.
 - Batch processing and Watch Folder use the selected exposure reference position
   in each stack. The CLI accepts `--exposure-reference-frame`.
 - GIF, multi-page TIFF, processed input export, and live preview respect the
@@ -69,6 +167,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Loading JPEG frames no longer fails with "jpeg8_decode() got an unexpected
   keyword argument 'scale'" when the installed imagecodecs cannot decode JPEG
   at reduced scale; previews fall back to Pillow.
+- Include lazily imported dialogs in frozen desktop packages, including
+  stack video and HTML animation export.
 - The source canvas, frame slider and sharpness curve update when source
   frames are unchecked or checked again.
 - Report which RAW or DNG source file changed on disk when a stack can no

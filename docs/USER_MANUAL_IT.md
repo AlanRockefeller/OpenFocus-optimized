@@ -87,7 +87,7 @@ Dopo l'installazione, avvia OpenFocus in uno dei seguenti modi:
 3. **Linux (x86-64)**: estrai l'archivio desktop ed esegui `OpenFocus/OpenFocus` nella cartella estratta
 4. **Sorgente Python**: esegui `pip install -r requirements.txt`, poi `python main.py` nell'ambiente attivato
 
-Il primo avvio apre la finestra di benvenuto, dove puoi scegliere il tema e caricare lo stack demo incluso. Un profilo nuovo usa il tema chiaro per impostazione predefinita; la scelta viene ricordata.
+Il primo avvio apre la finestra di benvenuto, dove puoi scegliere il tema e caricare lo stack demo. Un profilo nuovo usa il tema chiaro per impostazione predefinita; la scelta viene ricordata.
 
 ### Flusso di lavoro rapido
 
@@ -136,7 +136,9 @@ La barra dei menu superiore dà accesso a tutte le funzioni:
 - **Impostazioni**: impostazioni avanzate (Generali, Fusione, Registrazione, Avvio e aggiornamenti), accelerazione GPU, tema e lingua
 - **Aiuto**: Invia feedback (diagnostica e log), contatto e controllo aggiornamenti
 
-**Strumenti → Unisci immagini…** apre uno spazio di lavoro separato per regioni di microscopio già fuse e panorami fotografici; non modifica lo stack corrente. La scheda **Assistente progetto** raccoglie importazione, allineamento e punti di controllo; **Immagini sorgente** contiene elenco, griglia e posizionamento manuale; **Editor panoramico** contiene impostazioni di giunzioni, fusione, esposizione/colore, uscita, proiezione, fotocamera e HDR oltre alle sovrapposizioni dell’anteprima. Usa **Aggiungi file…**, **Apri cartella** o **Aggiungi risultati…** per copiare risultati scelti della sessione corrente, oppure trascina file o cartelle nell’elenco o sulla tela. L’importazione di una cartella include solo i file supportati direttamente al suo interno, non le sottocartelle. Gli import seguono l’ordine naturale dei nomi, ignorano percorsi duplicati e aggiungono ogni pagina di un TIFF multipagina come immagine separata. Seleziona un’immagine e premi Canc o Backspace per rimuoverla dallo spazio di lavoro senza eliminare il file.
+L’unione delle immagini è disattivata per impostazione predefinita. Seleziona **Impostazioni → Impostazioni avanzate… → Generali → Attiva funzioni sperimentali** e conferma con **OK**.
+
+**Strumenti → Unisci immagini (sperimentale)** apre uno spazio di lavoro separato per regioni di microscopio già fuse e panorami fotografici; non modifica lo stack corrente. La scheda **Assistente progetto** raccoglie importazione, allineamento e punti di controllo; **Immagini sorgente** contiene elenco, griglia e posizionamento manuale; **Editor panoramico** contiene impostazioni di giunzioni, fusione, esposizione/colore, uscita, proiezione, fotocamera e HDR oltre alle sovrapposizioni dell’anteprima. Usa **Aggiungi file…**, **Apri cartella** o **Aggiungi risultati…** per copiare risultati scelti della sessione corrente, oppure trascina file o cartelle nell’elenco o sulla tela. L’importazione di una cartella include solo i file supportati direttamente al suo interno, non le sottocartelle. Gli import seguono l’ordine naturale dei nomi, ignorano percorsi duplicati e aggiungono ogni pagina di un TIFF multipagina come immagine separata. Seleziona un’immagine e premi Canc o Backspace per rimuoverla dallo spazio di lavoro senza eliminare il file.
 
 **Allinea automaticamente** cerca caratteristiche condivise su miniature limitate, ignorando pixel mascherati e trasparenti, e adatta ogni sovrapposizione connessa. Il modo planare stima rotazione, scala e traslazione; il modo panorama adatta anche il modello di fotocamera e obiettivo. Le immagini senza abbastanza caratteristiche comuni restano contrassegnate come non abbinate. In modo planare, trascinale o inserisci X/Y in pixel, scala in percentuale e rotazione in gradi, comprese coordinate ricavate da un tavolino noto. Il contenuto dell’immagine non può dedurre la posizione di una regione priva di dettagli e senza sovrapposizione, e l’abbinamento automatico non è una calibrazione fisica. Per una griglia del tavolino dichiarata imposta righe, colonne, ordine di acquisizione, direzione, angolo iniziale e sovrapposizione stimata, poi premi **Applica posizioni della griglia**. Il numero di celle deve coincidere con quello delle immagini e la griglia si applica solo al modo planare. Modificare i controlli non sposta le posizioni attuali prima di Applica, che le sostituisce e cancella i collegamenti di abbinamento. Controlla ogni sovrapposizione e regola X/Y, scala e rotazione prima di salvare.
 
@@ -192,7 +194,7 @@ Un modello di elaborazione contiene impostazioni, mai percorsi sorgente. **File 
 
 ### Stack demo
 
-La finestra di benvenuto offre **Carica stack demo**: sei foto di esempio incluse, provenienti da un vero stack di messa a fuoco, per provare subito il flusso completo senza immagini proprie. Utile anche per verificare un'installazione.
+**Carica stack demo** scarica 29 foto di una sequenza di messa a fuoco a 2048 × 1536 al primo utilizzo. In seguito le foto sono disponibili anche offline.
 
 ### Curva di nitidezza
 
@@ -284,7 +286,7 @@ Fai clic su **Esamina fotogrammi** sotto l'intestazione dell'elenco sorgente per
 - **Zoom avanti/indietro**: rotella sulla sorgente o sul risultato, anche tenendo premuto `Ctrl`
 - **Lente**: tieni premuto il pulsante sinistro; la rotella cambia l'ingrandimento e `Ctrl` + rotella ridimensiona il quadrato. Ogni pannello ricorda la propria dimensione
 - **Adatta alla finestra**: clic con il pulsante centrale
-- **Spostamento**: trascina con il pulsante destro oppure tieni premuto Spazio e trascina con il sinistro
+- Per **spostare** entrambe le immagini, tieni premuta la barra spaziatrice e trascina con il tasto sinistro. Puoi trascinare l'immagine sorgente anche con il tasto destro. Fai clic con il tasto destro sull'immagine del risultato per aprirne il menu.
 
 Per sorgenti grandi, la lente parte dal 100% nativo; la percentuale indica i pixel del dispositivo per pixel originale. La vista principale raggiunge l'800%. Gli stack JPEG e RAW si aprono con anteprime limitate, quando disponibili. Per esaminare i dettagli, un processo in background carica i pixel originali e invia solo la regione visibile. L'originale selezionato resta disponibile per altre ispezioni e viene liberato cambiando o svuotando la sorgente. La prima decodifica richiede comunque RAM sufficiente e può essere più lenta dell'apertura dell'anteprima.
 

@@ -1,7 +1,9 @@
 """GUI control channel: protocol, server commands and the generic UI layer."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -12,17 +14,22 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtCore import QSettings, Qt
+from PyQt6 import sip
+from PyQt6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer
+from PyQt6.QtGui import QAction
+from PyQt6.QtNetwork import QLocalSocket
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QMenu, QMessageBox, QPushButton, QWidget
 
 from core.algorithms import fusion_algorithms, get_fusion
 from core.control.protocol import (
     ControlError, decode, discovery_path, encode, error_response, read_discovery,
 )
 from core.control.server import ControlServer
-from utils.image_utils import imwrite_auto
+from locales import trans
+from tests._support import write_stack_images
 from tests.process_isolation import sandbox_env
+from utils.image_utils import imwrite_auto
 
 
 @pytest.fixture
@@ -143,15 +150,124 @@ def _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=None):
     return window
 
 
-def _destroy_main_window(qapp, window):
-    """Close and actually delete the C++ window, as the fixtures do."""
-    from PyQt6 import sip
-    from PyQt6.QtCore import QCoreApplication, QEvent
+def _flush_deletes():
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+
+def _wait_load(server, *, load_id=None, min_id=0, check_error=True, timeout=30.0):
+    def done():
+        frames = call(server, "stack.frames")["result"]
+        load = frames["load"]
+        if not load["finished"]:
+            return False
+        if load_id is not None and load["id"] != load_id:
+            return False
+        if load["id"] <= min_id:
+            return False
+        return True
+
+    assert wait_until(done, timeout=timeout), call(server, "stack.frames")["result"]
+    frames = call(server, "stack.frames")["result"]
+    if check_error:
+        assert frames["load"]["error"] is None, frames["load"]
+    return frames
+
+
+def _wait_render(server, *, timeout=60.0):
+    state = {}
+
+    def done():
+        nonlocal state
+        state = call(server, "render.state")["result"]
+        return state["state"] in ("done", "error")
+
+    assert wait_until(done, timeout=timeout), state
+    return state
+
+
+def _run_in_thread(target, timeout=10.0):
+    thread = threading.Thread(target=target)
+    thread.start()
+    assert wait_until(lambda: not thread.is_alive(), timeout=timeout)
+    thread.join(timeout=5)
+
+
+@contextmanager
+def _auto_answer_file_dialog(server, *, path_fn=None, cancel=False, on_reply=None, timeout_ms=5000):
+    timer = QTimer()
+    timer.setInterval(20)
+
+    def answer():
+        dialogs = call(server, "dialog.list")["result"]["dialogs"]
+        if not any(item["class"] == "QFileDialog" for item in dialogs):
+            return
+        timer.stop()
+        kwargs = {"cancel": True} if cancel else {"path": str(path_fn())}
+        response = call(server, "dialog.file", **kwargs)
+        if on_reply is not None:
+            on_reply(response)
+        if "error" in response:
+            call(server, "dialog.file", cancel=True)
+
+    timer.timeout.connect(answer)
+    watchdog = QTimer()
+    watchdog.setSingleShot(True)
+
+    def close_stranded():
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, QFileDialog) and widget.isVisible():
+                widget.reject()
+
+    watchdog.timeout.connect(close_stranded)
+    timer.start()
+    watchdog.start(timeout_ms)
+    try:
+        yield
+    finally:
+        timer.stop()
+        watchdog.stop()
+
+
+class _EventProbe(QWidget):
+    def __init__(self, parent, name, width=160, height=80):
+        super().__init__(parent)
+        self.setObjectName(name)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.presses = self.releases = self.moves = 0
+        self.typed = ""
+        self.reasons = []
+        self.resize(width, height)
+        self.show()
+
+    def mousePressEvent(self, event):
+        self.presses += 1
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self.releases += 1
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self.moves += 1
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event):
+        self.typed += event.text()
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.reasons.append(event.reason())
+
+
+def _destroy_main_window(qapp, window, *, shutdown_timeout=5.0):
+    """Close and actually delete the C++ window, as the fixtures do."""
     window._force_quit = True
     window.close()
+    assert wait_until(lambda: getattr(window, '_shutdown_complete', False), timeout=shutdown_timeout), (
+        'OpenFocus did not finish shutting down its workers'
+    )
     window.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    _flush_deletes()
     qapp.processEvents()
     assert sip.isdeleted(window)
 
@@ -194,21 +310,8 @@ def test_new_main_window_uses_private_account_store(qapp, tmp_path, monkeypatch)
 
 @pytest.fixture
 def stack_frames(tmp_path):
-    rng = np.random.default_rng(4)
-    height, width, count = 48, 64, 3
-    texture = rng.integers(0, 65536, (height, width, 3), dtype=np.uint16)
-    import cv2
-    blurred = cv2.GaussianBlur(texture, (0, 0), 2)
-    frames = []
-    for index in range(count):
-        frame = blurred.copy()
-        frame[:, index * width // count:(index + 1) * width // count] = \
-            texture[:, index * width // count:(index + 1) * width // count]
-        frames.append(frame)
     folder = tmp_path / "stack"
-    folder.mkdir()
-    for index, frame in enumerate(frames):
-        assert imwrite_auto(str(folder / f"f{index}.tif"), frame)
+    write_stack_images(folder, count=3, shape=(48, 64), ext=".tif", prefix="f", dtype=np.uint16, seed=4)
     return folder
 
 
@@ -238,16 +341,7 @@ def test_socket_round_trip_and_discovery(server):
     discovery = read_discovery()
     assert discovery["socket"] == server.socket_name
     result = {}
-
-    def run():
-        result["response"] = request("ping", discovery=discovery, timeout=10)
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while thread.is_alive() and time.monotonic() < deadline:
-        QTest.qWait(10)
-    thread.join(timeout=5)
+    _run_in_thread(lambda: result.__setitem__("response", request("ping", discovery=discovery, timeout=10)))
     assert result["response"]["ok"] is True
     assert result["response"]["result"]["pong"] is True
 
@@ -494,16 +588,7 @@ def _load_stack_for_render(server, folder):
     assert reply["ok"], reply
     started = reply["result"]
     assert started["loading"] is True
-
-    deadline = time.monotonic() + 30
-    frames = call(server, "stack.frames")["result"]
-    while not frames["load"]["finished"] and time.monotonic() < deadline:
-        QTest.qWait(20)
-        frames = call(server, "stack.frames")["result"]
-    load = frames["load"]
-    assert load["id"] == started["load_id"] and load["finished"], load
-    assert load["error"] is None, load
-    return frames
+    return _wait_load(server, load_id=started["load_id"], timeout=30.0)
 
 
 def test_stack_method_render_export_and_project(server, stack_frames, tmp_path):
@@ -514,12 +599,7 @@ def test_stack_method_render_export_and_project(server, stack_frames, tmp_path):
     assert call(server, "method.set", token=token, id="openfocus_a")["result"]["id"] == "openfocus_a"
     reply = call(server, "render.start", token=token)
     assert reply["ok"] and reply["result"]["started"], reply
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        state = call(server, "render.state", token=token)["result"]
-        if state["state"] in ("done", "error"):
-            break
-        QTest.qWait(20)
+    state = _wait_render(server, timeout=60.0)
     assert state["state"] == "done", state
     assert state["result"]["dtype"] == "uint16"
 
@@ -589,11 +669,7 @@ def test_ui_actions_tree_find_set_click_and_screenshot(server, stack_frames, tmp
     assert button, "btn_render must be addressable"
     assert "clicked" in call(server, "ui.click", token=token,
                              path=button[0]["path"])["result"]
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if call(server, "render.state", token=token)["result"]["state"] in ("done", "error"):
-            break
-        QTest.qWait(20)
+    _wait_render(server, timeout=60.0)
 
     output = tmp_path / "window.png"
     grabbed = call(server, "ui.grab", token=token, output=str(output))["result"]
@@ -601,15 +677,15 @@ def test_ui_actions_tree_find_set_click_and_screenshot(server, stack_frames, tmp
 
     scheduled = call(server, "ui.trigger", token=token, key="action_clear_stack")["result"]
     assert scheduled["scheduled"] is True
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if call(server, "stack.frames", token=token)["result"]["count"] == 0:
-            break
-        QTest.qWait(20)
-    assert call(server, "stack.frames", token=token)["result"]["count"] == 0
+    assert wait_until(lambda: call(server, "stack.frames", token=token)["result"]["count"] == 0, timeout=10)
 
 
 def test_settings_tab_inventory_and_navigation(server):
+    from locales import trans
+
+    fusion_options = (("spin_threads", "thread_count", 3),
+                      ("spin_batch_size", "ai_batch_size", 7))
+    initial_options = call(server, "app.state")["result"]["options"]
     assert call(server, "dialog.open", name="settings")["result"]["opened"]
     try:
         root = call(server, "dialog.list")["result"]["dialogs"][0]["root"]
@@ -621,12 +697,17 @@ def test_settings_tab_inventory_and_navigation(server):
         controls = inventory()
         tabs = controls["advanced_settings_tabs"]
         assert tabs["class"] == "QTabWidget" and tabs["value"] == 0
-        assert len(tabs["tabs"]) == 5
+        assert [tab["text"] for tab in tabs["tabs"]] == [
+            trans.t(key) for key in ("advanced_tab_general", "group_fusion", "advanced_tab_registration",
+                                     "advanced_tab_other", "developer_options_tab")
+        ]
         assert all(tab["text"] and tab["visible"] and tab["enabled"] for tab in tabs["tabs"])
         assert {"combo_align_failure", "chk_align_cache", "btn_clear_align_cache",
                 "chk_collect_alignment_report", "btn_alignment_report", "chk_profile_performance",
-                "btn_performance_report", "chk_debug_logging", "btn_open_logs",
-                "spin_ai_batch", "spin_threads"}.isdisjoint(controls)
+                "btn_performance_report", "chk_debug_logging", "btn_open_logs"}.isdisjoint(controls)
+        for control_id, option, _ in fusion_options:
+            assert controls[control_id]["value"] == initial_options[option]
+            assert not controls[control_id]["visible"]
 
         page_controls = ("chk_experimental_features", "sensor_cleanup_disclosure",
                          "registration_options_disclosure", "chk_include_beta",
@@ -637,13 +718,28 @@ def test_settings_tab_inventory_and_navigation(server):
             controls = inventory()
             assert controls["advanced_settings_tabs"]["value"] == index
             assert [i for i, name in enumerate(page_controls) if controls[name]["visible"]] == [index]
+            for control_id, _, value in fusion_options:
+                control = controls[control_id]
+                assert control["visible"] == (index == 1)
+                if index == 1:
+                    assert control["enabled"]
+                    assert call(server, "ui.set", path=control["path"], value=value)["result"]["value"] == value
+            if index == 1:
+                controls = inventory()
+                for control_id, _, value in fusion_options:
+                    assert controls[control_id]["value"] == value
 
         for invalid in (-1, 5, 1.5, True):
             reply = call(server, "ui.set", path=tabs["path"], value=invalid)
             assert reply["error"]["code"] == "invalid_argument"
         assert inventory()["advanced_settings_tabs"]["value"] == 0
+        assert call(server, "dialog.accept")["result"]["accepted"]
     finally:
-        call(server, "dialog.reject")
+        if "settings" in server._dialogs:
+            call(server, "dialog.reject")
+    applied_options = call(server, "app.state")["result"]["options"]
+    for _, option, value in fusion_options:
+        assert applied_options[option] == value
 
 
 @pytest.mark.parametrize("index,disclosure,panel", [
@@ -661,8 +757,8 @@ def test_settings_disclosures_via_control(server, index, disclosure, panel):
 
         tabs = find(control_id="advanced_settings_tabs")
         if disclosure == "registration_options_disclosure":
-            exp = find(control_id="chk_experimental_features")
-            assert call(server, "ui.set", path=exp["path"], value=True)["ok"]
+            archived = find(control_id="chk_legacy_features")
+            assert call(server, "ui.set", path=archived["path"], value=True)["ok"]
         assert call(server, "ui.set", path=tabs["path"], value=index)["ok"]
         button = find(control_id=disclosure)
         assert button["class"] == "QToolButton" and button["visible"] and button["enabled"]
@@ -786,28 +882,7 @@ def test_dialog_file_command_answers_open_and_directory(server, control_window, 
 
 
 def test_mouse_keyboard_and_context(server, control_window):
-    from PyQt6.QtCore import Qt
-    from PyQt6.QtWidgets import QWidget
-
-    class Probe(QWidget):
-        def __init__(self):
-            super().__init__(control_window)
-            self.setObjectName("control_probe")
-            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            self.presses = 0
-            self.typed = ""
-            self.resize(160, 80)
-            self.show()
-
-        def mousePressEvent(self, event):
-            self.presses += 1
-            super().mousePressEvent(event)
-
-        def keyPressEvent(self, event):
-            self.typed += event.text()
-            super().keyPressEvent(event)
-
-    probe = Probe()
+    probe = _EventProbe(control_window, "control_probe")
     matches = call(server, "ui.find", object_name="control_probe")["result"]["matches"]
     assert len(matches) == 1
     path = matches[0]["path"]
@@ -832,8 +907,6 @@ def test_mouse_keyboard_and_context(server, control_window):
 
 
 def test_generic_action_answers_file_dialog_and_loads_stack(server, stack_frames, monkeypatch):
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtWidgets import QFileDialog
     from utils import file_dialogs
 
     # Avoid blocking the test in the OS picker if routing regresses.
@@ -841,48 +914,19 @@ def test_generic_action_answers_file_dialog_and_loads_stack(server, stack_frames
     token = server.token
     answered = {}
 
-    def answer_when_open():
-        dialogs = call(server, "dialog.list", token=token)["result"]["dialogs"]
-        if not any(dialog["class"] == "QFileDialog" for dialog in dialogs):
-            return
-        timer.stop()
-        response = call(server, "dialog.file", token=token,
-                        path=str(stack_frames))
+    def on_reply(response):
         if "result" in response:
             answered["value"] = response["result"]
-            return
-        # Never leave the picker exec'ing with nobody to answer it: record
-        # the failure and close the dialog so the test fails fast.
-        answered["error"] = response["error"]
-        call(server, "dialog.file", token=token, cancel=True)
+        else:
+            answered["error"] = response["error"]
 
-    timer = QTimer()
-    timer.setInterval(30)
-    timer.timeout.connect(answer_when_open)
-    timer.start()
-    watchdog = QTimer()
-    watchdog.setSingleShot(True)
-    def close_stranded():
-        for widget in QApplication.topLevelWidgets():
-            if isinstance(widget, QFileDialog) and widget.isVisible():
-                widget.reject()
-    watchdog.timeout.connect(close_stranded)
-    watchdog.start(5000)
-    scheduled = call(server, "ui.trigger", token=token, key="action_open_folder")
-    assert scheduled["result"]["scheduled"] is True
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and "value" not in answered:
-        QTest.qWait(20)
-    watchdog.stop()
-    timer.stop()
+    with _auto_answer_file_dialog(server, path_fn=lambda: stack_frames, on_reply=on_reply, timeout_ms=5000):
+        scheduled = call(server, "ui.trigger", token=token, key="action_open_folder")
+        assert scheduled["result"]["scheduled"] is True
+        assert wait_until(lambda: "value" in answered or "error" in answered, timeout=20)
     assert "error" not in answered, answered.get("error")
     assert answered["value"]["accepted"] is True
-    deadline = time.monotonic() + 20
-    frames = call(server, "stack.frames", token=token)["result"]
-    while time.monotonic() < deadline and frames["count"] != 3:
-        QTest.qWait(20)
-        frames = call(server, "stack.frames", token=token)["result"]
-    assert frames["count"] == 3
+    assert wait_until(lambda: call(server, "stack.frames", token=token)["result"]["count"] == 3, timeout=20)
 
 
 @pytest.mark.parametrize("trigger", ["action", "click"])
@@ -892,9 +936,6 @@ def test_generic_action_answers_file_dialog_and_loads_stack(server, stack_frames
 ])
 def test_control_action_uses_addressable_picker_and_restores_native(
         server, control_window, tmp_path, monkeypatch, picker, cancel, trigger):
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtGui import QAction
-    from PyQt6.QtWidgets import QFileDialog, QPushButton
     from ui import control_surface
     from utils import file_dialogs
 
@@ -923,55 +964,30 @@ def test_control_action_uses_addressable_picker_and_restores_native(
     button.clicked.connect(open_picker)
     button.show()
     monkeypatch.setattr(control_surface, "find_action", lambda window, key: action)
-    # If the control context is missing, fail instead of showing an OS dialog.
+
     def native_unexpected(*args, **kwargs):
         result["native_called"] = True
         return ([], "") if picker != "folder" else []
+
     monkeypatch.setattr(file_dialogs, "_pick_native_file", native_unexpected)
     monkeypatch.setattr(file_dialogs, "_native_folder_paths", native_unexpected)
 
-    def answer():
-        dialogs = call(server, "dialog.list")["result"]["dialogs"]
-        if any(item["class"] == "QFileDialog" for item in dialogs):
-            result["response"] = call(server, "dialog.file", cancel=cancel,
-                                      **({} if cancel else {"path": str(target)}))
-            if "error" in result["response"]:
-                call(server, "dialog.file", cancel=True)
-            timer.stop()
-
-    timer = QTimer()
-    timer.setInterval(20)
-    timer.timeout.connect(answer)
-    timer.start()
-    # A failed enumeration must not leave the nested dialog loop hanging.
-    def close_stranded():
-        for widget in QApplication.topLevelWidgets():
-            if isinstance(widget, QFileDialog) and widget.isVisible():
-                widget.reject()
-    watchdog = QTimer()
-    watchdog.setSingleShot(True)
-    watchdog.timeout.connect(close_stranded)
-    watchdog.start(3000)
-    if trigger == "action":
-        assert call(server, "ui.trigger", key="picker")["result"]["scheduled"]
-    else:
-        matches = call(server, "ui.find", object_name="test_picker_button")["result"]["matches"]
-        assert len(matches) == 1
-        assert call(server, "ui.click", path=matches[0]["path"],
-                    **{"async": True})["result"]["scheduled"]
-    assert wait_until(lambda: "selection" in result, timeout=5), result
-    timer.stop()
-    watchdog.stop()
+    with _auto_answer_file_dialog(server, path_fn=lambda: target, cancel=cancel,
+                                  on_reply=lambda r: result.__setitem__("response", r), timeout_ms=3000):
+        if trigger == "action":
+            assert call(server, "ui.trigger", key="picker")["result"]["scheduled"]
+        else:
+            matches = call(server, "ui.find", object_name="test_picker_button")["result"]["matches"]
+            assert len(matches) == 1
+            assert call(server, "ui.click", path=matches[0]["path"],
+                        **{"async": True})["result"]["scheduled"]
+        assert wait_until(lambda: "selection" in result, timeout=5), result
     assert "native_called" not in result
     assert "result" in result["response"], result
-    if cancel:
-        assert result["selection"] == ""
-    else:
-        assert Path(result["selection"]) == target
+    assert result["selection"] == "" if cancel else Path(result["selection"]) == target
     assert file_dialogs._use_native_file_dialog()
     assert file_dialogs._use_native_folder_dialog()
 
-    # A subsequent ordinary picker still takes the native backend.
     if picker == "folder":
         file_dialogs.FileDialog.getExistingDirectory(control_window, "Ordinary")
     else:
@@ -1116,12 +1132,7 @@ def test_persistent_session_reuses_one_connection(server, control_window):
         finally:
             session.close()
 
-    thread = threading.Thread(target=run)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while thread.is_alive() and time.monotonic() < deadline:
-        QTest.qWait(10)
-    thread.join(timeout=5)
+    _run_in_thread(run, timeout=10.0)
     assert result == {"ping": True, "count": 0, "dialog": "DepthMapDialog"}
 
 def test_dynamic_menu_leaf_is_catalogued_and_triggered(server, control_window):
@@ -1382,110 +1393,57 @@ def test_startup_probes_only_opencl_until_neural_fusion_is_selected(qapp, tmp_pa
         _destroy_main_window(qapp, window)
 
 
-def test_device_probe_thread_does_not_touch_a_destroyed_window(
-        qapp, tmp_path, monkeypatch):
+def _assert_probe_thread_safe(qapp, window, thread, release):
+    errors = []
+    old_hook = threading.excepthook
+
+    def hook(args):
+        if args.thread is thread:
+            errors.append(args)
+        else:
+            old_hook(args)
+
+    threading.excepthook = hook
+    try:
+        _destroy_main_window(qapp, window)
+        release.set()
+        thread.join(10)
+        qapp.processEvents()
+    finally:
+        threading.excepthook = old_hook
+        release.set()
+    assert not thread.is_alive() and errors == []
+
+
+@pytest.mark.parametrize("kind", ["device", "stackmff"])
+def test_probe_thread_does_not_touch_a_destroyed_window(qapp, tmp_path, monkeypatch, kind):
     from main import OpenFocus
     import core.multi_focus_fusion as mff
 
-    # Keep the unrelated availability probe out of this lifecycle test.
-    monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async",
-                        lambda self: None)
-    original_probe = OpenFocus._probe_device_kind_async
+    orig_device, orig_stackmff = OpenFocus._probe_device_kind_async, OpenFocus._probe_stackmff_availability_async
+    monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async", lambda self: None)
     monkeypatch.setattr(OpenFocus, "_probe_device_kind_async", lambda self: None)
     window = _new_main_window(qapp, tmp_path, monkeypatch)
-    monkeypatch.setattr(OpenFocus, "_probe_device_kind_async", original_probe)
-    window.use_gpu = False
-
-    # A cached accelerator must refresh the action immediately while the
-    # user's explicit GPU-off preference stays checked=False.
-    monkeypatch.setattr(mff, "neural_device_kind", lambda: "DIRECTML")
-    window._update_dynamic_status()
-    action = window.ui_objs["action_gpu_accel"]
-    assert action.isEnabled() is True
-    assert action.isChecked() is False
-
     entered, release = threading.Event(), threading.Event()
-
-    def delayed_probe():
-        entered.set()
-        release.wait(10)
-        return "N/A"
-
-    monkeypatch.setattr(mff, "neural_device_kind", lambda: None)
-    monkeypatch.setattr(mff, "ensure_neural_device_kind", delayed_probe)
-    window._probe_device_kind_async()
-    assert entered.wait(5)
-    thread = window._device_probe_thread
-
-    errors = []
-    old_hook = threading.excepthook
-
-    def hook(args):
-        if args.thread is thread:
-            errors.append(args)
-        else:
-            old_hook(args)
-
-    threading.excepthook = hook
-    try:
-        _destroy_main_window(qapp, window)
-        release.set()
-        thread.join(10)
-        qapp.processEvents()
-    finally:
-        threading.excepthook = old_hook
-        release.set()
-    assert not thread.is_alive()
-    assert errors == []
-
-
-def test_stackmff_probe_thread_does_not_touch_a_destroyed_window(
-        qapp, tmp_path, monkeypatch):
-    from main import OpenFocus
-    import core.multi_focus_fusion as mff
-
-    original = OpenFocus._probe_stackmff_availability_async
-    # The constructor queues the probe; replace it until the explicit start.
-    monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async",
-                        lambda self: None)
-    monkeypatch.setattr(OpenFocus, "_probe_device_kind_async",
-                        lambda self: None)
-    window = _new_main_window(qapp, tmp_path, monkeypatch)
-    monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async",
-                        original)
-
-    entered, release = threading.Event(), threading.Event()
-
-    def delayed_availability():
-        entered.set()
-        release.wait(10)
-        return True
-
-    monkeypatch.setattr(mff, "is_ai_fusion_available", delayed_availability)
-    window._probe_stackmff_availability_async()
-    assert entered.wait(5)
-    thread = window._stackmff_probe_thread
-
-    errors = []
-    old_hook = threading.excepthook
-
-    def hook(args):
-        if args.thread is thread:
-            errors.append(args)
-        else:
-            old_hook(args)
-
-    threading.excepthook = hook
-    try:
-        _destroy_main_window(qapp, window)
-        release.set()
-        thread.join(10)
-        qapp.processEvents()
-    finally:
-        threading.excepthook = old_hook
-        release.set()
-    assert not thread.is_alive()
-    assert errors == []
+    if kind == "device":
+        monkeypatch.setattr(OpenFocus, "_probe_device_kind_async", orig_device)
+        window.use_gpu = False
+        monkeypatch.setattr(mff, "neural_device_kind", lambda: "DIRECTML")
+        window._update_dynamic_status()
+        action = window.ui_objs["action_gpu_accel"]
+        assert action.isEnabled() is True and action.isChecked() is False
+        monkeypatch.setattr(mff, "neural_device_kind", lambda: None)
+        monkeypatch.setattr(mff, "ensure_neural_device_kind", lambda: (entered.set(), release.wait(10), "N/A")[2])
+        window._probe_device_kind_async()
+        assert entered.wait(5)
+        thread = window._device_probe_thread
+    else:
+        monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async", orig_stackmff)
+        monkeypatch.setattr(mff, "is_ai_fusion_available", lambda: (entered.set(), release.wait(10), True)[2])
+        window._probe_stackmff_availability_async()
+        assert entered.wait(5)
+        thread = window._stackmff_probe_thread
+    _assert_probe_thread_safe(qapp, window, thread, release)
 
 def test_ui_type_accepts_unicode_without_crashing(server, control_window):
     from PyQt6.QtWidgets import QLineEdit
@@ -1852,6 +1810,37 @@ def test_server_encodes_a_too_large_reply_as_an_error(server):
     assert reply["error"]["code"] == "internal"
 
 
+def test_deep_reply_returns_internal_error_with_request_id(server, monkeypatch):
+    import json
+    import sys
+
+    monkeypatch.setattr(json.encoder, 'c_make_encoder', None)
+    nested = None
+    for _ in range(sys.getrecursionlimit() + 10):
+        nested = [nested]
+    reply = decode(server._encode_response({'id': 'deep', 'ok': True, 'result': nested}))
+    assert reply['ok'] is False and reply['id'] == 'deep'
+    assert reply['error']['code'] == 'internal'
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows named pipe locality check')
+def test_windows_client_is_rejected_if_locality_verifier_unavailable(monkeypatch):
+    import builtins
+
+    from core.control.server import ControlServer
+
+    original_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == 'ctypes':
+            raise ImportError('locality verifier unavailable')
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(builtins, '__import__', blocked_import)
+        assert ControlServer._client_is_local(None) is False
+
+
 def test_stack_load_reports_its_own_completion(server, stack_frames, monkeypatch):
     manager = server.window.source_manager
     finish_worker = manager._finish_load_worker
@@ -1869,14 +1858,7 @@ def test_stack_load_reports_its_own_completion(server, stack_frames, monkeypatch
     token = server.token
     started = call(server, "stack.load", token=token, folder=str(stack_frames))["result"]
     assert started["load_id"] == 1
-    deadline = time.monotonic() + 30
-    frames = call(server, "stack.frames", token=token)["result"]
-    while time.monotonic() < deadline and not frames["load"]["finished"]:
-        QTest.qWait(20)
-        frames = call(server, "stack.frames", token=token)["result"]
-    assert frames["load"]["id"] == started["load_id"]
-    assert frames["load"]["finished"] is True
-    assert frames["load"]["error"] is None
+    frames = _wait_load(server, load_id=started["load_id"], timeout=30.0)
     assert frames["count"] == 3
     before_release = pending["frames"]["result"]
     assert before_release["count"] == frames["count"]
@@ -1920,7 +1902,7 @@ def test_stack_load_waits_for_gui_publication(server, stack_frames, outcome):
     assert final["load"]["finished"] is True
     assert not final["load"]["active"]
     if outcome == "published":
-        assert final["names"] == ["f0.tif", "f1.tif", "f2.tif"]
+        assert final["names"] == ["f00.tif", "f01.tif", "f02.tif"]
         assert final["load"]["error"] is None and not errors
     elif outcome == "failed":
         assert final["names"] == []
@@ -1932,16 +1914,8 @@ def test_stack_load_waits_for_gui_publication(server, stack_frames, outcome):
 
 
 def test_stack_load_reports_a_failed_decode(server, tmp_path):
-    token = server.token
-    started = call(server, "stack.load", token=token,
-                   folder=str(tmp_path / "missing"))["result"]
-    deadline = time.monotonic() + 30
-    frames = call(server, "stack.frames", token=token)["result"]
-    while time.monotonic() < deadline and not frames["load"]["finished"]:
-        QTest.qWait(20)
-        frames = call(server, "stack.frames", token=token)["result"]
-    assert frames["load"]["id"] == started["load_id"]
-    assert frames["load"]["finished"] is True
+    started = call(server, "stack.load", folder=str(tmp_path / "missing"))["result"]
+    frames = _wait_load(server, load_id=started["load_id"], check_error=False, timeout=30.0)
     assert frames["load"]["error"], frames["load"]
     assert frames["count"] == 0
 
@@ -2151,19 +2125,8 @@ def test_stack_load_rolls_back_watermark_after_publication_error(server, stack_f
 
 def test_gui_started_load_advances_the_generation(server, stack_frames):
     before = call(server, "stack.frames")["result"]["load"]["id"]
-    # The menu/button path calls the manager directly: it must move the same
-    # generation a control request tracks, otherwise --wait accepts an old stack.
     server.window.source_manager._start_load_worker(folder=str(stack_frames))
-    deadline = time.monotonic() + 30
-    frames = call(server, "stack.frames")["result"]
-    while time.monotonic() < deadline:
-        load = frames["load"]
-        if load["id"] > before and load["finished"]:
-            break
-        QTest.qWait(20)
-        frames = call(server, "stack.frames")["result"]
-    assert frames["load"]["id"] > before
-    assert frames["load"]["error"] is None, frames["load"]
+    frames = _wait_load(server, min_id=before, timeout=30.0)
     assert frames["count"] == 3
 
 
@@ -2304,6 +2267,185 @@ def test_render_start_refuses_an_roi_outside_the_image(server, control_window, m
         control_window.roi_aligned_images = []
 
 
+def test_roi_coordinate_dialog_discards_edits_for_a_replaced_selection(control_window, monkeypatch):
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtWidgets import QDialog
+    from ui.image_panels import ROICoordinatesDialog
+
+    window = control_window
+    old_frame = np.full((120, 160, 3), 90, dtype=np.uint8)
+    new_frame = np.full_like(old_frame, 170)
+    window.roi_aligned_images = [old_frame, old_frame]
+    window._activate_roi_selection({'rect': (10, 12, 40, 42)})
+    expected = QRectF(19, 21, 70, 72)
+
+    def replace_selection(dialog):
+        window.toggle_roi_mode(False)
+        window.roi_aligned_images = [new_frame, new_frame]
+        window._activate_roi_selection({'rect': expected.getRect()})
+        dialog.spin_x.setValue(55)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ROICoordinatesDialog, 'exec', replace_selection)
+    assert not window.show_roi_coordinates_dialog()
+    assert window.lbl_result_img.get_roi_rect() == expected
+
+
+def test_project_roi_coordinates_follow_canvas_and_stack_history(control_window, tmp_path, monkeypatch):
+    import cv2
+    from PyQt6.QtCore import QPointF, QRectF, QTimer
+    from PyQt6.QtWidgets import QSpinBox
+    from controllers import transform_manager
+    from dialogs.settings import DownsampleDialog
+    from ui.image_panels import ROICoordinatesDialog
+    from utils.file_dialogs import FileDialog
+    from utils.project_file import save_project
+
+    window = control_window
+    manager = window.source_manager
+    canvas = window.lbl_result_img
+    assert not hasattr(window, 'roi_coordinate_controls')
+    assert not any(window.findChild(QSpinBox, f'roiCoordinate{label}') for label in 'XYWH')
+
+    def load_stack(prefix):
+        paths = [str(tmp_path / f'{prefix}-{index}.png') for index in range(3)]
+        pixels = np.random.default_rng(123).integers(0, 256, (240, 320, 3), dtype=np.uint8)
+        for path in paths:
+            imwrite_auto(path, pixels)
+        manager._start_load_worker(filepaths=paths)
+        assert wait_until(lambda: manager._load_worker is None and window.image_source_paths == paths)
+
+    def assert_roi(expected):
+        assert canvas.get_roi_rect() == QRectF(*expected)
+        assert window.btn_preview_roi.isChecked() and window.roi_mode_active
+
+    def assert_no_roi():
+        assert canvas.get_roi_rect() is None
+        assert not window.btn_preview_roi.isChecked() and not window.roi_mode_active
+
+    load_stack('first')
+    assert_no_roi()
+    QTest.mouseClick(window.btn_preview_roi, Qt.MouseButton.LeftButton)
+    assert wait_until(lambda: canvas._base_pixmap is not None)
+    start, end = (canvas._map_from_base(QPointF(*point)).toPoint()
+                  for point in ((32, 25), (168, 125)))
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(canvas, pos=end)
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=end)
+    dragged = list(map(int, canvas.get_roi_rect().getRect()))
+    assert abs(dragged[0] - 32) <= 2 and abs(dragged[2] - 136) <= 2
+
+    expected = [37, 29, 109, 83]
+    observed_initial = []
+
+    def edit_roi_dialog():
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, ROICoordinatesDialog)
+        observed_initial.extend(
+            int(round(spin.value()))
+            for spin in (dialog.spin_x, dialog.spin_y, dialog.spin_w, dialog.spin_h)
+        )
+        for spin, value in zip((dialog.spin_x, dialog.spin_y, dialog.spin_w, dialog.spin_h), expected):
+            spin.setValue(value)
+        dialog.accept()
+
+    roi_menu = window.build_roi_context_menu()
+    assert roi_menu is not None
+    try:
+        edit_action = next(
+            act for act in roi_menu.actions()
+            if act.objectName() == 'action_edit_roi_coordinates'
+        )
+        assert edit_action.isEnabled()
+        QTimer.singleShot(0, edit_roi_dialog)
+        edit_action.trigger()
+    finally:
+        roi_menu.deleteLater()
+    assert observed_initial == dragged
+    assert_roi(expected)
+
+    project = tmp_path / 'selection.ofproj'
+    monkeypatch.setattr(FileDialog, 'getSaveFileName', lambda *_: (str(project), ''))
+    window.save_project_dialog()
+    saved = json.loads(project.read_text(encoding='utf-8'))
+    assert saved['roi_selection'] == {'active': True, 'size': [320, 240], 'rect': expected}
+    QTest.mouseClick(window.btn_preview_roi, Qt.MouseButton.LeftButton)
+    assert_no_roi()
+    assert window._project_dirty
+    inactive = tmp_path / 'inactive.ofproj'
+    ok, error = save_project(window, str(inactive))
+    assert ok, error
+    assert json.loads(inactive.read_text(encoding='utf-8'))['roi_selection'] == {'active': False}
+
+    def reopen(path):
+        window._load_project_path(str(path))
+        assert wait_until(lambda: manager._load_worker is None and window.project_path == str(path))
+        assert not window._project_dirty
+
+    reopen(inactive)
+    assert_no_roi()
+    window.thread_count = 2
+
+    reopen(project)
+    assert_roi(expected)
+    assert window.thread_count == 2
+
+    window.transform_manager.rotate_stack(cv2.ROTATE_90_CLOCKWISE)
+    assert window.raw_images[0].shape[:2] == (320, 240)
+    assert_no_roi()
+    window.undo()
+    assert_roi(expected)
+    window.redo()
+    assert_no_roi()
+    window.undo()
+    assert_roi(expected)
+
+    monkeypatch.setattr(transform_manager, 'show_success_box', lambda *_: None)
+
+    def set_half_size():
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, DownsampleDialog)
+        dialog.slider.setValue(50)
+        dialog.accept()
+
+    QTimer.singleShot(0, set_half_size)
+    window.transform_manager.resize_all_images()
+    assert window.raw_images[0].shape[:2] == (120, 160)
+    assert_no_roi()
+    window.undo()
+    assert_roi(expected)
+
+    window.set_fusion_method('dct')
+    status = window.render_manager.start_render(interactive=False, roi_choice={'mode': 'crop'})
+    assert status == 'started'
+    assert wait_until(lambda: window.render_manager.worker is None, timeout=15.0)
+    assert window.fusion_result is not None, window.render_manager.last_error
+    assert window.fusion_result.shape[:2] == (83, 109)
+    assert_no_roi()
+
+    for filename, invalid in (
+        ('legacy', None),
+        ('bad-roi', {'active': True, 'size': [320, 240], 'rect': [37, 29, -1, 83]}),
+        ('foreign-size', {'active': True, 'size': [640, 480], 'rect': expected}),
+    ):
+        reopen(project)
+        assert_roi(expected)
+        state = dict(saved)
+        if invalid is None:
+            del state['roi_selection']
+        else:
+            state['roi_selection'] = invalid
+        path = tmp_path / f'{filename}.ofproj'
+        path.write_text(json.dumps(state), encoding='utf-8')
+        reopen(path)
+        assert_no_roi()
+
+    reopen(project)
+    assert_roi(expected)
+    load_stack('second')
+    assert_no_roi()
+
+
 def test_render_start_reports_confirmation_without_a_modal(server, control_window,
                                                            monkeypatch):
     monkeypatch.setattr(control_window, "current_fusion_method", lambda: "stackmffv4")
@@ -2364,13 +2506,45 @@ def test_stack_include_uses_the_checkbox_path(server, control_window):
     control_window.image_filenames = []
 
 
-def test_dust_stays_unavailable_through_control(server, control_window):
-    from locales import trans
-
-    control_window.experimental_features = True
+def test_dust_stays_unavailable_through_control(server):
+    assert server.window.experimental_features
     response = call(server, 'dialog.open', name='dust')
     assert response['error']['code'] == 'invalid_argument'
     assert response['error']['message'] == trans.t('development_unavailable_hint')
+
+
+def test_mosaic_open_and_close_follow_experimental_setting(server):
+    from dialogs.mosaic import MosaicDialog
+
+    def set_experiments(enabled):
+        title = call(server, 'dialog.open', name='settings')['result']['title']
+        entries = call(server, 'dialog.list')['result']['dialogs']
+        root = next(entry['root'] for entry in entries if entry['title'] == title)
+        checkbox, = call(server, 'ui.find', window=root, control_id='chk_experimental_features')['result']['matches']
+        assert call(server, 'ui.set', path=checkbox['path'], value=enabled)['ok']
+        assert call(server, 'dialog.accept', title=title)['result']['accepted']
+
+    def assert_locked():
+        error = call(server, 'dialog.open', name='mosaic')['error']
+        assert error['code'] == 'invalid_argument'
+        assert error['message'] == trans.t('experimental_locked_hint')
+
+    set_experiments(False)
+    assert_locked()
+    assert server.window.findChild(MosaicDialog) is None
+
+    set_experiments(True)
+    title = call(server, 'dialog.open', name='mosaic')['result']['title']
+    dialog = server.window.findChild(MosaicDialog)
+    assert dialog is not None and dialog.isVisible() and not dialog.isModal()
+    assert call(server, 'dialog.open', name='mosaic')['result']['existing']
+
+    set_experiments(False)
+    assert_locked()
+    assert call(server, 'dialog.close', title=title)['result']['closed']
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(dialog)
+    assert_locked()
 
 
 @pytest.mark.parametrize('name', ['settings', 'batch', 'feedback', 'scalebar', 'mosaic'])
@@ -2485,6 +2659,12 @@ def test_substacks_menu_and_source_checkbox_follow_loaded_frames(server, qapp, t
     window.file_list.setFocus()
     window.file_list.setCurrentRow(0)
     monkeypatch.setattr(window.lbl_source_img, 'underMouse', lambda: True)
+    QTest.keyClick(window.file_list, Qt.Key.Key_Space)
+    assert window.file_list.item(0).checkState() == Qt.CheckState.Checked
+    assert window._space_pan_canvas is None
+    assert action.isEnabled()
+
+    monkeypatch.setattr(window.lbl_source_img, 'underMouse', lambda: False)
     QTest.keyPress(window.file_list, Qt.Key.Key_Space)
     try:
         assert not window.lbl_source_img._space_pressed
@@ -2657,21 +2837,11 @@ def test_diagnostic_options_are_reachable_and_take_effect_at_once(server, contro
 
 def test_output_delete_clears_the_result_and_protects_retouch(server, stack_frames):
     token = server.token
-    call(server, "stack.load", token=token, folder=str(stack_frames))
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        frames = call(server, "stack.frames", token=token)["result"]
-        if frames["load"]["finished"] and frames["count"] == 3:
-            break
-        QTest.qWait(20)
+    _load_stack_for_render(server, stack_frames)
     call(server, "method.set", token=token, id="dct")
     started = call(server, "render.start", token=token)
     assert started["result"]["started"] is True, started
-    deadline = time.monotonic() + 90
-    state = call(server, "render.state", token=token)["result"]
-    while time.monotonic() < deadline and state["state"] not in ("done", "error"):
-        QTest.qWait(20)
-        state = call(server, "render.state", token=token)["result"]
+    state = _wait_render(server, timeout=90.0)
     assert state["state"] == "done", state
 
     record = server.window.output_manager.record_for_item(
@@ -2686,129 +2856,106 @@ def test_output_delete_clears_the_result_and_protects_retouch(server, stack_fram
     assert server.window.fusion_result is None
 
 
-def test_dng_socket_export_waits_for_writer_and_preserves_reply_order(
-        server, control_window, monkeypatch, tmp_path):
-    from PyQt6.QtNetwork import QLocalSocket
+@contextmanager
+def _dng_socket_export_env(server, control_window, monkeypatch, image, writer_fn):
     from controllers.output_manager import OutputRecord
     from utils import linear_dng
 
-    image = np.arange(8 * 8 * 3, dtype=np.uint16).reshape(8, 8, 3)
     metadata = linear_dng.LinearDNGMetadata(
         ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
         (1.0, 1.0, 1.0), 'Camera', 'Model')
     record = OutputRecord.create(image, 'linear')
     record.linear_dng_metadata = metadata
     control_window.output_manager._insert_output(image, record.label, record)
-    entered, release = threading.Event(), threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(linear_dng, 'write_linear_dng', writer_fn)
+    socket = QLocalSocket()
+    socket.connectToServer(server.socket_name)
+    assert socket.waitForConnected(5000)
+    try:
+        yield record, socket, release
+    finally:
+        release.set()
+        socket.abort()
+        worker = control_window.output_manager.linear_dng_worker
+        if worker is not None:
+            worker.wait(10000)
+        QTest.qWait(10)
+
+
+def test_dng_socket_export_waits_for_writer_and_preserves_reply_order(
+        server, control_window, monkeypatch, tmp_path):
+    from utils import linear_dng
+
+    image = np.arange(8 * 8 * 3, dtype=np.uint16).reshape(8, 8, 3)
+    entered, release_box = threading.Event(), []
     real_write = linear_dng.write_linear_dng
 
     def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None):
         entered.set()
-        if not release.wait(10):
+        if not release_box[0].wait(10):
             raise TimeoutError('test did not release writer')
         return real_write(path, pixels, profile, should_cancel=should_cancel,
                           px_size_um=px_size_um)
 
-    monkeypatch.setattr(linear_dng, 'write_linear_dng', delayed_write)
-    socket = QLocalSocket()
-    socket.connectToServer(server.socket_name)
-    assert socket.waitForConnected(5000)
-    target = tmp_path / 'linear.dng'
-    requests = [
-        {'id': 'export', 'cmd': 'output.export', 'token': server.token,
-         'args': {'index': 0, 'path': str(target)}},
-        {'id': 'ping', 'cmd': 'ping', 'token': server.token, 'args': {}},
-    ]
-    socket.write(b''.join(encode(request) for request in requests))
-    socket.flush()
-    try:
-        deadline = time.monotonic() + 10
-        while not entered.is_set() and time.monotonic() < deadline:
-            QTest.qWait(10)
-        assert entered.is_set()
-        assert not socket.canReadLine()
-        assert not record.exported
-        # Another request remains serviceable while the writer is blocked.
+    with _dng_socket_export_env(server, control_window, monkeypatch, image, delayed_write) as (record, socket, release):
+        release_box.append(release)
+        target = tmp_path / 'linear.dng'
+        requests = [
+            {'id': 'export', 'cmd': 'output.export', 'token': server.token,
+             'args': {'index': 0, 'path': str(target)}},
+            {'id': 'ping', 'cmd': 'ping', 'token': server.token, 'args': {}},
+        ]
+        socket.write(b''.join(encode(request) for request in requests))
+        socket.flush()
+        assert wait_until(entered.is_set, timeout=10)
+        assert not socket.canReadLine() and not record.exported
         assert call(server, 'ping')['result']['pong']
         release.set()
         replies = []
-        deadline = time.monotonic() + 10
-        while len(replies) < 2 and time.monotonic() < deadline:
-            QTest.qWait(10)
+
+        def collected():
             while socket.canReadLine():
                 replies.append(decode(bytes(socket.readLine())))
+            return len(replies) >= 2
+
+        assert wait_until(collected, timeout=10)
         assert [reply['id'] for reply in replies] == ['export', 'ping']
         assert replies[0]['ok'] and replies[0]['result']['written']
         assert replies[1]['ok'] and replies[1]['result']['pong']
         assert record.exported and record.export_path == str(target)
         import tifffile
         np.testing.assert_array_equal(tifffile.imread(target), image[:, :, ::-1])
-    finally:
-        release.set()
-        socket.abort()
-        worker = control_window.output_manager.linear_dng_worker
-        if worker is not None:
-            worker.wait(10000)
-        QTest.qWait(10)
 
 
 def test_dng_socket_disconnect_cancels_without_overwriting_target(
         server, control_window, monkeypatch, tmp_path):
-    from PyQt6.QtNetwork import QLocalSocket
-    from controllers.output_manager import OutputRecord
-    from utils import linear_dng
-
     image = np.zeros((8, 8, 3), np.uint16)
-    record = OutputRecord.create(image, 'linear')
-    record.linear_dng_metadata = linear_dng.LinearDNGMetadata(
-        ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
-        (1.0, 1.0, 1.0), 'Camera', 'Model')
-    control_window.output_manager._insert_output(image, record.label, record)
-    entered, release, cancelled = threading.Event(), threading.Event(), threading.Event()
+    entered, cancelled, release_box = threading.Event(), threading.Event(), []
 
     def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None):
         entered.set()
-        if not release.wait(10):
+        if not release_box[0].wait(10):
             raise TimeoutError('test did not release writer')
         if should_cancel():
             cancelled.set()
             raise RuntimeError('cancelled')
         Path(path).write_bytes(b'replaced')
 
-    monkeypatch.setattr(linear_dng, 'write_linear_dng', delayed_write)
-    target = tmp_path / 'existing.dng'
-    target.write_bytes(b'original')
-    socket = QLocalSocket()
-    socket.connectToServer(server.socket_name)
-    assert socket.waitForConnected(5000)
-    socket.write(encode({'id': 'export', 'cmd': 'output.export', 'token': server.token,
-                         'args': {'index': 0, 'path': str(target)}}))
-    socket.flush()
-    try:
-        deadline = time.monotonic() + 10
-        while not entered.is_set() and time.monotonic() < deadline:
-            QTest.qWait(10)
-        assert entered.is_set()
+    with _dng_socket_export_env(server, control_window, monkeypatch, image, delayed_write) as (record, socket, release):
+        release_box.append(release)
+        target = tmp_path / 'existing.dng'
+        target.write_bytes(b'original')
+        socket.write(encode({'id': 'export', 'cmd': 'output.export', 'token': server.token,
+                             'args': {'index': 0, 'path': str(target)}}))
+        socket.flush()
+        assert wait_until(entered.is_set, timeout=10)
         worker = control_window.output_manager.linear_dng_worker
         socket.abort()
-        deadline = time.monotonic() + 10
-        while not worker._cancelled.is_set() and time.monotonic() < deadline:
-            QTest.qWait(10)
-        assert worker._cancelled.is_set()
+        assert wait_until(worker._cancelled.is_set, timeout=10)
         release.set()
-        deadline = time.monotonic() + 10
-        while not cancelled.is_set() and time.monotonic() < deadline:
-            QTest.qWait(10)
-        assert cancelled.is_set()
-        assert target.read_bytes() == b'original'
-        assert not record.exported
-    finally:
-        release.set()
-        socket.abort()
-        worker = control_window.output_manager.linear_dng_worker
-        if worker is not None:
-            worker.wait(10000)
-        QTest.qWait(10)
+        assert wait_until(cancelled.is_set, timeout=10)
+        assert target.read_bytes() == b'original' and not record.exported
 
 
 def test_output_export_routes_aligned_records(server, control_window, monkeypatch, tmp_path):
@@ -2837,7 +2984,7 @@ def test_output_export_routes_aligned_records(server, control_window, monkeypatc
     assert captured["destination"] == str(tmp_path)
 
 
-def test_control_channel_guards_experimental_fusion_and_alignment(server, control_window):
+def test_control_channel_guards_experimental_fusion_and_archived_alignment(server, control_window):
     from core.algorithms import fusion_algorithms
     from locales import trans
 
@@ -2861,9 +3008,10 @@ def test_control_channel_guards_experimental_fusion_and_alignment(server, contro
             assert control_window.current_fusion_method() == before
         else:
             assert reply['result']['id'] == spec.id
-    response = call(server, 'align.set', id='openfocus')
-    assert response['error']['code'] == 'invalid_argument'
-    assert response['error']['message'] == trans.t('experimental_locked_hint')
+    for method in ('homography', 'openfocus', 'both'):
+        response = call(server, 'align.set', id=method)
+        assert response['error']['code'] == 'invalid_argument'
+        assert response['error']['message'] == trans.t('legacy_alignment_locked_hint')
     assert control_window.current_alignment_method() == 'none'
 
 
@@ -2890,26 +3038,11 @@ def test_ensure_visible_handles_item_views(server, control_window):
 
 
 def test_right_click_delivers_a_context_menu_event(server, control_window):
-    from PyQt6.QtWidgets import QWidget
-
-    class Probe(QWidget):
-        def __init__(self):
-            super().__init__(control_window)
-            self.setObjectName("ctx_probe")
-            self.reasons = []
-            self.resize(80, 40)
-            self.show()
-
-        def contextMenuEvent(self, event):
-            self.reasons.append(event.reason())
-
-    probe = Probe()
+    probe = _EventProbe(control_window, "ctx_probe", width=80, height=40)
     try:
         path = call(server, "ui.find", object_name="ctx_probe")["result"]["matches"][0]["path"]
         call(server, "ui.mouse", path=path, action="right_click", x=5, y=5)
-        # The event is posted so a menu handler cannot block the reply.
-        QTest.qWait(100)
-        assert probe.reasons, "right click must deliver QContextMenuEvent"
+        assert wait_until(lambda: bool(probe.reasons), timeout=2), "right click must deliver QContextMenuEvent"
     finally:
         probe.deleteLater()
 
@@ -3160,6 +3293,8 @@ def test_method_parameter_validation_precedes_selector(server, control_window, m
 
 
 def test_align_set_applies_continue_policy(server, control_window):
+    control_window.legacy_features = True
+    control_window.apply_legacy_features()
     response = call(server, 'align.set', id='openfocus', parameters={'failure_policy': 'continue'})
     assert response['result']['parameters']['failure_policy'] == 'continue'
     assert control_window.current_alignment_method() == 'openfocus'
@@ -3592,23 +3727,9 @@ def test_storage_option_reset_and_failed_validation(server, control_window, monk
 
 @pytest.mark.parametrize('steps', [1, 12, 1024])
 def test_bounded_drag_delivers_press_and_release(server, control_window, monkeypatch, steps):
-    from PyQt6.QtWidgets import QWidget
     from ui import control_surface
-    class Probe(QWidget):
-        def __init__(self):
-            super().__init__(control_window)
-            self.presses = 0
-            self.releases = 0
-            self.moves = 0
-        def mousePressEvent(self, event):
-            self.presses += 1
-        def mouseReleaseEvent(self, event):
-            self.releases += 1
-        def mouseMoveEvent(self, event):
-            self.moves += 1
-    probe = Probe()
-    probe.resize(80, 80)
-    probe.show()
+
+    probe = _EventProbe(control_window, 'drag_probe', width=80, height=80)
     monkeypatch.setattr(control_surface, 'resolve_path', lambda *args: probe)
     response = call(server, 'ui.mouse', path='main/probe', action='drag',
                     x=1, y=1, to_x=50, to_y=40, steps=steps)

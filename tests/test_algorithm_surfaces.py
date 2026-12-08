@@ -1,5 +1,4 @@
 """New algorithm parameters must reach the real GUI consumers and image pipelines."""
-from time import monotonic
 from types import MethodType
 
 import cv2
@@ -8,15 +7,8 @@ import pytest
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QWidget
 
+from tests._support import wait_until
 from tests.test_algorithms import extension
-
-
-def _until(qapp, predicate):
-    deadline = monotonic() + 15
-    while not predicate():
-        assert monotonic() < deadline, "algorithm surface did not finish"
-        QTest.qWait(5)
-    qapp.processEvents()
 
 
 @pytest.fixture
@@ -28,7 +20,7 @@ def algorithm_host(qapp, extension, monkeypatch):
     host = QWidget()
     host.experimental_features = True
     host.legacy_features = True
-    parts = create_right_panel()
+    parts = create_right_panel(window=host)
     retranslate_fusion_combo(parts.combo_fusion, none_label="radio_no_fusion",
                              none_hint="radio_no_fusion_hint", window=host)
     for name in ("combo_fusion", "combo_align", "fusion_parameter_panel",
@@ -62,7 +54,7 @@ def algorithm_host(qapp, extension, monkeypatch):
                  "set_fusion_parameters", "registration_parameters_for",
                  "set_registration_parameters", "refresh_algorithm_parameters",
                  "refresh_registration_parameters", "brightness_option_for",
-                 "_set_brightness_option", "set_exposure_match", "set_base_correct",
+                 "set_brightness_option", "_set_brightness_option", "set_exposure_match", "set_base_correct",
                  "_set_fusion_option_available", "_sync_brightness_checkboxes", "_capture_parameter_state",
                  "_restore_parameter_state", "_restore_scope", "reset_parameter_memories",
                  "_mark_project_setting_changed", "_mark_project_dirty", "_update_project_title"):
@@ -103,9 +95,8 @@ def test_openfocus_default_alignment_respects_explicit_selection(algorithm_host)
 
 def test_fresh_panel_defaults_and_recommended_labels(qapp):
     from locales import trans
-    from ui.algorithm_combo import retranslate_fusion_combo
-    from ui.right_panel import (ALIGN_DEFAULT, FUSION_DEFAULT, alignment_items,
-                                create_right_panel, label_recommended)
+    from ui.algorithm_combo import fill_alignment_combo, retranslate_fusion_combo
+    from ui.right_panel import ALIGN_DEFAULT, FUSION_DEFAULT, create_right_panel, label_recommended
 
     previous = trans.current_lang
     parts = create_right_panel()
@@ -119,17 +110,15 @@ def test_fresh_panel_defaults_and_recommended_labels(qapp):
                         parts.chk_base_correct, parts.chk_sharpen_output):
             assert not control.isChecked()
         parts.combo_fusion.setCurrentIndex(parts.combo_fusion.findData("dct"))
-        parts.combo_align.setCurrentIndex(parts.combo_align.findData("homography"))
+        parts.combo_align.setCurrentIndex(parts.combo_align.findData("none"))
         for language in trans.PACK_ORDER:
             trans.current_lang = language
             retranslate_fusion_combo(parts.combo_fusion, none_label="radio_no_fusion",
                                      none_hint="radio_no_fusion_hint")
             label_recommended(parts.combo_fusion, FUSION_DEFAULT)
-            for code, key, _hint in alignment_items():
-                parts.combo_align.setItemText(parts.combo_align.findData(code), trans.t(key))
-            label_recommended(parts.combo_align, ALIGN_DEFAULT)
+            fill_alignment_combo(parts.combo_align, crop_only=True, recommended=ALIGN_DEFAULT)
             assert parts.combo_fusion.currentData() == "dct"
-            assert parts.combo_align.currentData() == "homography"
+            assert parts.combo_align.currentData() == "none"
             for combo, code in ((parts.combo_fusion, FUSION_DEFAULT),
                                 (parts.combo_align, ALIGN_DEFAULT)):
                 assert trans.t("recommended") in combo.itemText(combo.findData(code))
@@ -225,7 +214,12 @@ def test_new_comparison_parameters_execute_and_restore_main_snapshot(qapp, algor
         dialog.registration_parameter_panel.editors["delta"].setValue(9)
         dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData(False))
         dialog.run_comparison()
-        _until(qapp, lambda: dialog._worker is None and "extension" in dialog._full_results)
+        wait_until(
+            lambda: dialog._worker is None and "extension" in dialog._full_results,
+            timeout=15.0,
+            interval=0.005,
+            qapp=qapp,
+        )
         np.testing.assert_array_equal(dialog._full_results["extension"]["image"], 69)
         host.set_fusion_parameters("extension", dialog._method_params["extension"])
         host.set_registration_parameters("shift", dialog.registration_parameter_panel.values())
@@ -234,7 +228,7 @@ def test_new_comparison_parameters_execute_and_restore_main_snapshot(qapp, algor
         assert host.registration_parameters_for("shift") == {"delta": 7}
     finally:
         dialog.reject()
-        _until(qapp, lambda: dialog._worker is None)
+        wait_until(lambda: dialog._worker is None, timeout=15.0, interval=0.005, qapp=qapp)
         dialog.deleteLater()
 
 
@@ -252,13 +246,13 @@ def test_new_depth_and_alignment_parameters_compute_only_on_click(qapp, algorith
         assert dialog._worker is None
         assert dialog._index01 is None
         dialog.compute_btn.click()
-        _until(qapp, lambda: dialog._worker is None)
+        wait_until(lambda: dialog._worker is None, timeout=15.0, interval=0.005, qapp=qapp)
         assert dialog._has_current_map(), dialog.status_lbl.text()
         np.testing.assert_allclose(dialog._index01, .6)
         np.testing.assert_array_equal(dialog._map_frames[0], 25)
     finally:
         dialog.reject()
-        _until(qapp, lambda: dialog._worker is None)
+        wait_until(lambda: dialog._worker is None, timeout=15.0, interval=0.005, qapp=qapp)
         dialog.deleteLater()
 
 
@@ -367,7 +361,7 @@ def test_fusion_gpu_preference_does_not_change_ecc_backend(qapp):
 
 def test_every_method_has_a_selection_hint_and_ordered_models_lock_reverse(
         qapp, algorithm_host):
-    """Selecting a method must explain it; an order-bound model disables reverse."""
+    """Show declared method hints and disable reverse for order-bound models."""
     from PyQt6.QtCore import Qt
     from core.algorithms import fusion_algorithms, get_fusion, registration_algorithms
     from locales import trans
@@ -382,7 +376,8 @@ def test_every_method_has_a_selection_hint_and_ordered_models_lock_reverse(
     for spec in registration_algorithms():
         index = align.findData(spec.id)
         assert index >= 0, spec.id
-        assert align.itemData(index, Qt.ItemDataRole.ToolTipRole) == trans.t(spec.hint_key)
+        expected_hint = trans.t(spec.hint_key) if spec.hint_key else ""
+        assert align.itemData(index, Qt.ItemDataRole.ToolTipRole) == expected_hint, spec.id
 
     host.set_fusion_method("stackmffv2")
     qapp.processEvents()

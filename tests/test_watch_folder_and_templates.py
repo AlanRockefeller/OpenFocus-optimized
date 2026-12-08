@@ -631,11 +631,11 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
     paths = tuple(str(_write_exif_jpeg(watch / f'{i}.jpg')) for i in range(2))
     engine = FolderMonitorEngine()
     dialog = WatchFolderDialog(host, engine=engine)
+    dialog.watch_dir_edit.setText(str(watch))
+    dialog.output_dir_edit.setText(str(tmp_path / 'results'))
     dialog.fusion_combo.setCurrentIndex(dialog.fusion_combo.findData('dct'))
     dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('ecc'))
     dialog.format_combo.setCurrentText('PNG')
-    dialog.watch_dir_edit.setText(str(watch))
-    dialog.output_dir_edit.setText(str(tmp_path / 'results'))
     config = dialog.build_config()
     engine.start(config)
     parameters['kernel_size'] = 17
@@ -709,6 +709,7 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
 
 def test_watch_dialog_alignment_only_writes_the_full_stack(qapp, tmp_path):
     from PyQt6.QtTest import QSignalSpy
+    from PyQt6.QtWidgets import QWidget
 
     from core.watch_folder import FolderMonitorEngine
     from dialogs.watch_folder import WatchFolderDialog
@@ -724,7 +725,9 @@ def test_watch_dialog_alignment_only_writes_the_full_stack(qapp, tmp_path):
         PILImage.fromarray(image * gain).save(stack / f'{index}.png')
 
     engine = FolderMonitorEngine(clock=lambda: 100.0)
-    dialog = WatchFolderDialog(engine=engine)
+    parent = QWidget()
+    parent.legacy_features = True
+    dialog = WatchFolderDialog(parent, engine=engine)
     completed = QSignalSpy(engine.stack_completed)
     try:
         dialog.watch_dir_edit.setText(str(stack.parent))
@@ -776,15 +779,411 @@ def test_watch_exposure_reference_rejects_a_shifted_stack(tmp_path):
     automatic = _default_render_stack(candidate, auto_config, lambda: False)
     complete = replace(candidate, file_paths=paths[1:])
     expected = _default_render_stack(complete, auto_config, lambda: False)
-    with PILImage.open(automatic) as result, PILImage.open(expected) as reference:
+    assert automatic.skipped == 1
+    with PILImage.open(automatic.path) as result, PILImage.open(expected) as reference:
         np.testing.assert_array_equal(np.asarray(result), np.asarray(reference))
 
 
-@pytest.mark.parametrize('stop_at', ['before_publish', 'after_publish', 'restart_same', 'restart_elsewhere'])
+@pytest.mark.parametrize('loose', [False, True])
+def test_watch_expected_frames_waits_for_stable_overshoot(qapp, tmp_path, loose):
+    from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
+
+    watch = tmp_path / 'watch'
+    stack = watch if loose else watch / 'stack'
+    stack.mkdir(parents=True)
+    clock = [0.0]
+    engine = FolderMonitorEngine(clock=lambda: clock[0], can_start_job=lambda: False)
+    waits = []
+    engine.waiting_frames_changed.connect(waits.append)
+    config = WatchFolderConfig(str(watch), str(tmp_path / 'output'), expected_frames=3,
+                               settle_seconds=2.0, poll_interval_ms=60_000)
+    first = [stack / '01.jpg', stack / '02.jpg']
+    extra = [stack / '03.jpg', stack / '04.jpg']
+    try:
+        engine.start(config)
+        for path in first + [stack / '.hidden.jpg', stack / '~hidden.jpg']:
+            _write_exif_jpeg(path)
+        assert not engine.scan_once()
+        clock[0] = 10.0
+        assert not engine.scan_once() and waits == [2]
+        clock[0] = 30.0
+        assert not engine.scan_once() and waits == [2]
+
+        engine.pause()
+        assert engine.status == 'paused' and engine.waiting_frames == 0
+        extra[0].touch()
+        _write_exif_jpeg(extra[1])
+        assert not engine.scan_once()
+        engine.resume()
+        clock[0] = 40.0
+        assert not engine.scan_once() and engine.waiting_frames == 0
+
+        _write_exif_jpeg(extra[0])
+        temp = stack / 'writing.jpg.part'
+        temp.write_bytes(b'pending')
+        assert not engine.scan_once()
+        clock[0] = 50.0
+        temp.unlink()
+        assert not engine.scan_once()
+        clock[0] = 53.0
+        candidate, = engine.scan_once()
+        assert candidate.is_root_batch == loose
+        assert candidate.file_paths == tuple(str(path) for path in first + extra)
+        assert not engine.scan_once() and waits == [2, 0]
+        engine.stop()
+        assert engine.status == 'idle' and engine.queue_size == 0
+    finally:
+        engine.shutdown()
+
+
+def test_watch_expected_frames_reloads_without_starting(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+
+    from dialogs import watch_folder
+    from locales.watch_templates_i18n import WATCH_TEMPLATES_TRANSLATIONS
+
+    path = str(tmp_path / 'watch.ini')
+    monkeypatch.setattr(watch_folder, 'get_settings', lambda: QSettings(path, QSettings.Format.IniFormat))
+    source = tmp_path / 'source'
+    source.mkdir()
+    _write_exif_jpeg(source / '01.jpg')
+    dialog = watch_folder.WatchFolderDialog()
+    try:
+        assert dialog.build_config().expected_frames == 0
+        dialog.watch_dir_edit.setText(str(source))
+        dialog.output_dir_edit.setText(str(tmp_path / 'output'))
+        dialog.expected_frames_spin.setValue(4)
+        assert dialog.start_monitoring()
+        dialog.btn_pause.click()
+    finally:
+        dialog.close()
+        dialog.engine.shutdown()
+
+    reopened = watch_folder.WatchFolderDialog()
+    original_language = trans.current_lang
+    try:
+        assert reopened.build_config().expected_frames == 4
+        assert not reopened.engine.is_running
+        assert reopened.start_monitoring()
+        reopened.engine.scan_once(now=reopened.engine._clock() + 10)
+        for language, strings in WATCH_TEMPLATES_TRANSLATIONS.items():
+            trans.set_language(language)
+            reopened.retranslate_ui()
+            assert reopened.expected_frames_spin.specialValueText() == strings['watch_folder_expected_frames_off']
+            assert reopened.lbl_expected_frames.text() == strings['watch_folder_expected_frames_label']
+            assert reopened.expected_frames_spin.toolTip() == strings['watch_folder_expected_frames_hint']
+            assert reopened.lbl_status_badge.text() == strings['watch_folder_wait_expected_frames'].format(
+                count=1, expected=4,
+            )
+    finally:
+        trans.set_language(original_language)
+        reopened.close()
+        reopened.engine.shutdown()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='NTFS hidden attributes')
+@pytest.mark.parametrize('initial_expected', [0, 3])
+def test_watch_expected_frames_retry_keeps_hidden_file_policy(qapp, tmp_path, initial_expected):
+    import ctypes
+    import stat
+    from dataclasses import replace
+
+    from PyQt6.QtTest import QSignalSpy
+
+    from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
+
+    watch = tmp_path / 'watch'
+    stack = watch / 'capture'
+    stack.mkdir(parents=True)
+    visible = [stack / f'{index}.jpg' for index in range(3)]
+    hidden = stack / 'hidden.jpg'
+    for path in (*visible, hidden):
+        _write_exif_jpeg(path)
+    assert ctypes.windll.kernel32.SetFileAttributesW(str(hidden), stat.FILE_ATTRIBUTE_HIDDEN)
+    expected = visible if initial_expected else [*visible, hidden]
+    output = tmp_path / 'output'
+    config = WatchFolderConfig(str(watch), str(output), expected_frames=initial_expected,
+                               settle_seconds=1, poll_interval_ms=60_000)
+    calls = []
+    clock = [0.0]
+
+    def render(candidate, _config, _cancelled):
+        calls.append(candidate.file_paths)
+        if len(calls) == 1:
+            raise ValueError('Recoverable decode failure')
+        return str(output / 'capture.png')
+
+    engine = FolderMonitorEngine(clock=lambda: clock[0], render_fn=render)
+    failed = QSignalSpy(engine.stack_failed)
+    complete = QSignalSpy(engine.stack_completed)
+    try:
+        engine.start(config)
+        clock[0] += 2
+        engine.scan_once()
+        assert len(failed) or failed.wait(3000)
+        job = failed[0][2]
+        engine.stop()
+        engine.start(replace(config, expected_frames=0 if initial_expected else 3))
+        assert engine.retry(job)
+        clock[0] += 2
+        engine.scan_once()
+        assert len(complete) or complete.wait(3000)
+        assert calls == [tuple(map(str, expected))] * 2
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize('loose', [False, True])
+@pytest.mark.parametrize('fully_unreadable', [False, True])
+@pytest.mark.parametrize('expected_frames', [0, 3])
+def test_watch_monitor_retries_repaired_inputs(qapp, tmp_path, monkeypatch, loose, fully_unreadable, expected_frames):
+    import json
+
+    from PyQt6.QtCore import QSettings, Qt
+    from PyQt6.QtTest import QSignalSpy, QTest
+    from PyQt6.QtWidgets import QWidget
+
+    from core.watch_folder import FolderMonitorEngine
+    from dialogs import watch_folder
+    from utils.design_tokens import palette
+
+    preferences = str(tmp_path / 'watch.ini')
+    monkeypatch.setattr(watch_folder, 'get_settings', lambda: QSettings(preferences, QSettings.Format.IniFormat))
+
+    watch = tmp_path / 'watch'
+    stack = watch if loose else watch / 'stack'
+    stack.mkdir(parents=True)
+    output = tmp_path / 'output'
+    output.mkdir()
+    ledger = output / '.openfocus_watch_ledger.json'
+    name = 'watch_batch_001' if loose else 'stack'
+    previous = output / f'{name}.png'
+    image = np.random.default_rng(21).integers(24, 85, size=(64, 96, 3), dtype=np.uint8)
+    PILImage.fromarray(image).save(previous)
+    previous_bytes = previous.read_bytes()
+    paths = [stack / f'{index}.png' for index in range(3)]
+    malformed = paths if fully_unreadable else paths[:1]
+    for path in paths:
+        if path in malformed:
+            path.write_bytes(b'malformed PNG file')
+        else:
+            PILImage.fromarray(image).save(path)
+
+    now = [100.0]
+    engine = FolderMonitorEngine(clock=lambda: now[0])
+    host = QWidget()
+    host.use_gpu = False
+    host.thread_count = 1
+    dialog = watch_folder.WatchFolderDialog(host, engine=engine)
+    partial = QSignalSpy(engine.stack_partial)
+    failed = QSignalSpy(engine.stack_failed)
+    completed = QSignalSpy(engine.stack_completed)
+    outcomes = failed if fully_unreadable else partial
+    status_key = 'watch_folder_event_failed' if fully_unreadable else 'watch_folder_event_partial'
+    color_key = 'danger' if fully_unreadable else 'warning'
+
+    def advance_settle():
+        now[0] += engine.config.settle_seconds + 1
+        return engine.scan_once()
+
+    def click_retry():
+        assert dialog.btn_retry.isEnabled()
+        QTest.mouseClick(dialog.btn_retry, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(dialog.btn_retry, Qt.MouseButton.LeftButton)
+        assert not dialog.btn_retry.isEnabled()
+        row = dialog.activity_table.rowCount() - 1
+        assert dialog.activity_table.item(row, 2).text() == trans.t('watch_folder_event_retry_queued')
+
+    try:
+        dialog.show()
+        dialog.watch_dir_edit.setText(str(watch))
+        dialog.output_dir_edit.setText(str(output))
+        dialog.fusion_combo.setCurrentIndex(dialog.fusion_combo.findData('guided_filter'))
+        dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('none'))
+        dialog.format_combo.setCurrentText('PNG')
+        dialog.expected_frames_spin.setValue(expected_frames)
+        assert dialog.start_monitoring()
+        assert len(advance_settle()) == 1
+        # The first CPU render may compile the guided-filter kernels.
+        assert len(outcomes) or outcomes.wait(30_000)
+        row = dialog.activity_table.rowCount() - 1
+        status = dialog.activity_table.item(row, 2)
+        assert status.text() == trans.t(status_key)
+        for theme in ('light', 'dark', 'gray'):
+            dialog.apply_theme(theme)
+            assert status.foreground().color().name() == palette(theme)[color_key].lower()
+        original_language = trans.current_lang
+        try:
+            for language in ('de', 'ja', 'zh'):
+                trans.set_language(language)
+                dialog.retranslate_ui()
+                assert status.text() == trans.t(status_key)
+                assert dialog.btn_retry.text() == trans.t('watch_folder_btn_retry')
+        finally:
+            trans.set_language(original_language)
+            dialog.retranslate_ui()
+        originals = {previous: previous_bytes}
+        if not fully_unreadable:
+            _, partial_path, _, skipped = partial[0]
+            assert skipped == 1
+            assert trans.t('watch_folder_skipped_inputs').format(count=1) in dialog.activity_table.item(row, 3).text()
+            originals[Path(partial_path)] = Path(partial_path).read_bytes()
+        assert set(output.glob('*.png')) == set(originals)
+        assert not ledger.exists() and not completed and engine.processed_count == 0
+        assert not (partial if fully_unreadable else failed)
+        assert not advance_settle()
+
+        # A queued retry waits while paused. Stop clears that request while the log stays actionable.
+        dialog.btn_pause.click()
+        click_retry()
+        assert not advance_settle() and len(outcomes) == 1
+        dialog.btn_stop.click()
+        assert not dialog.btn_retry.isEnabled()
+        if expected_frames:
+            dialog.expected_frames_spin.setValue(4)
+        assert dialog.start_monitoring()
+        assert not advance_settle() and dialog.btn_retry.isEnabled()
+
+        # Trying the same unreadable input again adds a new outcome without another partial export.
+        click_retry()
+        assert len(advance_settle()) == 1
+        assert len(outcomes) == 2 or outcomes.wait(5000)
+        assert len(outcomes) == 2
+        assert {path: path.read_bytes() for path in output.glob('*.png')} == originals
+        dialog.btn_clear_log.click()
+        assert dialog.activity_table.rowCount() == 1
+        dialog.activity_table.selectRow(0)
+
+        # Repair the original names directly. A new loose file must stay out of this batch.
+        for path in malformed:
+            PILImage.fromarray(image * 2).save(path)
+        if loose:
+            PILImage.fromarray(image).save(stack / 'unrelated.png')
+        assert not advance_settle() and not advance_settle()
+        transfer = stack / 'repair.png.tmp'
+        transfer.write_bytes(b'transfer in progress')
+        click_retry()
+        assert not advance_settle()
+        transfer.unlink()
+        assert len(advance_settle()) == 1
+        assert len(completed) == 1 or completed.wait(5000)
+        assert len(completed) == 1 and completed[0][0] == name and engine.processed_count == 1
+        assert Path(completed[0][1]) not in originals
+        with PILImage.open(completed[0][1]) as result:
+            assert result.size == (96, 64)
+        assert {path: path.read_bytes() for path in originals} == originals
+        assert not dialog.btn_retry.isEnabled()
+        saved = json.loads(ledger.read_text(encoding='utf-8'))
+        assert len(saved['stacks']) == 1
+        assert sorted(Path(path).name for path in saved['root_files']) == (
+            sorted(path.name for path in paths) if loose else []
+        )
+        dialog.btn_stop.click()
+        dialog.expected_frames_spin.setValue(expected_frames)
+        assert dialog.start_monitoring()
+        assert not advance_settle() and not advance_settle()
+        assert len(list(output.glob('*.png'))) == len(originals) + 1
+        if not loose and not fully_unreadable:
+            # A repaired snapshot that matches a prior success needs no new export.
+            frame = malformed[0]
+            repaired_bytes = frame.read_bytes()
+            original_stat = frame.stat()
+            frame.write_bytes(b'corrupted again')
+            engine.scan_once()
+            assert len(advance_settle()) == 1
+            assert len(partial) == 3 or partial.wait(5000)
+            frame.write_bytes(repaired_bytes)
+            os.utime(frame, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            paths_before_retry = set(output.glob('*.png'))
+            click_retry()
+            assert not advance_settle() and not dialog.btn_retry.isEnabled()
+            assert len(completed) == 1 and set(output.glob('*.png')) == paths_before_retry
+    finally:
+        engine.shutdown()
+        dialog.close()
+        host.close()
+
+
+@pytest.mark.parametrize('stop_before_publish', [True, False])
+def test_watch_stop_at_repaired_retry_publish(qapp, tmp_path, monkeypatch, stop_before_publish):
+    from threading import Event
+
+    from PyQt6.QtTest import QSignalSpy
+
+    from core import watch_folder
+
+    watch = tmp_path / 'watch'
+    watch.mkdir()
+    bad = watch / 'bad.jpg'
+    bad.write_bytes(b'malformed JPEG')
+    for index in range(2):
+        _write_exif_jpeg(watch / f'{index}.jpg')
+    output = tmp_path / 'results'
+    ledger = output / 'ledger.json'
+    config = watch_folder.WatchFolderConfig(
+        str(watch), str(output), fusion_method='guided_filter', settle_seconds=0,
+        poll_interval_ms=60_000, ledger_path=str(ledger), thread_count=1, use_gpu=False,
+    )
+    engine = watch_folder.FolderMonitorEngine()
+    partial = QSignalSpy(engine.stack_partial)
+    completed = QSignalSpy(engine.stack_completed)
+    entered, release = Event(), Event()
+    publish = watch_folder.publish_unique
+
+    def rendezvous():
+        entered.set()
+        assert release.wait(5)
+
+    def publish_at_stop(path, writer, **kwargs):
+        if stop_before_publish:
+            rendezvous()
+        result = publish(path, writer, **kwargs)
+        if not stop_before_publish:
+            rendezvous()
+        return result
+
+    try:
+        engine.start(config)
+        # This case can also run alone, with a cold guided-filter cache.
+        assert len(partial) == 1 or partial.wait(30_000)
+        job, first_output, _, _ = partial[0]
+        first_output = Path(first_output)
+        first_bytes = first_output.read_bytes()
+        _write_exif_jpeg(bad)
+        monkeypatch.setattr(watch_folder, 'publish_unique', publish_at_stop)
+        assert engine.retry(job) and not engine.retry(job)
+        worker = engine._active_worker
+        assert worker is not None and entered.wait(5)
+        engine.stop()
+        engine.start(config)
+        assert not engine.scan_once() and not engine.can_retry(job)
+        release.set()
+        assert worker.wait(5000)
+        qapp.processEvents()
+        assert first_output.read_bytes() == first_bytes
+        assert not engine.scan_once()
+        if stop_before_publish:
+            assert not ledger.exists() and set(output.glob('*.png')) == {first_output}
+            assert engine.retry(job)
+            assert len(completed) == 1 or completed.wait(5000)
+        assert ledger.exists() and len(list(output.glob('*.png'))) == 2
+        assert not engine.retry(job)
+    finally:
+        release.set()
+        engine.shutdown()
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize('stop_at', [
+    'before_publish', 'after_publish', 'restart_same', 'restart_elsewhere', 'restart_shared_output',
+])
 def test_watch_stop_keeps_publication_and_ledger_consistent(qapp, tmp_path, monkeypatch, stop_at):
     from dataclasses import replace
     import json
+    from shutil import copy2
     from threading import Event
+
+    from PyQt6.QtTest import QSignalSpy
 
     from core import watch_folder
 
@@ -802,6 +1201,7 @@ def test_watch_stop_keeps_publication_and_ledger_consistent(qapp, tmp_path, monk
                                             settle_seconds=0, poll_interval_ms=60_000,
                                             ledger_path=str(ledger), thread_count=1)
     engine = watch_folder.FolderMonitorEngine()
+    completed = QSignalSpy(engine.stack_completed)
     entered, release = Event(), Event()
     publish = watch_folder.publish_unique
 
@@ -827,14 +1227,20 @@ def test_watch_stop_keeps_publication_and_ledger_consistent(qapp, tmp_path, monk
         engine.stop()
         if stop_at == 'restart_same':
             engine.start(config)
-        elif stop_at == 'restart_elsewhere':
+        elif stop_at in ('restart_elsewhere', 'restart_shared_output'):
             other_watch = tmp_path / 'other-incoming'
-            other_watch.mkdir()
-            other_output = tmp_path / 'other-results'
-            other_ledger = other_output / 'ledger.json'
-            engine.start(replace(config, watch_dir=str(other_watch), output_dir=str(other_output),
-                                 ledger_path=str(other_ledger)))
-        if stop_at in ('restart_same', 'restart_elsewhere'):
+            (other_watch / stack.name).mkdir(parents=True)
+            if stop_at == 'restart_shared_output':
+                for frame in stack.iterdir():
+                    copy2(frame, other_watch / stack.name / frame.name)
+                other_output, other_ledger = output, ledger
+            else:
+                other_output = tmp_path / 'other-results'
+                other_ledger = other_output / 'ledger.json'
+            other_config = replace(config, watch_dir=str(other_watch), output_dir=str(other_output),
+                                   ledger_path=str(other_ledger))
+            engine.start(other_config)
+        if stop_at.startswith('restart'):
             assert engine.scan_once() == []
         release.set()
         assert worker.wait(5000)
@@ -843,15 +1249,23 @@ def test_watch_stop_keeps_publication_and_ledger_consistent(qapp, tmp_path, monk
         else:
             qapp.processEvents()
 
+        if stop_at == 'restart_shared_output':
+            assert len(completed) == 1 or completed.wait(5000)
         assert previous.read_bytes() == b'an earlier result'
         files = sorted(path.name for path in output.glob('stack_aligned_*/*.png'))
         if stop_at == 'before_publish':
             assert files == [] and not ledger.exists()
         else:
-            assert files == ['0.png', '1.png', '2.png']
+            expected_frames = ['0.png', '1.png', '2.png']
+            assert files == (sorted(expected_frames * 2) if stop_at == 'restart_shared_output' else expected_frames)
             assert set(json.loads(ledger.read_text(encoding='utf-8'))['stacks']) == {'dir:stack'}
             if stop_at == 'restart_elsewhere':
                 assert not other_ledger.exists()
+            elif stop_at == 'restart_shared_output':
+                engine.start(config)
+                assert not engine.scan_once() and engine._active_worker is None
+                engine.start(other_config)
+                assert not engine.scan_once() and engine._active_worker is None
             else:
                 if stop_at == 'after_publish':
                     qapp.processEvents()
@@ -928,7 +1342,6 @@ def test_watch_folder_dialog_themes_and_menu_wiring(qapp, tmp_path):
         "show_compare_dialog", "show_depth_map_dialog", "show_scale_bar_dialog",
         "show_watermark_dialog", "remove_watermark", "remove_scale_bar",
         "show_advanced_settings_dialog", "restore_default_settings", "set_use_gpu",
-        "show_thread_settings", "show_ai_batch_settings",
         "apply_theme", "set_language", "check_for_updates", "install_update_now",
         "show_quick_start", "show_feedback_dialog", "show_contact_info",
         "show_account_dialog",
@@ -955,7 +1368,7 @@ def test_watch_folder_dialog_themes_and_menu_wiring(qapp, tmp_path):
         assert dlg.isModal() is False
         dlg.watch_dir_edit.setText(str(watch_dir))
         dlg.output_dir_edit.setText(str(out_dir))
-        dlg.add_log_entry("Stack_01", trans.t("watch_folder_event_completed"), "Stack_01.png (1.2s)", level="success")
+        dlg.add_log_entry("Stack_01", "watch_folder_event_completed", "Stack_01.png (1.2s)", level="success")
         assert dlg.activity_table.rowCount() == 1
 
         for theme in ("light", "dark", "gray"):
@@ -979,6 +1392,208 @@ def test_watch_folder_dialog_themes_and_menu_wiring(qapp, tmp_path):
         qapp.processEvents()
 
 
+def test_watch_methods_restore_by_folder_pair(qapp, tmp_path, monkeypatch):
+    import json
+
+    from PyQt6.QtCore import QSettings
+    from PyQt6.QtWidgets import QWidget
+
+    from dialogs import watch_folder
+    from utils.settings_store import MAX_WATCH_FOLDER_PAIRS, WATCH_FOLDER_METHODS_KEY
+
+    settings_path = str(tmp_path / 'watch.ini')
+    store = QSettings(settings_path, QSettings.Format.IniFormat)
+    monkeypatch.setattr(watch_folder, 'get_settings', lambda: store)
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.mkdir()
+    store.setValue(watch_folder.WATCH_INPUT_DIR_KEY, str(source))
+    store.setValue(watch_folder.WATCH_OUTPUT_DIR_KEY, str(destination))
+    parent = QWidget()
+    parent.legacy_features = True
+    parent.current_fusion_method = lambda: 'dct'
+    parent.current_alignment_method = lambda: 'ecc'
+
+    def selected(dialog):
+        return dialog.fusion_combo.currentData(), dialog.align_combo.currentData()
+
+    dialog = watch_folder.WatchFolderDialog(parent)
+    try:
+        assert selected(dialog) == ('dct', 'ecc')  # Legacy settings contained only paths.
+        dialog.fusion_combo.setCurrentIndex(dialog.fusion_combo.findData('none'))
+        dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('openfocus'))
+        assert dialog.start_monitoring()
+    finally:
+        dialog.close()
+
+    store.sync()
+    store = QSettings(settings_path, QSettings.Format.IniFormat)
+    parent.legacy_features = False
+    warnings = []
+    monkeypatch.setattr(watch_folder._qt_widgets.QMessageBox, 'warning', lambda _parent, _title, message: warnings.append(message))
+    reopened = watch_folder.WatchFolderDialog(parent)
+    try:
+        assert selected(reopened) == ('none', 'openfocus')
+        assert not reopened.align_combo.model().item(reopened.align_combo.currentIndex()).isEnabled()
+        assert not reopened.start_monitoring()
+        assert warnings == [trans.t('legacy_alignment_locked_hint')]
+        reopened.output_dir_edit.setText(str(tmp_path / 'other'))
+        assert selected(reopened) == ('dct', 'ecc')
+        assert [reopened.align_combo.itemData(i) for i in range(reopened.align_combo.count())] == ['none', 'ecc']
+        reopened.output_dir_edit.setText(str(destination / '..' / destination.name))
+        assert selected(reopened) == ('none', 'openfocus')
+        parent.legacy_features = True
+        reopened.refresh_alignment_choices()
+        assert reopened.start_monitoring()
+        assert (reopened.engine.config.fusion_method, reopened.engine.config.alignment_method) == ('none', 'openfocus')
+    finally:
+        reopened.close()
+
+    pair = watch_folder.watch_folder_pair(str(source), str(destination))
+    preferences = json.loads(store.value(WATCH_FOLDER_METHODS_KEY))
+    preferences[pair]['fusion'] = 'removed-fusion-id'
+    store.setValue(WATCH_FOLDER_METHODS_KEY, json.dumps(preferences))
+    fallback = watch_folder.WatchFolderDialog(parent)
+    try:
+        assert selected(fallback) == ('dct', 'openfocus')
+        for index in range(MAX_WATCH_FOLDER_PAIRS):
+            fallback.output_dir_edit.setText(str(tmp_path / f'destination-{index}'))
+            assert fallback.start_monitoring()
+            fallback.stop_monitoring()
+        preferences = json.loads(store.value(WATCH_FOLDER_METHODS_KEY))
+        assert len(preferences) == MAX_WATCH_FOLDER_PAIRS
+        assert pair not in preferences
+    finally:
+        fallback.close()
+        parent.close()
+
+
+def test_watch_pause_finishes_active_job_and_holds_queue(qapp, tmp_path):
+    from threading import Event
+
+    from PyQt6.QtTest import QSignalSpy
+
+    from core.watch_folder import FolderMonitorEngine
+    from dialogs.watch_folder import WatchFolderDialog
+
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    for name in ('First', 'Second'):
+        stack = source / name
+        stack.mkdir(parents=True)
+        for index in range(2):
+            _write_exif_jpeg(stack / f'{index}.jpg')
+
+    entered, release = Event(), Event()
+    rendered = []
+
+    def render(candidate, config, should_cancel):
+        rendered.append(candidate.name)
+        if len(rendered) == 1:
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('First watch job did not receive its release')
+        if should_cancel():
+            raise RuntimeError('Pause cancelled the active watch job')
+        output = Path(config.output_dir) / f'{candidate.name}.jpg'
+        output.write_bytes(Path(candidate.file_paths[0]).read_bytes())
+        return str(output)
+
+    now = [100.0]
+    engine = FolderMonitorEngine(render_fn=render, clock=lambda: now[0])
+    dialog = WatchFolderDialog(engine=engine)
+    completed = QSignalSpy(engine.stack_completed)
+    try:
+        dialog.show()
+        dialog.watch_dir_edit.setText(str(source))
+        dialog.output_dir_edit.setText(str(destination))
+        dialog.btn_start.click()
+        now[0] += engine.config.settle_seconds + 1
+        assert {candidate.name for candidate in engine.scan_once()} == {'First', 'Second'}
+        worker = engine._active_worker
+        assert worker is not None and entered.wait(5)
+        assert dialog.btn_pause.toolTip() == trans.t('watch_folder_pause_hint')
+        dialog.btn_pause.click()
+        assert dialog.btn_pause.text() == trans.t('watch_folder_btn_resume')
+        release.set()
+        assert worker.wait(5000)
+        qapp.processEvents()
+        assert [result[0] for result in completed] == rendered
+        assert len(rendered) == 1
+
+        dialog.btn_pause.click()
+        assert len(completed) == 2 or completed.wait(5000)
+        assert {result[0] for result in completed} == {'First', 'Second'}
+    finally:
+        release.set()
+        engine.shutdown()
+        dialog.close()
+
+
+def test_watch_language_switch_preserves_running_selection_and_existing_rows(qapp, tmp_path):
+    from unittest.mock import patch
+
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QSignalSpy
+    from core.algorithms import FUSION_DEFAULT, get_fusion, registration_algorithms
+    from dialogs.watch_folder import WatchFolderDialog
+    from ui.algorithm_combo import fusion_label, fusion_method_groups
+    from ui.context_help import IllustratedHelpDialog, resolve_help_target
+
+    old_lang = trans.current_lang
+    trans.set_language('en')
+    dialog = WatchFolderDialog()
+    try:
+        source = tmp_path / 'source'
+        source.mkdir()
+        dialog.watch_dir_edit.setText(str(source))
+        dialog.output_dir_edit.setText(str(tmp_path / 'output'))
+        for combo, default in ((dialog.fusion_combo, FUSION_DEFAULT), (dialog.align_combo, 'none')):
+            combo.setCurrentIndex(next(
+                index for index in range(combo.count())
+                if combo.itemData(index) not in (None, 'none', default)
+                and combo.model().item(index).isEnabled()
+            ))
+        methods = (dialog.fusion_combo.currentData(), dialog.align_combo.currentData())
+        alignment = next(spec for spec in registration_algorithms() if spec.id == methods[1])
+        changes = (QSignalSpy(dialog.fusion_combo.currentIndexChanged),
+                   QSignalSpy(dialog.align_combo.currentIndexChanged))
+        dialog.settle_spin.setValue(3.5)
+        dialog.btn_start.click()
+        snapshot = dialog.engine.config
+        dialog.engine.stack_detected.emit('stack', 7)
+        row = dialog.activity_table.rowCount() - 1
+        item = dialog.activity_table.item(row, 3)
+        for code, paused, count_label in [('es', False, '7 fotogramas'), ('ja', True, '7 フレーム')]:
+            if paused:
+                dialog.btn_pause.click()
+            with patch.object(dialog.engine, 'scan_once', wraps=dialog.engine.scan_once) as scan:
+                trans.set_language(code)
+                dialog.retranslate_ui()
+                scan.assert_not_called()
+            assert dialog.engine.is_running and dialog.engine.is_paused == paused
+            assert dialog.engine.config is snapshot
+            assert dialog.settle_spin.value() == 3.5
+            assert (dialog.fusion_combo.currentData(), dialog.align_combo.currentData()) == methods
+            assert item.text() == item.toolTip() == count_label
+            assert dialog.activity_table.item(row, 2).text() == trans.t('watch_folder_event_detected')
+            assert dialog.lbl_settle.toolTip() == dialog.settle_spin.toolTip() == trans.t('watch_folder_settle_hint')
+            _, topic = resolve_help_target(dialog.settle_spin)
+            assert topic == 'watch_settle'
+            help_dialog = IllustratedHelpDialog(topic, dialog)
+            assert trans.t('ctx_help_watch_settle_title') in help_dialog.windowTitle()
+            help_dialog.deleteLater()
+            assert dialog.fusion_combo.currentText() == fusion_label(get_fusion(methods[0]))
+            assert dialog.align_combo.currentText() == trans.t(alignment.label_key)
+            assert dialog.fusion_combo.itemText(1) == next(fusion_method_groups())[0]
+            for combo in (dialog.fusion_combo, dialog.align_combo):
+                assert not combo.isEnabled()
+                assert combo.itemData(combo.currentIndex(), Qt.ItemDataRole.ToolTipRole)
+        assert not any(len(spy) for spy in changes)
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        trans.set_language(old_lang)
+
+
 def test_new_i18n_keys_exist_in_all_12_languages():
     required_keys = (
         "output_template_label",
@@ -990,11 +1605,91 @@ def test_new_i18n_keys_exist_in_all_12_languages():
         "watch_folder_title",
         "watch_folder_btn_start",
         "watch_folder_btn_pause",
+        "watch_folder_pause_hint",
         "watch_folder_btn_stop",
         "watch_folder_btn_open_output",
+        "watch_folder_event_partial",
+        "watch_folder_skipped_inputs",
+        "watch_folder_btn_retry",
+        "watch_folder_event_retry_queued",
     )
     assert len(trans.PACK_ORDER) == 12
     for code in trans.PACK_ORDER:
         table = trans.translations[code]
         for key in required_keys:
             assert table.get(key), f"{code}: missing translation for {key}"
+
+
+def test_watch_and_mosaic_localization_placeholders_match_across_packs():
+    from string import Formatter
+
+    expected = {
+        'render_queue_frames_count': {'count'},
+        'watch_folder_files_written': {'count'},
+        'watch_folder_skipped_inputs': {'count'},
+        'watch_folder_settle_hint': set(),
+        'ctx_help_watch_settle_title': set(),
+        'ctx_help_watch_settle_body': set(),
+        'ctx_help_watch_settle_tips': set(),
+        'mosaic_source_decode_failed': {'path'},
+        'mosaic_mask_single_image': set(),
+        'mosaic_mask_native_dimensions': set(),
+        'mosaic_preview_creation_failed': set(),
+    }
+    english = trans.translations['en']
+    for code in trans.PACK_ORDER:
+        for key, fields in expected.items():
+            message = trans.translations[code][key]
+            placeholders = {name for _, name, _, _ in Formatter().parse(message) if name is not None}
+            assert message and placeholders == fields, (code, key)
+            if code != 'en' and key.startswith(('mosaic_', 'ctx_help_')):
+                assert message != english[key], (code, key)
+
+
+def test_watch_partial_retry_rerenders_after_partial_frame_repair(tmp_path):
+    """Repairing some (not all) corrupt frames must re-render instead of returning stale partial output."""
+    from core import watch_folder
+
+    stack_dir = tmp_path / 'stack'
+    stack_dir.mkdir()
+    good0 = stack_dir / '0.jpg'
+    good1 = stack_dir / '1.jpg'
+    bad2 = stack_dir / '2.jpg'
+    bad3 = stack_dir / '3.jpg'
+    _write_exif_jpeg(good0, color=(20, 20, 20))
+    _write_exif_jpeg(good1, color=(40, 40, 40))
+    bad2.write_bytes(b'corrupt frame 2')
+    bad3.write_bytes(b'corrupt frame 3')
+
+    out_dir = tmp_path / 'out'
+    cfg = watch_folder.WatchFolderConfig(
+        str(stack_dir), str(out_dir), fusion_method='guided_filter', settle_seconds=0,
+        thread_count=1, use_gpu=False,
+    )
+    paths = tuple(str(p) for p in (good0, good1, bad2, bad3))
+    candidate = watch_folder.StackCandidate('dir:stack', 'stack', str(stack_dir), paths, 'sig1')
+
+    first = watch_folder._default_render_stack(candidate, cfg, lambda: False)
+    assert isinstance(first, watch_folder._PartialRender)
+    assert first.skipped == 2
+    assert first.readable_signature
+
+    # Retrying with identical readable inputs short-circuits cleanly without creating a new file.
+    unchanged = watch_folder._default_render_stack(
+        candidate, cfg, lambda: False,
+        partial_path=first.path, partial_signature=first.readable_signature,
+    )
+    assert isinstance(unchanged, watch_folder._PartialRender)
+    assert unchanged.path == first.path
+    assert unchanged.skipped == 2
+
+    # Repair 1 of the 2 corrupt frames (now 3/4 readable, 1 still broken): MUST re-render!
+    _write_exif_jpeg(bad2, color=(220, 220, 220))
+    repaired_partial = watch_folder._default_render_stack(
+        candidate, cfg, lambda: False,
+        partial_path=first.path, partial_signature=first.readable_signature,
+    )
+    assert isinstance(repaired_partial, watch_folder._PartialRender)
+    assert repaired_partial.skipped == 1
+    assert repaired_partial.path != first.path
+    assert repaired_partial.readable_signature != first.readable_signature
