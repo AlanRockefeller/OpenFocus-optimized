@@ -12,7 +12,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
 
+### Changed
+- Auto background finds each aligned frame's black warp border from strips
+  along the edges once a clean inner rectangle is found, and matches frame
+  brightness from one count of the background band minus each frame's border.
+  On a 52-frame 20-megapixel ORF stack at 2 threads it took 45.6 s instead of
+  47.4 s (median of three), with identical output.
+- Auto background (Auto preset) leaves a scene as stacked when the blurriest
+  frame already finds it ground-level, instead of switching to the far frame.
+  On a 6-frame grass stack the far frame had put the subject just under the
+  90 % limit and darkened the gaps between the blades.
+
 ### Fixed
+- With automatic threads, the default, methods A and C decode upcoming camera
+  RAW frames ahead again instead of one frame at a time.
 - Auto background no longer stops with "partition array is read-only" under
   NumPy 1.x when only a small background area is left for brightness matching
   and the aligned frames are read-only memory maps.
