@@ -1,20 +1,23 @@
 """Regression coverage for the sharpness curve and source previews."""
+import csv
+
 import cv2
 import numpy as np
 import pytest
 
 pytest.importorskip("PyQt6")
 from PyQt6.QtCore import (QMimeData, QModelIndex, QObject, QPoint, QPointF,
-                          QSignalBlocker, Qt, pyqtSignal)
-from PyQt6.QtGui import QDropEvent, QIcon, QPixmap
+                          QSignalBlocker, Qt, QTimer, pyqtSignal)
+from PyQt6.QtGui import QContextMenuEvent, QDropEvent, QIcon, QMouseEvent, QPixmap
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QListWidget
+from PyQt6.QtWidgets import QApplication, QInputDialog, QListWidget, QMenu
 
 from controllers.transform_manager import TransformManager
 from core.frame_storage import scratch_directory
 from core.source_frames import SourceFrame, store_preview
 from tests.test_control_channel import control_window as control_window
 from tests.test_stack_review_gui import _window
+from utils.file_dialogs import FileDialog
 from widgets.sharpness_curve import SharpnessCurveWidget
 
 
@@ -467,3 +470,158 @@ def test_curve_click_uses_the_plotted_x_coordinates(qapp):
     QTest.mouseClick(curve, Qt.MouseButton.LeftButton, pos=QPoint(197, 10))
     assert clicked == [208]
     curve.close()
+
+
+def _hover_curve(curve, x):
+    event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(x, 10), QPointF(x, 10),
+                        Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(curve, event)
+    return curve.toolTip()
+
+
+def _choose_curve_action(curve, action_text, after_choice=None):
+    chosen = []
+
+    def choose():
+        menu = curve.findChild(QMenu)
+        action = next((a for a in menu.actions() if a.text() == action_text), None)
+        if action is None:
+            menu.close()
+            return
+        chosen.append(action_text)
+        if after_choice is not None:
+            QTimer.singleShot(0, after_choice)
+        menu.setActiveAction(action)
+        QTest.keyClick(menu, Qt.Key.Key_Return)
+
+    point = QPoint(10, 10)
+    QTimer.singleShot(0, choose)
+    QApplication.sendEvent(curve, QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, point, curve.mapToGlobal(point),
+    ))
+    assert chosen == [action_text]
+
+
+def test_curve_inspects_and_exports_included_source_rows(control_window, monkeypatch, tmp_path):
+    from locales import trans
+
+    window = control_window
+    curve = window.sharpness_curve
+    names = ['dim.tif', 'excluded.tif', 'étape, 3.tif', 'peak.tif', 'near.tif']
+    window.image_filenames = names
+    window.image_source_paths = [str(tmp_path / name) for name in names]
+    window.raw_images = [np.tile(np.array([[0, value], [value, 0]], dtype=np.uint8), (10, 10))
+                         for value in (20, 150, 60, 100, 90)]
+    window.excluded_frames = {1}
+    assert window.transform_manager.reload_image_stack()
+    scores = [6400.0, 57600.0, 160000.0, 129600.0]
+    assert curve._values == scores
+    assert curve._rows == [0, 2, 3, 4]
+
+    def unexpected_pixel_analysis(*args, **kwargs):
+        pytest.fail('Inspecting a plotted curve must reuse computed scores')
+
+    monkeypatch.setattr(cv2, 'Laplacian', unexpected_pixel_analysis)
+    second_point = 1 + (curve.width() - 2) / 3
+    marker_label = trans.t('sharpness_below_threshold')
+    tooltip = _hover_curve(curve, second_point)
+    assert trans.t('sharpness_point').format(row=3, score='57600') in tooltip
+    assert names[2] in tooltip
+    assert marker_label in _hover_curve(curve, 1)
+    assert marker_label not in tooltip
+    initial_plot = curve.grab().toImage()
+
+    previous = []
+
+    def change_threshold():
+        dialog = QApplication.activeModalWidget()
+        if isinstance(dialog, QInputDialog):
+            previous.append(dialog.intValue())
+            dialog.setIntValue(60)
+            dialog.accept()
+
+    _choose_curve_action(curve, trans.t('sharpness_threshold_action'), change_threshold)
+    assert previous == [35]
+    assert marker_label in _hover_curve(curve, second_point)
+    assert curve.grab().toImage() != initial_plot
+
+    path = tmp_path / 'curve.csv'
+    monkeypatch.setattr(FileDialog, 'getSaveFileName', lambda *args: (str(path), ''))
+    _choose_curve_action(curve, trans.t('sharpness_export_csv'))
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    assert [int(row['source_row']) for row in rows] == [1, 3, 4, 5]
+    assert [row['source_filename'] for row in rows] == [names[i] for i in (0, 2, 3, 4)]
+    ids = window.label_manager.frame_ids('input')
+    assert [row['source_frame_id'] for row in rows] == [ids[i] for i in (0, 2, 3, 4)]
+    assert [float(row['sharpness_score']) for row in rows] == scores
+    assert [int(row['threshold_percent']) for row in rows] == [60] * 4
+    assert [int(row['marked_below_threshold']) for row in rows] == [1, 1, 0, 0]
+
+
+def test_deep_curve_hover_uses_indexing_and_export_streams_rows(qapp, monkeypatch, tmp_path):
+    class HoverScores(list):
+        def __iter__(self):
+            pytest.fail('Hover scanned the entire stack')
+
+    count = 20_000
+    curve = SharpnessCurveWidget()
+    curve.resize(600, 40)
+    scores = [index + 0.123456789123 for index in range(count)]
+    sources = [(f'{index}.tif', f'stack.tif::page-{index}') for index in range(count)]
+    curve.set_data(scores, rows=list(range(0, count * 2, 2)), sources=sources)
+    curve._values = HoverScores(scores)
+    for x, name in [(1, sources[0][0]), (599, sources[-1][0])]:
+        assert f'<br>{name}' in _hover_curve(curve, x)
+    curve._values = scores
+
+    path = tmp_path / 'deep.csv'
+    monkeypatch.setattr(FileDialog, 'getSaveFileName', lambda *args: (str(path), ''))
+    remembered = []
+    reported = []
+    monkeypatch.setattr('widgets.sharpness_curve.set_last_dialog_dir', lambda p: remembered.append(p))
+    monkeypatch.setattr('widgets.sharpness_curve.report_export_saved', lambda *a, **k: reported.append((a, k)))
+    curve._export_csv()
+    assert remembered == [str(path)]
+    assert len(reported) == 1 and reported[0][0][1] == (str(path),)
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream)
+        for index, row in enumerate(reader):
+            assert int(row['source_row']) == index * 2 + 1
+            assert float(row['sharpness_score']) == scores[index]
+            assert row['source_frame_id'] == sources[index][1]
+        assert index == count - 1
+    curve.close()
+
+
+@pytest.mark.parametrize('failure', ['encode', 'replace'])
+def test_failed_curve_export_preserves_previous_csv_and_removes_stage(qapp, monkeypatch, tmp_path, failure):
+    from widgets import sharpness_curve
+
+    path = tmp_path / 'curve.csv'
+    original = b'previous export\n'
+    path.write_bytes(original)
+    name = 'input\udcff.tif' if failure == 'encode' else 'input.tif'
+    curve = SharpnessCurveWidget()
+    curve.set_data([1.0, 2.0], sources=[(name, 'first'), ('next.tif', 'second')])
+    errors = []
+    reports = []
+    monkeypatch.setattr(FileDialog, 'getSaveFileName', lambda *_: (str(path), ''))
+    monkeypatch.setattr(sharpness_curve, 'show_error_box', lambda *args: errors.append(args[-1]))
+    monkeypatch.setattr(sharpness_curve, 'report_export_saved', lambda *args, **kwargs: reports.append(args))
+    if failure == 'replace':
+        replace = sharpness_curve.os.replace
+
+        def fail_replace(source, destination):
+            if destination == str(path):
+                raise PermissionError('Destination is locked')
+            return replace(source, destination)
+
+        monkeypatch.setattr(sharpness_curve.os, 'replace', fail_replace)
+    try:
+        curve._export_csv()
+        assert errors and not reports
+        assert path.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [path]
+    finally:
+        curve.close()

@@ -5,19 +5,24 @@ import os
 import tempfile
 
 import numpy as np
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PyQt6.QtWidgets import QLabel, QSizePolicy, QStyle, QWidget
 
 from core.depth_measurement import DepthProfile
 from locales.depth_measurement_i18n import measurement_text
+from ui._qt_builders import make_button, make_hbox
+from ui.context_help import register_help_target
 from utils.file_modes import apply_destination_mode
 from utils.layered_tiff import protect_sources
 from utils.platform_utils import configure_native_worker_stack
+from widgets.flow_layout import FlowPanel
+from widgets.stepper import StepperSpinBox
 
 
 class DepthMeasurementCanvas(QLabel):
     selection_changed = pyqtSignal(str, object)
+    coordinates_changed = pyqtSignal(int, object)
 
     def __init__(self, text):
         super().__init__(text)
@@ -29,19 +34,25 @@ class DepthMeasurementCanvas(QLabel):
         if self._shape is None or pixmap is None or pixmap.isNull():
             return QRectF()
         area = self.contentsRect().adjusted(self.margin(), self.margin(), -self.margin(), -self.margin())
-        return QRectF(QStyle.alignedRect(self.layoutDirection(), self.alignment(),
-                                        pixmap.deviceIndependentSize().toSize(), area))
+        return QRectF(QStyle.alignedRect(
+            self.layoutDirection(), self.alignment(), pixmap.deviceIndependentSize().toSize(), area,
+        ))
 
     def set_domain_shape(self, shape):
         self._shape = shape
         self.update()
 
     def has_selection(self):
-        return self._mode is not None or bool(self._selections)
+        return self._mode is not None
+
+    def has_reference_region(self):
+        return self._mode == 'step' and bool(self._selections)
+
+    def _selecting(self):
+        return self._mode is not None and len(self._selections) < (1 if self._mode == 'profile' else 2)
 
     def clear_selection(self):
-        self._mode = None
-        self._drag = None
+        self._mode = self._drag = None
         self._selections = []
         self.unsetCursor()
         self.update()
@@ -58,11 +69,12 @@ class DepthMeasurementCanvas(QLabel):
         return max(0, min(width - 1, x)), max(0, min(height - 1, y))
 
     def mousePressEvent(self, event):
-        if self._mode is not None and event.button() == Qt.MouseButton.LeftButton:
+        if self._selecting() and event.button() == Qt.MouseButton.LeftButton:
             image = self.image_rect()
             if not image.isEmpty() and image.contains(event.position()):
                 point = self._pixel(event.position(), image)
                 self._drag = (point, point)
+                self.coordinates_changed.emit(len(self._selections), self._drag)
                 self.update()
                 event.accept()
                 return
@@ -73,6 +85,7 @@ class DepthMeasurementCanvas(QLabel):
             image = self.image_rect()
             if not image.isEmpty():
                 self._drag = (self._drag[0], self._pixel(event.position(), image))
+                self.coordinates_changed.emit(len(self._selections), self._drag)
                 self.update()
             event.accept()
             return
@@ -80,9 +93,24 @@ class DepthMeasurementCanvas(QLabel):
 
     @staticmethod
     def _rectangle(start, end):
-        x, y = start
-        ex, ey = end
+        x, y, (ex, ey) = *start, end
         return min(x, ex), min(y, ey), abs(ex - x) + 1, abs(ey - y) + 1
+
+    def set_selection(self, index, start, end):
+        if self._mode is None or self._shape is None or index > len(self._selections):
+            return
+        height, width = self._shape
+        points = tuple((max(0, min(width - 1, x)), max(0, min(height - 1, y))) for x, y in (start, end))
+        self.coordinates_changed.emit(index, points)
+        if self._mode == 'profile' and points[0] == points[1]:
+            return
+        self._selections[index:index + 1] = [points]
+        if not self._selecting():
+            self.unsetCursor()
+        self.update()
+        selection = (points if self._mode == 'profile'
+                     else tuple(self._rectangle(*corners) for corners in self._selections))
+        self.selection_changed.emit(self._mode, selection)
 
     def mouseReleaseEvent(self, event):
         if self._drag is not None and event.button() == Qt.MouseButton.LeftButton:
@@ -90,19 +118,7 @@ class DepthMeasurementCanvas(QLabel):
             self._drag = None
             image = self.image_rect()
             if not image.isEmpty():
-                end = self._pixel(event.position(), image)
-                mode = self._mode
-                if mode == 'profile' and start != end:
-                    self._selections.append((mode, (start, end)))
-                    self._mode = None
-                    self.unsetCursor()
-                    self.selection_changed.emit(mode, (start, end))
-                elif mode == 'step':
-                    self._selections.append((mode, self._rectangle(start, end)))
-                    if len(self._selections) == 2:
-                        self._mode = None
-                        self.unsetCursor()
-                    self.selection_changed.emit(mode, tuple(value for _, value in self._selections))
+                self.set_selection(len(self._selections), start, self._pixel(event.position(), image))
             self.update()
             event.accept()
             return
@@ -123,21 +139,17 @@ class DepthMeasurementCanvas(QLabel):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setClipRect(image)
-        selections = self._selections.copy()
-        if self._drag is not None:
-            shape = self._drag if self._mode == 'profile' else self._rectangle(*self._drag)
-            selections.append((self._mode, shape))
-        for i, (kind, shape) in enumerate(selections):
+        selections = self._selections + ([self._drag] if self._drag is not None else [])
+        for i, points in enumerate(selections):
             pen_style = Qt.PenStyle.SolidLine if i == 0 else Qt.PenStyle.DashLine
             painter.setPen(QPen(QColor(colors['inspectionCanvas']), 4, pen_style))
-            if kind == 'profile':
-                first, last = (QPointF(image.x() + (x + 0.5) * sx, image.y() + (y + 0.5) * sy)
-                               for x, y in shape)
+            if self._mode == 'profile':
+                first, last = (QPointF(image.x() + (x + 0.5) * sx, image.y() + (y + 0.5) * sy) for x, y in points)
                 painter.drawLine(first, last)
                 painter.setPen(QPen(QColor(colors['accent']), 2))
                 painter.drawLine(first, last)
             else:
-                x, y, w, h = shape
+                x, y, w, h = self._rectangle(*points)
                 rect = QRectF(image.x() + x * sx, image.y() + y * sy, w * sx, h * sy)
                 painter.drawRect(rect)
                 painter.setPen(QPen(QColor(colors['accent']), 2, pen_style))
@@ -147,6 +159,68 @@ class DepthMeasurementCanvas(QLabel):
                 painter.setPen(QColor(colors['textOnAccent']))
                 painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, 'AB'[i])
         painter.end()
+
+
+class DepthMeasurementCoordinates(FlowPanel):
+    applied = pyqtSignal(int, object, object)
+
+    def __init__(self, index):
+        super().__init__(h_spacing=6, v_spacing=4)
+        self._index, self._profile = index, False
+        self._region = QLabel('AB'[index])
+        self.add(self._region)
+        self._fields = []
+        tip = measurement_text('coordinate_tip')
+        for axis in ('X1', 'Y1', 'X2', 'Y2'):
+            label = QLabel(axis)
+            field = StepperSpinBox()
+            field.setProperty('compactSpin', True)
+            field.setToolTip(tip)
+            field.valueChanged.connect(self._update_apply)
+            register_help_target(field, 'widget_tip')
+            label.setBuddy(field)
+            self._fields.append((axis, field))
+            control = QWidget()
+            row = make_hbox(control, margins=0, spacing=4)
+            row.addWidget(label)
+            row.addWidget(field)
+            self.add(control)
+        self._apply = make_button(
+            measurement_text('use_coordinates'), self._submit,
+            object_name='secondaryButton', auto_default=False, tooltip=tip,
+        )
+        register_help_target(self._apply, 'widget_tip')
+        self.add(self._apply)
+        self.hide()
+
+    def begin(self, mode, shape):
+        self._profile = mode == 'profile'
+        self._region.setVisible(not self._profile)
+        height, width = shape
+        for (axis, field), maximum in zip(self._fields, (width - 1, height - 1) * 2):
+            with QSignalBlocker(field):
+                field.setMaximum(maximum)
+                field.setValue(0)
+            field.setAccessibleName(axis if self._profile else f'{self._region.text()} {axis}')
+        self._update_apply()
+
+    def set_points(self, points):
+        (x1, y1), (x2, y2) = points
+        for (_, field), value in zip(self._fields, (x1, y1, x2, y2)):
+            with QSignalBlocker(field):
+                field.setValue(value)
+        self._update_apply()
+
+    def _points(self):
+        x1, y1, x2, y2 = (int(field.value()) for _, field in self._fields)
+        return (x1, y1), (x2, y2)
+
+    def _update_apply(self):
+        start, end = self._points()
+        self._apply.setEnabled(not self._profile or start != end)
+
+    def _submit(self):
+        self.applied.emit(self._index, *self._points())
 
 
 class DepthProfilePlot(QWidget):
@@ -161,9 +235,7 @@ class DepthProfilePlot(QWidget):
         return QSize(420, 168)
 
     def set_profile(self, profile):
-        self._path = QPainterPath()
-        self._points = QPolygonF()
-        self._range = None
+        self._path, self._points, self._range = QPainterPath(), QPolygonF(), None
         if profile is not None:
             self._distance = profile.distance_um[-1]
             self._build_path(profile)
@@ -182,8 +254,7 @@ class DepthProfilePlot(QWidget):
         self._range = low, high
         xs = profile.distance_um[valid] / self._distance
         ys = (high - heights) / (high - low)
-        indices = np.flatnonzero(valid)
-        split = np.flatnonzero(np.diff(indices) != 1) + 1
+        split = np.flatnonzero(np.diff(np.flatnonzero(valid)) != 1) + 1
         for x, y in zip(np.split(xs, split), np.split(ys, split)):
             if len(x) == 1:
                 self._points.append(QPointF(x[0], y[0]))
@@ -201,17 +272,15 @@ class DepthProfilePlot(QWidget):
         painter.setPen(QColor(colors['text']))
         metrics = painter.fontMetrics()
         line = metrics.height()
-        painter.drawText(QRectF(8, 4, self.width() - 16, line),
-                         Qt.AlignmentFlag.AlignLeft, measurement_text('height_axis'))
-        painter.drawText(QRectF(8, self.height() - line - 4, self.width() - 16, line),
-                         Qt.AlignmentFlag.AlignHCenter, measurement_text('distance_axis'))
+        painter.drawText(QRectF(8, 4, self.width() - 16, line), Qt.AlignmentFlag.AlignLeft, measurement_text('height_axis'))
+        painter.drawText(QRectF(8, self.height() - line - 4, self.width() - 16, line), Qt.AlignmentFlag.AlignHCenter, measurement_text('distance_axis'))
         if self._range is None:
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, measurement_text('profile_missing'))
             painter.end()
             return
         low, high = self._range
-        heights = [f'{value:.6g}' for value in (high, low + (high - low) / 2, low)]
-        dists = [f'{value:.6g}' for value in (0, self._distance / 2, self._distance)]
+        heights = [f'{v:.6g}' for v in (high, low + (high - low) / 2, low)]
+        dists = [f'{v:.6g}' for v in (0, self._distance / 2, self._distance)]
         left = 16 + max(map(metrics.horizontalAdvance, heights))
         right = self.width() - metrics.horizontalAdvance(dists[-1]) / 2 - 8
         top, bottom = line + 12, self.height() - line * 2 - 9
@@ -221,16 +290,13 @@ class DepthProfilePlot(QWidget):
                 painter.setPen(QColor(colors['border']))
                 painter.drawLine(QPointF(left, y), QPointF(right, y))
                 painter.setPen(QColor(colors['textMuted']))
-                painter.drawText(QRectF(4, y - line / 2, left - 10, line),
-                                 Qt.AlignmentFlag.AlignRight, label)
+                painter.drawText(QRectF(4, y - line / 2, left - 10, line), Qt.AlignmentFlag.AlignRight, label)
             painter.setPen(QColor(colors['border']))
             painter.drawLine(QPointF(left, top), QPointF(left, bottom))
             painter.setPen(QColor(colors['textMuted']))
             for i, label in enumerate(dists):
-                x = left + (right - left) * i / 2
-                width = metrics.horizontalAdvance(label)
-                painter.drawText(QRectF(x - width / 2, bottom + 3, width, line),
-                                 Qt.AlignmentFlag.AlignCenter, label)
+                x, w = left + (right - left) * i / 2, metrics.horizontalAdvance(label)
+                painter.drawText(QRectF(x - w / 2, bottom + 3, w, line), Qt.AlignmentFlag.AlignCenter, label)
             transform = QTransform().translate(left, top).scale(right - left, bottom - top)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(QColor(colors['accent']), 2))
@@ -244,8 +310,7 @@ class DepthMeasurementWorker(QThread):
         super().__init__(parent)
         configure_native_worker_stack(self)
         self._job = job
-        self.result = None
-        self.error = None
+        self.result = self.error = None
 
     def cancel(self):
         self.requestInterruption()
@@ -276,20 +341,19 @@ def write_measurement_csv(path, result, source_paths, *, should_cancel):
             writer = csv.writer(stream)
             if isinstance(result, DepthProfile):
                 writer.writerow(('distance_um', 'height_um', 'valid', 'x_px', 'y_px'))
-                for i, (distance, height, x, y) in enumerate(zip(
-                        result.distance_um, result.height_um, result.x_px, result.y_px)):
+                for i, (dist, h, x, y) in enumerate(zip(result.distance_um, result.height_um, result.x_px, result.y_px)):
                     if i % 512 == 0:
                         checkpoint()
-                    valid = math.isfinite(height)
-                    writer.writerow((distance, height if valid else '', int(valid), x, y))
+                    valid = math.isfinite(h)
+                    writer.writerow((dist, h if valid else '', int(valid), x, y))
             else:
                 writer.writerow(('region', 'x_px', 'y_px', 'width_px', 'height_px', 'valid_count',
                                  'pixel_count', 'valid_fraction', 'mean_um', 'stddev_um',
                                  'min_um', 'max_um', 'step_b_minus_a_um'))
-                for name, region in (('A', result.a), ('B', result.b)):
-                    writer.writerow((name, *region.rect, region.valid_count, region.sample_count,
-                                     region.valid_count / region.sample_count, region.mean_um,
-                                     region.stddev_um, region.min_um, region.max_um, ''))
+                for name, reg in (('A', result.a), ('B', result.b)):
+                    writer.writerow((name, *reg.rect, reg.valid_count, reg.sample_count,
+                                     reg.valid_count / reg.sample_count, reg.mean_um,
+                                     reg.stddev_um, reg.min_um, reg.max_um, ''))
                 writer.writerow(('step', *([''] * 11), result.difference_um))
             stream.flush()
             os.fsync(stream.fileno())

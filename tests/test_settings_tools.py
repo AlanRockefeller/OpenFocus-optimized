@@ -325,7 +325,7 @@ def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings
 def test_registration_page_fits_collapsed_and_expanded_controls(qapp, settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
-    settings_window.experimental_features = True
+    settings_window.legacy_features = True
     dialog = AdvancedSettingsDialog(settings_window)
     try:
         dialog.show()
@@ -352,7 +352,7 @@ def test_collapsing_optional_settings_preserves_edits(settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
     from locales import trans
 
-    settings_window.experimental_features = True
+    settings_window.legacy_features = True
     settings_window.current_fusion_method = lambda: 'stackmffv3'
     dialog = AdvancedSettingsDialog(settings_window)
     dialog.show()
@@ -412,7 +412,7 @@ def test_invalid_collapsed_sensor_control_is_revealed(settings_window, tmp_path)
     dialog.deleteLater()
 
 
-def test_hidden_preferences_are_untouched_on_apply(settings_window):
+def test_apply_preserves_hidden_and_unedited_preferences(settings_window):
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
     previous = dict(collect_alignment_report=True, align_cache_enabled=False, profile_performance=True,
@@ -422,9 +422,9 @@ def test_hidden_preferences_are_untouched_on_apply(settings_window):
     dialog = AdvancedSettingsDialog(settings_window)
     removed = ('chk_collect_alignment_report', 'btn_alignment_report', 'chk_align_cache',
                'btn_clear_align_cache', 'combo_align_failure', 'chk_profile_performance',
-               'btn_performance_report', 'chk_debug_logging', 'btn_open_logs', 'spin_threads',
-               'spin_ai_batch')
+               'btn_performance_report', 'chk_debug_logging', 'btn_open_logs')
     assert not any(hasattr(dialog, name) for name in removed)
+    assert (dialog.spin_threads.value(), dialog.spin_batch_size.value()) == (256, 7)
     dialog.output_prefix.setText('series')
     dialog._apply()
     assert dialog.result() == QDialog.DialogCode.Accepted
@@ -575,20 +575,20 @@ def test_accepting_an_unrelated_change_preserves_tile_requests(settings_window):
 
 def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_path, monkeypatch):
     from PyQt6.QtCore import QSettings
-    from core.algorithms import resolve_registration_parameters
+    from core.algorithms import desktop_registration_parameters
     from dialogs.advanced_settings import AdvancedSettingsDialog
     from utils import settings_store
 
     store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
     monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
     window = settings_window
-    window.experimental_features = True
+    window.legacy_features = True
     window._registration_parameters_by_method = {
         'openfocus': {'max_shift_ratio': .12, 'reference_frame': 4, 'failure_policy': 'fail'},
         'ecc': {'failure_policy': 'continue'},
     }
     window.current_alignment_method = lambda: 'ecc'
-    window.registration_parameters_for = lambda method: resolve_registration_parameters(
+    window.registration_parameters_for = lambda method: desktop_registration_parameters(
         method, window._registration_parameters_by_method.get(method))
     window.persist_settings = lambda: settings_store.save_parameter_memories(window)
 
@@ -596,16 +596,20 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
     editors = dialog.openfocus_registration_panel.editors
     assert set(editors) == {
         'max_shift_x_ratio', 'max_shift_y_ratio', 'rotation', 'magnification',
-        'auto_crop', 'interpolation', 'reference_frame',
+        'auto_crop', 'interpolation', 'reference_frame', 'failure_policy',
     }
     assert editors['max_shift_x_ratio'].value() == .12
     assert editors['max_shift_y_ratio'].value() == .12
     assert editors['auto_crop'].isChecked() is True
     assert editors['interpolation'].currentData() == 'lanczos'
     assert editors['reference_frame'].value() == 4
+    policy = editors['failure_policy']
+    assert policy.currentData() == 'fail'
+    policy.setCurrentIndex(policy.findData('continue'))
     editors['rotation'].setValue(8)
     dialog.reject()
     assert window.registration_parameters_for('openfocus')['rotation'] == 0
+    assert window.registration_parameters_for('openfocus')['failure_policy'] == 'fail'
     assert not store.allKeys()
 
     dialog = AdvancedSettingsDialog(window)
@@ -615,28 +619,117 @@ def test_openfocus_advanced_draft_accept_and_persistence(settings_window, tmp_pa
         editors[key].setValue(value)
     editors['auto_crop'].setChecked(False)
     editors['interpolation'].setCurrentIndex(editors['interpolation'].findData('cubic'))
+    policy = editors['failure_policy']
+    policy.setCurrentIndex(policy.findData('continue'))
     dialog._apply()
     assert dialog.result() == QDialog.DialogCode.Accepted
+    store.sync()
+    reloaded = QSettings(store.fileName(), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: reloaded)
     restored = SimpleNamespace()
     settings_store.load_parameter_memories(restored)
     assert restored._registration_parameters_by_method['openfocus'] == {
         'max_shift_x_ratio': .2, 'max_shift_y_ratio': .15,
         'rotation': 8., 'magnification': 5.,
         'auto_crop': False, 'interpolation': 'cubic',
-        'reference_frame': 2, 'failure_policy': 'fail'}
+        'reference_frame': 2, 'failure_policy': 'continue'}
     assert restored._registration_parameters_by_method['ecc']['failure_policy'] == 'continue'
 
 
+def test_ecc_advanced_settings_persist_and_reach_opencv(settings_window, qapp, tmp_path, monkeypatch):
+    import cv2
+    from PyQt6.QtCore import QSettings
+    from core.registration import ImageRegistration
+    from dialogs.advanced_settings import AdvancedSettingsDialog
+    from utils import settings_store
+
+    store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
+    window = settings_window
+    window.persist_settings = lambda: settings_store.save_parameter_memories(window)
+    dialog = AdvancedSettingsDialog(window)
+    dialog.show()
+    dialog.tabs.setCurrentIndex(2)
+    dialog.ecc_registration_disclosure.click()
+    qapp.processEvents()
+    panel = dialog.ecc_registration_panel
+    assert panel.isVisible()
+    assert panel.values() == {'iterations': 50, 'epsilon': 1e-4}
+    panel.editors['iterations'].setValue(1)
+    panel.editors['epsilon'].setValue(0.002)
+    dialog._apply()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    store.sync()
+    reloaded = QSettings(store.fileName(), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: reloaded)
+    restored = SimpleNamespace()
+    settings_store.load_parameter_memories(restored)
+    values = restored._registration_parameters_by_method['ecc']
+    assert values['iterations'] == 1
+    assert values['epsilon'] == 0.002
+
+    solver = cv2.findTransformECC
+    calls = []
+
+    def record(*args):
+        result = solver(*args)
+        calls.append((args[4], result[1].copy()))
+        return result
+
+    monkeypatch.setattr(cv2, 'findTransformECC', record)
+    frame = np.random.default_rng(34).integers(0, 256, (128, 160), dtype=np.uint8)
+    shifted = cv2.warpAffine(frame, np.float32([[1, 0, 1.4], [0, 1, -0.8]]), (160, 128),
+                             borderMode=cv2.BORDER_REFLECT)
+    frames = [cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) for image in (frame, shifted)]
+    for parameters in ({}, {'iterations': 50, 'epsilon': 1e-4}, values):
+        registration = ImageRegistration(method='ecc', parameters=parameters, accelerate_ecc=False)
+        registration.process(frames, thread_count=1)
+
+    flags = cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT
+    assert [criteria for criteria, _ in calls] == [(flags, 50, 1e-4)] * 2 + [(flags, 1, 0.002)]
+    np.testing.assert_array_equal(calls[0][1], calls[1][1])
+    assert not np.array_equal(calls[0][1], calls[2][1])
+
+
+def test_export_copy_path_setting_is_a_draft_and_persists(settings_window, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from dialogs.advanced_settings import AdvancedSettingsDialog
+    from utils import settings_store
+
+    store = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: store)
+    window = settings_window
+    window.persist_settings = lambda: settings_store.save_window_settings(window)
+    settings_store.load_window_settings(window)
+    dialog = AdvancedSettingsDialog(window)
+    combo = dialog.combo_export_copy_path
+    assert combo.currentData() == 'default'
+    combo.setCurrentIndex(combo.findData('always'))
+    dialog.reject()
+    assert window.export_copy_path == 'default'
+
+    dialog = AdvancedSettingsDialog(window)
+    combo = dialog.combo_export_copy_path
+    combo.setCurrentIndex(combo.findData('never'))
+    dialog._apply()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    reloaded = QSettings(store.fileName(), QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: reloaded)
+    restored = SimpleNamespace()
+    settings_store.load_window_settings(restored)
+    assert restored.export_copy_path == 'never'
+
+
 def test_openfocus_advanced_invalid_and_save_failure_roll_back(settings_window):
-    from core.algorithms import resolve_registration_parameters
+    from core.algorithms import desktop_registration_parameters
     from dialogs.advanced_settings import AdvancedSettingsDialog
 
     window = settings_window
-    window.experimental_features = True
+    window.legacy_features = True
     original = {'openfocus': {'reference_frame': 3}, 'ecc': {'failure_policy': 'continue'}}
     window._registration_parameters_by_method = original
     window.current_alignment_method = lambda: 'ecc'
-    window.registration_parameters_for = lambda method: resolve_registration_parameters(
+    window.registration_parameters_for = lambda method: desktop_registration_parameters(
         method, window._registration_parameters_by_method.get(method))
     dialog = AdvancedSettingsDialog(window)
     editor = dialog.openfocus_registration_panel.editors['rotation']
@@ -1236,6 +1329,10 @@ def test_restore_preferences_keeps_workspace_and_user_data(qapp, tmp_path, monke
     store.save_window_settings(window)
     settings.setValue('retouch/auto_bg_mode', 'sharp')
     settings.setValue('depthmap/custom_schemes', 'my palette')
+    settings.setValue('ui/source_magnifier_size', 640.0)
+    settings.setValue('ui/result_magnifier_zoom', 3.25)
+    settings.setValue('depthmap/surface_view', {'camera': [-25, 115, 1.2], 'detail': 80})
+    settings.setValue('ui/wipe_divider_ratio', 0.63)
     settings.setValue('ui/last_image_save_dir', str(tmp_path))
     settings.setValue('usage/enabled', False)
     settings.setValue('updates/auto_download', False)
@@ -1253,6 +1350,10 @@ def test_restore_preferences_keeps_workspace_and_user_data(qapp, tmp_path, monke
     assert window.fusion_results == [output] and window.fusion_results[0] is output
     assert window.project_path == 'session.ofproj'
     assert settings.value('depthmap/custom_schemes') == 'my palette'
+    assert not settings.contains('ui/source_magnifier_size')
+    assert not settings.contains('ui/result_magnifier_zoom')
+    assert not settings.contains('depthmap/surface_view')
+    assert not settings.contains('ui/wipe_divider_ratio')
     assert settings.value('ui/last_image_save_dir') == str(tmp_path)
     assert not settings.value('usage/enabled', type=bool)
     assert not settings.value('updates/auto_download', type=bool)
@@ -1440,18 +1541,18 @@ def test_sharpening_controls_and_risk_are_reachable_in_small_render_dialog(qapp)
 
     window = QWidget()
     window.sharpen_strength = 85
-    window.set_sharpen_strength = lambda value: setattr(window, 'sharpen_strength', value)
     for name in ('chk_reverse_order', 'chk_exposure_match',
                  'chk_exposure_match_rgb', 'chk_auto_defect_repair',
                  'chk_base_correct', 'chk_sharpen_output'):
         setattr(window, name, ElidingCheckBox(trans.t(name), trans.t(name + '_hint'), window))
     dialog = RenderSettingsDialog(window)
+    sharpen = dialog._options['sharpen_output']
     try:
         dialog.show()
         dialog.resize(360, 210)
         qapp.processEvents()
         assert not dialog._sharpen_risk.isVisible()
-        window.chk_sharpen_output.click()
+        sharpen.click()
         qapp.processEvents()
         qapp.processEvents()
         viewport = dialog._scroll.viewport()
@@ -1463,16 +1564,187 @@ def test_sharpening_controls_and_risk_are_reachable_in_small_render_dialog(qapp)
             dialog._strength_spin.mapTo(viewport, QPoint()), dialog._strength_spin.size()))
         assert dialog._strength_spin.value() == 85
         dialog._strength_spin.setValue(175)
-        assert dialog._strength_slider.value() == window.sharpen_strength == 175
-        window.chk_sharpen_output.click()
+        assert dialog._strength_slider.value() == 175
+        sharpen.click()
         assert not dialog._sharpen_risk.isVisible()
-        assert window.sharpen_strength == 175
-        window.chk_sharpen_output.click()
+        sharpen.click()
         assert dialog._strength_spin.value() == 175
         dialog._strength_reset.click()
-        assert dialog._strength_spin.value() == window.sharpen_strength == 100
+        assert dialog._strength_spin.value() == 100
+        assert window.sharpen_strength == 85
     finally:
         dialog.close()
         window.deleteLater()
 
 
+def test_render_settings_apply_and_discard_workspace_draft(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QTimer, Qt
+    from PyQt6.QtTest import QTest
+
+    from tests.test_control_channel import _destroy_main_window, _new_main_window
+
+    window = _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=False)
+    try:
+        window.set_fusion_method("openfocus_a")
+        window.chk_exposure_match.setChecked(False)
+        window.chk_sharpen_output.setChecked(False)
+        window.set_sharpen_strength(85)
+
+        def cancel_first_open():
+            window._render_settings_dialog._cancel_button.click()
+
+        QTimer.singleShot(0, cancel_first_open)
+        window.right_panel_components.btn_render_settings.click()
+        dialog = window._render_settings_dialog
+        assert dialog.result() == QDialog.DialogCode.Rejected
+
+        settings = {
+            "reverse_order": "stack_reverse_order",
+            "auto_defect_repair": "auto_defect_repair",
+            "exposure_match": "exposure_match",
+            "exposure_match_rgb": "exposure_match_rgb",
+            "base_correct": "base_frame_correct",
+            "sharpen_output": "sharpen_output",
+        }
+
+        def read_workspace():
+            return {name: getattr(window, attr) for name, attr in settings.items()}
+
+        initial = read_workspace()
+        expected = {name: not checked for name, checked in initial.items()}
+        for name in settings:
+            control_id = f"chk_{name}"
+            assert [widget for widget in window.findChildren(QWidget)
+                    if widget.property("controlId") == control_id] == [getattr(window, control_id)]
+            draft_id = f"render_settings_{name}"
+            assert [widget for widget in window.findChildren(QWidget)
+                    if widget.property("controlId") == draft_id] == [dialog._options[name]]
+
+        persisted = []
+        monkeypatch.setattr(window, "persist_settings", lambda: persisted.append(read_workspace()))
+
+        def edit_draft():
+            for name, checked in expected.items():
+                option = dialog._options[name]
+                assert option.isChecked() == initial[name]
+                assert option.isEnabled()
+                option.click()
+                assert option.isChecked() == checked
+            assert dialog._strength_spin.value() == 85
+            dialog._strength_spin.setValue(175)
+
+        for discard in (dialog._cancel_button.click,
+                        lambda: QTest.keyClick(dialog, Qt.Key.Key_Escape), dialog.close):
+            dialog.show()
+            assert not dialog._options["exposure_match_rgb"].isEnabled()
+            edit_draft()
+            assert read_workspace() == initial
+            assert window.sharpen_strength == 85
+            discard()
+            assert dialog.result() == QDialog.DialogCode.Rejected
+            assert read_workspace() == initial
+            assert window.sharpen_strength == 85
+            assert persisted == []
+
+        dialog.show()
+        edit_draft()
+        dialog._options["exposure_match"].click()
+        assert not dialog._options["exposure_match_rgb"].isEnabled()
+        dialog._options["exposure_match"].click()
+        assert dialog._options["exposure_match_rgb"].isEnabled()
+        assert read_workspace() == initial
+        assert persisted == []
+        assert dialog.btn_apply.isDefault()
+        window.render_manager._set_render_settings_enabled(False)
+        assert not dialog.btn_apply.isEnabled()
+        dialog.btn_apply.click()
+        QTest.keyClick(dialog, Qt.Key.Key_Return)
+        dialog.accept()
+        assert dialog.isVisible() and read_workspace() == initial
+        assert window.sharpen_strength == 85 and persisted == []
+        window.render_manager._set_render_settings_enabled(True)
+        assert dialog.btn_apply.isEnabled()
+        assert dialog._strength_spin.value() == 175
+        assert {name: option.isChecked() for name, option in dialog._options.items()} == expected
+        dialog.close()
+
+        def apply_from_modal():
+            for name, checked in expected.items():
+                dialog._options[name].setChecked(checked)
+            dialog._strength_spin.setValue(175)
+            dialog.btn_apply.click()
+
+        QTimer.singleShot(0, apply_from_modal)
+        window.right_panel_components.btn_render_settings.click()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert read_workspace() == expected
+        assert window.sharpen_strength == 175
+        assert len(persisted) == len(settings) + 1
+
+        dialog.show()
+        assert {name: option.isChecked() for name, option in dialog._options.items()} == expected
+        assert dialog._strength_spin.value() == 175
+        dialog.close()
+
+        window.set_fusion_method("none")
+        dialog.show()
+        assert not dialog._options["exposure_match_rgb"].isEnabled()
+        dialog.close()
+    finally:
+        _destroy_main_window(qapp, window)
+
+
+def test_restore_default_settings_clears_overnight_keys_and_has_last_stack_validates(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from utils import settings_store as store
+
+    settings = QSettings(str(tmp_path / "reset.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(store, "get_settings", lambda: settings)
+
+    # Corrupt or empty LAST_STACK_KEY payloads must NOT make has_last_stack() return True.
+    settings.setValue(store.LAST_STACK_KEY, {"kind": "frames", "paths": []})
+    assert not store.has_last_stack()
+    settings.setValue(store.LAST_STACK_KEY, "corrupt-value")
+    assert not store.has_last_stack()
+    settings.setValue(store.LAST_STACK_KEY, {"kind": "folder", "path": str(tmp_path)})
+    assert store.has_last_stack()
+
+    overnight_keys = {
+        "html_animation/max_width": 1920,
+        "html_animation/quality": 90,
+        "html_animation/fps": 24,
+        "depthmap/stereo/anaglyph": "{}",
+        "depthmap/stereo/stereo_pair": "{}",
+        "export/turntable/format": "gif",
+        "export/turntable/mp4": {"fps": 30},
+        "export/turntable/avi": {"fps": 24},
+        "export/turntable/gif": {"fps": 12},
+        "export/video_max_edge": 1080,
+        "export/video_resolution": "1080p",
+        "export/video_codec": "h264",
+        "export/gif_duration_ms": 120,
+        "export/gif_resolution": 800,
+        "retouch/depth_colormap": "viridis",
+        "retouch/depth_opacity_percent": 75,
+        "compare/geometry": b"geom",
+        "compare/splitter": b"split",
+        "depthmap/mesh_export_format": "stl",
+        "depthmap/calibrations": "[[\"abc\",{\"z_step\":2.0}]]",
+        "depthmap/calibration/legacydeadbeef": {"z_step": 1.0},
+        "watch_folder/methods_by_pair": "{}",
+        "watch_folder/expected_frames": 12,
+        "ui/open_video_filter": "MP4 (*.mp4)",
+    }
+    for k, v in overnight_keys.items():
+        settings.setValue(k, v)
+
+    window = SimpleNamespace(
+        _fusion_parameters_by_method={},
+        _registration_parameters_by_method={},
+        _brightness_by_method={},
+    )
+    store.restore_default_settings(window)
+
+    for k in (*overnight_keys, store.LAST_STACK_KEY):
+        assert not settings.contains(k), f"Expected reset to clear {k}"
+    assert not store.has_last_stack()

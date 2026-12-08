@@ -45,7 +45,7 @@ def test_desktop_render_reports_strict_alignment_rejections(alignment, reason, n
     shape = (1, 8, 3) if alignment == 'openfocus' else (40, 40, 3)
     images = [np.full(shape, value, np.uint8) for value in (0, 230)]
     worker = workers.RenderWorker(images, algorithm='guided_filter' if need_fusion else None,
-        alignment=alignment, need_fusion=need_fusion, registration_parameters={'failure_policy': 'continue'},
+        alignment=alignment, need_fusion=need_fusion, registration_parameters={'failure_policy': 'fail'},
         thread_count=1, use_gpu=False)
     results, errors = _capture(worker)
     stages = []
@@ -158,12 +158,13 @@ def test_desktop_render_rejects_permissive_memory_cache():
 
 
 @pytest.mark.parametrize('group_size', [0, 2])
-def test_desktop_batch_reports_rejected_source_without_output(tmp_path, group_size):
+@pytest.mark.parametrize('failure_policy', ['fail', 'continue'])
+def test_desktop_batch_honors_alignment_failure_policy(tmp_path, group_size, failure_policy):
     folder = tmp_path / 'input'
     folder.mkdir()
     for name in ('first.png', 'second.png'):
         assert cv2.imwrite(str(folder / name), np.zeros((40, 40, 3), np.uint8))
-    settings = {'alignment': 'both', 'registration_parameters': {'failure_policy': 'continue'},
+    settings = {'alignment': 'both', 'registration_parameters': {'failure_policy': failure_policy},
                 'fusion_method': 'guided_filter', 'format': 'png', 'group_size': group_size}
     worker = workers.BatchWorker([str(folder)], 'same', str(folder), settings,
                                  thread_count=1, use_gpu=False)
@@ -171,6 +172,12 @@ def test_desktop_batch_reports_rejected_source_without_output(tmp_path, group_si
     worker.finished.connect(results.append)
     worker.run()
     task, = results[0]['tasks']
+    if failure_policy == 'continue':
+        assert task['status'] == 'success'
+        output, = results[0]['outputs']
+        assert task['artifacts'] == [output]
+        np.testing.assert_array_equal(cv2.imread(output, cv2.IMREAD_UNCHANGED), 0)
+        return
     assert task['status'] == 'failed' and task['artifacts'] == []
     assert 'frame 2: insufficient features' in task['error'] and 'second.png' in task['error']
     assert results[0]['outputs'] == []
@@ -558,8 +565,15 @@ def test_gfg_depth_streams_decisions_without_retaining_activity_stack(monkeypatc
     np.testing.assert_array_equal(result, np.full(shape, 2, np.int32))
 
 
-@pytest.mark.parametrize('duration', [.12, .25])
-def test_gif_exports_original_dimensions_and_duration(tmp_path, monkeypatch, duration):
+def _run_gif(worker):
+    outcomes = []
+    worker.finished_signal.connect(lambda *args: outcomes.append(args))
+    worker.run()
+    return outcomes
+
+
+@pytest.mark.parametrize(('duration', 'resolution'), [(.12, 'original'), (.25, '4k')])
+def test_gif_exports_small_frames_without_upscaling(tmp_path, monkeypatch, duration, resolution):
     from PIL import Image, GifImagePlugin
     colors = [(20, 40, 60), (70, 90, 110), (70, 90, 110), (20, 40, 60)]
     frames = [_source(tmp_path, f'{index}.png', value=color)[0]
@@ -571,11 +585,10 @@ def test_gif_exports_original_dimensions_and_duration(tmp_path, monkeypatch, dur
         assert target.read_bytes() == b'previous'
         return encode(*args, **kwargs)
     monkeypatch.setattr(GifImagePlugin, 'getdata', encode_before_publish)
-    outcomes = []
-    worker = workers.GifSaverWorker(frames, str(target), duration, None, 'raw')
-    worker.finished_signal.connect(lambda *args: outcomes.append(args))
-    worker.run()
+    worker = workers.GifSaverWorker(frames, str(target), duration, None, 'raw', resolution=resolution)
+    outcomes = _run_gif(worker)
     assert outcomes == [(True, str(target))]
+    assert all(frame.cached_pixels() is None for frame in frames)
     with Image.open(target) as gif:
         assert gif.size == (56, 40) and gif.n_frames == len(frames)
         assert gif.info['loop'] == 0
@@ -612,10 +625,7 @@ def test_gif_encodes_before_resolving_next_original(tmp_path, monkeypatch):
     monkeypatch.setattr(cv2, 'cvtColor', capture_buffer)
     monkeypatch.setattr(GifImagePlugin, 'getdata', encode_frame)
     target = tmp_path / 'streamed.gif'
-    outcomes = []
-    worker = workers.GifSaverWorker(frames, str(target), .25, None, 'raw')
-    worker.finished_signal.connect(lambda *args: outcomes.append(args))
-    worker.run()
+    outcomes = _run_gif(workers.GifSaverWorker(frames, str(target), .25, None, 'raw'))
     assert outcomes == [(True, str(target))]
     assert len(decoded) == len(frames) and encoded == [1, 2, 3, 4, 5]
     assert all(reference() is None for reference in rgb_buffers)
@@ -643,9 +653,7 @@ def test_gif_cancellation_preserves_destination(tmp_path, monkeypatch, cancel_at
         return data
     monkeypatch.setattr(workers, 'resolve_frame', cancel_after_resolve)
     monkeypatch.setattr(GifImagePlugin, 'getdata', cancel_after_encode)
-    outcomes = []
-    worker.finished_signal.connect(lambda *args: outcomes.append(args))
-    worker.run()
+    outcomes = _run_gif(worker)
     assert calls == (['resolve'] if cancel_at == 'resolve' else ['resolve', 'encode'])
     assert outcomes == [(False, 'CANCELLED')]
     assert target.read_bytes() == b'previous'
@@ -667,10 +675,7 @@ def test_gif_encoder_failure_preserves_destination(tmp_path, monkeypatch, fail_a
             raise OSError('GIF encoding failed')
         return data
     monkeypatch.setattr(GifImagePlugin, 'getdata', fail_encoding)
-    outcomes = []
-    worker = workers.GifSaverWorker(frames, str(target), .25, None, 'raw')
-    worker.finished_signal.connect(lambda *args: outcomes.append(args))
-    worker.run()
+    outcomes = _run_gif(workers.GifSaverWorker(frames, str(target), .25, None, 'raw'))
     assert len(calls) == fail_at + 1
     assert outcomes == [(False, 'GIF encoding failed')]
     assert target.read_bytes() == b'previous'
@@ -680,10 +685,7 @@ def test_gif_encoder_failure_preserves_destination(tmp_path, monkeypatch, fail_a
 def test_gif_without_frames_reports_failure(tmp_path):
     target = tmp_path / 'existing.gif'
     target.write_bytes(b'previous')
-    outcomes = []
-    worker = workers.GifSaverWorker([], str(target), .25, None, 'raw')
-    worker.finished_signal.connect(lambda *args: outcomes.append(args))
-    worker.run()
+    outcomes = _run_gif(workers.GifSaverWorker([], str(target), .25, None, 'raw'))
     assert len(outcomes) == 1 and outcomes[0][0] is False and outcomes[0][1]
     assert target.read_bytes() == b'previous'
     assert not list(tmp_path.glob('.openfocus-*.gif'))

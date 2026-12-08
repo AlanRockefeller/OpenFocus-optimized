@@ -8,8 +8,169 @@ import re
 
 LANGUAGES = ("en", "zh", "ja", "es", "de", "fr", "ru", "ko", "pt", "it", "nl", "pl")
 
-# Summaries of the shipped CHANGELOG section, not installation boilerplate.
 RELEASE_NOTES = {
+    "2.1.6": {
+        "en": """- Drag the source or result image to pan. Hold still to open the magnifier. On supported touchpads, scroll with two fingers to pan the main canvases, Wipe, and Method Compare. Hold Ctrl while scrolling to zoom.
+- The downsampling preview shows the resized image inside the original frame. Confirmation dialogs use a consistent button order and highlight the affirmative action.
+- Registered Retouch source frames preserve black image areas. Source previews appear while progressive JPEG stacks load.
+- Eligible OpenFocus 2.1.5 installations on Windows x64, macOS with Apple silicon, and Linux x86-64 can update in the app with a smaller download. The full package is downloaded if the incremental update is unavailable or incompatible.""",
+        "zh": """- 直接拖动源图或输出图即可平移，按住不动可打开放大镜。在支持的触摸板上，双指滚动可平移主画布、卷帘对比和方法对比。按住 Ctrl 滚动可缩放。
+- 下采样预览在原始画框内显示缩小后的图像。确认对话框统一按钮顺序，并突出确认操作。
+- 修饰工具保留配准源帧中的黑色图像区域。加载渐进式 JPEG 图像栈时即可看到源图预览。
+- Windows x64、Apple 芯片 Mac 和 Linux x86-64 上符合条件的 OpenFocus 2.1.5 可在应用内下载体积更小的增量包。增量包不可用或不兼容时，应用会下载完整包。""",
+        "ja": """- 元画像や結果画像をドラッグすると表示位置を移動でき、動かさずに押し続けると拡大鏡が開きます。対応するタッチパッドでは、2 本指のスクロールでメインキャンバス、ワイプ比較、方式比較を移動でき、Ctrl キーを押しながらスクロールするとズームできます。
+- ダウンサンプリングのプレビューでは、縮小後の画像を元の画像枠内に表示します。確認ダイアログのボタン順を統一し、確定するボタンを強調しました。
+- レタッチで位置合わせ済みの元画像に含まれる黒い領域を保持します。プログレッシブ JPEG のスタックを読み込みながらプレビューを表示します。
+- 対応する Windows x64、Apple シリコン搭載 Mac、Linux x86-64 の OpenFocus 2.1.5 では、アプリ内でダウンロード容量の小さい差分更新を利用できます。差分更新が利用できない場合や互換性がない場合は、完全版をダウンロードします。""",
+        "es": """- Arrastra la imagen de origen o el resultado para desplazar la vista. Mantén pulsado sin mover el puntero para abrir la lupa. En paneles táctiles compatibles, desplaza dos dedos para mover los lienzos principales y las vistas de comparación. Mantén pulsada Ctrl al desplazar para cambiar el zoom.
+- La vista previa de reducción muestra la imagen redimensionada dentro del marco original. Los cuadros de confirmación mantienen el mismo orden de botones y resaltan la acción afirmativa.
+- El retoque conserva las zonas negras en las imágenes de origen alineadas. Las vistas previas aparecen mientras se cargan las pilas de JPEG progresivo.
+- Las instalaciones compatibles de OpenFocus 2.1.5 en Windows x64, macOS con Apple Silicon y Linux x86-64 pueden actualizarse desde la aplicación con una descarga más pequeña. Si la actualización incremental no está disponible o es incompatible, se descarga el paquete completo.""",
+        "de": """- Ziehen am Quell- oder Ergebnisbild verschiebt die Ansicht. Gedrückthalten ohne Bewegung öffnet die Lupe. Auf unterstützten Touchpads verschiebt Scrollen mit zwei Fingern die Hauptansichten, den Wischvergleich und den Methodenvergleich. Scrollen mit gedrückter Strg-Taste ändert den Zoom.
+- Die Vorschau für die Bildverkleinerung zeigt das verkleinerte Bild im ursprünglichen Rahmen. Bestätigungsdialoge verwenden eine einheitliche Schaltflächenreihenfolge und heben die bestätigende Aktion hervor.
+- Die Retusche erhält schwarze Bildbereiche in ausgerichteten Quellbildern. Vorschaubilder erscheinen bereits beim Laden von Stapeln aus progressiven JPEG-Dateien.
+- Geeignete OpenFocus-2.1.5-Installationen unter Windows x64, macOS mit Apple-Chip und Linux x86-64 können sich in der App mit einem kleineren Download aktualisieren. Ist das inkrementelle Update nicht verfügbar oder nicht kompatibel, wird das vollständige Paket heruntergeladen.""",
+        "fr": """- Faites glisser l’image source ou le résultat pour déplacer la vue. Maintenez la pression sans bouger pour ouvrir la loupe. Sur les pavés tactiles compatibles, le défilement à deux doigts déplace les vues principales, la comparaison par volet et la comparaison des méthodes. Maintenez Ctrl enfoncée pour zoomer en défilant.
+- L’aperçu de la réduction affiche l’image redimensionnée dans le cadre d’origine. Les boîtes de confirmation conservent le même ordre des boutons et mettent en évidence l’action de confirmation.
+- La retouche préserve les zones noires des images sources alignées. Les aperçus des sources s’affichent pendant le chargement des piles de JPEG progressifs.
+- Les installations compatibles d’OpenFocus 2.1.5 sous Windows x64, macOS avec puce Apple et Linux x86-64 peuvent se mettre à jour depuis l’application avec un téléchargement plus léger. Le paquet complet est téléchargé si la mise à jour incrémentielle est indisponible ou incompatible.""",
+        "ru": """- Перетаскивайте исходное изображение или результат, чтобы сместить вид. Нажмите и удерживайте указатель неподвижно, чтобы открыть лупу. На поддерживаемых сенсорных панелях прокрутка двумя пальцами смещает основные виды, сравнение со шторкой и сравнение методов. Прокрутка с нажатой Ctrl меняет масштаб.
+- Предпросмотр уменьшения показывает уменьшенное изображение в исходной рамке. В диалогах подтверждения кнопки расположены в едином порядке, а действие подтверждения выделено.
+- Ретушь сохраняет чёрные области в выровненных исходных кадрах. Предпросмотры появляются во время загрузки стека прогрессивных JPEG.
+- Совместимые установки OpenFocus 2.1.5 на Windows x64, macOS с чипом Apple и Linux x86-64 можно обновить из приложения с меньшим объёмом загрузки. Если инкрементальное обновление недоступно или несовместимо, приложение загрузит полный пакет.""",
+        "ko": """- 원본 또는 결과 이미지를 끌어 화면을 이동합니다. 누른 채 움직이지 않으면 돋보기가 열립니다. 지원되는 터치패드에서는 두 손가락 스크롤로 기본 캔버스, 와이프 비교 및 방법 비교 화면을 이동하고, Ctrl 키를 누른 채 스크롤하여 확대하거나 축소할 수 있습니다.
+- 다운샘플링 미리 보기는 원래 프레임 안에 크기를 줄인 이미지를 표시합니다. 확인 대화상자의 버튼 순서를 통일하고 확인 동작을 강조했습니다.
+- 리터치에서 정합된 원본 프레임의 검은 영역을 유지합니다. 프로그레시브 JPEG 스택을 불러오는 동안 원본 미리 보기가 표시됩니다.
+- Windows x64, Apple Silicon Mac, Linux x86-64의 지원되는 OpenFocus 2.1.5 설치에서는 앱 안에서 더 작은 파일을 내려받아 업데이트할 수 있습니다. 증분 업데이트를 사용할 수 없거나 호환되지 않으면 전체 패키지를 내려받습니다.""",
+        "pt": """- Arraste a imagem de origem ou o resultado para deslocar a visualização. Mantenha pressionado sem mover o ponteiro para abrir a lupa. Em touchpads compatíveis, role com dois dedos para mover as telas principais, a comparação por cortina e a comparação de métodos. Role com Ctrl pressionado para ajustar o zoom.
+- A prévia da redução mostra a imagem redimensionada dentro do quadro original. Os diálogos de confirmação têm a mesma ordem de botões e destacam a ação de confirmação.
+- O retoque preserva as áreas pretas nas imagens de origem alinhadas. As prévias aparecem durante o carregamento de pilhas de JPEG progressivo.
+- As instalações compatíveis do OpenFocus 2.1.5 no Windows x64, macOS com Apple Silicon e Linux x86-64 podem ser atualizadas pelo aplicativo com um download menor. O pacote completo é baixado se a atualização incremental estiver indisponível ou for incompatível.""",
+        "it": """- Trascina l’immagine sorgente o il risultato per spostare la vista. Tieni premuto senza muovere il puntatore per aprire la lente. Sui touchpad compatibili, scorri con due dita per spostare le viste principali, il confronto a tendina e il confronto dei metodi. Scorri tenendo premuto Ctrl per regolare lo zoom.
+- L’anteprima della riduzione mostra l’immagine ridimensionata all’interno del riquadro originale. Le finestre di conferma mantengono lo stesso ordine dei pulsanti ed evidenziano l’azione di conferma.
+- Il ritocco conserva le aree nere delle immagini sorgente allineate. Le anteprime compaiono durante il caricamento di stack di JPEG progressivi.
+- Le installazioni compatibili di OpenFocus 2.1.5 su Windows x64, macOS con chip Apple e Linux x86-64 possono aggiornarsi dall’app con un download più piccolo. Se l’aggiornamento incrementale non è disponibile o è incompatibile, viene scaricato il pacchetto completo.""",
+        "nl": """- Sleep het bron- of resultaatbeeld om de weergave te verschuiven. Houd stil ingedrukt om het vergrootglas te openen. Op ondersteunde touchpads verschuift scrollen met twee vingers de hoofdweergaven, de schuifvergelijking en de methodevergelijking. Houd Ctrl ingedrukt tijdens het scrollen om te zoomen.
+- Het voorbeeld van de verkleining toont de verkleinde afbeelding in het oorspronkelijke kader. Bevestigingsvensters gebruiken dezelfde knopvolgorde en markeren de bevestigingsactie.
+- Retoucheren behoudt zwarte gebieden in uitgelijnde bronbeelden. Voorbeelden van de bronbeelden verschijnen tijdens het laden van stapels progressieve JPEG-bestanden.
+- Geschikte installaties van OpenFocus 2.1.5 op Windows x64, macOS met Apple silicon en Linux x86-64 kunnen vanuit de app bijwerken met een kleinere download. Als de incrementele update niet beschikbaar of niet compatibel is, wordt het volledige pakket gedownload.""",
+        "pl": """- Przeciągnij obraz źródłowy lub wynik, aby przesunąć widok. Przytrzymaj przycisk bez poruszania wskaźnikiem, aby otworzyć lupę. Na obsługiwanych gładzikach przewijanie dwoma palcami przesuwa główne widoki, porównanie z przesuwaną linią i porównanie metod. Przewijaj z wciśniętym Ctrl, aby zmienić powiększenie.
+- Podgląd zmniejszania pokazuje pomniejszony obraz w jego oryginalnej ramce. Okna potwierdzenia mają stałą kolejność przycisków i wyróżniają akcję potwierdzającą.
+- Retusz zachowuje czarne obszary w wyrównanych obrazach źródłowych. Podglądy pojawiają się podczas wczytywania stosów progresywnych plików JPEG.
+- Zgodne instalacje OpenFocus 2.1.5 w systemach Windows x64, macOS z układem Apple i Linux x86-64 można zaktualizować z aplikacji, pobierając mniejszy pakiet. Gdy aktualizacja przyrostowa jest niedostępna lub niezgodna, aplikacja pobiera pełny pakiet.""",
+    },
+    "2.1.5": {
+        "en": """- The desktop app shows service announcements and release recommendations. Signed-in users can review and accept updated terms when the service requires it.
+- A crash report prompt appears once per incident and stops appearing after a normal exit.
+- Eligible OpenFocus 2.1.4 installations on Windows x64, macOS with Apple silicon and Linux x86-64 can update in the app with a smaller download.""",
+        "zh": """- 桌面端可显示服务公告和版本推荐。服务要求重新同意条款时，已登录用户可在应用内查看并确认新版条款。
+- 每次崩溃只提示一次崩溃报告，正常退出后不再提示旧的崩溃。
+- Windows x64、Apple 芯片 Mac 和 Linux x86-64 上符合条件的 OpenFocus 2.1.4 可在应用内使用体积更小的增量更新。""",
+        "ja": """- デスクトップアプリにサービスのお知らせとおすすめバージョンが表示されます。サービスから求められた場合、ログイン中のユーザーは改定された利用規約を確認して同意できます。
+- クラッシュレポートの確認は各クラッシュにつき一度だけ表示され、正常終了後は過去の確認が再表示されません。
+- 対応する Windows x64、Apple シリコン搭載 Mac、Linux x86-64 の OpenFocus 2.1.4 では、アプリ内からダウンロード容量の小さい差分更新を利用できます。""",
+        "es": """- La aplicación de escritorio muestra avisos del servicio y versiones recomendadas. Los usuarios con sesión iniciada pueden revisar y aceptar los términos actualizados cuando el servicio lo requiera.
+- La solicitud de un informe de cierre inesperado aparece una vez por incidente y deja de mostrarse después de un cierre normal.
+- Las instalaciones compatibles de OpenFocus 2.1.4 en Windows x64, macOS con Apple Silicon y Linux x86-64 pueden actualizarse desde la aplicación con una descarga más pequeña.""",
+        "de": """- Die Desktop-App zeigt Dienstmeldungen und empfohlene Versionen an. Angemeldete Nutzer können bei Bedarf die aktualisierten Nutzungsbedingungen prüfen und akzeptieren.
+- Die Anfrage für einen Absturzbericht erscheint pro Vorfall einmal. Nach einem normalen Beenden werden keine älteren Abstürze mehr gemeldet.
+- Geeignete OpenFocus-2.1.4-Installationen unter Windows x64, macOS mit Apple-Chip und Linux x86-64 können sich in der App mit einem kleineren Download aktualisieren.""",
+        "fr": """- L’application affiche les annonces du service et les versions recommandées. Les utilisateurs connectés peuvent consulter et accepter les conditions mises à jour lorsque le service l’exige.
+- La demande de rapport de plantage apparaît une fois par incident et cesse de s’afficher après une fermeture normale.
+- Les installations compatibles d’OpenFocus 2.1.4 sous Windows x64, macOS avec puce Apple et Linux x86-64 peuvent se mettre à jour depuis l’application avec un téléchargement plus léger.""",
+        "ru": """- Приложение показывает объявления сервиса и рекомендуемые версии. Пользователи, вошедшие в аккаунт, могут ознакомиться с обновлёнными условиями и принять их, когда этого требует сервис.
+- Запрос на отправку отчёта о сбое появляется один раз для каждого сбоя. После обычного выхода прежние запросы больше не показываются.
+- Совместимые установки OpenFocus 2.1.4 на Windows x64, macOS с чипом Apple и Linux x86-64 можно обновить из приложения с меньшим объёмом загрузки.""",
+        "ko": """- 데스크톱 앱에 서비스 공지와 권장 버전이 표시됩니다. 서비스에서 요구할 경우 로그인한 사용자는 변경된 약관을 검토하고 동의할 수 있습니다.
+- 충돌 보고 안내는 충돌당 한 번만 표시되며, 정상적으로 종료하면 이전 충돌 안내가 다시 표시되지 않습니다.
+- Windows x64, Apple Silicon Mac, Linux x86-64의 지원되는 OpenFocus 2.1.4 설치에서는 앱 안에서 더 작은 파일을 내려받아 업데이트할 수 있습니다.""",
+        "pt": """- O aplicativo para desktop mostra avisos do serviço e versões recomendadas. Usuários conectados podem consultar e aceitar os termos atualizados quando o serviço exigir.
+- O pedido de relatório de falha aparece uma vez por incidente e deixa de aparecer após um encerramento normal.
+- As instalações compatíveis do OpenFocus 2.1.4 no Windows x64, macOS com Apple Silicon e Linux x86-64 podem ser atualizadas pelo aplicativo com um download menor.""",
+        "it": """- L’app desktop mostra gli avvisi del servizio e le versioni consigliate. Gli utenti che hanno effettuato l’accesso possono leggere e accettare i termini aggiornati quando il servizio lo richiede.
+- La richiesta di un rapporto di arresto anomalo appare una volta per evento. Dopo una chiusura normale non vengono più mostrati avvisi per eventi precedenti.
+- Le installazioni compatibili di OpenFocus 2.1.4 su Windows x64, macOS con chip Apple e Linux x86-64 possono aggiornarsi dall’app con un download più piccolo.""",
+        "nl": """- De desktopapp toont servicemeldingen en aanbevolen versies. Ingelogde gebruikers kunnen de bijgewerkte voorwaarden bekijken en accepteren als de dienst dat vereist.
+- De vraag om een crashrapport verschijnt één keer per incident en komt na normaal afsluiten niet meer terug.
+- Geschikte installaties van OpenFocus 2.1.4 op Windows x64, macOS met Apple silicon en Linux x86-64 kunnen vanuit de app bijwerken met een kleinere download.""",
+        "pl": """- Aplikacja wyświetla komunikaty usługi oraz zalecane wersje. Zalogowani użytkownicy mogą przejrzeć i zaakceptować zaktualizowane warunki, gdy wymaga tego usługa.
+- Prośba o raport awarii pojawia się raz dla danego zdarzenia. Po normalnym zamknięciu aplikacji pytania o wcześniejsze awarie nie wracają.
+- Zgodne instalacje OpenFocus 2.1.4 w systemach Windows x64, macOS z układem Apple i Linux x86-64 można zaktualizować z aplikacji, pobierając mniejszy pakiet.""",
+    },
+    "2.1.4": {
+        "en": """- Unchecked source frames are left out of the preview, sharpness curve and stack exports. Use Match Frame Sizes (Crop Only) to center-crop frames to common dimensions without registration.
+- Export stack videos from the desktop or CLI. Choose frame stride, target duration, holds, repeats and output size. The desktop shows which codecs your encoder supports.
+- Restore render queues and substack plans after restarting. Retry failed batch and Watch Folder jobs. Retouch adds an undo memory budget, checkpoint previews and configurable depth overlays.
+- Inspect developed RAW pixels at 1:1. Rotate and pan the 3D depth surface, preview stereo exports and save meshes as binary STL.
+- Load the new 2K demo stack on demand. The photographs are credited to ©悦悦GAKU.
+- Interrupted update downloads can resume. Eligible OpenFocus 2.1.3 builds on Windows x64, macOS Apple Silicon and Linux x86-64 can use a smaller in-app update.""",
+        "zh": """- 取消勾选的源帧会从预览、清晰度曲线和堆栈导出中移除。使用配准下拉菜单中的「统一画幅（仅裁切）」可将图像居中裁切到相同尺寸，无需配准。
+- 桌面端与 CLI 均可导出堆栈视频，支持抽帧步长、目标时长、首尾定格、循环次数和输出尺寸。桌面端会显示当前编码器支持的格式。
+- 重启后可恢复渲染队列和子堆栈计划，也可重试批处理和监控文件夹中的失败任务。修图支持设置撤销内存预算、查看检查点详情和调整深度叠加样式。
+- RAW 显影支持 1:1 检查显影后的像素。3D 深度曲面支持旋转和平移，可预览立体图像并将网格保存为二进制 STL。
+- 新的 2K 示例图像栈按需下载，照片署名为 ©悦悦GAKU。
+- 更新下载中断后可续传。Windows x64、Apple 芯片 Mac 和 Linux x86-64 上符合条件的 OpenFocus 2.1.3 可在应用内使用体积更小的增量更新。""",
+        "ja": """- チェックを外したソース画像はプレビュー、鮮鋭度グラフ、スタックの書き出しから除外されます。切り抜きのみのモードで、位置合わせをせずに中央を同じサイズに切り抜けます。
+- デスクトップと CLI でスタックを動画に書き出せます。フレーム間隔、目標時間、先頭と末尾の停止時間、繰り返し、出力サイズを設定できます。デスクトップには利用できるコーデックが表示されます。
+- 再起動後にレンダーキューとサブスタックの計画を復元し、失敗した一括処理や監視フォルダーの処理を再試行できます。レタッチでは取り消し履歴のメモリ上限、チェックポイントの詳細、深度オーバーレイを設定できます。
+- 現像済み RAW を 1:1 で確認できます。3D 深度サーフェスの回転や移動、ステレオ書き出しのプレビュー、バイナリ STL の保存に対応しました。
+- 新しい 2K デモスタックを必要なときにダウンロードできます。写真は ©悦悦GAKU です。
+- 中断した更新を再開できます。対応する Windows x64、Apple シリコン搭載 Mac、Linux x86-64 の OpenFocus 2.1.3 では、アプリ内から小さい差分更新を利用できます。""",
+        "es": """- Los fotogramas desmarcados se excluyen de la vista previa, la curva de nitidez y la exportación de pilas. El modo de solo recorte centra todos los fotogramas al mismo tamaño sin alinearlos.
+- Exporta pilas a vídeo desde la aplicación o la CLI. Ajusta el intervalo entre fotogramas, la duración, las pausas, las repeticiones y el tamaño. La aplicación muestra los códecs disponibles.
+- Recupera la cola de renderizado y los planes de subpilas al reiniciar. Reintenta los trabajos fallidos de lotes o carpetas vigiladas. El retoque ofrece un límite de memoria para deshacer, detalles de los puntos de control y una superposición de profundidad configurable.
+- Inspecciona el RAW revelado a 1:1. Gira y desplaza la superficie 3D, previsualiza la exportación estéreo y guarda mallas como STL binario.
+- Descarga bajo demanda la nueva pila de demostración 2K, con fotografías de ©悦悦GAKU.
+- Las descargas de actualizaciones interrumpidas se pueden reanudar. Las instalaciones compatibles de OpenFocus 2.1.3 en Windows x64, macOS con Apple Silicon y Linux x86-64 pueden usar una actualización incremental desde la aplicación.""",
+        "de": """- Abgewählte Quellbilder entfallen in Vorschau, Schärfekurve und Stapelexport. Der Modus zum reinen Zuschneiden bringt die Bilder ohne Ausrichtung mittig auf dieselbe Größe.
+- Exportieren Sie Stapel am Desktop oder per CLI als Video. Stellen Sie Bildintervall, Zieldauer, Standzeiten, Wiederholungen und Ausgabegröße ein. Die Desktop-App zeigt verfügbare Codecs an.
+- Stellen Sie Renderwarteschlangen und Teilstapelpläne nach einem Neustart wieder her. Fehlgeschlagene Stapelaufträge und Aufgaben aus überwachten Ordnern sind erneut ausführbar. Die Retusche bietet ein Speicherbudget für Rückgängig, Details zu Checkpoints und anpassbare Tiefenüberlagerungen.
+- Prüfen Sie entwickelte RAW-Pixel in 1:1. Drehen und verschieben Sie die 3D-Tiefenfläche, prüfen Sie Stereoexporte in der Vorschau und speichern Sie Netze als binäre STL-Dateien.
+- Laden Sie den neuen 2K-Demostapel bei Bedarf herunter. Die Fotos stammen von ©悦悦GAKU.
+- Unterbrochene Update-Downloads lassen sich fortsetzen. Geeignete OpenFocus-2.1.3-Installationen für Windows x64, macOS mit Apple-Chip und Linux x86-64 können kleinere Updates direkt in der App laden.""",
+        "fr": """- Les images décochées sont exclues de l’aperçu, de la courbe de netteté et des exports de pile. Le mode recadrage seul centre les images aux mêmes dimensions sans alignement.
+- Exportez une pile en vidéo depuis l’application ou la CLI. Réglez le pas entre les images, la durée cible, les pauses, le nombre de répétitions et la taille de sortie. L’application affiche les codecs disponibles.
+- Retrouvez la file de rendu et les plans de sous-piles après redémarrage. Relancez les tâches par lot ou les dossiers surveillés en échec. La retouche propose un budget mémoire pour l’annulation, les détails des points de reprise et un calque de profondeur réglable.
+- Inspectez les pixels RAW développés à l’échelle 1:1. Faites pivoter et glisser la surface 3D, prévisualisez les exports stéréo et enregistrez les maillages en STL binaire.
+- Téléchargez à la demande la nouvelle pile de démonstration 2K, photographiée par ©悦悦GAKU.
+- Les téléchargements de mise à jour interrompus peuvent reprendre. Les versions compatibles d’OpenFocus 2.1.3 pour Windows x64, macOS avec puce Apple et Linux x86-64 peuvent utiliser une mise à jour incrémentielle dans l’application.""",
+        "ru": """- Кадры со снятым флажком исключаются из предпросмотра, графика резкости и экспорта стека. Режим обрезки по центру приводит кадры к общему размеру без выравнивания.
+- Экспортируйте стеки в видео из приложения или CLI. Настраивайте шаг кадров, длительность, паузы, повторы и размер. В приложении видны доступные кодеки.
+- После перезапуска восстанавливаются очередь рендеринга и планы подстеков. Неудачные задания пакетной обработки и наблюдения за папками можно повторить. Для ретуши доступны лимит памяти истории отмены, просмотр контрольных точек и настройки слоя глубины.
+- Просматривайте проявленные RAW в масштабе 1:1. Вращайте и перемещайте 3D-поверхность, проверяйте стереоэкспорт перед сохранением и записывайте сетки в двоичный STL.
+- Новый демонстрационный стек 2K загружается по запросу. Автор фотографий — ©悦悦GAKU.
+- Прерванную загрузку обновления можно продолжить. Поддерживаемые сборки OpenFocus 2.1.3 для Windows x64, Mac с чипом Apple и Linux x86-64 могут загрузить компактное обновление из приложения.""",
+        "ko": """- 체크를 해제한 원본 프레임은 미리보기, 선명도 곡선, 스택 내보내기에서 제외됩니다. 자르기 전용 모드는 정합 없이 중앙을 같은 크기로 자릅니다.
+- 데스크톱과 CLI에서 스택을 동영상으로 내보낼 수 있습니다. 프레임 간격, 목표 재생 시간, 정지 시간, 반복 횟수, 출력 크기를 설정할 수 있습니다. 데스크톱에 사용 가능한 코덱이 표시됩니다.
+- 다시 시작한 뒤 렌더링 대기열과 하위 스택 계획을 복원하고, 실패한 일괄 처리와 폴더 감시 작업을 다시 실행할 수 있습니다. 리터치에 실행 취소 메모리 한도, 체크포인트 상세 보기, 깊이 오버레이 설정이 추가되었습니다.
+- 현상된 RAW 픽셀을 1:1로 확인할 수 있습니다. 3D 깊이 표면을 회전하고 이동하거나 스테레오 결과를 미리 보고 메시를 바이너리 STL로 저장할 수 있습니다.
+- 새로운 2K 데모 스택은 필요할 때 다운로드합니다. 사진은 ©悦悦GAKU 제공입니다.
+- 중단된 업데이트 다운로드를 재개할 수 있습니다. Windows x64, Apple Silicon Mac, Linux x86-64의 지원되는 OpenFocus 2.1.3은 앱에서 더 작은 증분 업데이트를 사용할 수 있습니다.""",
+        "pt": """- Quadros desmarcados são excluídos da prévia, da curva de nitidez e das exportações da pilha. O modo de recorte central deixa os quadros com o mesmo tamanho sem alinhá-los.
+- Exporte pilhas para vídeo pelo aplicativo ou pela CLI. Ajuste o intervalo entre quadros, a duração, as pausas, as repetições e o tamanho. O aplicativo mostra os codecs disponíveis.
+- Recupere filas de renderização e planos de subpilhas ao reiniciar. Repita os trabalhos que falharam em lotes ou pastas monitoradas. O retoque inclui limite de memória para desfazer, detalhes de pontos de restauração e sobreposição de profundidade ajustável.
+- Inspecione os pixels RAW revelados em 1:1. Gire e desloque a superfície 3D, visualize as exportações estéreo e salve malhas em STL binário.
+- Baixe sob demanda a nova pilha de demonstração 2K, com fotos de ©悦悦GAKU.
+- Downloads de atualização interrompidos podem continuar. Instalações compatíveis do OpenFocus 2.1.3 no Windows x64, macOS com Apple Silicon e Linux x86-64 podem usar uma atualização incremental pelo aplicativo.""",
+        "it": """- I fotogrammi deselezionati vengono esclusi dall’anteprima, dalla curva di nitidezza e dalle esportazioni dello stack. La modalità di solo ritaglio centra i fotogrammi e li porta alle stesse dimensioni senza allinearli.
+- Esporta gli stack video dall’applicazione o dalla CLI. Imposta il passo dei fotogrammi, la durata, le pause, le ripetizioni e la dimensione. L’applicazione mostra i codec disponibili.
+- Ripristina la coda di rendering e i piani dei sottostack al riavvio. Riprova i lavori non riusciti nelle elaborazioni in serie e nelle cartelle monitorate. Il ritocco offre un limite di memoria per l’annullamento, dettagli dei punti di ripristino e una sovrapposizione della profondità regolabile.
+- Esamina i pixel RAW sviluppati in scala 1:1. Ruota e sposta la superficie 3D, controlla le anteprime stereo e salva le mesh in STL binario.
+- Scarica su richiesta il nuovo stack dimostrativo 2K, con fotografie di ©悦悦GAKU.
+- I download interrotti possono riprendere. Le installazioni compatibili di OpenFocus 2.1.3 su Windows x64, macOS con Apple Silicon e Linux x86-64 possono usare un aggiornamento incrementale nell’applicazione.""",
+        "nl": """- Uitgevinkte bronbeelden blijven buiten de voorvertoning, scherptecurve en stapelexport. Snijd beelden gecentreerd bij tot dezelfde afmetingen zonder ze uit te lijnen.
+- Exporteer stapels als video vanuit de app of CLI. Stel het beeldinterval, de duur, pauzes, herhalingen en afmetingen in. De app toont de beschikbare codecs.
+- Herstel renderwachtrijen en plannen voor deelstapels na een herstart. Probeer mislukte batch- en bewakingstaken opnieuw. Retouche biedt een geheugenlimiet voor ongedaan maken, details van herstelpunten en een instelbare dieptelaag.
+- Bekijk ontwikkelde RAW-pixels op 1:1. Draai en verschuif het 3D-diepteoppervlak, bekijk stereo-export vooraf en sla mazen op als binaire STL.
+- Download de nieuwe 2K-demostapel wanneer je die nodig hebt. De foto’s zijn van ©悦悦GAKU.
+- Onderbroken updatedownloads kunnen worden hervat. Geschikte installaties van OpenFocus 2.1.3 op Windows x64, macOS met Apple Silicon en Linux x86-64 kunnen een kleinere update via de app downloaden.""",
+        "pl": """- Odznaczone klatki są pomijane w podglądzie, na wykresie ostrości i w eksporcie stosu. Tryb samego kadrowania przycina obrazy od środka do wspólnych wymiarów bez wyrównywania.
+- Eksportuj stos jako film z aplikacji lub CLI. Ustaw odstęp klatek, czas trwania, pauzy, liczbę powtórzeń i rozmiar. Aplikacja pokazuje dostępne kodeki.
+- Przywracaj kolejkę renderowania i plany podstosów po restarcie. Ponawiaj nieudane zadania wsadowe i zadania w obserwowanych folderach. Retusz pozwala ustawić limit pamięci dla cofania, sprawdzić punkty przywracania i dostosować nakładkę głębi.
+- Oglądaj wywołane pliki RAW w skali 1:1. Obracaj i przesuwaj powierzchnię 3D, sprawdzaj podgląd stereo i zapisuj siatki w binarnym formacie STL.
+- Pobierz na żądanie nowy stos demonstracyjny 2K ze zdjęciami ©悦悦GAKU.
+- Przerwane pobieranie aktualizacji można wznowić. Obsługiwane instalacje OpenFocus 2.1.3 na Windows x64, macOS z układem Apple Silicon i Linux x86-64 mogą pobrać mniejszą aktualizację z aplikacji.""",
+    },
     "2.1.3": {
         "en": """- Export input or registered image stacks as video from File → Save Stack.
 - Drag across the source list to select frames, use a selected checkbox or Space to toggle their inclusion in rendering, and use Ctrl+Drag to reorder. Labels can use timestamps from filenames. You can also copy source paths or reveal the files.
