@@ -12,6 +12,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
 
+### Fixed
+- With automatic threads, the default, methods A and C decode upcoming camera
+  RAW frames ahead again instead of one frame at a time.
+
 ## [2.1.6] - 2026-12-08
 
 ### Added
