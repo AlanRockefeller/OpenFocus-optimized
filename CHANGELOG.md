@@ -12,6 +12,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
 
+### Changed
+- Auto background finds each aligned frame's black warp border from strips
+  along the edges once a clean inner rectangle is found, and matches frame
+  brightness from one count of the background band minus each frame's border.
+  On a 52-frame 20-megapixel ORF stack at 2 threads it took 45.6 s instead of
+  47.4 s (median of three), with identical output.
+
 ### Fixed
 - With automatic threads, the default, methods A and C decode upcoming camera
   RAW frames ahead again instead of one frame at a time.
