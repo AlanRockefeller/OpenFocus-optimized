@@ -282,7 +282,8 @@ def admit_releasing_kept(admit: Callable[[], _T]) -> _T:
 
 
 @contextmanager
-def open_unpacked_raw(path: str, cfg, *, rawpy_module, keep_stamp=None) -> Iterator[tuple[Any, str, bool, Any]]:
+def open_unpacked_raw(path: str, cfg, *, rawpy_module, keep_stamp=None,
+                      should_cancel=None) -> Iterator[tuple[Any, str, bool, Any]]:
     """Open ``path`` with LibRaw, reusing a session this render already unpacked.
 
     Yields ``(raw, opened_path, unpacked, retain)``. When ``unpacked`` is true
@@ -296,7 +297,8 @@ def open_unpacked_raw(path: str, cfg, *, rawpy_module, keep_stamp=None) -> Itera
     sessions = active_sessions()
     taken = sessions.take(path) if sessions is not None else None
     if taken is None and (sessions is None or keep_stamp is None):
-        with open_raw_with_dng_fallback(path, cfg, rawpy_module=rawpy_module) as (raw, opened_path):
+        with open_raw_with_dng_fallback(path, cfg, rawpy_module=rawpy_module,
+                                        should_cancel=should_cancel) as (raw, opened_path):
             yield raw, opened_path, False, _no_retain
         return
 
@@ -319,7 +321,8 @@ def open_unpacked_raw(path: str, cfg, *, rawpy_module, keep_stamp=None) -> Itera
                 if not sessions.adopt(path, keep_stamp, raw, owned):
                     owned.close()
             return
-    with open_raw_with_dng_fallback(path, cfg, rawpy_module=rawpy_module) as (raw, opened_path):
+    with open_raw_with_dng_fallback(path, cfg, rawpy_module=rawpy_module,
+                                    should_cancel=should_cancel) as (raw, opened_path):
         yield raw, opened_path, False, _no_retain
 
 

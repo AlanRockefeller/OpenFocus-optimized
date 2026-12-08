@@ -12,6 +12,14 @@ from utils.image_utils import imwrite_auto
 from utils.retouch import RetouchDocument
 
 
+def _save_replay_inputs(doc, checkpoint, **images):
+    doc.save_checkpoint(checkpoint)
+    paths = [checkpoint.parent / f"{name.replace('_', '-')}.png" for name in images]
+    for path, image in zip(paths, images.values()):
+        assert cv2.imwrite(str(path), image)
+    return paths
+
+
 @pytest.fixture(params=[np.uint8, np.uint16])
 def replay_case(tmp_path, request):
     dtype = request.param
@@ -34,10 +42,7 @@ def replay_case(tmp_path, request):
     assert doc.end_stroke() == "committed"
     assert doc.undo()  # the saved cursor must exclude the second stroke
     checkpoint = tmp_path / "edits.json"
-    doc.save_checkpoint(str(checkpoint))
-    paths = [tmp_path / name for name in ("base.png", "first.png", "second.png")]
-    for path, image in zip(paths, (base, first, second)):
-        assert cv2.imwrite(str(path), image)
+    paths = _save_replay_inputs(doc, checkpoint, base=base, first=first, second=second)
     return checkpoint, paths, doc.result().copy()
 
 
@@ -56,6 +61,34 @@ def test_replay_preserves_pixels_depth_geometry_mask_and_cursor(replay_case, tmp
     np.testing.assert_array_equal(actual, expected)
     assert np.any(actual[13, 12] != actual[0, 0])
     assert np.array_equal(actual[27, 27], actual[0, 0])
+
+
+def test_replay_uses_saved_registration_coverage(tmp_path):
+    from core import registration, source_frames
+    from core.render_context import build_render_context
+
+    pixels = np.zeros((24, 32, 3), np.uint8)
+    pixels[8:16, 16:24] = 90
+    base = np.full_like(pixels, 180)
+    fingerprint = registration._perspective_source(pixels, pixels, None)
+    matrix = (1., 0., 4., 0., 1., 0., 0., 0., 1.)
+    warp = registration.PerspectiveWarp(fingerprint, matrix, '<f8', (32, 24))
+    frame = source_frames.process_frame(pixels, warp)
+    context = build_render_context([frame], base, aligned=True)
+    doc = RetouchDocument(base, context)
+    doc.initialize_checkpoint()
+    doc.set_brush(diameter=12, hardness=1, opacity=1)
+    assert doc.begin_stroke(8, 10)
+    assert doc.end_stroke() == 'committed'
+
+    checkpoint = tmp_path / 'registered.ofretouch'
+    paths = _save_replay_inputs(doc, checkpoint, base=base, source=doc.source_pixels(0))
+    output = tmp_path / 'replayed.png'
+    assert _replay(checkpoint, paths, output) == 0
+    actual = cv2.imread(str(output), cv2.IMREAD_UNCHANGED)
+    np.testing.assert_array_equal(actual, doc.result())
+    assert tuple(actual[10, 8]) == (0, 0, 0)
+    assert tuple(actual[10, 3]) == (180, 180, 180)
 
 
 def test_replay_reports_low_memory_without_overwriting_output(replay_case, tmp_path, monkeypatch):
@@ -172,10 +205,7 @@ def exact_archive_case(tmp_path, monkeypatch, request):
     assert doc.adjust_tones(0.1, 0) == 'committed'
     assert doc.undo()
     checkpoint = tmp_path / 'exact.ofretouch'
-    doc.save_checkpoint(checkpoint)
-    paths = [tmp_path / name for name in ('exact-base.png', 'near.png', 'far.png')]
-    for path, image in zip(paths, (base, first, second)):
-        assert cv2.imwrite(str(path), image)
+    paths = _save_replay_inputs(doc, checkpoint, exact_base=base, near=first, far=second)
     def forbidden(*args, **kwargs):
         pytest.fail('exact archive replay recomputed the background')
     monkeypatch.setattr('core.background_fill.replace_background', forbidden)
@@ -229,10 +259,7 @@ def test_replay_extended_tones(tmp_path, dtype):
     assert doc.adjust_tones(.1, -.1, highlights=.8, shadows=-.6,
                             saturation=.5, temperature=-.7) == 'committed'
     checkpoint = tmp_path / 'tones.json'
-    doc.save_checkpoint(checkpoint)
-    paths = [tmp_path / 'base.png', tmp_path / 'source.png']
-    assert cv2.imwrite(str(paths[0]), base)
-    assert cv2.imwrite(str(paths[1]), source)
+    paths = _save_replay_inputs(doc, checkpoint, base=base, source=source)
     output = tmp_path / 'tones.tif'
     assert _replay(checkpoint, paths, output) == 0
     np.testing.assert_array_equal(cv2.imread(str(output), cv2.IMREAD_UNCHANGED), doc.working)

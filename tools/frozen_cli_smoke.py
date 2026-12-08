@@ -47,8 +47,6 @@ def _offline_session(profile: Path):
         name: value for name, value in os.environ.items()
         if name.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH")
     }
-    # Reserve a port without listening so network calls fail even when the
-    # machine has a working Internet connection or a configured proxy.
     with socket.socket() as unavailable:
         unavailable.bind(("127.0.0.1", 0))
         proxy = f"http://127.0.0.1:{unavailable.getsockname()[1]}"
@@ -224,7 +222,7 @@ def _exercise_planar_lzw(executable: Path, environment: dict, root: Path) -> Non
     result = root / 'planar-stack_converted' / 'planar-lzw.png'
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        if result.is_file() and button("converter_start").get("enabled"):
+        if result.is_file() and not button("btn_cancel")["enabled"]:
             break
         time.sleep(0.1)
     else:
@@ -238,7 +236,7 @@ def _exercise_planar_lzw(executable: Path, environment: dict, root: Path) -> Non
 
 
 def _exercise(executable: Path, environment: dict, root: Path,
-              shape: tuple, resources: Path, *, headless_wayland: bool) -> None:
+              shape: tuple, *, headless_wayland: bool) -> None:
     if not _call(executable, environment, "ping").get("pong"):
         raise RuntimeError("Packaged agent control did not answer ping")
     context = _call(executable, environment, "ui.context")
@@ -248,10 +246,10 @@ def _exercise(executable: Path, environment: dict, root: Path,
             f"{json.dumps(context, ensure_ascii=False)}"
         )
     _exercise_languages(executable, environment)
-    demo = resources / "assets" / "demo_stack"
-    loaded_demo = _call(executable, environment, "stack.load", "--folder", str(demo), "--wait")
-    if loaded_demo.get("count") != 6:
-        raise RuntimeError("Packaged desktop did not load the six demo frames")
+    stack = ROOT / "tests" / "golden" / "offline_stack"
+    loaded_stack = _call(executable, environment, "stack.load", "--folder", str(stack), "--wait")
+    if loaded_stack.get("count") != 6 or loaded_stack.get("dtype") != "uint8":
+        raise RuntimeError("Packaged desktop did not load the six JPEG fixture frames")
     _exercise_codecs(executable, environment, root)
     _exercise_planar_lzw(executable, environment, root)
     loaded = _call(
@@ -285,8 +283,6 @@ def _exercise(executable: Path, environment: dict, root: Path,
         _call(executable, environment, "ui.grab", "--output", str(root / "wayland.png"))
         return
 
-    # Exercise Save As and its layered TIFF filter so the actual output-list
-    # path and the 16-bit Photoshop layer tag are checked on both platforms.
     from locales import trans
     from psdtags import PsdKey, TiffImageSourceData
 
@@ -355,8 +351,6 @@ def _exercise(executable: Path, environment: dict, root: Path,
             or len(layers.layers) != 3):
         raise RuntimeError("Packaged layered TIFF lost its composite or source layers")
 
-    # Invoke each registered method in the frozen process, including the
-    # neural checkpoints and V2's depth output.
     from core.algorithms import fusion_algorithms, registration_algorithms
     for method in (spec.id for spec in fusion_algorithms()):
         ai_output = root / f"{method}.tif"
@@ -404,6 +398,8 @@ def run(executable: Path, resources: Path | None = None, *, headless_wayland: bo
     resources = resources.resolve()
     if not executable.is_file():
         raise FileNotFoundError(executable)
+    if not (resources / "packaging" / "runtime_resources.json").is_file():
+        raise FileNotFoundError(resources / "packaging" / "runtime_resources.json")
     marker = executable.parent / "OpenFocus.portable"
     data_dir = executable.parent / "OpenFocusData"
     if data_dir.exists():
@@ -452,12 +448,11 @@ def run(executable: Path, resources: Path | None = None, *, headless_wayland: bo
                     f"Packaged CLI version failed: {version.stdout!r} "
                     f"{version.stderr!r}"
                 )
-            # Keep Qt plugin loader errors visible when QApplication aborts.
             process = subprocess.Popen([str(executable)], env=environment,
                                        stdout=subprocess.DEVNULL)
             try:
                 _wait_for_control(process, root / "control.json")
-                _exercise(executable, environment, root, shape, resources,
+                _exercise(executable, environment, root, shape,
                           headless_wayland=headless_wayland)
             except BaseException:
                 print(f"Desktop exit status: {process.poll()}", file=sys.stderr)
@@ -496,7 +491,6 @@ def run(executable: Path, resources: Path | None = None, *, headless_wayland: bo
                 raise RuntimeError(
                     f"Packaged desktop exited with {process.returncode}"
                 )
-            # A second frozen process must restore the last selected language.
             (root / "control.json").unlink(missing_ok=True)
             process = subprocess.Popen([str(executable)], env=environment,
                                        stdout=subprocess.DEVNULL)
@@ -552,8 +546,6 @@ def run_installed_startup(executable: Path) -> None:
         environment["OPENFOCUS_INSTANCE_NAME"] = f"OpenFocus-smoke-{uuid.uuid4().hex}"
         environment.setdefault("QT_QPA_PLATFORM", "windows")
 
-        # A detached desktop launch has no console and no inherited standard
-        # handles. DEVNULL would supply valid handles and miss that case.
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESTDHANDLES
         startup.hStdInput = startup.hStdOutput = startup.hStdError = 0

@@ -63,6 +63,7 @@ after reveal each picture keeps the colour it had.
 | D / Shift+D | amplified absolute difference to the reference / cycle the gain (x4, x16, x64) |
 | R | use the current candidate as the difference reference |
 | P, then click; or Ctrl+click | pin a note to that pixel |
+| Shift+P | hide or show the pin markers (the pins and their notes stay) |
 | N | show or hide the notes panel |
 | C | edit the comment of the current candidate |
 | ? or F1 | key help |
@@ -74,7 +75,10 @@ The difference is computed from the decoded samples at full bit depth,
 The notes panel holds the rating buttons, the best mark, a comment per
 candidate, optional criterion ratings (sharpness, halos, seams or artifacts,
 noise, colour; collapsed and optional), the pinned notes, a comment for the
-whole set, the reviewer name, blind review and export.
+whole set, the reviewer name, blind review and export. **Hide pins** under the
+pinned notes (or Shift+P) hides the pin markers so they do not cover the
+image; the pins stay in the list and in the record, and placing a new pin
+shows the markers again.
 
 ### Memory
 
