@@ -215,6 +215,31 @@ def test_ground_level_scene_is_left_as_stacked():
     assert np.array_equal(res.image, fused)
 
 
+@pytest.mark.parametrize("soft_share, expect", [(0.95, "soft"), (0.85, "sharp")])
+def test_auto_keeps_a_scene_the_soft_frame_finds_ground_level(scene, monkeypatch, soft_share, expect):
+    """A grass stack: subject plus recorded detail was 96% of the frame with
+    the soft frame but just under 90% with the far frame, so auto took the
+    far frame and darkened the gaps between the blades.  A scene the soft
+    frame already finds ground-level now stays as stacked."""
+    import core.background_fill as bf
+    frames, fused, _ = scene
+
+    def protect(sub_half, G, k_bg, *args, **kwargs):
+        share = 0.85 if k_bg == len(G) - 1 else soft_share
+        kept = sub_half.copy()
+        kept[:int(round(share * kept.shape[0]))] = True
+        return kept, float(kept.mean())
+
+    monkeypatch.setattr(bf, "protect_visible_detail", protect)
+    res = replace_background(frames, fused)
+    assert res.recorded_share > bf.AUTO_SHARP_SHARE
+    assert res.preset_used == expect
+    if expect == "soft":
+        assert not res.changed and np.array_equal(res.image, fused)
+    else:
+        assert res.background_frame == K_BG
+
+
 def test_no_background_at_all_is_an_error():
     frames, fused, _ = _scene(subject_radius=900)       # the disc fills the frame
     with pytest.raises(BackgroundFillError):

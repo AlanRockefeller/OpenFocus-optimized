@@ -1226,7 +1226,7 @@ def _composite_background_image(fused, composite_onto, fz, bgf, alpha, sub, vali
 
 
 def _select_background_frame(G, sub_half, idx, away, near_end, known_far, N, preset, background_frame,
-                             frame_medians, color_half, keep_soft_parts, min_island, cancelled):
+                             frame_medians, color_half, keep_soft_parts, min_island, max_subject, cancelled):
     curve = background_curve(G, away, cancelled=cancelled)
     far_end = N - 1 if curve[-1] >= curve[0] else 0
     if near_end is not None:
@@ -1249,7 +1249,13 @@ def _select_background_frame(G, sub_half, idx, away, near_end, known_far, N, pre
     protected = protect(k_bg)
     free = max(1.0 - float(sub_half.mean()), 1e-6)
     recorded_share = float(protected.mean() - sub_half.mean()) / free
-    if preset == "auto" and background_frame is None and recorded_share > AUTO_SHARP_SHARE and far_end != k_soft:
+    # A scene the soft frame already finds ground-level (subject and recorded
+    # detail past `max_subject`) stays as stacked: judged with the far frame
+    # instead, a grass stack fell just under the limit and took the far
+    # frame, which darkened the gaps between the blades.
+    ground_level = float(protected.mean()) > max_subject
+    if preset == "auto" and background_frame is None and recorded_share > AUTO_SHARP_SHARE \
+            and far_end != k_soft and not ground_level:
         k_bg, used = far_end, "sharp"
         protected = protect(k_bg)
     if keep_soft_parts:
@@ -1342,7 +1348,8 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *, pres
             away = spare
     step("protecting smooth subject")
     sub_half, k_bg, used, far_end, recorded_share, free = _select_background_frame(
-        G, sub_half, idx, away, near_end, known_far, N, preset, background_frame, frame_medians, color_half, keep_soft_parts, min_island, cancelled)
+        G, sub_half, idx, away, near_end, known_far, N, preset, background_frame, frame_medians, color_half, keep_soft_parts, min_island,
+        max_subject, cancelled)
     del color_half, away
     log.info("background frame %d (preset %s -> %s, far end %d, recorded detail %.1f%% of background)", k_bg, preset, used, far_end, recorded_share * 100)
     if front_half is not None:
