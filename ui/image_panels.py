@@ -27,7 +27,7 @@ import ui.styles as styles
 from utils.design_tokens import RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
 from widgets.magnifier_label import MagnifierLabel
 from widgets.sharpness_curve import SharpnessCurveWidget
-from widgets.wipe_compare import WipeCompareWidget
+from widgets.wipe_compare import WipeCompareWidget, wipe_tooltip
 
 
 def _panel_qss(theme: str) -> str:
@@ -631,7 +631,7 @@ def create_result_panel() -> ResultPanel:
     image_label.right_drag_pan_enabled = False
     image_label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
-    wipe_btn = make_button(trans.t("btn_wipe"), checkable=True, tooltip=trans.t("wipe_hint"), object_name="panelToggle")
+    wipe_btn = make_button(trans.t("btn_wipe"), checkable=True, tooltip=wipe_tooltip(), object_name="panelToggle")
     title_layout.addWidget(wipe_btn)
     wipe_widget = WipeCompareWidget()
 

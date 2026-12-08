@@ -230,7 +230,7 @@ from core.frame_storage import configure_storage_directory, restore_storage_dire
 from locales import trans
 from ui._qt_builders import add_actions, make_button, make_hbox, make_vbox
 from ui.algorithm_combo import desktop_alignment_lock_reason, desktop_fusion_lock_reason, fill_alignment_combo, retranslate_fusion_combo
-from ui.image_panels import create_result_panel, create_source_panel
+from ui.image_panels import create_result_panel, create_source_panel, wipe_tooltip
 from ui.menus import refresh_mosaic_action, setup_menus
 from ui.right_panel import bind_right_panel, create_right_panel, set_panel_label
 from utils import (
@@ -1015,14 +1015,21 @@ class OpenFocus(QMainWindow):
 
     def eventFilter(self, obj, event):
         etype = event.type()
+        wipe = getattr(self, "wipe_widget", None)
         if etype == QEvent.Type.WindowDeactivate and obj is self:
             self._release_space_pan()
+            if wipe is not None:
+                wipe.end_peek()
         if etype not in (self._KEY_PRESS, self._KEY_RELEASE):
             return False
         key = event.key()
         if key == Qt.Key.Key_Space and self._space_pan_canvas is not None:
             if etype == self._KEY_RELEASE and not event.isAutoRepeat():
                 self._release_space_pan()
+            return True
+        if key == Qt.Key.Key_Space and wipe is not None and wipe.peek_side():
+            if etype == self._KEY_RELEASE and not event.isAutoRepeat():
+                wipe.end_peek()
             return True
         if etype == self._KEY_RELEASE:
             return False
@@ -1042,6 +1049,8 @@ class OpenFocus(QMainWindow):
                 src_lbl.roiDeleted.emit()
                 return True
         if key == Qt.Key.Key_Space and not event.isAutoRepeat():
+            if wipe is not None and wipe.isVisible() and wipe.underMouse() and wipe.begin_peek():
+                return True
             for lbl in (src_lbl, getattr(self, "lbl_result_img", None)):
                 if lbl and lbl.isVisible() and lbl.underMouse() and lbl.view_zoom_state()[3]:
                     self._space_pan_canvas = lbl
@@ -5415,7 +5424,7 @@ class OpenFocus(QMainWindow):
             (self, 'btn_preview_roi', 'btn_roi', 'btn_roi_hint'),
             (self, 'btn_align_area', 'btn_align_area', 'btn_align_area_hint'),
             (self, 'btn_clear_align_area', None, 'btn_clear_align_area_hint'),
-            (self, 'btn_wipe', 'btn_wipe', 'wipe_hint'),
+            (self, 'btn_wipe', 'btn_wipe', None),
             (self, 'chk_wipe_follow_left', 'wipe_follow_source', None),
             (self, 'chk_wipe_follow_right', 'wipe_follow_latest', None),
             (c, 'lbl_reg_align_area', 'label_align_area', 'btn_align_area_hint'),
@@ -5427,6 +5436,8 @@ class OpenFocus(QMainWindow):
                     widget.setText(trans.t(text_key))
                 if tip_key:
                     widget.setToolTip(trans.t(tip_key))
+        if (btn_wipe := getattr(self, 'btn_wipe', None)) is not None:
+            btn_wipe.setToolTip(wipe_tooltip())
         if hasattr(self, 'btn_show_aligned'):
             worker = getattr(self, '_aligned_preview_worker', None)
             computing = worker is not None and worker.isRunning()
