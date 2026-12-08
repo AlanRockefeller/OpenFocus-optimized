@@ -19,6 +19,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   On a 52-frame 20-megapixel ORF stack at 2 threads it took 45.6 s instead of
   47.4 s (median of three), with identical output.
 
+### Fixed
+- With automatic threads, the default, methods A and C decode upcoming camera
+  RAW frames ahead again instead of one frame at a time.
+
 ## [2.1.6] - 2026-12-08
 
 ### Added
