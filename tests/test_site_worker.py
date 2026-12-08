@@ -9,12 +9,13 @@ import xml.etree.ElementTree as ET
 import pytest
 
 
-def test_site_worker_contract():
+@pytest.mark.parametrize("filename", ["site_worker.test.mjs", "site_verified_save.test.mjs"])
+def test_site_worker_contract(filename):
     node = shutil.which("node")
     if node is None:
-        pytest.skip("Node.js is needed for the site worker tests")
+        pytest.skip("Node.js is needed for the website contract tests")
 
-    test_file = Path(__file__).with_name("site_worker.test.mjs")
+    test_file = Path(__file__).with_name(filename)
     completed = subprocess.run(
         [node, "--test", str(test_file)],
         capture_output=True,
@@ -33,13 +34,15 @@ def built_site(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     site = root / "site"
     site.mkdir(parents=True)
+    shutil.copyfile(original_root / "llms.txt", root / "llms.txt")
     for name in ("template.html", *build_site.PAGE_TEMPLATES.values(),
                  "contributors.json", "style.css", "app.js", "install.ps1"):
         shutil.copyfile(original_root / "site" / name, site / name)
     installer = (original_root / "site" / "install.sh").read_text(encoding="utf-8")
     (site / "install.sh").write_bytes(installer.replace("\n", "\r\n").encode("utf-8"))
     for name in ("OpenFocus.png", "ui.png", "benchmark.png",
-                 "readme/method-comparison_poster.jpg", "readme/retouch_poster.jpg"):
+                 "readme/method-comparison_poster.jpg", "readme/retouch_poster.jpg",
+                 "readme/depth_poster.jpg"):
         target = root / "assets" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original_root / "assets" / name, target)
@@ -89,14 +92,18 @@ const fs = require('fs'), vm = require('vm'), assert = require('assert');
 const template = fs.readFileSync(process.argv[1], 'utf8');
 const head = template.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
 const app = fs.readFileSync(process.argv[2], 'utf8');
-const buttonCode = app.slice(0, app.indexOf('  // The navigation download')) + '})();';
 function page(saved, blocked, systemDark) {
   const store = new Map(saved ? [['theme', saved]] : []);
   const media = {matches: systemDark, addEventListener: (_, fn) => media.change = fn};
   const root = {dataset: {}, classList: {add() {}}};
   const meta = {};
   const button = {dataset: {}, addEventListener: (_, fn) => button.click = fn};
-  const document = {documentElement: root, querySelector: s => s === '#theme' ? button : meta};
+  const elements = new Map([['#theme', button], ['meta[name="theme-color"]', meta]]);
+  const document = {
+    documentElement: root,
+    querySelector: selector => elements.get(selector) ?? null,
+    querySelectorAll: () => [],
+  };
   const localStorage = {
     getItem: k => { if (blocked) throw Error('blocked'); return store.get(k) || null; },
     setItem: (k, v) => { if (blocked) throw Error('blocked'); store.set(k, v); }
@@ -104,7 +111,7 @@ function page(saved, blocked, systemDark) {
   const context = {document, localStorage, matchMedia: () => media, window: {}};
   vm.runInNewContext(head, context);
   assert.equal('enhanced' in button.dataset, false);
-  vm.runInNewContext(buttonCode, context);
+  vm.runInNewContext(app, context);
   assert.equal('enhanced' in button.dataset, true);
   return {root, meta, media, store, button, win: context.window};
 }

@@ -21,7 +21,7 @@ debug DNS without reading the original session.
 | Installer scripts | `site/install.sh`, `site/install.ps1` |
 | Build script | `tools/build_site.py` |
 | Release → R2 workflow | `.github/workflows/r2-mirror.yml` |
-| Build/deploy notes | `site/README.md` (short), this file (full) |
+| Build/deploy notes | this file |
 
 Cloudflare resources:
 
@@ -115,6 +115,11 @@ as a Worker invocation.
   exact version and platform. The `deltas` array in `/api/updates` lists
   verified patch sizes and SHA-256 digests. Update the Worker before mirroring
   the first release that advertises these URLs.
+- `/download/demo-stack/v1.zip` serves the desktop demo stack from
+  `openfocus-demo/demo-stack-v1.zip` in R2 as `openfocus-demo-stack-v1.zip`.
+  GET and HEAD support ranges and validators. If R2 is unavailable or the
+  object is missing, the route returns `503` with `Retry-After`. Demo stack
+  requests are excluded from release download analytics.
 - `www.openfocus.top` — every path returns a `301` to `https://openfocus.top/`
   with the path preserved (for example `/zh/?x=1`).
 - Everything else — `site/dist` with `html_handling: auto-trailing-slash`,
@@ -125,17 +130,40 @@ as a Worker invocation.
 
 An account-specific Worker config can bind `SITE_ANALYTICS` to a D1 database
 with the website traffic migrations in `site/migrations` applied. Keep this
-binding on subsequent deployments. For the apex domain, it keeps daily
-Beijing-time totals for successful homepage requests across all languages and
-desktop download starts through `/download/latest/*`. Locale redirects,
-prefetch requests and HEAD probes are excluded. The download counter includes
-successful full or byte-zero responses and redirects to GitHub. The counts
-contain dates and totals, with downloads grouped by the package platform
-(Windows, macOS or Linux). Apply `0003_website_download_platforms.sql` before
-deploying the platform counters. The older total-only rows keep their counts
-with platform values unset. Publish the homepage privacy text with the update.
-The separate `ANALYTICS` binding below enables desktop usage reports and
-detailed download statistics.
+binding on subsequent deployments. Apply `0004_website_download_completion.sql`
+and `0005_verified_website_downloads.sql` before deploying the site and the
+account dashboard. Earlier server-derived completion fields are excluded from
+the new rates.
+
+The apex domain records daily Beijing-time totals for served homepages across
+all languages and desktop downloads through `/download/latest/*`. Homepage
+counts exclude locale redirects, prefetches and HEAD probes. Legacy download
+starts include full or byte-zero responses and GitHub redirects, grouped by
+package platform. The separate `ANALYTICS` binding enables desktop usage
+reports and detailed download start statistics.
+
+Initial download requests include direct links, retries, errors and GitHub
+redirects. The counter excludes prefetch, HEAD, versioned downloads and range
+requests without an explicit byte-zero start. The Worker serves package bodies
+directly from R2.
+
+On supported browsers the homepage offers a save action alongside the regular
+download links. `POST /api/download-verification/visit` creates a short-lived
+random visit ID when the browser can offer that action. An initial request to
+`/download/latest/<kind>` carrying the visit ID counts as a verification attempt,
+including mirror failures and GitHub redirects. Only a full R2 response provides
+a receipt ID. The browser
+posts the receipt and byte count to `/api/download-verification/complete` after
+receiving the entire response and committing it to the chosen file. Repeated
+receipts count once. GitHub fallback, native browser downloads and resumed
+ranges have no save confirmation. Missing receipts leave those saves unconfirmed.
+
+The account dashboard divides confirmed saves by attempts in the save workflow.
+It divides eligible homepage visits with at least one confirmed save by all
+eligible homepage visits for its visit-to-download rate. Saves use the attempt's
+Beijing date, and the converted visit uses the eligible visit's Beijing date.
+Visit and receipt records expire after 24 hours and the daily cron removes them.
+The Beijing-day aggregate counters survive cleanup.
 
 ### Optional private analytics
 

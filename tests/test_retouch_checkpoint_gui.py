@@ -1,72 +1,265 @@
 """Retouch checkpoint actions in the workspace."""
 import os
+import threading
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import QTimer
 
 from locales import trans
-from tests.test_retouch import _dialog
+from tests.test_retouch import _close_dlg, _dialog
 
 
-def _ready_dialog(qapp):
-    return _dialog(qapp)
+def _dab(dialog, x=40, y=40):
+    assert dialog.begin_stroke(x, y)
+    dialog.end_stroke()
+
+
+class _CheckpointCancellation:
+    def __init__(self, message):
+        self.message = message
+        self.entered = threading.Event()
+        self.pause = threading.Event()
+        self.thread = None
+        self.timer = QTimer()
+
+    def wait_for_cancel(self, _subject, cancelled):
+        self.thread = threading.get_ident()
+        self.entered.set()
+        while not cancelled():
+            self.pause.wait(0.01)
+        raise ValueError(self.message)
+
+    def click_and_cancel(self, dialog, button):
+        def cancel_when_started():
+            if self.entered.is_set():
+                self.timer.stop()
+                dialog._checkpoint_dialog.cancel_button.click()
+
+        self.timer.timeout.connect(cancel_when_started)
+        self.timer.start(10)
+        try:
+            button.click()
+        finally:
+            self.timer.stop()
+
+
+def _answer_summary(qapp, *, restore, during=None):
+    from PyQt6.QtWidgets import QMessageBox
+
+    seen = []
+    timer = QTimer()
+
+    def answer():
+        box = qapp.activeModalWidget()
+        if not isinstance(box, QMessageBox):
+            return
+        timer.stop()
+        cancel = box.button(QMessageBox.StandardButton.Cancel)
+        seen.append((box.text(), box.defaultButton() == cancel))
+        if during is not None:
+            during(box)
+        button = (next(button for button in box.buttons()
+                       if box.buttonRole(button) == QMessageBox.ButtonRole.AcceptRole)
+                  if restore else cancel)
+        button.click()
+
+    timer.timeout.connect(answer)
+    timer.start(5)
+    return timer, seen
 
 
 def test_checkpoint_buttons_round_trip_and_refresh(qapp, monkeypatch, tmp_path):
     from utils.file_dialogs import FileDialog
 
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     checkpoint = tmp_path / "edits.ofretouch"
     monkeypatch.setattr(FileDialog, "getSaveFileName", lambda *a: (str(checkpoint), ""))
     monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(checkpoint), ""))
     try:
-        assert dlg.begin_stroke(40, 40)
-        dlg.end_stroke()
+        _dab(dlg)
         edited = dlg.doc.working.copy()
         dlg.btn_save_checkpoint.click()
         assert checkpoint.is_file()
         dlg._undo()
         assert not dlg.doc.is_dirty
+        timer, summaries = _answer_summary(qapp, restore=True)
         dlg.btn_load_checkpoint.click()
+        timer.stop()
+        assert summaries == [(trans.t("retouch_checkpoint_summary").format(operations=1, undo=1, redo=0)
+                              + "\n\n" + trans.t("retouch_checkpoint_sources_match"), True)]
         np.testing.assert_array_equal(dlg.doc.working, edited)
         np.testing.assert_array_equal(dlg._result_display, edited)
         assert dlg.doc.is_dirty and dlg.btn_apply.isEnabled() and dlg.btn_undo.isEnabled()
         dlg._undo()
         assert not dlg.doc.is_dirty and dlg.btn_redo.isEnabled()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
-def test_checkpoint_errors_and_replace_confirmation_preserve_edits(qapp, monkeypatch, tmp_path):
+def test_archive_checkpoint_summary_uses_metadata_without_pixels(qapp, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QMessageBox
+    from utils import retouch_checkpoint
+    from utils.file_dialogs import FileDialog
+
+    original, _ = _dialog(qapp)
+    path = tmp_path / "archive.ofretouch"
+    try:
+        original.doc.initialize_checkpoint()
+        for x in (30, 70):
+            _dab(original, x)
+        original._undo()
+        retouch_checkpoint._save_checkpoint(original.doc, path, None, project_snapshot=True)
+    finally:
+        _close_dlg(original)
+
+    dlg, _ = _dialog(qapp)
+    monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(path), ""))
+
+    def reject_pixel_io(*args):
+        raise AssertionError("summary read pixels")
+
+    monkeypatch.setattr(retouch_checkpoint, "_fingerprint", reject_pixel_io)
+    monkeypatch.setattr(retouch_checkpoint, "_read_payload", reject_pixel_io)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: pytest.fail(a[-1]))
+    try:
+        assert not dlg.doc.checkpoint_ready
+        timer, summaries = _answer_summary(qapp, restore=False)
+        dlg.btn_load_checkpoint.click()
+        timer.stop()
+        counts = trans.t("retouch_checkpoint_summary").format(operations=2, undo=1, redo=1)
+        assert summaries == [(counts + "\n\n" + trans.t("retouch_checkpoint_sources_match"), True)]
+        assert not dlg.doc.checkpoint_ready and not dlg.doc.is_dirty
+    finally:
+        _close_dlg(dlg)
+
+
+@pytest.mark.parametrize("project_dirty", [False, True])
+def test_checkpoint_cancel_preserves_pixels_and_project_history(qapp, monkeypatch, tmp_path,
+                                                               project_dirty):
+    from utils.file_dialogs import FileDialog
+
+    dlg, _ = _dialog(qapp)
+    path = tmp_path / "edits.ofretouch"
+    monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(path), ""))
+    try:
+        dlg.doc.initialize_checkpoint()
+        dlg.doc.save_checkpoint(path)
+        _dab(dlg)
+        if project_dirty:
+            dlg._project_saved_operations = dlg.doc._operations
+            dlg._undo()
+            assert not dlg.doc.is_dirty and dlg._has_unsaved_changes() and dlg.doc.can_redo
+        pixels = dlg.doc.working.copy()
+        operations = dlg.doc._operations
+        timer, summaries = _answer_summary(qapp, restore=False)
+        dlg.btn_load_checkpoint.click()
+        timer.stop()
+        assert len(summaries) == 1 and summaries[0][1]
+        assert trans.t("retouch_checkpoint_replace") in summaries[0][0]
+        np.testing.assert_array_equal(dlg.doc.working, pixels)
+        assert dlg.doc._operations is operations
+        assert dlg.doc.can_redo if project_dirty else dlg.doc.can_undo
+    finally:
+        _close_dlg(dlg)
+
+
+@pytest.mark.parametrize("corruption", ["invalid_json", "metadata_mismatch", "changed_pixels"])
+def test_checkpoint_failure_keeps_current_edits(qapp, monkeypatch, tmp_path, corruption):
+    import json
     from PyQt6.QtWidgets import QMessageBox
     from utils.file_dialogs import FileDialog
 
-    dlg, _ = _ready_dialog(qapp)
-    bad = tmp_path / "invalid.ofretouch"
-    bad.write_text("not a checkpoint")
+    dlg, _ = _dialog(qapp)
+    path = tmp_path / "edits.ofretouch"
     errors = []
-    monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(bad), ""))
+    monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(path), ""))
     monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[-1]))
-    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Cancel)
     try:
-        assert dlg.begin_stroke(40, 40)
-        dlg.end_stroke()
+        dlg.doc.initialize_checkpoint()
+        dlg.doc.save_checkpoint(path)
+        _dab(dlg)
         edited = dlg.doc.working.copy()
+        if corruption == "invalid_json":
+            path.write_text("invalid checkpoint")
+        elif corruption == "metadata_mismatch":
+            record = json.loads(path.read_bytes())
+            record["frames"][0]["offset_x"] += 1
+            path.write_text(json.dumps(record))
+        else:
+            dlg.doc.frames[0].image[:] = 240
+        timer, summaries = _answer_summary(qapp, restore=True)
         dlg.btn_load_checkpoint.click()
-        assert not errors
-        np.testing.assert_array_equal(dlg.doc.working, edited)
-        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
-        dlg.btn_load_checkpoint.click()
-        assert errors
+        timer.stop()
+        assert len(errors) == 1
+        if corruption == "invalid_json":
+            assert not summaries
+        else:
+            status = ("retouch_checkpoint_sources_differ" if corruption == "metadata_mismatch"
+                      else "retouch_checkpoint_sources_match")
+            assert len(summaries) == 1 and trans.t(status) in summaries[0][0]
         np.testing.assert_array_equal(dlg.doc.working, edited)
         assert dlg.doc.can_undo and dlg.btn_apply.isEnabled()
-        monkeypatch.setattr(FileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "missing" / "edit.ofretouch"), ""))
-        dlg.btn_save_checkpoint.click()
-        assert len(errors) == 2
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
+
+
+@pytest.mark.parametrize(("archive", "change"), [
+    (False, "replace"), (True, "rewrite"), (False, "remove"), (True, "during_replay"),
+])
+def test_checkpoint_file_changes_preserve_unsaved_session(qapp, monkeypatch, tmp_path, archive, change):
+    from PyQt6.QtWidgets import QMessageBox
+    from utils import retouch_checkpoint
+    from utils.file_dialogs import FileDialog
+
+    dlg, _ = _dialog(qapp)
+    path = tmp_path / "selected.ofretouch"
+    other = tmp_path / "replacement.ofretouch"
+    errors = []
+    monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(path), ""))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[-1]))
+
+    def change_while_confirming(_):
+        if change == "replace":
+            os.replace(other, path)
+        elif change == "rewrite":
+            path.write_bytes(other.read_bytes())
+        elif change == "remove":
+            path.unlink()
+
+    try:
+        dlg.doc.initialize_checkpoint()
+        _dab(dlg, 24)
+        retouch_checkpoint._save_checkpoint(dlg.doc, path, None, project_snapshot=archive)
+        _dab(dlg, 76)
+        retouch_checkpoint._save_checkpoint(dlg.doc, other, None, project_snapshot=archive)
+        dlg._undo()
+        dlg._undo()
+        _dab(dlg, 48)
+        working = dlg.doc.working.copy()
+        operations = dlg.doc._operations
+        if change == "during_replay":
+            replay_checkpoint = retouch_checkpoint._replay_checkpoint
+
+            def replay(*args):
+                restored = replay_checkpoint(*args)
+                stat = path.stat()
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+                return restored
+
+            monkeypatch.setattr(retouch_checkpoint, "_replay_checkpoint", replay)
+        timer, summaries = _answer_summary(qapp, restore=True, during=change_while_confirming)
+        try:
+            dlg.btn_load_checkpoint.click()
+        finally:
+            timer.stop()
+        summary = trans.t("retouch_checkpoint_summary").format(operations=1, undo=1, redo=0)
+        assert len(summaries) == 1 and summary in summaries[0][0]
+        assert errors == [trans.t("retouch_checkpoint_changed")]
+        np.testing.assert_array_equal(dlg.doc.working, working)
+        assert dlg.doc._operations is operations and dlg.doc.can_undo and dlg.btn_apply.isEnabled()
+    finally:
+        _close_dlg(dlg)
 
 
 def test_checkpoint_refuses_input_and_hardlink(qapp, monkeypatch, tmp_path):
@@ -77,7 +270,7 @@ def test_checkpoint_refuses_input_and_hardlink(qapp, monkeypatch, tmp_path):
     source.write_bytes(b"original")
     alias = tmp_path / "alias.ofretouch"
     os.link(source, alias)
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     dlg.input_paths = (str(source),)
     target = [source]
     errors = []
@@ -90,12 +283,11 @@ def test_checkpoint_refuses_input_and_hardlink(qapp, monkeypatch, tmp_path):
         assert len(errors) == 2
         assert source.read_bytes() == alias.read_bytes() == b"original"
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 def test_checkpoint_actions_disabled_during_stroke_and_preview(qapp):
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     try:
         assert dlg.begin_stroke(40, 40)
         assert not dlg.btn_save_checkpoint.isEnabled()
@@ -108,8 +300,7 @@ def test_checkpoint_actions_disabled_during_stroke_and_preview(qapp):
         assert dlg.btn_save_checkpoint.isEnabled()
         assert dlg.btn_load_checkpoint.isEnabled()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 def test_checkpoint_translations_exist_for_each_locale():
@@ -121,58 +312,101 @@ def test_checkpoint_translations_exist_for_each_locale():
             "retouch_checkpoint_replace", "retouch_checkpoint_saving",
             "retouch_checkpoint_save_failed",
             "retouch_checkpoint_record_limit")
+    keys += ("retouch_checkpoint_reading", "retouch_checkpoint_summary",
+             "retouch_checkpoint_sources_match", "retouch_checkpoint_sources_differ",
+             "retouch_checkpoint_restore", "retouch_checkpoint_changed")
     for language in trans.PACK_ORDER:
         for key in keys:
             assert trans.translations[language].get(key), (language, key)
+        summary = trans.translations[language]["retouch_checkpoint_summary"]
+        assert all(value in summary.format(operations=17, undo=23, redo=31)
+                   for value in ("17", "23", "31"))
 
 
 def test_checkpoint_replay_runs_off_gui_thread_and_cancels(qapp, monkeypatch, tmp_path):
-    import threading
-    from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QMessageBox
     from utils.file_dialogs import FileDialog
 
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     checkpoint = tmp_path / "edit.ofretouch"
-    checkpoint.write_text("checkpoint")
+    dlg.doc.initialize_checkpoint()
+    dlg.doc.save_checkpoint(checkpoint)
     monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (str(checkpoint), ""))
     errors = []
     monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[-1]))
-    gui_thread = threading.get_ident()
-    replay_thread = []
-    entered = threading.Event()
-    pause = threading.Event()
+    cancellation = _CheckpointCancellation("Retouch replay cancelled")
 
-    def replay(_path, cancelled):
-        replay_thread.append(threading.get_ident())
-        entered.set()
-        while not cancelled():
-            pause.wait(0.01)
-        raise ValueError("Retouch replay cancelled")
+    def replay(path, cancelled, *, approved):
+        return cancellation.wait_for_cancel(path, cancelled)
 
     monkeypatch.setattr(dlg.doc, "load_checkpoint", replay)
-    ticks = []
-    def cancel_when_started():
-        if not entered.is_set():
-            QTimer.singleShot(10, cancel_when_started)
-            return
-        ticks.append(True)
-        dlg._checkpoint_dialog.cancel_button.click()
 
     try:
         before = dlg.doc.working.copy()
-        QTimer.singleShot(10, cancel_when_started)
-        dlg.btn_load_checkpoint.click()
-        assert ticks and replay_thread[0] != gui_thread
+        timer, summaries = _answer_summary(qapp, restore=True)
+        try:
+            cancellation.click_and_cancel(dlg, dlg.btn_load_checkpoint)
+        finally:
+            timer.stop()
+        assert len(summaries) == 1
+        assert cancellation.thread is not None and cancellation.thread != threading.get_ident()
         assert not errors and not dlg.doc.is_dirty
         np.testing.assert_array_equal(dlg.doc.working, before)
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
+
+
+def test_checkpoint_shortcuts_respect_focus_stroke_preview_and_modal(qapp, monkeypatch, tmp_path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from utils.file_dialogs import FileDialog
+
+    dlg, _ = _dialog(qapp)
+    path = tmp_path / "edits.ofretouch"
+    dlg.input_paths = (str(tmp_path / "source.png"),)
+    dlg.doc.initialize_checkpoint()
+    dlg.doc.save_checkpoint(path)
+    picks = []
+    monkeypatch.setattr(FileDialog, "getSaveFileName", lambda *a: (picks.append(a[2]) or "", ""))
+    monkeypatch.setattr(FileDialog, "getOpenFileName", lambda *a: (picks.append(str(path)) or str(path), ""))
+    modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+
+    def press(widget):
+        QTest.keyClick(widget, Qt.Key.Key_K, modifiers)
+        QTest.keyClick(widget, Qt.Key.Key_L, modifiers)
+
+    try:
+        widget = dlg.num_diameter.spin
+        widget.setFocus()
+        qapp.processEvents()
+        assert widget.hasFocus()
+        press(widget)
+        dlg.result_canvas.setFocus()
+        qapp.processEvents()
+        assert dlg.result_canvas.hasFocus()
+        assert dlg.begin_stroke(40, 40)
+        press(dlg.result_canvas)
+        dlg.end_stroke()
+        dlg._press_preview("before")
+        press(dlg.result_canvas)
+        dlg._release_preview("before")
+        assert not picks
+        # Send keys directly in the modal and try the actions while it is open.
+        def modal(box):
+            press(box)
+            dlg._save_checkpoint()
+            dlg._load_checkpoint()
+
+        timer, summaries = _answer_summary(qapp, restore=False, during=modal)
+        press(dlg.result_canvas)
+        timer.stop()
+        assert picks == [str(tmp_path / "demo-retouch.ofretouch"), str(path)]
+        assert len(summaries) == 1
+    finally:
+        _close_dlg(dlg)
 
 
 def test_open_and_edits_do_not_scan_sources_and_changed_source_fails_save(qapp, monkeypatch, tmp_path):
-    import threading
     from PyQt6.QtWidgets import QMessageBox
     from utils.file_dialogs import FileDialog
     from utils import retouch_checkpoint
@@ -190,8 +424,7 @@ def test_open_and_edits_do_not_scan_sources_and_changed_source_fails_save(qapp, 
     dlg, _ = _dialog(qapp)
     try:
         assert calls == []
-        assert dlg.begin_stroke(40, 40)
-        dlg.end_stroke()
+        _dab(dlg)
         before = dlg.doc.working.copy()
         assert calls == []
         dlg.doc.frames[0].image[:] = 240
@@ -201,86 +434,53 @@ def test_open_and_edits_do_not_scan_sources_and_changed_source_fails_save(qapp, 
         np.testing.assert_array_equal(dlg.doc.working, before)
         assert dlg.doc.can_undo and dlg.btn_apply.isEnabled()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 def test_first_save_can_cancel_source_verification(qapp, monkeypatch, tmp_path):
-    import threading
-    from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QMessageBox
     from utils.file_dialogs import FileDialog
     from utils import retouch_checkpoint
 
-    entered = threading.Event()
-    pause = threading.Event()
-    def slow_provenance(_doc, cancelled):
-        entered.set()
-        while not cancelled():
-            pause.wait(0.01)
-        raise ValueError('Retouch replay cancelled')
-    monkeypatch.setattr(retouch_checkpoint, 'provenance', slow_provenance)
+    cancellation = _CheckpointCancellation("Retouch replay cancelled")
+    monkeypatch.setattr(retouch_checkpoint, 'provenance', cancellation.wait_for_cancel)
     path = tmp_path / 'history.ofretouch'
     monkeypatch.setattr(FileDialog, 'getSaveFileName', lambda *args: (str(path), ''))
     errors = []
     monkeypatch.setattr(QMessageBox, 'critical', lambda *args: errors.append(args[-1]))
     dlg, _ = _dialog(qapp)
-    def cancel():
-        if entered.is_set():
-            dlg._checkpoint_dialog.cancel_button.click()
-        else:
-            QTimer.singleShot(10, cancel)
     try:
-        assert dlg.begin_stroke(40, 40)
-        dlg.end_stroke()
+        _dab(dlg)
         before = dlg.doc.working.copy()
-        QTimer.singleShot(10, cancel)
-        dlg.btn_save_checkpoint.click()
+        cancellation.click_and_cancel(dlg, dlg.btn_save_checkpoint)
+        assert cancellation.thread is not None
         assert not path.exists() and not errors and not dlg.doc.checkpoint_ready
         np.testing.assert_array_equal(dlg.doc.working, before)
         assert dlg.btn_apply.isEnabled()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 def test_checkpoint_save_runs_off_gui_thread_and_cancels(qapp, monkeypatch, tmp_path):
-    import threading
-    from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QMessageBox
     from utils.file_dialogs import FileDialog
 
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     checkpoint = tmp_path / "edit.ofretouch"
     checkpoint.write_bytes(b"previous checkpoint")
     monkeypatch.setattr(FileDialog, "getSaveFileName", lambda *a: (str(checkpoint), ""))
-    errors, threads = [], []
-    entered = threading.Event()
-    pause = threading.Event()
+    errors = []
     monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[-1]))
-    def save(_path, cancelled):
-        threads.append(threading.get_ident())
-        entered.set()
-        while not cancelled():
-            pause.wait(0.01)
-        raise ValueError("Retouch checkpoint saving cancelled")
-    monkeypatch.setattr(dlg.doc, "save_checkpoint", save)
-    def cancel_when_started():
-        if entered.is_set():
-            dlg._checkpoint_dialog.cancel_button.click()
-        else:
-            QTimer.singleShot(10, cancel_when_started)
+    cancellation = _CheckpointCancellation("Retouch checkpoint saving cancelled")
+    monkeypatch.setattr(dlg.doc, "save_checkpoint", cancellation.wait_for_cancel)
     try:
-        assert dlg.begin_stroke(40, 40)
-        dlg.end_stroke()
-        QTimer.singleShot(10, cancel_when_started)
-        dlg.btn_save_checkpoint.click()
-        assert threads and threads[0] != threading.get_ident()
+        _dab(dlg)
+        cancellation.click_and_cancel(dlg, dlg.btn_save_checkpoint)
+        assert cancellation.thread is not None and cancellation.thread != threading.get_ident()
         assert not errors and checkpoint.read_bytes() == b"previous checkpoint"
         assert dlg.doc.is_dirty and dlg.btn_apply.isEnabled()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 def test_checkpoint_record_limit_warns_and_keeps_apply_available(qapp, monkeypatch):
@@ -288,13 +488,12 @@ def test_checkpoint_record_limit_warns_and_keeps_apply_available(qapp, monkeypat
     from dialogs.retouch import _ToneDialog
     from locales import trans
 
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
     monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Yes)
     try:
-        assert dlg.begin_stroke(40, 40)
-        dlg.end_stroke()
+        _dab(dlg)
         edited = dlg.doc.working.copy()
         dlg.doc._point_count = 249999
         assert dlg.begin_stroke(50, 50)
@@ -314,16 +513,12 @@ def test_checkpoint_record_limit_warns_and_keeps_apply_available(qapp, monkeypat
         np.testing.assert_array_equal(dlg.doc.working, edited)
         assert dlg.btn_apply.isEnabled()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 
 def test_background_worker_close_cancels_without_closing_or_mutating_workspace(qapp, monkeypatch):
-    import threading
-    from PyQt6.QtCore import QTimer
-
-    dlg, published = _ready_dialog(qapp)
+    dlg, published = _dialog(qapp)
     entered = threading.Event()
     pause = threading.Event()
     worker_threads = []
@@ -339,8 +534,7 @@ def test_background_worker_close_cancels_without_closing_or_mutating_workspace(q
         return "cancelled"
 
     monkeypatch.setattr(dlg.doc, "auto_background", compute)
-    assert dlg.begin_stroke(40, 40)
-    dlg.end_stroke()
+    _dab(dlg)
     edited = dlg.doc.working.copy()
 
     def drive():
@@ -362,8 +556,7 @@ def test_background_worker_close_cancels_without_closing_or_mutating_workspace(q
         assert dlg.doc.can_undo and dlg.doc.is_dirty
         np.testing.assert_array_equal(dlg.doc.working, edited)
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 def test_background_progress_uses_worker_stage_and_cancels_from_visible_button(qapp):
@@ -436,7 +629,6 @@ def test_background_progress_uses_worker_stage_and_cancels_from_visible_button(q
 
 def test_background_worker_error_can_retry_without_losing_the_dialog(qapp, monkeypatch):
     from types import SimpleNamespace
-    from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QDialog, QMessageBox
     from dialogs.retouch import _AutoBackgroundDialog
 
@@ -472,7 +664,7 @@ def test_background_noop_refreshes_maps_without_enabling_apply(qapp, monkeypatch
     from PyQt6.QtWidgets import QDialog
     from dialogs.retouch import _AutoBackgroundDialog
 
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     diagnostic = [None]
     mask = np.zeros(dlg.doc.base.shape[:2], np.uint8)
     missing = SimpleNamespace(layers=lambda: [("hidden", mask, (0, 0, 255))])
@@ -493,8 +685,7 @@ def test_background_noop_refreshes_maps_without_enabling_apply(qapp, monkeypatch
         dlg._update_controls()
         assert dlg.chk_missing.isHidden() and dlg.btn_save_missing.isHidden()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)
 
 
 @pytest.mark.parametrize("alias_kind", ["primary", "sibling", "hardlink"])
@@ -505,7 +696,7 @@ def test_missing_map_export_protects_every_source_before_generating_outputs(
     from utils.file_dialogs import FileDialog
     import core.background_fill as background
 
-    dlg, _ = _ready_dialog(qapp)
+    dlg, _ = _dialog(qapp)
     target = tmp_path / "map.png"
     source = target if alias_kind == "primary" else tmp_path / "map-hidden.png"
     if alias_kind == "hardlink":
@@ -530,5 +721,4 @@ def test_missing_map_export_protects_every_source_before_generating_outputs(
         if target != source:
             assert not target.exists()
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        _close_dlg(dlg)

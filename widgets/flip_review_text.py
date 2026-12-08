@@ -30,7 +30,8 @@ TEXT = {
         "drag  pan    F or F11  fullscreen (hides notes)    Esc  leave fullscreen\n"
         "H  hide labels    D  difference    Shift+D  difference gain\n"
         "R  use as difference reference    P or Ctrl+click  pin a note\n"
-        "N  notes panel    C  comment    ? or F1  this help"),
+        "Shift+P  hide or show pins    N  notes panel    C  comment\n"
+        "? or F1  this help"),
 
     # panel
     "panel_candidates": "Candidates",
@@ -53,6 +54,8 @@ TEXT = {
     "pin_add": "Pin a note",
     "pin_add_tip": "Click a point of the image to attach a note there (P or Ctrl+click)",
     "pin_remove": "Remove",
+    "pins_hide": "Hide pins",
+    "pins_hide_tip": "Hide the pin markers so they do not cover the image (Shift+P)",
     "pin_placeholder": "Note for the selected pin",
     "pin_item": "({x}, {y}) {candidate}: {text}",
     "pin_set": "set",

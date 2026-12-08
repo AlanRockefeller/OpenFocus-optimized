@@ -87,7 +87,7 @@ Après l'installation, lancez OpenFocus de l'une des façons suivantes :
 3. **Linux (x86-64)** : extrayez l'archive de bureau et lancez `OpenFocus/OpenFocus` dans le dossier extrait
 4. **Source Python** : exécutez `pip install -r requirements.txt`, puis `python main.py` dans votre environnement activé
 
-Le premier lancement ouvre la boîte de bienvenue, où vous pouvez choisir le thème et charger la pile de démonstration fournie. Un profil neuf utilise le thème clair par défaut ; le choix est mémorisé.
+Le premier lancement ouvre la boîte de bienvenue, où vous pouvez choisir le thème et charger la pile de démonstration. Un profil neuf utilise le thème clair par défaut ; le choix est mémorisé.
 
 ### Flux de travail de démarrage rapide
 
@@ -136,7 +136,9 @@ La barre de menus supérieure donne accès à toutes les fonctions :
 - **Paramètres** : paramètres avancés (Général, Fusion, Recalage, Démarrage et mises à jour), accélération GPU, thème et langue
 - **Aide** : Envoyer un commentaire (diagnostic et journaux), contact et recherche de mises à jour
 
-**Outils → Assembler des images…** ouvre un espace de travail séparé pour des régions de microscope déjà fusionnées et des panoramas photographiques ; il ne modifie pas la pile actuelle. L’onglet **Assistant de projet** regroupe l’importation, l’alignement et les points de contrôle ; **Images sources** contient la liste, la grille et le placement manuel ; **Éditeur de panorama** contient les réglages de raccords, de mélange, d’exposition/couleur, de sortie, de projection, de caméra et de HDR ainsi que les superpositions d’aperçu. Utilisez **Ajouter des fichiers…**, **Ouvrir un dossier** ou **Ajouter des résultats…** pour copier des résultats choisis de la session en cours, ou déposez fichiers et dossiers sur la liste ou le canevas. L’import d’un dossier ne prend que les fichiers pris en charge directement dedans, sans sous-dossiers. Les imports suivent l’ordre naturel des noms, ignorent les chemins en double et ajoutent chaque page d’un TIFF multipage comme image distincte. Sélectionnez une image et appuyez sur Suppr ou Retour arrière pour la retirer de l’espace de travail sans supprimer le fichier.
+L’assemblage d’images est désactivé par défaut. Sélectionnez **Paramètres → Paramètres avancés… → Général → Activer les fonctions expérimentales**, puis cliquez sur **OK**.
+
+**Outils → Assembler des images (expérimental)** ouvre un espace de travail séparé pour des régions de microscope déjà fusionnées et des panoramas photographiques ; il ne modifie pas la pile actuelle. L’onglet **Assistant de projet** regroupe l’importation, l’alignement et les points de contrôle ; **Images sources** contient la liste, la grille et le placement manuel ; **Éditeur de panorama** contient les réglages de raccords, de mélange, d’exposition/couleur, de sortie, de projection, de caméra et de HDR ainsi que les superpositions d’aperçu. Utilisez **Ajouter des fichiers…**, **Ouvrir un dossier** ou **Ajouter des résultats…** pour copier des résultats choisis de la session en cours, ou déposez fichiers et dossiers sur la liste ou le canevas. L’import d’un dossier ne prend que les fichiers pris en charge directement dedans, sans sous-dossiers. Les imports suivent l’ordre naturel des noms, ignorent les chemins en double et ajoutent chaque page d’un TIFF multipage comme image distincte. Sélectionnez une image et appuyez sur Suppr ou Retour arrière pour la retirer de l’espace de travail sans supprimer le fichier.
 
 **Aligner automatiquement** recherche des caractéristiques communes sur des vignettes bornées, en ignorant les pixels masqués et transparents, puis ajuste chaque recouvrement connecté. Le mode planaire estime rotation, échelle et translation ; le mode panorama ajuste aussi le modèle de caméra et d’objectif. Les images sans assez de caractéristiques communes restent marquées non appariées. En mode planaire, faites-les glisser ou saisissez X/Y en pixels, l’échelle en pourcentage et la rotation en degrés, y compris des coordonnées issues d’une platine connue. Le contenu de l’image ne permet pas de déduire la position d’une zone sans détail et sans recouvrement, et l’appariement automatique n’est pas une calibration physique. Pour une grille de platine déclarée, définissez lignes, colonnes, ordre de prise de vue, sens, coin de départ et recouvrement estimé, puis appuyez sur **Appliquer les positions de grille**. Le nombre de cellules doit égaler celui des images et la grille ne s’applique qu’au mode planaire. Modifier les contrôles ne déplace pas les positions actuelles avant l’application, qui les remplace et efface les connexions d’appariement. Vérifiez chaque recouvrement et ajustez X/Y, échelle et rotation avant d’enregistrer.
 
@@ -192,7 +194,7 @@ Un modèle de traitement contient des réglages, jamais de chemins source. **Fic
 
 ### Pile de démonstration
 
-La boîte de dialogue de bienvenue propose **Charger la pile de démonstration** : six photos d'exemple fournies, issues d'une vraie pile de mise au point, pour essayer immédiatement le flux complet sans images personnelles. Utile aussi pour vérifier une installation.
+**Charger la pile de démonstration** télécharge 29 photos d’une série de mises au point en 2048 × 1536 à la première utilisation. Les photos restent ensuite disponibles hors ligne.
 
 ### Courbe de netteté
 
@@ -284,7 +286,7 @@ Cliquez sur **Examiner les images** sous l'en-tête de la liste source pour trou
 - **Zoom avant/arrière** : molette sur la source ou le résultat, y compris avec `Ctrl`
 - **Loupe** : maintenez le bouton gauche ; la molette change le grossissement et `Ctrl` + molette redimensionne le carré. Chaque panneau mémorise sa taille
 - **Ajuster à la fenêtre** : clic avec le bouton central
-- **Déplacer** : glissez avec le bouton droit ou maintenez Espace et glissez avec le bouton gauche
+- Pour **déplacer** l'une ou l'autre image, maintenez la barre d'espace et faites glisser avec le bouton gauche. Vous pouvez aussi faire glisser l'image source avec le bouton droit. Un clic droit sur l'image du résultat ouvre son menu.
 
 Pour les grandes images source, la loupe commence à 100 % natif ; le pourcentage indique les pixels du périphérique par pixel original. La vue principale atteint 800 %. Les piles JPEG et RAW s'ouvrent avec des aperçus de taille limitée lorsqu'ils sont disponibles. Pour examiner les détails, un traitement en arrière-plan charge les pixels originaux et transmet seulement la région visible. L'original sélectionné reste disponible pour les inspections suivantes ; changer ou vider la source le libère. Le premier décodage exige toujours assez de RAM et peut prendre plus de temps que l'ouverture de l'aperçu.
 

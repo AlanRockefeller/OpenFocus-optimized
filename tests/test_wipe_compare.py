@@ -150,6 +150,176 @@ def test_wipe_missing_provenance_and_changed_result_size_do_not_guess(qapp):
     assert host.wipe_widget._left_pixmap is None
 
 
+def test_main_wipe_borrows_source_width_and_restores_normal_layout(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtTest import QTest
+
+    import main as main_module
+    from tests.test_control_channel import _destroy_main_window, _new_main_window
+    from utils import settings_store
+
+    monkeypatch.setattr(OpenFocus, '_probe_stackmff_availability_async', lambda self: None)
+    monkeypatch.setattr(OpenFocus, '_probe_device_kind_async', lambda self: None)
+    warnings = []
+    monkeypatch.setattr(main_module, 'show_warning_box', lambda *args: warnings.append(args[2]))
+    window = _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=False)
+    splitter = window.view_splitter
+    try:
+        window.resize(1440, 800)
+        qapp.processEvents()
+        normal = splitter.sizes()
+        window.btn_wipe.click()
+        assert warnings and not window.btn_wipe.isChecked()
+        assert splitter.sizes() == normal and window.view_stack.currentIndex() == 0
+
+        image = np.full((60, 80, 3), 60, np.uint8)
+        record = _record([image], image)
+        window.output_manager._insert_output(image, record.label, record)
+        assert window.output_manager.display_specific_fusion_result(image)
+        qapp.processEvents()
+        normal = splitter.sizes()
+        normal_canvas_width = window.lbl_result_img.width()
+        main, right = window.main_splitter.sizes(), window.right_splitter.sizes()
+        window.btn_wipe.click()
+        qapp.processEvents()
+        canvas = window.wipe_widget
+        assert canvas.isVisible() and canvas.width() > normal_canvas_width
+        enlarged = splitter.sizes()
+        assert splitter.widget(0).minimumWidth() <= enlarged[0] < normal[0]
+        assert window.main_splitter.sizes() == main and window.right_splitter.sizes() == right
+
+        def drag(start, end, *, refresh=False):
+            start, end = canvas.mapTo(window, start), canvas.mapTo(window, end)
+            target = window.windowHandle()
+            QTest.mousePress(target, Qt.MouseButton.LeftButton, pos=start)
+            if refresh:
+                QTest.mouseMove(target, start + QPoint(12, 8))
+                window.refresh_wipe_controls()
+            QTest.mouseMove(target, end)
+            QTest.mouseRelease(target, Qt.MouseButton.LeftButton, pos=end)
+
+        center = canvas.rect().center()
+        divider = QPoint(round(canvas._divider_x()), center.y())
+        moved_divider = divider + QPoint(60, 0)
+        drag(divider, moved_divider)
+        assert canvas._divider_x() == pytest.approx(moved_divider.x())
+        before_pan = canvas._target_rect()
+        drag(center - QPoint(75, 0), center + QPoint(85, 31), refresh=True)
+        after_pan = canvas._target_rect()
+        assert after_pan.left() - before_pan.left() == pytest.approx(160)
+        assert after_pan.top() - before_pan.top() == pytest.approx(31)
+        assert canvas._divider_x() == pytest.approx(moved_divider.x())
+
+        splitter.moveSplitter(enlarged[0] + 60, 1)
+        manual = splitter.sizes()
+        assert manual[0] > enlarged[0]
+        window.refresh_wipe_controls()
+        window.set_wipe_mode(True)
+        qapp.processEvents()
+        assert splitter.sizes() == manual
+        window.resize(1680, 800)
+        qapp.processEvents()
+        resized = splitter.sizes()
+        assert resized[0] / sum(resized) == pytest.approx(manual[0] / sum(manual), abs=.005)
+        window.btn_wipe.click()
+        assert window.lbl_result_img.isVisible()
+        restored = splitter.sizes()
+        assert restored[0] / sum(restored) == pytest.approx(normal[0] / sum(normal), abs=.005)
+
+        total = sum(restored)
+        splitter.setSizes([total // 4, total - total // 4])
+        narrow = splitter.sizes()
+        window.btn_wipe.click()
+        assert splitter.sizes() == narrow
+        splitter.moveSplitter(narrow[0] + 60, 1)
+        window.source_manager.clear_image_stack()
+        assert not window.btn_wipe.isChecked() and window.lbl_result_img.isVisible()
+        assert splitter.sizes() == narrow
+
+        window.output_manager._insert_output(image, record.label, record)
+        assert window.output_manager.display_specific_fusion_result(image)
+        splitter.setSizes(restored)
+        qapp.processEvents()
+        saved_main, saved_right = window.main_splitter.saveState(), window.right_splitter.saveState()
+        window.btn_wipe.click()
+        assert splitter.sizes()[0] < restored[0]
+        monkeypatch.setattr(window.output_manager, 'confirm_unexported_on_exit', lambda: False)
+        assert not window.close()
+        assert window.wipe_widget.isVisible() and splitter.sizes()[0] < restored[0]
+    finally:
+        _destroy_main_window(qapp, window)
+
+    settings = settings_store.get_settings()
+    assert settings.value(settings_store.MAIN_SPLITTER_KEY) == saved_main
+    assert settings.value(settings_store.RIGHT_SPLITTER_KEY) == saved_right
+
+
+def test_wipe_remembers_the_divider_and_steps_only_while_focused(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QPoint, QSettings
+    from PyQt6.QtGui import QColor, QPixmap
+    from PyQt6.QtTest import QTest
+
+    from utils import settings_store
+
+    filename = str(tmp_path / 'wipe.ini')
+    settings = QSettings(filename, QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, 'get_settings', lambda: settings)
+    left, right = QPixmap(80, 60), QPixmap(80, 60)
+    left.fill(QColor('red'))
+    right.fill(QColor('green'))
+
+    def setup(width):
+        canvas = WipeCompareWidget()
+        settings_store.bind_wipe_divider_settings(canvas)
+        canvas.resize(width, 240)
+        canvas.set_images(left, right)
+        canvas.show()
+        canvas.activateWindow()
+        qapp.processEvents()
+        return canvas
+
+    first = setup(400)
+    try:
+        assert first._divider_x() == 200
+        QTest.mousePress(first, Qt.MouseButton.LeftButton, pos=QPoint(200, 120))
+        QTest.mouseMove(first, QPoint(280, 120))
+        QTest.mouseRelease(first, Qt.MouseButton.LeftButton, pos=QPoint(280, 120))
+        assert first.hasFocus()
+        QTest.keyClick(first, Qt.Key.Key_Left)
+        assert first._divider_x() == pytest.approx(279.0)
+        QTest.mouseClick(first, Qt.MouseButton.LeftButton, pos=QPoint(160, 120))
+        assert not first.hasFocus()
+        QTest.keyClick(first, Qt.Key.Key_Right)
+        assert first._divider_x() == pytest.approx(279.0)
+        first.clear()
+        first.set_images(left, right)
+        assert first._divider_x() == pytest.approx(279.0)
+        settings.sync()
+    finally:
+        first.close()
+
+    settings = QSettings(filename, QSettings.Format.IniFormat)
+    reopened = setup(600)
+    try:
+        assert reopened._divider_x() == pytest.approx(418.5)
+        reopened.set_comparison_enabled(False)
+        assert reopened.focusPolicy() == Qt.FocusPolicy.NoFocus
+        reopened.set_comparison_enabled(True)
+        assert reopened.focusPolicy() == Qt.FocusPolicy.TabFocus
+        reopened.setFocus(Qt.FocusReason.TabFocusReason)
+        QTest.keyClick(reopened, Qt.Key.Key_Right)
+        assert reopened._divider_x() == pytest.approx(419.5)
+        reopened.set_divider_ratio(0.98)
+        QTest.keyClick(reopened, Qt.Key.Key_Right)
+        assert reopened._divider_x() == pytest.approx(588.0)
+        QTest.mouseDClick(reopened, Qt.MouseButton.LeftButton, pos=QPoint(300, 120))
+        assert reopened._divider_x() == 300
+        settings.sync()
+        assert float(settings.value('ui/wipe_divider_ratio')) == 0.5
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_wipe_does_not_stretch_different_image_dimensions(qapp, monkeypatch, theme):
     from ui import styles
@@ -507,7 +677,7 @@ def test_wipe_detail_tracks_geometry_and_discards_stale_replies(qapp, monkeypatc
     monkeypatch.setattr(source_previews, 'SourceRegionWorker', Worker)
     widget = Widget()
     widget.resize(220, 220)
-    preview = cv2_to_pixmap(np.zeros((10, 10, 3), np.uint8))
+    preview = cv2_to_pixmap(np.full((10, 10, 3), 180, np.uint8))
     left = (object(), {})
     right = (object(), {})
     def select(source):
@@ -517,12 +687,16 @@ def test_wipe_detail_tracks_geometry_and_discards_stale_replies(qapp, monkeypatc
     select(left)
     widget._zoom = 8
     widget.show()
-    widget.grab()
+    pending = widget.grab()
+    dpr = pending.devicePixelRatioF()
+    x, y = round((widget.width() - 14) * dpr), round((widget.height() - 14) * dpr)
     a, b = widget._left_regions, widget._right_regions
     old_worker, b_worker = a.worker, b.worker
     try:
         assert old_worker.frame is left[0] and b_worker.frame is right[0]
         first = a.request
+        assert first is not None and b.request is not None
+        assert pending.toImage().pixelColor(x, y).red() == 180
         if independent:
             # Left half is 110 DIP wide, with a 20 DIP fit margin.
             assert first[2] == pytest.approx(((720 - 110) / 1.44, (432 - 220) / 1.44,
@@ -571,7 +745,7 @@ def test_wipe_detail_tracks_geometry_and_discards_stale_replies(qapp, monkeypatc
         current = a.worker
         current.failed.emit(current.key, 'decoder failure')
         current.finished.emit()
-        widget.grab()
+        assert widget.grab().toImage().pixelColor(x, y).red() < 180
         assert a.error and a.worker is None
         widget.set_comparison_enabled(False)
         widget.grab()

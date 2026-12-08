@@ -87,7 +87,7 @@ Después de la instalación, abre OpenFocus de una de estas formas:
 3. **Linux (x86-64)**: extrae el archivo de escritorio y ejecuta `OpenFocus/OpenFocus` en la carpeta extraída
 4. **Código fuente de Python**: ejecuta `pip install -r requirements.txt` y luego `python main.py` en tu entorno activado
 
-El primer arranque abre el diálogo de bienvenida, donde puedes elegir el tema y cargar la pila de demostración incluida. Un perfil nuevo usa el tema claro por defecto; la elección se recuerda.
+El primer arranque abre el diálogo de bienvenida, donde puedes elegir el tema y cargar la pila de ejemplo. Un perfil nuevo usa el tema claro por defecto; la elección se recuerda.
 
 ### Flujo de inicio rápido
 
@@ -136,7 +136,9 @@ La barra de menús superior da acceso a todas las funciones:
 - **Ajustes**: ajustes avanzados (General, Fusión, Registro, Arranque y actualizaciones), aceleración por GPU, tema e idioma
 - **Ayuda**: Enviar comentarios (diagnóstico y registros), contacto y búsqueda de actualizaciones
 
-**Herramientas → Unir imágenes…** abre un espacio de trabajo independiente para regiones de microscopio ya fusionadas y panoramas de cámara; no modifica la pila actual. La pestaña **Asistente de proyecto** reúne importación, alineación y puntos de control; **Imágenes de origen** contiene la lista, la cuadrícula y la colocación manual; **Editor de panoramas** contiene los ajustes de costuras, mezcla, exposición/color, salida, proyección, cámara y HDR, además de las superposiciones de vista previa. Use **Añadir archivos…**, **Abrir carpeta** o **Añadir resultados…** para copiar resultados elegidos de la sesión actual, o arrastre archivos o carpetas a la lista o al lienzo. La carpeta solo importa los archivos compatibles directamente dentro de ella, no subcarpetas. Las importaciones usan el orden natural del nombre, ignoran rutas duplicadas y añaden cada página de un TIFF multipágina como imagen independiente. Seleccione una imagen y pulse Suprimir o Retroceso para quitarla del espacio de trabajo sin borrar el archivo.
+La unión de imágenes está desactivada de forma predeterminada. Seleccione **Ajustes → Ajustes avanzados… → General → Activar funciones experimentales** y pulse **OK**.
+
+**Herramientas → Unir imágenes (experimental)** abre un espacio de trabajo independiente para regiones de microscopio ya fusionadas y panoramas de cámara; no modifica la pila actual. La pestaña **Asistente de proyecto** reúne importación, alineación y puntos de control; **Imágenes de origen** contiene la lista, la cuadrícula y la colocación manual; **Editor de panoramas** contiene los ajustes de costuras, mezcla, exposición/color, salida, proyección, cámara y HDR, además de las superposiciones de vista previa. Use **Añadir archivos…**, **Abrir carpeta** o **Añadir resultados…** para copiar resultados elegidos de la sesión actual, o arrastre archivos o carpetas a la lista o al lienzo. La carpeta solo importa los archivos compatibles directamente dentro de ella, no subcarpetas. Las importaciones usan el orden natural del nombre, ignoran rutas duplicadas y añaden cada página de un TIFF multipágina como imagen independiente. Seleccione una imagen y pulse Suprimir o Retroceso para quitarla del espacio de trabajo sin borrar el archivo.
 
 **Alinear automáticamente** busca características compartidas en miniaturas acotadas, ignorando píxeles enmascarados y transparentes, y ajusta cada solape conectado. El modo plano estima rotación, escala y traslación; el modo panorama también ajusta el modelo de cámara y objetivo. Las imágenes sin suficientes características comunes quedan marcadas como no coincidentes. En modo plano, arrástrelas o introduzca X/Y en píxeles, escala en porcentaje y rotación en grados, incluidas coordenadas derivadas de una platina conocida. El contenido de la imagen no puede inferir la posición de una región sin rasgos y sin solape, y la coincidencia automática no es una calibración física. Para una cuadrícula de platina declarada, defina filas, columnas, orden de captura, dirección, esquina inicial y solape estimado, y pulse **Aplicar posiciones de cuadrícula**. El número de celdas debe coincidir con el de imágenes y la cuadrícula solo se aplica al modo plano. Cambiar los controles no mueve las posiciones actuales hasta Aplicar, que las sustituye y borra las conexiones de coincidencia. Revise todos los solapes y ajuste X/Y, escala y rotación antes de guardar.
 
@@ -192,7 +194,7 @@ Una plantilla de procesamiento contiene ajustes, nunca rutas de origen. **Archiv
 
 ### Pila de ejemplo
 
-El diálogo de bienvenida ofrece **Cargar pila de ejemplo**: seis fotos de muestra incluidas, procedentes de una pila de enfoque real, para que puedas probar el flujo de trabajo completo de inmediato sin necesidad de tener imágenes propias. También resulta útil para comprobar una instalación.
+**Cargar pila de ejemplo** descarga 29 fotos de una pila de enfoque a 2048 × 1536 al usarla por primera vez. Después, las fotos están disponibles sin conexión.
 
 ### Curva de nitidez
 
@@ -284,7 +286,7 @@ Haz clic en **Revisar fotogramas** bajo el encabezado de la lista de origen para
 - **Acercar/Alejar**: rueda sobre la imagen de origen o resultado, también manteniendo `Ctrl`
 - **Lupa**: mantén pulsado el botón izquierdo; la rueda cambia el aumento y `Ctrl` + rueda cambia el tamaño del cuadrado. Cada panel recuerda su tamaño
 - **Ajustar a la ventana**: clic con el botón central
-- **Desplazar**: arrastra con el botón derecho o mantén Espacio y arrastra con el izquierdo
+- Para **desplazar** cualquiera de las dos imágenes, mantén pulsada la barra espaciadora y arrastra con el botón izquierdo. También puedes arrastrar la imagen de origen con el botón derecho. Haz clic derecho en la imagen del resultado para abrir su menú.
 
 En imágenes de origen grandes, la lupa empieza al 100 % nativo; el porcentaje indica píxeles del dispositivo por píxel original. La vista principal alcanza el 800 %. Las pilas JPEG y RAW se abren con vistas previas limitadas cuando están disponibles. Para inspeccionar detalles, un trabajador carga los píxeles originales y entrega solo la región visible. El original seleccionado se conserva para inspecciones sucesivas y se libera al cambiar o vaciar la fuente. La primera decodificación sigue necesitando RAM suficiente y puede tardar más que abrir la vista previa.
 
