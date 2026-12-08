@@ -4,15 +4,17 @@ from __future__ import annotations
 import time
 import numpy as np
 import pytest
-from PyQt6.QtCore import QEvent, QPointF, Qt
+from PyQt6.QtCore import QEvent, QPointF, Qt, QTimer
 from PyQt6.QtGui import QKeyEvent, QMouseEvent
 from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QDialog, QLineEdit
 
 from controllers.output_manager import OutputRecord
 from core.render_context import RenderedDepth, build_render_context
 from dialogs.retouch import RetouchDialog
 from locales import trans
 from locales._retouch_macro import RETOUCH_MACRO_TRANSLATIONS
+from tests.test_retouch import _wait_for_source
 from ui.styles import get_theme_style
 from utils.retouch import RetouchDocument
 
@@ -23,12 +25,18 @@ def _context(frames, result, **kwargs):
         algorithm="openfocus_b", **kwargs)
 
 
-def _wait_for_source(qapp, dialog):
-    for _ in range(500):
-        if dialog._source_ready and not dialog._source_loading:
-            return
-        QTest.qWait(10)
-    raise AssertionError("Retouch source did not become ready")
+def _checkpoint_document(base, source=None):
+    context = _context([base.copy() if source is None else source], base)
+    doc = RetouchDocument(base.copy(), context)
+    doc.initialize_checkpoint()
+    return doc
+
+
+def _check_checkpoint(path, doc, base, source=None):
+    doc.save_checkpoint(path)
+    replayed = _checkpoint_document(base, source)
+    replayed.load_checkpoint(path)
+    np.testing.assert_array_equal(replayed.working, doc.working)
 
 
 def _open_dialog(qapp, frames, result, *, rendered_depth=None):
@@ -82,8 +90,7 @@ def test_color_tolerance_16bit_and_checkpoint_roundtrip(tmp_path, dtype):
     base[28:36, :] = lo
     source = np.full((64, 64, 3), src_val, dtype=dtype)
 
-    doc = RetouchDocument(base.copy(), _context([source], base))
-    doc.initialize_checkpoint()
+    doc = _checkpoint_document(base, source)
     doc.set_brush(diameter=20, hardness=1.0, opacity=1.0)
     doc.set_color_tolerance(20)
     assert doc.begin_stroke(32, 24)
@@ -92,12 +99,7 @@ def test_color_tolerance_16bit_and_checkpoint_roundtrip(tmp_path, dtype):
     assert np.all(doc.working[24, 32] == src_val)
     assert np.all(doc.working[32, 32] == lo)
 
-    path = tmp_path / "tol.ofretouch"
-    doc.save_checkpoint(path)
-    replayed = RetouchDocument(base.copy(), _context([source], base))
-    replayed.initialize_checkpoint()
-    replayed.load_checkpoint(path)
-    np.testing.assert_array_equal(replayed.working, doc.working)
+    _check_checkpoint(tmp_path / "tol.ofretouch", doc, base, source)
 
 
 def test_color_tolerance_dab_is_fast_enough_for_60fps():
@@ -126,8 +128,7 @@ def test_clone_area_tracks_offset_undo_redo_and_checkpoint(tmp_path):
     # Distinctive colored marker block around (20, 20)
     base[15:26, 15:26] = (30, 180, 240)
     base[20, 20] = (255, 10, 200)
-    doc = RetouchDocument(base.copy(), _context([base.copy()], base))
-    doc.initialize_checkpoint()
+    doc = _checkpoint_document(base)
 
     assert doc.set_tool("clone")
     assert doc.set_clone_mode("area")
@@ -153,12 +154,7 @@ def test_clone_area_tracks_offset_undo_redo_and_checkpoint(tmp_path):
     assert doc.redo()
     np.testing.assert_array_equal(doc.working, painted)
 
-    path = tmp_path / "clone_area.ofretouch"
-    doc.save_checkpoint(path)
-    replayed = RetouchDocument(base.copy(), _context([base.copy()], base))
-    replayed.initialize_checkpoint()
-    replayed.load_checkpoint(path)
-    np.testing.assert_array_equal(replayed.working, painted)
+    _check_checkpoint(tmp_path / "clone_area.ofretouch", doc, base)
 
 
 def test_clone_pattern_tiles_around_origin_without_drifting_off_subject(tmp_path):
@@ -169,8 +165,7 @@ def test_clone_pattern_tiles_around_origin_without_drifting_off_subject(tmp_path
     base[12:36, 12:36, 1] = 190
     base[12:36, 12:36, 2] = 210
 
-    doc = RetouchDocument(base.copy(), _context([base.copy()], base))
-    doc.initialize_checkpoint()
+    doc = _checkpoint_document(base)
     assert doc.set_tool("clone")
     assert doc.set_clone_mode("pattern")
     assert doc.set_clone_origin(24, 24)
@@ -195,12 +190,7 @@ def test_clone_pattern_tiles_around_origin_without_drifting_off_subject(tmp_path
     assert doc.redo()
     np.testing.assert_array_equal(doc.working, painted)
 
-    path = tmp_path / "clone_pattern.ofretouch"
-    doc.save_checkpoint(path)
-    replayed = RetouchDocument(base.copy(), _context([base.copy()], base))
-    replayed.initialize_checkpoint()
-    replayed.load_checkpoint(path)
-    np.testing.assert_array_equal(replayed.working, painted)
+    _check_checkpoint(tmp_path / "clone_pattern.ofretouch", doc, base)
 
 
 # ---------------------------------------------------------------------------
@@ -287,8 +277,7 @@ def test_source_brush_manual_and_auto_brightness_compensation(tmp_path):
     # Auto match brightness: source=100, target=150 -> gain=1.5 -> painted=150
     # Add a slight blue tint on source so auto brightness matches luminance while keeping hue!
     tinted_src = np.full((64, 64, 3), (120, 100, 80), dtype=np.uint8)
-    doc_auto = RetouchDocument(base.copy(), _context([tinted_src], base))
-    doc_auto.initialize_checkpoint()
+    doc_auto = _checkpoint_document(base, tinted_src)
     doc_auto.set_brush(diameter=16, hardness=1.0, opacity=1.0)
     assert doc_auto.set_brush_auto_brightness(True)
     assert doc_auto.begin_stroke(32, 32)
@@ -299,13 +288,7 @@ def test_source_brush_manual_and_auto_brightness_compensation(tmp_path):
     # Hue relationship preserved (B > G > R)
     assert painted[0] > painted[1] > painted[2]
 
-    # Checkpoint roundtrip preserves auto brightness gain
-    path = tmp_path / "auto_br.ofretouch"
-    doc_auto.save_checkpoint(path)
-    replayed = RetouchDocument(base.copy(), _context([tinted_src], base))
-    replayed.initialize_checkpoint()
-    replayed.load_checkpoint(path)
-    np.testing.assert_array_equal(replayed.working, doc_auto.working)
+    _check_checkpoint(tmp_path / "auto_br.ofretouch", doc_auto, base, tinted_src)
 
 
 def test_source_local_offset_and_auto_align_patch(tmp_path):
@@ -319,8 +302,7 @@ def test_source_local_offset_and_auto_align_patch(tmp_path):
     # Mark a distinct pixel in source at (58, 68) which shifts to (64, 64)
     source[68, 58] = (10, 250, 30)
 
-    doc = RetouchDocument(target.copy(), _context([source], target))
-    doc.initialize_checkpoint()
+    doc = _checkpoint_document(target, source)
     dx, dy, resp = doc.auto_align_patch(64, 64, window_size=96)
     assert abs(dx - 6) <= 1 and abs(dy - (-4)) <= 1
     assert resp > 0.2
@@ -333,17 +315,143 @@ def test_source_local_offset_and_auto_align_patch(tmp_path):
     assert doc.end_stroke() == "committed"
     assert tuple(doc.working[64, 64]) == (10, 250, 30)
 
-    path = tmp_path / "offset.ofretouch"
-    doc.save_checkpoint(path)
-    replayed = RetouchDocument(target.copy(), _context([source], target))
-    replayed.initialize_checkpoint()
-    replayed.load_checkpoint(path)
-    np.testing.assert_array_equal(replayed.working, doc.working)
+    _check_checkpoint(tmp_path / "offset.ofretouch", doc, target, source)
 
 
 # ---------------------------------------------------------------------------
 # GUI integration: Sidebar visibility, F9, Depth Map Overlay, Alt+Click, Themes
 # ---------------------------------------------------------------------------
+
+def test_canvas_quick_actions_respect_focus_and_edit_guards(qapp):
+    result = np.full((80, 100, 3), 100, dtype=np.uint8)
+    dlg = _open_dialog(qapp, [result, result + 20], result)
+    canvas = dlg.result_canvas
+    keys = (Qt.Key.Key_X, Qt.Key.Key_T, Qt.Key.Key_A)
+    opened = []
+
+    def focus_canvas(widget):
+        # Offscreen Qt has no window manager to reactivate the owner of a closed modal.
+        QApplication.setActiveWindow(dlg)
+        widget.setFocus()
+        assert qapp.focusWidget() is widget
+
+    def dismiss_action():
+        modal = qapp.activeModalWidget()
+        if modal is not None and modal is not dlg:
+            opened.append(modal.windowTitle())
+            for key in keys:
+                QTest.keyClick(modal, key)
+            modal.reject()
+
+    # Dismiss real dialogs even if a guarded key unexpectedly opens one.
+    timer = QTimer(dlg)
+    timer.timeout.connect(dismiss_action)
+    timer.start(10)
+    try:
+        dlg.activateWindow()
+        for widget in (dlg.source_canvas, canvas):
+            focus_canvas(widget)
+            QTest.keyClick(widget, Qt.Key.Key_B)
+            assert dlg.doc.tool == "source"
+            QTest.keyClick(widget, Qt.Key.Key_X)
+            assert dlg.doc.tool == "exposure"
+
+        for key, title in ((Qt.Key.Key_T, "retouch_tones_title"),
+                           (Qt.Key.Key_A, "retouch_auto_bg")):
+            focus_canvas(canvas)
+            QTest.keyClick(canvas, key)
+            assert opened[-1] == trans.t(title)
+            assert dlg.doc.tool == "exposure"
+        assert len(opened) == 2
+        opened.clear()
+
+        focus_canvas(canvas)
+        QTest.keyClick(canvas, Qt.Key.Key_E)
+        assert dlg.doc.tool == "restore"
+        QTest.keyClick(canvas, Qt.Key.Key_S)
+        assert dlg.doc.tool == "clone"
+        QTest.keyClick(canvas, Qt.Key.Key_B)
+
+        spin = dlg.num_diameter.spin
+        text = QLineEdit(dlg)
+        text.show()
+        for widget in (text, spin, spin.lineEdit()):
+            widget.setFocus()
+            focused = qapp.focusWidget()
+            assert focused in (widget, spin)
+            for key in keys:
+                QTest.keyClick(focused, key)
+            assert dlg.doc.tool == "source"
+            assert not opened
+        text.hide()
+
+        focus_canvas(canvas)
+        for key in keys:
+            for modifier in (Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.AltModifier,
+                             Qt.KeyboardModifier.MetaModifier, Qt.KeyboardModifier.ShiftModifier):
+                QTest.keyClick(canvas, key, modifier)
+            repeat = QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", True)
+            qapp.sendEvent(canvas, repeat)
+        assert dlg.doc.tool == "source"
+        assert not opened
+
+        assert dlg.begin_stroke(30, 30)
+        for key in keys:
+            QTest.keyClick(canvas, key)
+        assert dlg.doc.tool == "source"
+        assert not opened
+        dlg._cancel_stroke()
+
+        # A child modal which is not one of the workspace's tracked edit dialogs.
+        child = QDialog(dlg)
+        child.setModal(True)
+        child.show()
+        assert qapp.activeModalWidget() is child
+        for key in keys:
+            QTest.keyClick(child, key)
+        child.reject()
+        assert dlg.doc.tool == "source"
+        assert not opened
+
+        focus_canvas(canvas)
+        QTest.keyPress(canvas, Qt.Key.Key_Tab)
+        assert dlg.preview_mode == "before"
+        for key in keys:
+            QTest.keyClick(canvas, key)
+        QTest.keyRelease(canvas, Qt.Key.Key_Tab)
+        assert dlg.preview_mode is None
+        assert dlg.doc.tool == "source"
+        assert not opened
+
+        QTest.keyClick(canvas, Qt.Key.Key_X)
+        assert dlg.begin_stroke(30, 30)
+        dlg.end_stroke()
+        assert dlg.doc.is_dirty
+        dlg.close()
+        confirm = dlg._confirm_box
+        assert confirm is not None and confirm.isVisible()
+        for key in keys:
+            QTest.keyClick(confirm, key)
+        assert dlg._confirm_box is confirm
+        assert not opened
+        confirm.reject()
+        focus_canvas(canvas)
+
+        def apply_with_keyboard_attempts(*_):
+            assert dlg._applying
+            for key in keys:
+                QTest.keyClick(canvas, key)
+            return True, ""
+
+        dlg.apply_callback = apply_with_keyboard_attempts
+        assert dlg._apply(close_on_success=False)
+        assert dlg.doc.tool == "exposure"
+        assert not opened
+    finally:
+        timer.stop()
+        dlg._allow_close = True
+        dlg.close()
+
 
 def test_gui_tool_specific_sidebar_visibility_and_shortcuts(qapp, monkeypatch):
     h, w = 80, 100
@@ -420,8 +528,6 @@ def test_gui_tool_specific_sidebar_visibility_and_shortcuts(qapp, monkeypatch):
             if dlg._depth_overlay_pixmap is not None:
                 break
             QTest.qWait(10)
-        assert dlg._depth_overlay_bgr is not None
-        assert dlg._depth_overlay_qimage is not None
         assert dlg._depth_overlay_pixmap is not None
         # Overlay composites directly in paintEvent without mutating _result_display
         np.testing.assert_array_equal(dlg._result_display, before_display)
@@ -582,6 +688,96 @@ def test_depth_overlay_cached_pixmap_no_full_redraw_on_toggle(qapp, monkeypatch)
         dlg._allow_close = True
         dlg.close()
 
+def test_depth_overlay_palette_and_opacity_persist(qapp, tmp_path, monkeypatch):
+    import cv2
+    from PyQt6.QtCore import QSettings
+    from PyQt6.QtGui import QImage, QPixmap
+    from utils import settings_store
+    from utils.colormap import get_lut
+
+    ini = str(tmp_path / "retouch.ini")
+    settings = QSettings(ini, QSettings.Format.IniFormat)
+    monkeypatch.setattr(settings_store, "_settings_singleton", settings)
+    result = np.full((64, 80, 3), 120, dtype=np.uint8)
+    frames = [np.full_like(result, value) for value in (60, 180)]
+    rendered = {
+        "index": np.tile(np.linspace(0, 1, 80, dtype=np.float32), (64, 1)),
+        "valid_rect": (0, 0, 80, 64),
+        "reverse_order": False,
+        "parameters": {},
+        "frame_count": 2,
+        "method": "openfocus_b",
+        "roi_rect": None,
+    }
+    dlg = _open_dialog(qapp, frames, result, rendered_depth=rendered)
+    try:
+        assert not dlg.depth_overlay_controls.isVisible()
+        indices, _, valid = dlg.doc.overlay_depth_index()
+        levels = np.clip(indices * 255.0, 0, 255).astype(np.uint8)
+        default = cv2.cvtColor(cv2.applyColorMap(levels, cv2.COLORMAP_TURBO), cv2.COLOR_BGR2RGBA)
+        default[..., 3] = 115 if valid is None else np.where(valid, 115, 0)
+        legacy = QImage(default.data, 80, 64, 320, QImage.Format.Format_RGBA8888)
+
+        dlg.chk_depth_map.setChecked(True)
+        assert dlg.depth_overlay_controls.isVisible()
+        # Cached overlay pixmap stores full-opacity color+mask; depth_opacity is applied in paintEvent.
+        full_alpha = cv2.cvtColor(cv2.applyColorMap(levels, cv2.COLORMAP_TURBO), cv2.COLOR_BGR2RGBA)
+        full_alpha[..., 3] = 255 if valid is None else np.where(valid, 255, 0)
+        expected_pixmap = QImage(full_alpha.data, 80, 64, 320, QImage.Format.Format_RGBA8888)
+        assert dlg._depth_overlay_pixmap.toImage() == QPixmap.fromImage(expected_pixmap.copy()).toImage()
+        assert dlg.depth_colormap.itemText(dlg.depth_colormap.findData("turbo")) == "Turbo"
+        assert not dlg.depth_colormap.itemIcon(0).isNull()
+
+        first = dlg._depth_overlay_pixmap.cacheKey()
+        monkeypatch.setattr(dlg.doc, "overlay_depth_index", lambda: pytest.fail("Recomputed depth indices"))
+        # Changing opacity alone must NOT rebuild the cached colormap QPixmap.
+        dlg.depth_opacity.setValue(80)
+        QTest.qWait(40)
+        assert dlg._depth_overlay_pixmap.cacheKey() == first
+
+        # Changing colormap DOES rebuild the cached pixmap with the new LUT.
+        dlg.depth_colormap.setCurrentIndex(dlg.depth_colormap.findData("viridis"))
+        dlg.depth_opacity.setValue(100)
+        for _ in range(100):
+            if dlg._depth_overlay_pixmap.cacheKey() != first:
+                break
+            QTest.qWait(10)
+        color = dlg._depth_overlay_pixmap.toImage().pixelColor(60, 30)
+        assert color.getRgb() == (*map(int, get_lut("viridis")[levels[30, 60]][::-1]), 255)
+        dlg.chk_depth_map.setChecked(False)
+        assert not dlg.depth_overlay_controls.isVisible()
+
+        # _AutoBackgroundDialog keeps static guidance in tooltip + help target instead of an inline essay.
+        from dialogs.retouch import _AutoBackgroundDialog
+        from locales import trans
+        bg_dlg = _AutoBackgroundDialog(dlg.doc, dlg)
+        try:
+            assert bg_dlg.property("helpTopic") == "retouch_overlays"
+            assert trans.t("retouch_auto_bg_suitable") in bg_dlg.toolTip()
+            from PyQt6.QtWidgets import QLabel
+            inline_texts = [lbl.text() for lbl in bg_dlg.findChildren(QLabel)]
+            assert trans.t("retouch_auto_bg_suitable") not in inline_texts
+        finally:
+            bg_dlg.close()
+            bg_dlg.deleteLater()
+    finally:
+        dlg._allow_close = True
+        dlg.close()
+
+    settings.sync()
+    monkeypatch.setattr(settings_store, "_settings_singleton", QSettings(ini, QSettings.Format.IniFormat))
+    reopened = _open_dialog(qapp, frames, result, rendered_depth=rendered)
+    try:
+        assert not reopened.depth_overlay_controls.isVisible()
+        reopened.chk_depth_map.setChecked(True)
+        assert reopened.depth_colormap.currentData() == "viridis"
+        assert reopened.depth_opacity.value() == 100
+        assert reopened._depth_overlay_pixmap.toImage().pixelColor(60, 30) == color
+    finally:
+        reopened._allow_close = True
+        reopened.close()
+
+
 
 def test_45mp_16bit_macro_dab_latency_under_4ms():
     """Verify 45MP 16-bit retouching stays well below the 4ms/dab 120Hz+ budget."""
@@ -647,7 +843,7 @@ def test_retouch_macro_tools_render_in_all_themes(qapp, theme):
     try:
         dlg.chk_depth_map.setChecked(True)
         qapp.processEvents()
-        assert dlg._depth_overlay_bgr is not None
+        assert dlg._depth_overlay_pixmap is not None
         pix = dlg.grab()
         assert not pix.isNull() and pix.width() > 0 and pix.height() > 0
     finally:

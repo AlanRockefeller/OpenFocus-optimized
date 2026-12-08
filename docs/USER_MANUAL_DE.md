@@ -116,7 +116,7 @@ Nach der Installation starten Sie OpenFocus so:
 2. **macOS**: `OpenFocus.app` aus dem Ordner „Programme“ öffnen
 3. **Python-Quellcode**: `pip install -r requirements.txt` ausführen und anschließend `python main.py` in der aktivierten Umgebung starten
 
-Der erste Start öffnet den Willkommensdialog, in dem Sie das Design wählen und den mitgelieferten Demo-Stapel laden können. Ein frisches Profil verwendet standardmäßig das helle Design; die Auswahl wird gespeichert.
+Der erste Start öffnet den Willkommensdialog, in dem Sie das Design wählen und den Demo-Stack laden können. Ein frisches Profil verwendet standardmäßig das helle Design; die Auswahl wird gespeichert.
 
 ### Schnellstart-Ablauf
 
@@ -166,7 +166,9 @@ Die Menüleiste am oberen Rand bietet Zugriff auf alle Funktionen:
 - **Einstellungen**: Erweiterte Einstellungen (Allgemein, Fusion, Registrierung, Start und Updates), GPU-Beschleunigung, Design und Sprache
 - **Hilfe**: Schnellstart, Feedback senden (Diagnose und Protokolle), Kontakt und Update-Prüfung
 
-**Werkzeuge → Bilder zusammenfügen…** öffnet einen separaten Arbeitsbereich für bereits fusionierte Mikroskopbereiche und Kamerapanoramen; der aktuelle Stapel bleibt unverändert. Die Registerkarte **Projektassistent** bündelt Import, Ausrichtung und Kontrollpunkte, **Quellbilder** enthält Liste, Raster und manuelle Platzierung, **Panoramaeditor** enthält Naht-, Überblendungs-, Belichtungs-/Farb-, Ausgabe-, Projektions-, Kamera- und HDR-Einstellungen sowie Vorschau-Überlagerungen. Mit **Dateien hinzufügen…**, **Ordner öffnen** oder **Ergebnisse hinzufügen…** kopieren Sie ausgewählte Ergebnisse der aktuellen Sitzung, oder Sie ziehen Dateien bzw. Ordner auf Liste oder Leinwand. Der Ordnerimport umfasst nur unterstützte Dateien direkt im Ordner, keine Unterordner. Importe folgen der natürlichen Dateinamenreihenfolge, ignorieren doppelte Pfade und fügen jede Seite mehrseitiger TIFFs als eigenes Bild hinzu. Ein ausgewähltes Bild lässt sich mit Entf oder Rücktaste aus dem Arbeitsbereich entfernen, ohne die Datei zu löschen.
+Die Bildzusammenfügung ist standardmäßig deaktiviert. Wählen Sie **Einstellungen → Erweiterte Einstellungen… → Allgemein → Experimentelle Funktionen aktivieren** und bestätigen Sie mit **OK**.
+
+**Werkzeuge → Bilder zusammenfügen (experimentell)** öffnet einen separaten Arbeitsbereich für bereits fusionierte Mikroskopbereiche und Kamerapanoramen; der aktuelle Stapel bleibt unverändert. Die Registerkarte **Projektassistent** bündelt Import, Ausrichtung und Kontrollpunkte, **Quellbilder** enthält Liste, Raster und manuelle Platzierung, **Panoramaeditor** enthält Naht-, Überblendungs-, Belichtungs-/Farb-, Ausgabe-, Projektions-, Kamera- und HDR-Einstellungen sowie Vorschau-Überlagerungen. Mit **Dateien hinzufügen…**, **Ordner öffnen** oder **Ergebnisse hinzufügen…** kopieren Sie ausgewählte Ergebnisse der aktuellen Sitzung, oder Sie ziehen Dateien bzw. Ordner auf Liste oder Leinwand. Der Ordnerimport umfasst nur unterstützte Dateien direkt im Ordner, keine Unterordner. Importe folgen der natürlichen Dateinamenreihenfolge, ignorieren doppelte Pfade und fügen jede Seite mehrseitiger TIFFs als eigenes Bild hinzu. Ein ausgewähltes Bild lässt sich mit Entf oder Rücktaste aus dem Arbeitsbereich entfernen, ohne die Datei zu löschen.
 
 **Automatisch ausrichten** sucht gemeinsame Merkmale auf begrenzten Miniaturbildern (maskierte und transparente Pixel werden ignoriert) und passt jede verbundene Überlappung an. Der Planarmodus schätzt Drehung, Skalierung und Verschiebung; der Panoramamodus passt zusätzlich Kamera- und Objektivmodell an. Bilder ohne genügend gemeinsame Merkmale bleiben als nicht zugeordnet markiert. Im Planarmodus: Ziehen Sie sie oder geben Sie X/Y in Pixeln, Skalierung in Prozent und Drehung in Grad ein, auch aus bekannten Objektträgerkoordinaten. Bildinhalt kann die Lage eines merkmalslosen, nicht überlappenden Bereichs nicht ableiten, und automatische Zuordnung ist keine physikalische Kalibrierung. Für ein bekanntes Objektträger-Raster legen Sie Zeilen, Spalten, Aufnahmereihenfolge, Richtung, Startecke und geschätzte Überlappung fest und drücken **Rasterpositionen anwenden**. Die Zellenzahl muss der Bildzahl entsprechen, und die Rasterplatzierung gilt nur im Planarmodus. Änderungen an den Bedienelementen lassen die aktuellen Positionen bis zum Anwenden unberührt; Anwenden ersetzt sie und löscht Zuordnungsverbindungen. Prüfen Sie jede Überlappung und passen Sie X/Y, Skalierung und Drehung vor dem Speichern an.
 
@@ -220,7 +222,7 @@ Eine Verarbeitungsvorlage enthält Einstellungen, niemals Quellpfade. **Datei �
 
 ### Demo-Stack
 
-Der Willkommensdialog bietet **Demo-Stack laden**: sechs mitgelieferte Beispielfotos aus einem echten Fokus-Stack, damit der komplette Ablauf sofort ohne eigene Bilder ausprobiert werden kann. Auch praktisch, um eine Installation zu prüfen.
+**Demo-Stack laden** lädt beim ersten Mal 29 Fotos einer Fokusreihe mit 2048 × 1536 Pixeln herunter. Danach stehen die Bilder auch offline zur Verfügung.
 
 ### Schärfekurve
 
@@ -315,7 +317,7 @@ Klicken Sie unter der Kopfzeile der Quellenliste auf **Bilder prüfen**, um bena
 - **Hinein-/Herauszoomen**: Mausrad über Quelle oder Ergebnis, auch mit gedrückter `Ctrl`-Taste
 - **Lupe**: linke Maustaste gedrückt halten; das Mausrad ändert die Vergrößerung, `Ctrl` + Mausrad die Größe des Quadrats. Beide Bereiche merken sich ihre Größe getrennt
 - **An Fenster anpassen**: mit der mittleren Maustaste klicken
-- **Verschieben**: mit der rechten Maustaste ziehen oder die Leertaste halten und mit links ziehen
+- Zum **Verschieben** beider Bilder die Leertaste halten und mit der linken Maustaste ziehen. Das Quellbild lässt sich auch mit der rechten Maustaste verschieben. Ein Rechtsklick auf das Ergebnis öffnet dessen Menü.
 
 Bei großen Quellbildern beginnt die Lupe bei nativen 100 %; die Prozentangabe beschreibt Gerätepixel pro Originalpixel. Die Hauptansicht erreicht 800 %. JPEG- und RAW-Stapel öffnen mit begrenzten Vorschauen, sofern verfügbar. Für genauere Prüfung lädt ein Hintergrundthread die Originalpixel und übergibt nur den sichtbaren Bereich an die Ansicht. Das ausgewählte Original bleibt für weitere Prüfungen erhalten; Wechseln oder Leeren gibt es frei. Die erste Originaldekodierung benötigt weiterhin genügend RAM und kann länger dauern als das Öffnen der Vorschau.
 

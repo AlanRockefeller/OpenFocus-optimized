@@ -21,9 +21,26 @@ from core.html_3d_export import (
     build_html_3d_viewer,
     encode_heightfield_png_data_uri,
     encode_lut_hex,
+    estimate_html_3d_size,
     export_html_3d,
 )
 from core.stereo_3d_export import LightingSettings, RENDER_MODES
+
+
+def _extract_data(html_text: str) -> dict:
+    m = re.search(r"const DATA = (\{.*?\});", html_text)
+    assert m is not None
+    return json.loads(m.group(1).replace("<\\/", "</"))
+
+
+def _assert_valid_js(html_text: str) -> None:
+    node_exe = shutil.which("node")
+    if node_exe is None:
+        return
+    m = re.search(r"<script>\n(.*?)\n</script>", html_text, re.DOTALL)
+    assert m is not None
+    res = subprocess.run([node_exe, "--check", "-"], input=m.group(1), text=True, capture_output=True, timeout=10)
+    assert res.returncode == 0, f"Generated JS syntax error:\n{res.stderr}"
 
 
 def _surface(h: int = 120, w: int = 160, with_nans: bool = False):
@@ -104,20 +121,7 @@ def test_build_html_3d_viewer_offline_xss_safe_and_valid_js():
     assert "<\\/script>" in html_text
     assert "data:image/png;base64," in html_text
     assert "data:image/webp;base64," in html_text
-
-    # Validate generated inline JS syntax with Node when present in PATH.
-    node_exe = shutil.which("node")
-    if node_exe is not None:
-        m = re.search(r"<script>\n(.*?)\n</script>", html_text, re.DOTALL)
-        assert m is not None
-        res = subprocess.run(
-            [node_exe, "--check", "-"],
-            input=m.group(1),
-            text=True,
-            capture_output=True,
-            timeout=10,
-        )
-        assert res.returncode == 0, f"Generated JS syntax error:\n{res.stderr}"
+    _assert_valid_js(html_text)
 
 
 @pytest.mark.parametrize("mode", RENDER_MODES)
@@ -132,9 +136,7 @@ def test_html_3d_supports_all_modes_motions_and_no_texture(mode, motion):
         theme="auto",
     )
     html_text, _ = build_html_3d_viewer(z, None, options=opts)
-    m = re.search(r"const DATA = (\{.*?\});", html_text)
-    assert m is not None
-    payload = json.loads(m.group(1).replace("<\\/", "</"))
+    payload = _extract_data(html_text)
     assert payload["hasTexture"] is False
     expected_mode = "shaded_clay" if mode in ("textured", "textured_wireframe") else mode
     assert payload["mode"] == expected_mode
@@ -171,6 +173,51 @@ def test_export_html_3d_atomic_guards_and_cancellation(tmp_path):
         )
     assert not cancel_target.exists()
     assert not list(tmp_path.glob(".openfocus-html3d-*"))
+
+
+@pytest.mark.parametrize("with_texture", [False, True])
+def test_html_3d_estimate_matches_small_published_file(tmp_path, with_texture):
+    z, tex = _surface(120, 160, with_nans=True)
+    texture = tex if with_texture else None
+    options = Html3DOptions(max_grid_size=96, title="交互式深度图", language="zh")
+    grid_w, grid_h, estimated = estimate_html_3d_size(z, texture, options=options)
+    path = tmp_path / "viewer.html"
+    stats = export_html_3d(str(path), z, texture, options=options)
+
+    assert (grid_w, grid_h) == (96, 72)
+    assert (grid_w, grid_h) == (stats["grid_w"], stats["grid_h"])
+    assert estimated == stats["html_bytes"] == path.stat().st_size
+
+
+def test_html_3d_estimate_samples_large_texture_at_output_scale():
+    z, _ = _surface(with_nans=True)
+    texture = np.random.default_rng(85).integers(0, 256, (1200, 1800, 3), dtype=np.uint8)
+    options = Html3DOptions(max_texture_width=0, image_format="jpeg", quality=80)
+    _, _, estimated = estimate_html_3d_size(z, texture, options=options)
+    _, stats = build_html_3d_viewer(z, texture, options=options)
+
+    assert estimated == pytest.approx(stats["html_bytes"], rel=0.10)
+
+
+def test_html_3d_estimate_memory_failure_falls_back_to_grid(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QPushButton
+    from dialogs import html_3d_export
+    from tests.test_depth_dialog import _wait
+
+    def fail_estimate(*args, **kwargs):
+        raise MemoryError('texture encoding exceeded memory')
+
+    monkeypatch.setattr(html_3d_export, 'estimate_html_3d_size', fail_estimate)
+    height, texture = _surface(48, 64)
+    dialog = html_3d_export.Html3DExportDialog(height=height, texture=texture)
+    try:
+        dialog.show()
+        _wait(qapp, lambda: '64 × 48' in dialog.lbl_mesh_estimate.text(), timeout=3000)
+        assert '≈' not in dialog.lbl_mesh_estimate.text()
+        assert dialog.findChild(QPushButton, 'primaryButton').isEnabled()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
 
 
 def test_html_3d_export_performance_and_compact_size():
@@ -252,9 +299,15 @@ def test_html_3d_dialog_and_depthmap_integration(qapp, tmp_path, monkeypatch):
         _wait(qapp, lambda: dialog._visual_ready_revision == dialog._visual_revision)
         assert dialog.btn_export_html_3d.isEnabled()
         assert dialog.btn_save_html_3d.isEnabled()
+        dialog.surface.set_camera_state(-25.0, 118.0, 1.25, (0.12, -0.08))
         dialog.btn_export_html_3d.click()
         _wait(qapp, lambda: dialog._export_worker is None)
         assert out_html.exists() and out_html.stat().st_size > 2000
+        match = re.search(r"const DATA = (\{.*?\});", out_html.read_text(encoding="utf-8"))
+        assert match is not None
+        camera = json.loads(match.group(1))
+        assert (camera["yaw"], camera["pitch"], camera["zoom"]) == (-25.0, 118.0, 1.25)
+        assert camera["pan"] == [0.12, -0.08]
     finally:
         dialog.reject()
         _wait(qapp, lambda: not dm._ORPHAN_WORKERS)
@@ -288,19 +341,68 @@ def test_html_3d_viewer_defaults_to_app_language_and_embeds_12_lang_switcher(qap
         dlg.deleteLater()
 
     html_text, _ = build_html_3d_viewer(z, tex, options=Html3DOptions(max_grid_size=64, language="ja_JP"))
-    assert '<html lang="ja">' in html_text
-    assert 'id="selLang"' in html_text
-    m = re.search(r"const DATA = (\{.*?\});", html_text)
-    assert m is not None
-    payload = json.loads(m.group(1).replace("<\\/", "</"))
+    assert '<html lang="ja">' in html_text and 'id="selLang"' in html_text
+    payload = _extract_data(html_text)
     assert payload["lang"] == "ja"
     assert set(payload["langNames"]) == set(SUPPORTED_VIEWER_LANGS)
     assert set(payload["i18n"]) == set(SUPPORTED_VIEWER_LANGS)
     assert payload["i18n"]["zh"]["surfSec"] == HTML_3D_VIEWER_I18N["zh"]["surfSec"]
+    _assert_valid_js(html_text)
 
-    node_exe = shutil.which("node")
-    if node_exe is not None:
-        ms = re.search(r"<script>\n(.*?)\n</script>", html_text, re.DOTALL)
-        assert ms is not None
-        res = subprocess.run([node_exe, "--check", "-"], input=ms.group(1), text=True, capture_output=True, timeout=10)
-        assert res.returncode == 0, res.stderr
+
+def test_html_3d_estimate_supports_cancellation_independent_caching_and_help(qapp, monkeypatch):
+    from core import html_3d_export as exporter
+    from dialogs import html_3d_export as dlg_mod
+
+    z, tex = _surface(120, 160)
+    with pytest.raises(Html3DExportCancelled):
+        estimate_html_3d_size(z, tex, should_cancel=lambda: True)
+
+    height_calls = 0
+    tex_calls = 0
+    orig_height = exporter.encode_heightfield_png_data_uri
+    orig_tex = exporter._estimate_texture_uri_bytes
+
+    def track_height(*args, **kwargs):
+        nonlocal height_calls
+        height_calls += 1
+        return orig_height(*args, **kwargs)
+
+    def track_tex(*args, **kwargs):
+        nonlocal tex_calls
+        tex_calls += 1
+        return orig_tex(*args, **kwargs)
+
+    monkeypatch.setattr(exporter, "encode_heightfield_png_data_uri", track_height)
+    monkeypatch.setattr(exporter, "_estimate_texture_uri_bytes", track_tex)
+
+    cache = {}
+    opts_base = Html3DOptions(max_grid_size=96, max_texture_width=128, quality=84, image_format="webp")
+    opts_tex = Html3DOptions(max_grid_size=96, max_texture_width=128, quality=92, image_format="webp")
+    opts_grid = Html3DOptions(max_grid_size=64, max_texture_width=128, quality=92, image_format="webp")
+    opts_meta = Html3DOptions(max_grid_size=64, max_texture_width=128, quality=92, image_format="webp",
+                              title="Renamed Model", show_footer=False)
+
+    estimate_html_3d_size(z, tex, options=opts_base, cache=cache)
+    assert (height_calls, tex_calls) == (1, 1)
+
+    # Texture change must reuse cached heightfield bytes.
+    estimate_html_3d_size(z, tex, options=opts_tex, cache=cache)
+    assert (height_calls, tex_calls) == (1, 2)
+
+    # Grid change must reuse cached texture bytes.
+    estimate_html_3d_size(z, tex, options=opts_grid, cache=cache)
+    assert (height_calls, tex_calls) == (2, 2)
+
+    # Metadata change must reuse both caches.
+    gw, gh, est = estimate_html_3d_size(z, tex, options=opts_meta, cache=cache)
+    assert (height_calls, tex_calls) == (2, 2)
+    assert (gw, gh, est) == estimate_html_3d_size(z, tex, options=opts_meta)
+
+    dlg = dlg_mod.Html3DExportDialog(source_shape=(120, 160), has_texture=True)
+    try:
+        assert dlg.property("helpTopic") == "depth_export"
+        assert not hasattr(dlg_mod, "_ESTIMATE_POOL")
+    finally:
+        dlg.close()
+        dlg.deleteLater()

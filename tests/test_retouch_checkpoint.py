@@ -86,11 +86,16 @@ def test_checkpoint_roundtrip_undo_redo_and_branch(tmp_path, dtype):
     np.testing.assert_array_equal(original_again.working, current)
 
 
-def test_changed_source_and_cancel_never_modify_current_document(tmp_path):
-    source = document(np.uint16)
-    stroke(source, 'source', 0, [(10, 10), (20, 20)])
+def _edited_checkpoint(tmp_path, dtype):
+    doc = document(dtype)
+    stroke(doc, 'source', 0, [(10, 10), (20, 20)])
     path = tmp_path / 'history.ofretouch'
-    source.save_checkpoint(path)
+    doc.save_checkpoint(path)
+    return doc, path
+
+
+def test_changed_source_and_cancel_never_modify_current_document(tmp_path):
+    _, path = _edited_checkpoint(tmp_path, np.uint16)
     target = document(np.uint16)
     stroke(target, 'source', 1, [(5, 5), (6, 6)])
     before = target.working.copy()
@@ -106,10 +111,7 @@ def test_changed_source_and_cancel_never_modify_current_document(tmp_path):
 
 
 def test_geometry_and_malformed_operation_are_rejected_without_edits(tmp_path):
-    source = document(np.uint8)
-    stroke(source, 'source', 0, [(10, 10), (20, 20)])
-    path = tmp_path / 'history.ofretouch'
-    source.save_checkpoint(path)
+    _, path = _edited_checkpoint(tmp_path, np.uint8)
     target = document(np.uint8)
     target.frames[0].offset_x = 1
     with pytest.raises(ValueError):
@@ -122,6 +124,55 @@ def test_geometry_and_malformed_operation_are_rejected_without_edits(tmp_path):
     with pytest.raises(ValueError):
         target.load_checkpoint(path)
     np.testing.assert_array_equal(target.working, target.base)
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_legacy_checkpoint_requires_identical_pixels_and_mask_when_coverage_is_added(tmp_path, snapshot):
+    from dataclasses import replace
+
+    from core import registration
+    from core.source_coverage import SourceCoverage
+    from core.source_frames import process_frame
+    from utils.retouch_checkpoint import _save_checkpoint, checkpoint_summary
+
+    height, width = 24, 32
+    pixels = np.full((height, width, 3), 90, np.uint8)
+    base = np.full_like(pixels, 190)
+    fingerprint = registration._perspective_source(pixels, pixels, None)
+    warp = registration.PerspectiveWarp(
+        fingerprint, (1., 0., 4., 0., 1., 0., 0., 0., 1.), '<f8', (width, height),
+    )
+    context = build_render_context([process_frame(pixels, warp)], base, aligned=True)
+    frame, = context.frames
+
+    def make_doc(coverage):
+        doc = RetouchDocument(base, replace(context, frames=(replace(frame, coverage=coverage),)))
+        doc.initialize_checkpoint()
+        return doc
+
+    old, current = make_doc(None), make_doc(frame.coverage)
+    stroke(old, 'source', 0, [(10, 10), (12, 10)])
+    legacy_path = tmp_path / 'legacy.ofretouch'
+    _save_checkpoint(old, legacy_path, None, project_snapshot=snapshot)
+    np.testing.assert_array_equal(current.mask_for(0), old.mask_for(0))
+    assert checkpoint_summary(current, legacy_path)[0][-1]
+    current.load_checkpoint(legacy_path)
+    np.testing.assert_array_equal(current.result(), old.result())
+
+    def reject(doc, checkpoint):
+        assert not checkpoint_summary(doc, checkpoint)[0][-1]
+        with pytest.raises(ValueError, match='source geometry do not match'):
+            doc.load_checkpoint(checkpoint)
+        np.testing.assert_array_equal(doc.result(), base)
+
+    different_mask = make_doc(SourceCoverage((('translation', width, height, (5., 0.)),)))
+    reject(different_mask, legacy_path)
+
+    current_path = tmp_path / 'current.ofretouch'
+    _save_checkpoint(current, current_path, None, project_snapshot=snapshot)
+    different_geometry = make_doc(SourceCoverage((('translation', width, height, (4., 0.)),)))
+    np.testing.assert_array_equal(different_geometry.mask_for(0), current.mask_for(0))
+    reject(different_geometry, current_path)
 
 
 def test_aligned_mask_offset_restore_all_and_evicted_history(tmp_path):
@@ -250,10 +301,7 @@ def test_save_rejects_history_that_does_not_match_replay(tmp_path):
 def test_low_memory_preserves_checkpoint_and_current_edits(tmp_path, monkeypatch):
     from core import resource_policy
 
-    doc = document(np.uint16)
-    stroke(doc, 'source', 0, [(10, 10), (20, 20)])
-    path = tmp_path / 'history.ofretouch'
-    doc.save_checkpoint(path)
+    doc, path = _edited_checkpoint(tmp_path, np.uint16)
     saved = path.read_bytes()
     before = doc.working.copy()
     snapshot = resource_policy.ResourceSnapshot(
@@ -272,16 +320,20 @@ def test_low_memory_preserves_checkpoint_and_current_edits(tmp_path, monkeypatch
     assert doc.can_undo
 
 
-def test_legacy_empty_stroke_retains_its_history_through_migration(tmp_path):
+def _legacy_record(doc, operation):
     from utils.retouch_checkpoint import provenance
 
+    return {'version': 1, **provenance(doc), 'operations': [operation],
+            'cursor': 1, 'undo_count': 1, 'redo_count': 0,
+            'max_strokes': 100, 'max_bytes': doc.history.max_bytes}
+
+
+def test_legacy_empty_stroke_retains_its_history_through_migration(tmp_path):
     doc = document(np.uint16)
     operation = {'type': 'stroke', 'frame': 0, 'tool': 'restore',
                  'diameter': 9, 'hardness': 0.6, 'opacity': 0.7,
                  'exposure': 0.5, 'points': [[10, 10], [12, 12]]}
-    record = {'version': 1, **provenance(doc), 'operations': [operation],
-              'cursor': 1, 'undo_count': 1, 'redo_count': 0,
-              'max_strokes': 100, 'max_bytes': doc.history.max_bytes}
+    record = _legacy_record(doc, operation)
     path = tmp_path / 'legacy-empty.ofretouch'
     path.write_text(json.dumps(record), encoding='utf-8')
     doc.load_checkpoint(path)
@@ -378,13 +430,9 @@ def test_extended_tones_undo_replay_and_cancel(tmp_path):
 
 
 def test_legacy_tone_checkpoint_and_invalid_new_fields(tmp_path):
-    from utils.retouch_checkpoint import provenance
-
     doc = document(np.uint8)
     operation = {'type': 'tones', 'exposure': .3, 'contrast': -.2}
-    record = {'version': 1, **provenance(doc), 'operations': [operation],
-              'cursor': 1, 'undo_count': 1, 'redo_count': 0,
-              'max_strokes': 100, 'max_bytes': doc.history.max_bytes}
+    record = _legacy_record(doc, operation)
     path = tmp_path / 'legacy.json'
     path.write_text(json.dumps(record), encoding='utf-8')
     doc.load_checkpoint(path)

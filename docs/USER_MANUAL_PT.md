@@ -87,7 +87,7 @@ Após a instalação, inicie o OpenFocus de uma destas formas:
 3. **Linux (x86-64)**: extraia o arquivo desktop e execute `OpenFocus/OpenFocus` na pasta extraída
 4. **Código-fonte Python**: execute `pip install -r requirements.txt` e depois `python main.py` no ambiente ativado
 
-A primeira inicialização abre a janela de boas-vindas, onde você pode escolher o tema e carregar a pilha de demonstração incluída. Um perfil novo usa o tema claro por padrão; a escolha é lembrada.
+A primeira inicialização abre a janela de boas-vindas, onde você pode escolher o tema e carregar a pilha de demonstração. Um perfil novo usa o tema claro por padrão; a escolha é lembrada.
 
 ### Fluxo de início rápido
 
@@ -136,7 +136,9 @@ A barra de menus superior dá acesso a todas as funções:
 - **Configurações**: configurações avançadas (Geral, Fusão, Registro, Início e atualizações), aceleração por GPU, tema e idioma
 - **Ajuda**: Enviar comentários (diagnóstico e logs), contato e verificação de atualizações
 
-**Ferramentas → Unir imagens…** abre um espaço de trabalho separado para regiões de microscópio já fundidas e panoramas de câmera; ele não altera a pilha atual. A aba **Assistente de projeto** reúne importação, alinhamento e pontos de controle; **Imagens de origem** contém a lista, a grade e a colocação manual; **Editor de panorama** contém ajustes de emendas, mesclagem, exposição/cor, saída, projeção, câmera e HDR, além das sobreposições da prévia. Use **Adicionar arquivos…**, **Abrir pasta** ou **Adicionar resultados…** para copiar resultados escolhidos da sessão atual, ou arraste arquivos ou pastas para a lista ou a tela. A importação de pasta inclui apenas os arquivos compatíveis diretamente dentro dela, sem subpastas. As importações seguem a ordem natural do nome, ignoram caminhos duplicados e adicionam cada página de um TIFF multipágina como imagem separada. Selecione uma imagem e pressione Delete ou Backspace para removê-la do espaço de trabalho sem apagar o arquivo.
+A união de imagens fica desativada por padrão. Selecione **Configurações → Configurações avançadas… → Geral → Ativar recursos experimentais** e clique em **OK**.
+
+**Ferramentas → Unir imagens (experimental)** abre um espaço de trabalho separado para regiões de microscópio já fundidas e panoramas de câmera; ele não altera a pilha atual. A aba **Assistente de projeto** reúne importação, alinhamento e pontos de controle; **Imagens de origem** contém a lista, a grade e a colocação manual; **Editor de panorama** contém ajustes de emendas, mesclagem, exposição/cor, saída, projeção, câmera e HDR, além das sobreposições da prévia. Use **Adicionar arquivos…**, **Abrir pasta** ou **Adicionar resultados…** para copiar resultados escolhidos da sessão atual, ou arraste arquivos ou pastas para a lista ou a tela. A importação de pasta inclui apenas os arquivos compatíveis diretamente dentro dela, sem subpastas. As importações seguem a ordem natural do nome, ignoram caminhos duplicados e adicionam cada página de um TIFF multipágina como imagem separada. Selecione uma imagem e pressione Delete ou Backspace para removê-la do espaço de trabalho sem apagar o arquivo.
 
 **Alinhar automaticamente** busca características compartilhadas em miniaturas limitadas, ignorando pixels mascarados e transparentes, e ajusta cada sobreposição conectada. O modo plano estima rotação, escala e translação; o modo panorama também ajusta o modelo de câmera e lente. Imagens sem características comuns suficientes permanecem marcadas como não correspondidas. No modo plano, arraste-as ou informe X/Y em pixels, escala em porcentagem e rotação em graus, incluindo coordenadas derivadas de uma platina conhecida. O conteúdo da imagem não permite inferir a posição de uma região sem detalhes e sem sobreposição, e a correspondência automática não é uma calibração física. Para uma grade de platina declarada, defina linhas, colunas, ordem de captura, direção, canto inicial e sobreposição estimada, e pressione **Aplicar posições da grade**. A contagem de células deve igualar a de imagens e a grade só se aplica ao modo plano. Alterar os controles não move as posições atuais até Aplicar, que as substitui e apaga as conexões de correspondência. Confira todas as sobreposições e ajuste X/Y, escala e rotação antes de salvar.
 
@@ -192,7 +194,7 @@ Um modelo de processamento contém configurações, nunca caminhos de origem. **
 
 ### Pilha de demonstração
 
-A janela de boas-vindas oferece **Carregar pilha de demonstração**: seis fotos de exemplo incluídas, de uma pilha de foco real, para testar imediatamente o fluxo completo sem imagens próprias. Também é útil para verificar uma instalação.
+**Carregar pilha de demonstração** baixa 29 fotos de uma sequência de foco a 2048 × 1536 no primeiro uso. Depois, as fotos ficam disponíveis offline.
 
 ### Curva de nitidez
 
@@ -284,7 +286,7 @@ Clique em **Revisar quadros** abaixo do cabeçalho da lista de origem para encon
 - **Aumentar/Diminuir zoom**: roda sobre a origem ou o resultado, também com `Ctrl` pressionado
 - **Lupa**: mantenha o botão esquerdo pressionado; a roda muda a ampliação e `Ctrl` + roda muda o tamanho do quadrado. Cada painel memoriza seu tamanho
 - **Ajustar à janela**: clique com o botão central
-- **Deslocar**: arraste com o botão direito ou mantenha Espaço e arraste com o esquerdo
+- Para **deslocar** qualquer uma das imagens, segure a barra de espaço e arraste com o botão esquerdo. A imagem de origem também pode ser arrastada com o botão direito. Clique com o botão direito na imagem do resultado para abrir o menu.
 
 Em originais grandes, a lupa começa em 100% nativo; a porcentagem indica pixels do dispositivo por pixel original. A visualização principal chega a 800%. Pilhas JPEG e RAW abrem com prévias limitadas quando disponíveis. Para examinar detalhes, uma tarefa em segundo plano carrega os pixels originais e entrega apenas a região visível. O original selecionado permanece disponível para novas inspeções; trocar ou limpar a origem o libera. A primeira decodificação ainda exige RAM suficiente e pode demorar mais que abrir a prévia.
 

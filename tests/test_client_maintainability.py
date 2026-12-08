@@ -12,7 +12,7 @@ pytest.importorskip("PyQt6")
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction
-from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QMessageBox, QSlider, QWidget
+from PyQt6.QtWidgets import QLabel, QListWidget, QListWidgetItem, QMessageBox, QSlider, QWidget
 
 from controllers.export_manager import ExportManager, _window_unavailable
 from controllers.output_manager import OutputManager, OutputRecord
@@ -372,6 +372,8 @@ def test_output_manager_atomic_publish_rollback_and_multidelete_wipe_sync(qapp, 
     window.output_label = SimpleNamespace(setText=lambda *_: None)
     window.lbl_result_img = FakeView()
     window.result_control_bar = SimpleNamespace(setVisible=lambda *_: None)
+    window.lbl_result_info = QLabel(window)
+    window.result_slider = QWidget(window)
     window.fusion_results = []
     window.fusion_result = None
     window.wipe_active = True
@@ -456,13 +458,14 @@ def test_render_process_shared_helpers_preserve_stack_and_poll_idle(monkeypatch)
         def close(self):
             self.closed = True
 
-    # _render_child still appears at stack[0] on setup error.
     conn = FakeConn()
     render_process._render_child(conn, Event(), ValueError("bad request"), None, None, "en")
     assert conn.closed
-    assert conn.sent and conn.sent[-1][0] == "error"
-    details = conn.sent[-1][4]
-    assert details["error"]["stack"][0]["function"] == "_render_child"
+    kind, _, _, (_, origin, _), details = conn.sent[-1]
+    assert kind == "error" and origin == "child_setup_or_transfer"
+    error = details["error"]
+    assert error["kind"] == "TypeError"
+    assert any(frame["file"] == "render_process.py" and frame["line"] > 0 for frame in error["stack"])
 
     # _poll_child_exchange stops cleanly on ('idle',) when stop_on_idle=True.
     worker = render_process.RenderProcessWorker(

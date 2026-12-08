@@ -73,17 +73,10 @@ def _probe_with_controlled_capture(path, dimensions):
 
 def test_closing_scale_prompt_cancels_blocked_video_probe(qapp, tmp_path, monkeypatch):
     import threading
-    import time
     from multiprocessing import active_children
-    from PyQt6.QtTest import QTest
     from core import video_import
     from dialogs.settings import DownsampleDialog
-
-    def wait_until(predicate):
-        deadline = time.monotonic() + 20
-        while not predicate() and time.monotonic() < deadline:
-            QTest.qWait(10)
-        assert predicate()
+    from tests._support import wait_until
 
     reaped = threading.Event()
     probe = video_import.probe_video_dimensions
@@ -101,7 +94,7 @@ def test_closing_scale_prompt_cancels_blocked_video_probe(qapp, tmp_path, monkey
     opening = path.with_suffix('.opening')
     dialog = DownsampleDialog(source_video=str(path))
     try:
-        wait_until(lambda: opening.exists() and opening.stat().st_size > 0)
+        wait_until(lambda: opening.exists() and opening.stat().st_size > 0, timeout=20.0, qapp=qapp)
         pid = int(opening.read_text(encoding='ascii'))
     finally:
         dialog.reject()
@@ -110,7 +103,7 @@ def test_closing_scale_prompt_cancels_blocked_video_probe(qapp, tmp_path, monkey
 
     dialog = DownsampleDialog(source_video=str(tmp_path / 'healthy.mp4'))
     try:
-        wait_until(dialog.preset_buttons['4K'].isEnabled)
+        wait_until(dialog.preset_buttons['4K'].isEnabled, timeout=20.0, qapp=qapp)
         dialog.preset_buttons['4K'].click()
         assert dialog.get_scale_factor() == 0.5
         assert '4096 × 2304' in dialog.resolution_label.text()
@@ -181,11 +174,79 @@ def test_resolution_metadata_does_not_overlap_controls(qapp):
         assert label.geometry().bottom() < dialog.dont_ask_chk.geometry().top()
         assert name in label.toolTip()
         assert '11648 × 8736' in label.text()
+        assert dialog.cancel_button.geometry().right() < dialog.ok_button.geometry().left()
         dialog.slider.setValue(33)
         qapp.processEvents()
         assert '3843 × 2882' in label.text()
         assert label.height() >= label.heightForWidth(label.width())
         assert label.geometry().bottom() < dialog.dont_ask_chk.geometry().top()
+    finally:
+        dialog.reject()
+
+
+def test_size_diagram_and_ratios_follow_import_presets_and_manual_values(qapp, monkeypatch):
+    from PyQt6.QtGui import QColor
+    from dialogs.settings import DownsampleDialog
+    from locales import trans
+    from ui.styles import tokens
+
+    monkeypatch.setattr(trans, "current_lang", "en")
+    dialog = DownsampleDialog(show_dont_ask=True)
+    dialog.show()
+    try:
+        diagram = dialog.size_diagram
+        assert not dialog.size_ratios.text()
+        dialog._dimensions_ready(dialog._dimension_request, ((4756, 3636), "001.jpg"))
+        qapp.processEvents()
+
+        def sample_colors(*offsets):
+            pixmap = diagram.grab()
+            image = pixmap.toImage()
+            dpr = pixmap.devicePixelRatio()
+            return [image.pixelColor(int((diagram.width() / 2 + dx) * dpr),
+                                     int((diagram.height() / 2 + dy) * dpr))
+                    for dx, dy in offsets]
+
+        result_fill = QColor(tokens()["accentSoft"])
+        source_fill = QColor(tokens()["surfaceActive"])
+        assert sample_colors((0, 0), (27, 0)) == [result_fill, result_fill]
+        dialog.preset_buttons["2K"].click()
+        assert "2048 × 1565" in dialog.resolution_label.text()
+        assert dialog.size_ratios.text() == "Width and height ≈ 43.1% · Pixel count ≈ 18.5%"
+        assert sample_colors((0, 0), (15, 0), (0, 11)) == [result_fill] * 3
+        assert sample_colors((-27, 0), (27, 0), (0, -23), (0, 23)) == [source_fill] * 4
+
+        dialog.slider.setValue(50)
+        assert dialog.size_ratios.text() == "Width and height ≈ 50% · Pixel count ≈ 25%"
+        dialog.spinbox.setValue(1)
+        assert "Pixel count ≈ 0.00978%" in dialog.size_ratios.text()
+        assert sample_colors((4, 0), (27, 0)) == [source_fill, source_fill]
+
+        dialog._dimensions_ready(dialog._dimension_request, ((1800, 4000), "portrait.jpg"))
+        dialog.preset_buttons["base"].click()
+        assert "1800 × 4000" in dialog.resolution_label.text()
+        assert dialog.size_ratios.text() == "Width and height ≈ 100% · Pixel count ≈ 100%"
+        center, lower, outside = sample_colors((0, 0), (0, 24), (17, 0))
+        assert center == lower == result_fill and outside != result_fill
+    finally:
+        dialog.reject()
+
+
+@pytest.mark.parametrize('base_size,base_scale,percent,output,ratios', [
+    ((1200, 800), 0.5, 25, "600 × 400", "Width and height ≈ 50% · Pixel count ≈ 25%"),
+    ((1426, 1090), 0.3, 23, "1093 × 835", "Width and height ≈ 76.6% · Pixel count ≈ 58.7%"),
+])
+def test_size_comparison_measures_against_available_base(qapp, monkeypatch, base_size, base_scale,
+                                                        percent, output, ratios):
+    from dialogs.settings import DownsampleDialog
+    from locales import trans
+
+    monkeypatch.setattr(trans, "current_lang", "en")
+    dialog = DownsampleDialog(initial_scale=base_scale, max_scale=base_scale, base_dimensions=base_size)
+    try:
+        dialog.spinbox.setValue(percent)
+        assert output in dialog.resolution_label.text()
+        assert dialog.size_ratios.text() == ratios
     finally:
         dialog.reject()
 

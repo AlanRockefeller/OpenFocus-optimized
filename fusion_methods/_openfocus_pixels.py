@@ -16,10 +16,8 @@ def frame_codes(source, img_resize, should_cancel):
     if frame.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
         raise ValueError(f"Unsupported fusion pixel type: {frame.dtype}")
     if img_resize is not None and frame.dtype.kind == 'f':
-        # Interpolate the documented 0-255 samples before quantizing codes.
-        # Quantizing first changes fractional area-resize contributions.
-        frame = cv2.resize(np.asarray(frame, dtype=np.float32),
-                           tuple(map(int, img_resize)), interpolation=cv2.INTER_AREA)
+        frame = cv2.resize(np.asarray(frame, dtype=np.float32), tuple(map(int, img_resize)),
+                           interpolation=cv2.INTER_AREA)
         _check_cancel(should_cancel)
         img_resize = None
     code = create_frame(frame.shape, np.int32)
@@ -31,13 +29,11 @@ def frame_codes(source, img_resize, should_cancel):
         elif frame.dtype == np.uint16:
             code[rows] = frame[rows]
         else:
-            # Float arrays here are the application's documented 0-255 domain,
-            # not decoded float TIFFs (which must be rejected by the loader).
             code[rows] = np.rint(np.clip(frame[rows], 0, 255) * 257.0)
     if img_resize is not None:
         _check_cancel(should_cancel)
-        resized = cv2.resize(np.asarray(code, dtype=np.float32),
-                             tuple(map(int, img_resize)), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(np.asarray(code, dtype=np.float32), tuple(map(int, img_resize)),
+                             interpolation=cv2.INTER_AREA)
         output = create_frame(resized.shape, np.int32)
         for start in range(0, output.shape[0], 128):
             _check_cancel(should_cancel)
@@ -61,7 +57,6 @@ def gray_codes(code, should_cancel, *, u8=False, depth_color=False):
             gray[rows] = pixels[:, :, 0]
         else:
             total = pixels[:, :, :3].sum(axis=2, dtype=np.int32)
-            # Depth evaluates equal-channel color in a 255/256 code range.
             if depth_color:
                 gray[rows] = (total * 85) >> 8
             else:
@@ -84,15 +79,14 @@ def frame_gray_codes(source, img_resize, should_cancel, *, depth_color=False):
         gray = create_frame(frame.shape[:2], np.uint16)
         scale = 256 if frame.dtype == np.uint8 else 1
 
-        # Rows are independent; a row-parallel job shares them among workers.
         def rows(start, stop):
             _check_cancel(should_cancel)
             gray_rows(frame, gray, start, stop, scale, depth_color)
+
         run_bands(gray.shape[0], 128, rows)
         return gray
     return gray_codes(frame_codes(frame, img_resize, should_cancel), should_cancel,
                       u8=frame.dtype == np.uint8, depth_color=depth_color)
-
 
 
 def output_codes(code, frames, should_cancel, *, e37=False):
@@ -102,14 +96,11 @@ def output_codes(code, frames, should_cancel, *, e37=False):
 
     is_u8 = all(source.dtype == np.uint8 for source in frames)
     output = create_frame(code.shape, np.uint8 if is_u8 else np.float32)
-    u16_source = code.dtype == np.uint16
-    if u16_source:
+    if code.dtype == np.uint16:
         km = sys.modules.get('fusion_methods._openfocus_kernels')
-        hooks_default = (
-            km is None
-            or (km.output_u16_to_u8_rows is getattr(km, '_DEFAULT_OUTPUT_U16_TO_U8_ROWS', None)
-                and km.output_u16_to_f32_rows is getattr(km, '_DEFAULT_OUTPUT_U16_TO_F32_ROWS', None))
-        )
+        hooks_default = km is None or (
+            km.output_u16_to_u8_rows is getattr(km, '_DEFAULT_OUTPUT_U16_TO_U8_ROWS', None)
+            and km.output_u16_to_f32_rows is getattr(km, '_DEFAULT_OUTPUT_U16_TO_F32_ROWS', None))
         if hooks_default and (code.ndim != 2 or (code.strides[1] == 2 and output.strides[1] == output.itemsize)):
             from core._native import load_native
             native = load_native()
@@ -126,9 +117,7 @@ def output_codes(code, frames, should_cancel, *, e37=False):
                 return output
 
         from fusion_methods._openfocus_execution import run_bands
-        from fusion_methods._openfocus_kernels import (
-            output_u16_to_f32_rows, output_u16_to_u8_rows,
-        )
+        from fusion_methods._openfocus_kernels import output_u16_to_f32_rows, output_u16_to_u8_rows
 
         factor = np.float32(1.0 / 257.0)
 

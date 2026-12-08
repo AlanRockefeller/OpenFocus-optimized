@@ -287,6 +287,70 @@ def test_pins_are_placed_listed_and_jumped_to(viewer, qapp):
     assert len(viewer.record.pins) == 1
 
 
+def test_pin_markers_can_be_hidden_and_shown(viewer, qapp):
+    canvas = viewer.canvas
+    view = canvas.view
+    box = viewer.panel.pins_hide_box
+    view.zoom_to(8.0)  # larger than the view, so it can pan
+    view.center_on(80, 60)
+    viewer._view_changed()
+    pid = viewer.record.add_pin(80, 60, viewer.current_cid, "edge")
+    viewer.select_pin(None)
+    viewer._record_changed()
+    center = QPointF(*canvas.to_logical(*view.image_to_view(80.5, 60.5)))
+    area = (int(center.x()) - 14, int(center.y()) - 14, 28, 28)
+
+    def region():
+        qapp.processEvents()
+        image = canvas.grab().toImage().copy(*area)
+        return [image.pixel(x, y) for y in range(image.height()) for x in range(image.width())]
+
+    canvas.labels_visible = False
+    bare = region()
+    canvas.labels_visible = True
+    assert canvas.pins_visible and not box.isChecked()
+    assert canvas.pin_at(center) == pid
+    assert region() != bare
+
+    # The checkbox hides the markers; the pin itself stays.
+    box.click()
+    assert not canvas.pins_visible
+    assert region() == bare
+    assert canvas.pin_at(center) is None
+    assert [pin["id"] for pin in viewer.record.pins] == [pid]
+    assert viewer.panel.pin_list.count() == 1
+    # A press on a hidden pin pans instead of selecting it.
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     center.toPoint())
+    QTest.mouseMove(canvas, center.toPoint() + QPoint(30, 20))
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       center.toPoint() + QPoint(30, 20))
+    assert viewer.selected_pin is None
+    assert canvas.view.image_to_view(80.5, 60.5) != pytest.approx(
+        canvas.to_device(center), abs=1)
+    # Hidden markers stay hidden when jumping to a pin from the list.
+    viewer.select_pin(pid, jump=True)
+    assert not canvas.pins_visible and box.isChecked()
+
+    # Shift+P toggles, and the checkbox follows; plain P still arms pin mode.
+    viewer.focus_canvas()
+    QTest.keyClick(canvas, Qt.Key.Key_P, Qt.KeyboardModifier.ShiftModifier)
+    assert canvas.pins_visible and not box.isChecked() and not canvas.pin_mode
+    QTest.keyClick(canvas, Qt.Key.Key_P, Qt.KeyboardModifier.ShiftModifier)
+    assert not canvas.pins_visible and box.isChecked()
+    QTest.keyClick(canvas, Qt.Key.Key_P)
+    assert canvas.pin_mode and not canvas.pins_visible
+
+    # Placing a new pin shows the markers again, also after H hid all labels.
+    QTest.keyClick(canvas, Qt.Key.Key_P)  # leave pin mode
+    QTest.keyClick(canvas, Qt.Key.Key_H)
+    assert not canvas.labels_visible
+    viewer.add_pin(20, 20)
+    assert canvas.pins_visible and canvas.labels_visible and not box.isChecked()
+    assert len(viewer.record.pins) == 2
+    assert canvas.pin_at(center) == pid
+
+
 def test_text_fields_keep_their_keys(viewer):
     viewer.panel.comment_edit.setFocus()
     QTest.keyClicks(viewer.panel.comment_edit, "4 B soft")

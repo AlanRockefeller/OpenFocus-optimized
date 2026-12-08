@@ -22,42 +22,63 @@ MAX_ARCHIVE_MEMBERS = 500000
 FINGERPRINT_CHUNK_BYTES = 64 * 1024
 PIXEL_BLOCK_BYTES = 8 * 1024 * 1024
 PAYLOAD_CHUNK_BYTES = 1024 * 1024
+_MAX_HISTORY_BYTES = 4 * 1024 * 1024 * 1024
+_FILL_METADATA_KEYS = (
+    'changed', 'background_frame', 'far_end', 'subject_fraction',
+    'preset_used', 'recorded_share', 'stats',
+)
+_LAYER_NAMES = ('background', 'hidden', 'out_of_range', 'featureless')
+
+
+def _ensure(cond, msg):
+    if not cond:
+        raise ValueError(msg)
+
+
+def _require_session_ready(doc, action):
+    _ensure(not doc.stroke_active, f'Finish the current stroke before {action}')
+    _ensure(doc.checkpoint_ready, 'Checkpoint initialization is unavailable; start a new session')
+
+
+def _cancel_checkpoint(cancelled, saving=False):
+    if cancelled is not None and cancelled():
+        raise ValueError('Retouch checkpoint saving cancelled' if saving else 'Retouch replay cancelled')
+
+
+def _number(value, minimum, maximum):
+    _ensure(not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value) and minimum <= value <= maximum, 'Invalid retouch operation parameter')
+    return value
+
+
+def _integer(value, minimum, maximum):
+    _ensure(type(value) is int and minimum <= value <= maximum, 'Invalid retouch history index')
+    return value
 
 
 def _aligned_mask_bytes(doc):
-    # Connected components, zero masks, labels and up to two cached masks.
     pixels = max((frame.image.shape[0] * frame.image.shape[1]
-                  for frame in doc.frames
-                  if frame.image is not None and frame.aligned), default=0)
+                  for frame in doc.frames if frame.image is not None and frame.aligned), default=0)
     return pixels * 14
 
 
 def _require_replay_memory(doc, operations, max_bytes, diagnostic_bytes=0):
     from core.resource_policy import require_memory
-
-    count = len(operations)
-    pixels = doc.height * doc.width
     stroke_diameters = [op.get('diameter', 0) for op in operations
                         if isinstance(op, dict) and op.get('type') == 'stroke']
-    diameter = max((value for value in stroke_diameters
-                    if type(value) is int and 1 <= value <= 2048), default=0)
+    diameter = max((v for v in stroke_diameters if type(v) is int and 1 <= v <= 2048), default=0)
     dab_pixels = min(doc.width, diameter) * min(doc.height, diameter)
-    # Working and history tiles use shared frame storage. Admission here covers
-    # non-frame blending scratch and diagnostic arrays, not the held base.
-    scratch = (pixels * 4 + dab_pixels * 48) if count else 0
+    scratch = (doc.height * doc.width * 4 + dab_pixels * 48) if operations else 0
     require_memory(scratch + _aligned_mask_bytes(doc) + diagnostic_bytes)
 
 
 def pixel_blocks(array, *, write=False):
     """Borrow bounded row blocks, releasing mapped pages after each use."""
     from core.frame_storage import frame_region
-
     if not array.nbytes:
         return
     rows = max(1, PIXEL_BLOCK_BYTES // (array.nbytes // len(array)))
     for start in range(0, len(array), rows):
-        # These blocks back transient scratch. Shared mappings make their
-        # writes visible without forcing each block to durable storage.
         with frame_region(array, slice(start, start + rows), write=write) as block:
             yield block
 
@@ -71,8 +92,7 @@ def _fingerprint(array, cancelled=None):
         for start in range(0, len(data), FINGERPRINT_CHUNK_BYTES):
             _cancel_checkpoint(cancelled)
             digest.update(data[start:start + FINGERPRINT_CHUNK_BYTES])
-    return {"shape": list(array.shape), "dtype": array.dtype.str,
-            "sha256": digest.hexdigest()}
+    return {"shape": list(array.shape), "dtype": array.dtype.str, "sha256": digest.hexdigest()}
 
 
 def _same_pixels(left, right, cancelled):
@@ -86,8 +106,7 @@ def _same_pixels(left, right, cancelled):
 
 
 def provenance(doc, cancelled=None):
-    mask_bytes = _aligned_mask_bytes(doc)
-    if mask_bytes:
+    if mask_bytes := _aligned_mask_bytes(doc):
         from core.resource_policy import require_memory
         require_memory(mask_bytes)
     return _collect_provenance(doc, cancelled)
@@ -96,48 +115,58 @@ def provenance(doc, cancelled=None):
 def _collect_provenance(doc, cancelled, pixel_digests=None):
     frames = []
     for index, frame in enumerate(doc.frames):
-        if cancelled is not None and cancelled():
-            raise ValueError('Retouch replay cancelled')
+        _cancel_checkpoint(cancelled)
         image = doc.source_pixels(index) if frame.image is not None else None
         mask = doc.mask_for(index, cancelled=cancelled) if image is not None and frame.aligned else None
-        fingerprint = (_fingerprint(image, cancelled) if pixel_digests is None else
-                       pixel_digests['frames'][index])
+        fingerprint = _fingerprint(image, cancelled) if pixel_digests is None else pixel_digests['frames'][index]
         frames.append({"id": str(frame.frame_id), "image": fingerprint,
                        "offset_x": int(frame.offset_x), "offset_y": int(frame.offset_y),
                        "aligned": bool(frame.aligned), "mask": _fingerprint(mask, cancelled)})
+        if frame.coverage is not None:
+            frames[-1]['coverage'] = frame.coverage.to_record()
     base = _fingerprint(doc.base, cancelled) if pixel_digests is None else pixel_digests['base']
     return {"base": base, "frames": frames}
 
 
+def _matches_saved_provenance(saved, current):
+    if saved['base'] != current['base']:
+        return False
+    saved_frames, current_frames = saved['frames'], current['frames']
+    if not isinstance(saved_frames, list) or len(saved_frames) != len(current_frames):
+        return False
+    for saved_frame, current_frame in zip(saved_frames, current_frames):
+        if saved_frame == current_frame:
+            continue
+        if (not isinstance(saved_frame, dict) or 'coverage' in saved_frame or 'coverage' not in current_frame
+                or saved_frame != {key: value for key, value in current_frame.items() if key != 'coverage'}):
+            return False
+    return True
+
+
 def _check_provenance(doc, expected, cancelled=None):
-    actual = provenance(doc, cancelled)
-    _validate_provenance(doc, expected, actual)
+    _validate_provenance(doc, expected, provenance(doc, cancelled))
 
 
 def _validate_provenance(doc, expected, actual):
-    if any(frame['image'] is None for frame in actual['frames']):
-        raise ValueError('A processed source frame is missing')
+    _ensure(not any(frame['image'] is None for frame in actual['frames']), 'A processed source frame is missing')
     for frame in actual['frames']:
-        shape = frame['image']['shape']
-        x, y = frame['offset_x'], frame['offset_y']
-        if len(shape) < 2 or x < 0 or y < 0 or x + shape[1] > doc.width or y + shape[0] > doc.height:
-            raise ValueError('Invalid processed source geometry')
-    if actual != expected:
-        raise ValueError('Base image, processed sources or source geometry do not match the checkpoint')
-
-
-def save_checkpoint(doc, path, cancelled=None):
-    return _save_checkpoint(doc, path, cancelled)
+        shape, x, y = frame['image']['shape'], frame['offset_x'], frame['offset_y']
+        _ensure(len(shape) >= 2 and x >= 0 and y >= 0 and x + shape[1] <= doc.width and y + shape[0] <= doc.height,
+                'Invalid processed source geometry')
+    _ensure(actual == expected, 'Base image, processed sources or source geometry do not match the checkpoint')
 
 
 def _verified_project_provenance(doc, pixel_digests, cancelled):
-    mask_bytes = _aligned_mask_bytes(doc)
-    if mask_bytes:
+    if mask_bytes := _aligned_mask_bytes(doc):
         from core.resource_policy import require_memory
         require_memory(mask_bytes)
     actual = _collect_provenance(doc, cancelled, pixel_digests)
     _validate_provenance(doc, doc._provenance if doc.checkpoint_ready else actual, actual)
     doc._provenance = actual
+
+
+def save_checkpoint(doc, path, cancelled=None):
+    return _save_checkpoint(doc, path, cancelled)
 
 
 def _save_project_snapshot(doc, path, pixel_digests, cancelled):
@@ -147,85 +176,67 @@ def _save_project_snapshot(doc, path, pixel_digests, cancelled):
 
 
 def _save_checkpoint(doc, path, cancelled, *, project_snapshot=False):
-    if doc.stroke_active:
-        raise ValueError('Finish the current stroke before saving')
-    if not doc.checkpoint_ready:
-        raise ValueError('Checkpoint initialization is unavailable; start a new session')
+    _require_session_ready(doc, 'saving')
     if not project_snapshot:
         _check_provenance(doc, doc._provenance, cancelled)
     destination = os.path.abspath(os.fspath(path))
     from utils.path_identity import same_path
-    sources = [frame.name for frame in doc.frames]
-    sources.extend(doc.context.source_paths)
-    if any(same_path(destination, source) for source in sources):
-        raise ValueError('Cannot overwrite a source image')
-    # Reserve for JSON text and its UTF-8 encoding before materializing both.
+    _ensure(not any(same_path(destination, src) for src in [f.name for f in doc.frames] + list(doc.context.source_paths)),
+            'Cannot overwrite a source image')
     from core.resource_policy import require_memory
     record_bytes = (4096 + 96 * doc._point_count + 256 * len(doc._operations)
                     + 384 * len(doc._background_analyses)
                     + sum(512 + 6 * len(str(frame.frame_id)) for frame in doc.frames))
     snapshot = (project_snapshot or bool(doc._background_fills) or bool(doc._background_analyses)
-                or any(operation.get('type') == 'auto_background' for operation in doc._operations))
+                or any(op.get('type') == 'auto_background' for op in doc._operations))
     if snapshot:
         payload_count = (1 + sum(len(entry) for entry in doc.history._undo + doc.history._redo)
                          + 4 * len(doc._background_fills))
-        if payload_count + 1 > MAX_ARCHIVE_MEMBERS:
-            raise ValueError('Retouch history has too many payloads')
+        _ensure(payload_count + 1 <= MAX_ARCHIVE_MEMBERS, 'Retouch history has too many payloads')
         record_bytes += payload_count * 512
     require_memory(record_bytes * 2)
     record = {"version": 1, **doc._provenance, "operations": doc._operations,
               "cursor": doc._cursor, "undo_count": len(doc.history._undo),
               "redo_count": len(doc.history._redo), "max_strokes": doc.history.max_strokes,
-              "max_bytes": doc.history.max_bytes,
-              "budget_scope": "history_and_diagnostics",
+              "max_bytes": doc.history.max_bytes, "budget_scope": "history_and_diagnostics",
               "background_analyses": [{"cursor": state, "operation": operation}
                                       for state, operation in sorted(doc._background_analyses.items())]}
     data = None
     if not snapshot:
         data = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
-        if len(data) > MAX_FILE_BYTES:
-            raise ValueError('Retouch history is too large to save')
-    if cancelled is not None and cancelled():
-        raise ValueError('Retouch checkpoint saving cancelled')
-    directory = os.path.dirname(destination)
-    fd, temp = tempfile.mkstemp(prefix='.retouch-', suffix='.tmp', dir=directory)
+        _ensure(len(data) <= MAX_FILE_BYTES, 'Retouch history is too large to save')
+    _cancel_checkpoint(cancelled, saving=True)
+    fd, temp = tempfile.mkstemp(prefix='.retouch-', suffix='.tmp', dir=os.path.dirname(destination))
     try:
         with os.fdopen(fd, 'wb') as stream:
-            if snapshot:
-                _write_snapshot(doc, stream, record, cancelled)
-            else:
-                stream.write(data)
+            _write_snapshot(doc, stream, record, cancelled) if snapshot else stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if cancelled is not None and cancelled():
-            raise ValueError('Retouch checkpoint saving cancelled')
-        verified = (_load_snapshot(doc, temp, cancelled, verified_pixels=True) if project_snapshot else
-                    _replay_checkpoint(doc, temp, cancelled))
-        if not _same_pixels(verified.working, doc.working, cancelled):
-            raise ValueError('Retouch replay does not match the current image; start a new session')
+        _cancel_checkpoint(cancelled, saving=True)
+        with open(temp, 'rb') as stream:
+            verified = (_load_snapshot(doc, stream, cancelled, verified_pixels=True) if project_snapshot
+                        else _replay_checkpoint(doc, stream, cancelled))
+        _ensure(_same_pixels(verified.working, doc.working, cancelled),
+                'Retouch replay does not match the current image; start a new session')
         for expected, actual in ((doc.history._undo, verified.history._undo),
                                  (doc.history._redo, verified.history._redo)):
-            if len(expected) != len(actual):
-                raise ValueError('Retouch replay history does not match; start a new session')
+            _ensure(len(expected) == len(actual), 'Retouch replay history does not match; start a new session')
             for left, right in zip(expected, actual):
-                if cancelled is not None and cancelled():
-                    raise ValueError('Retouch checkpoint saving cancelled')
-                if left.keys() != right.keys() or any(
-                        not _same_pixels(left[key], right[key], cancelled) for key in left):
-                    raise ValueError('Retouch replay history does not match; start a new session')
-        if doc._background_fills.keys() != verified._background_fills.keys():
-            raise ValueError('Retouch replay diagnostics do not match; start a new session')
+                _cancel_checkpoint(cancelled, saving=True)
+                _ensure(left.keys() == right.keys() and all(_same_pixels(left[k], right[k], cancelled) for k in left),
+                        'Retouch replay history does not match; start a new session')
+        _ensure(doc._background_fills.keys() == verified._background_fills.keys(),
+                'Retouch replay diagnostics do not match; start a new session')
         for state, expected_fill in doc._background_fills.items():
             actual_fill = verified._background_fills[state]
-            if _fill_metadata(expected_fill) != _fill_metadata(actual_fill) or any(
-                    not _same_pixels(left[1], right[1], cancelled) for left, right in zip(
-                        expected_fill.missing.layers(), actual_fill.missing.layers())):
-                raise ValueError('Retouch replay diagnostics do not match; start a new session')
+            _ensure(_fill_metadata(expected_fill) == _fill_metadata(actual_fill) and all(
+                _same_pixels(l_img, r_img, cancelled) for (_, l_img, _), (_, r_img, _) in zip(
+                    expected_fill.missing.layers(), actual_fill.missing.layers())),
+                'Retouch replay diagnostics do not match; start a new session')
         del verified
         if not project_snapshot:
             _check_provenance(doc, doc._provenance, cancelled)
-        if cancelled is not None and cancelled():
-            raise ValueError('Retouch checkpoint saving cancelled')
+        _cancel_checkpoint(cancelled, saving=True)
         apply_destination_mode(temp, destination)
         os.replace(temp, destination)
     finally:
@@ -233,234 +244,300 @@ def _save_checkpoint(doc, path, cancelled, *, project_snapshot=False):
             os.unlink(temp)
 
 
-def _number(value, minimum, maximum):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum:
-        raise ValueError('Invalid retouch operation parameter')
-    return value
-
-
-def _integer(value, minimum, maximum):
-    if type(value) is not int or not minimum <= value <= maximum:
-        raise ValueError('Invalid retouch history index')
-    return value
-
-
 def read_checkpoint(path):
     """Read checkpoint metadata without exceeding the file or memory budget."""
     with open(path, 'rb') as stream:
-        archive = stream.read(4) == b'PK\x03\x04'
-    if archive:
-        with _open_archive(path) as archive:
-            return _archive_metadata(archive)
-    with open(path, 'rb') as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size > MAX_FILE_BYTES:
-            raise ValueError('Retouch history is too large')
-        from core.resource_policy import require_memory
-        # JSON objects and point lists occupy more memory than their encoding.
-        require_memory(size * 12)
-        data = stream.read(size + 1)
-    if len(data) > size:
+        return _read_checkpoint(stream)
+
+
+class CheckpointChangedError(ValueError):
+    def __init__(self):
+        super().__init__('The checkpoint changed. Select it again before restoring.')
+
+
+def _checkpoint_stamp(stream):
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def _open_selected_checkpoint(path, expected_stamp=None):
+    try:
+        stream = open(path, 'rb')
+    except FileNotFoundError as exc:
+        if expected_stamp is not None:
+            raise CheckpointChangedError() from exc
+        raise
+    with stream:
+        stamp = _checkpoint_stamp(stream)
+        if expected_stamp is not None and stamp != expected_stamp:
+            raise CheckpointChangedError()
+        yield stream, stamp
+        if _checkpoint_stamp(stream) != stamp:
+            raise CheckpointChangedError()
+    try:
+        with open(path, 'rb') as selected:
+            if _checkpoint_stamp(selected) != stamp:
+                raise CheckpointChangedError()
+    except FileNotFoundError as exc:
+        raise CheckpointChangedError() from exc
+
+
+def _is_checkpoint_archive(stream):
+    archive = stream.read(4) == b'PK\x03\x04'
+    stream.seek(0)
+    return archive
+
+
+def _read_bounded_json(stream, size, metadata_hash=None, *, err_label='Invalid retouch checkpoint', exact_size=False):
+    from core.resource_policy import require_memory
+    if size > MAX_FILE_BYTES or (exact_size and size < 1):
+        raise ValueError('Retouch history is too large' if size > MAX_FILE_BYTES else err_label)
+    require_memory(size * 12)
+    data = stream.read(size + 1)
+    if (len(data) != size) if exact_size else (len(data) > size):
         raise ValueError('Retouch history changed while reading')
+    if metadata_hash is not None:
+        metadata_hash.update(data)
     try:
         return json.loads(data)
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError('Invalid retouch checkpoint') from exc
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(err_label) from exc
 
 
-def _replay_checkpoint(doc, path, cancelled=None):
-    if doc.stroke_active:
-        raise ValueError('Finish the current stroke before loading')
-    if not doc.checkpoint_ready:
-        raise ValueError('Checkpoint initialization is unavailable; start a new session')
-    with open(path, 'rb') as stream:
-        archive = stream.read(4) == b'PK\x03\x04'
-    if archive:
-        return _load_snapshot(doc, path, cancelled)
-    record = read_checkpoint(path)
+def _read_checkpoint(stream, cancelled=None, metadata_hash=None):
+    if _is_checkpoint_archive(stream):
+        with _open_archive(stream, cancelled) as archive:
+            return _archive_metadata(archive, metadata_hash)
+    return _read_bounded_json(stream, os.fstat(stream.fileno()).st_size, metadata_hash)
+
+
+def _matches_image_metadata(saved, image):
+    if saved is None:
+        return False
+    shape, dtype = saved['shape'], saved['dtype']
+    if not isinstance(shape, list) or not isinstance(dtype, str):
+        raise ValueError('Invalid checkpoint image metadata')
+    return image is not None and tuple(shape) == image.shape and dtype == image.dtype.str
+
+
+def checkpoint_summary(doc, path, cancelled=None):
+    """Read counts and compare recorded source metadata without accessing pixels."""
+    _cancel_checkpoint(cancelled)
+    metadata_hash = hashlib.sha256()
+    with _open_selected_checkpoint(path) as (stream, stamp):
+        record = _read_checkpoint(stream, cancelled, metadata_hash)
+    _cancel_checkpoint(cancelled)
     try:
-        if not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] != 1:
+        if not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] not in (1, 2):
             raise ValueError('Unsupported retouch history version')
-        expected = {'base': record['base'], 'frames': record['frames']}
-        if expected != doc._provenance:
-            raise ValueError('Base image, processed sources or source geometry do not match the checkpoint')
-        _check_provenance(doc, expected, cancelled)
         operations = record['operations']
         if not isinstance(operations, list) or len(operations) > MAX_OPERATIONS:
             raise ValueError('Invalid retouch operation list')
-        cursor = _integer(record['cursor'], 0, len(operations))
-        undo_count = _integer(record['undo_count'], 0, cursor)
-        redo_count = _integer(record['redo_count'], 0, len(operations) - cursor)
-        if redo_count != len(operations) - cursor:
-            raise ValueError('Invalid redo history')
-        max_strokes = _integer(record['max_strokes'], 1, 100000)
-        max_bytes = _integer(record['max_bytes'], 1, 4 * 1024 * 1024 * 1024)
-        analyses = record.get('background_analyses', [])
-        if not isinstance(analyses, list) or len(analyses) > max_strokes + 2:
-            raise ValueError('Invalid background analyses')
-        pending_analyses = {}
-        for analysis in analyses:
-            if not isinstance(analysis, dict):
-                raise ValueError('Invalid background analysis')
-            state = _integer(analysis['cursor'], 0, len(operations))
-            operation = analysis['operation']
-            if state in pending_analyses or not isinstance(operation, dict):
-                raise ValueError('Invalid background analysis')
-            if operation.get('type') != 'auto_background':
-                raise ValueError('Invalid background analysis')
-            pending_analyses[state] = operation
+        count = len(operations)
+        cursor = _integer(record['cursor'], 0, count)
+        undo = _integer(record['undo_count'], 0, cursor)
+        redo = _integer(record['redo_count'], count - cursor, count - cursor)
+        base, frames = record['base'], record['frames']
+        if not isinstance(frames, list):
+            raise ValueError('Invalid checkpoint source list')
+        matches = _matches_image_metadata(base, doc.base) and len(frames) == len(doc.frames)
+        for index, saved in enumerate(frames):
+            _cancel_checkpoint(cancelled)
+            frame = doc.frames[index] if index < len(doc.frames) else None
+            same_image = _matches_image_metadata(saved['image'], frame.image if frame else None)
+            geometry = saved['id'], saved['offset_x'], saved['offset_y'], saved['aligned']
+            matches &= same_image and frame is not None and geometry == (
+                str(frame.frame_id), frame.offset_x, frame.offset_y, frame.aligned)
+        if matches and doc.checkpoint_ready:
+            matches = _matches_saved_provenance({'base': base, 'frames': frames}, doc._provenance)
+        return (count, undo, redo, matches), (stamp, metadata_hash.digest())
+    except (KeyError, TypeError) as exc:
+        raise ValueError('Invalid retouch checkpoint metadata') from exc
+
+
+def _validate_pair(value, pair_types, err_msg):
+    if not isinstance(value, pair_types) or len(value) != 2:
+        raise ValueError(err_msg)
+    return value
+
+
+def _validate_and_apply_operation(doc, op, limit, points_count, *, replay=None, cancelled=None):
+    if not isinstance(op, dict):
+        raise ValueError('Invalid retouch operation')
+    kind = op['type']
+    if kind == 'stroke':
+        frame = _integer(op['frame'], 0, len(doc.frames) - 1)
+        tool = op['tool']
+        if tool not in doc.TOOLS:
+            raise ValueError('Invalid retouch tool')
+        diameter = _integer(op['diameter'], 1, 2048)
+        hardness, opacity, exposure = _number(op['hardness'], 0, 1), _number(op['opacity'], 0.01, 1), _number(op['exposure'], -2, 2)
+        color_tol = _integer(op['color_tolerance'], 0, 100) if 'color_tolerance' in op else 0
+        if 'tolerance_ref' in op:
+            ref = op['tolerance_ref']
+            if not isinstance(ref, list) or not 1 <= len(ref) <= 3:
+                raise ValueError('Invalid color tolerance reference')
+            for channel in ref:
+                _number(channel, 0, 255)
+        brightness = _integer(op['brightness'], -50, 50) if 'brightness' in op else 0
+        has_auto_gain = 'auto_brightness_gain' in op
+        if has_auto_gain:
+            _number(op['auto_brightness_gain'], 0.5, 2.0)
+        source_offset = None
+        if 'source_offset' in op:
+            so = _validate_pair(op['source_offset'], list, 'Invalid source offset')
+            source_offset = (_integer(so[0], -doc.MAX_SOURCE_OFFSET, doc.MAX_SOURCE_OFFSET),
+                             _integer(so[1], -doc.MAX_SOURCE_OFFSET, doc.MAX_SOURCE_OFFSET))
+        pair_types, clone_info = ((list, tuple) if replay is not None else list), None
+        if tool == 'clone':
+            clone_mode = op.get('clone_mode', 'area')
+            if clone_mode not in doc.CLONE_MODES:
+                raise ValueError('Invalid clone mode')
+            origin = _validate_pair(op['clone_origin'], pair_types, 'Invalid clone origin')
+            clone_info = (clone_mode, _number(origin[0], 0, max(0, doc.width - 1e-6)),
+                          _number(origin[1], 0, max(0, doc.height - 1e-6)))
+        points = op['points']
+        if not isinstance(points, list) or not points:
+            raise ValueError('Invalid stroke points')
+        points_count += len(points)
+        if points_count > MAX_POINTS:
+            raise ValueError('Too many stroke points')
+        for point in points:
+            _validate_pair(point, pair_types, 'Invalid stroke point')
+            _number(point[0], -limit, limit)
+            _number(point[1], -limit, limit)
+        if replay is not None:
+            replay.set_frame(frame)
+            replay.set_tool(tool)
+            replay.set_brush(diameter, hardness, opacity)
+            replay.exposure = exposure
+            replay.set_color_tolerance(color_tol)
+            replay.set_brush_brightness(brightness)
+            replay.set_brush_auto_brightness(has_auto_gain)
+            replay.set_source_offset(*source_offset) if source_offset is not None else replay.reset_source_offset()
+            if clone_info is not None:
+                replay.set_clone_mode(clone_info[0])
+                replay.set_clone_origin(clone_info[1], clone_info[2])
+            else:
+                replay.clear_clone_origin()
+            if not replay.begin_stroke(*points[0]):
+                raise ValueError('Stroke starts outside its source')
+            for point in points[1:]:
+                _cancel_checkpoint(cancelled)
+                replay.stroke_to(*point)
+            if replay.end_stroke(_preserve_empty=True) != 'committed':
+                raise ValueError('Stroke could not be replayed')
+    elif kind == 'tones':
+        exposure, contrast = _number(op['exposure'], -2, 2), _number(op['contrast'], -1, 1)
+        adjustments = {name: _number(op.get(name, 0), -1, 1)
+                       for name in ('highlights', 'shadows', 'saturation', 'temperature')}
+        if replay is not None and replay.adjust_tones(exposure, contrast, cancelled, **adjustments) != 'committed':
+            raise ValueError('Tone adjustment could not be replayed')
+    elif kind == 'auto_background':
+        if replay is not None:
+            _replay_background(replay, op, cancelled, 'committed')
+        else:
+            _validate_background_operation(op, len(doc.frames))
+    elif kind == 'restore_all':
+        if replay is not None and not replay.restore_all():
+            raise ValueError('Restore could not be replayed')
+    else:
+        raise ValueError('Unknown retouch operation')
+    return points_count
+
+
+def _validate_history_counts(record):
+    operations = record['operations']
+    _ensure(isinstance(operations, list) and len(operations) <= MAX_OPERATIONS, 'Invalid retouch operation list')
+    count = len(operations)
+    cursor = _integer(record['cursor'], 0, count)
+    undo_count = _integer(record['undo_count'], 0, cursor)
+    redo_count = _integer(record['redo_count'], 0, count - cursor)
+    _ensure(redo_count == count - cursor, 'Invalid redo history')
+    return operations, cursor, undo_count, redo_count
+
+
+def _parse_record_header(doc, record, max_strokes_limit, cancelled, *, verify_pixels=True):
+    saved = {'base': record['base'], 'frames': record['frames']}
+    expected = doc._provenance
+    _ensure(_matches_saved_provenance(saved, expected),
+            'Base image, processed sources or source geometry do not match the checkpoint')
+    if verify_pixels:
+        _check_provenance(doc, expected, cancelled)
+    operations, cursor, undo_count, redo_count = _validate_history_counts(record)
+    max_strokes = _integer(record['max_strokes'], 1, max_strokes_limit)
+    max_bytes = _integer(record['max_bytes'], 1, _MAX_HISTORY_BYTES)
+    analyses = record.get('background_analyses', [])
+    _ensure(isinstance(analyses, list) and len(analyses) <= max_strokes + 2, 'Invalid background analyses')
+    pending_analyses = {}
+    for analysis in analyses:
+        _ensure(isinstance(analysis, dict), 'Invalid background analysis')
+        state, operation = _integer(analysis['cursor'], 0, len(operations)), analysis['operation']
+        _ensure(state not in pending_analyses and isinstance(operation, dict) and operation.get('type') == 'auto_background',
+                'Invalid background analysis')
+        pending_analyses[state] = operation
+    return expected, operations, cursor, undo_count, redo_count, max_strokes, max_bytes, pending_analyses
+
+
+def _replay_checkpoint(doc, stream, cancelled=None, metadata_hash=None):
+    _require_session_ready(doc, 'loading')
+    if _is_checkpoint_archive(stream):
+        return _load_snapshot(doc, stream, cancelled, metadata_hash=metadata_hash)
+    record = _read_bounded_json(stream, os.fstat(stream.fileno()).st_size, metadata_hash)
+    try:
+        _ensure(isinstance(record, dict) and type(record.get('version')) is int and record['version'] == 1,
+                'Unsupported retouch history version')
+        _, operations, cursor, undo_count, redo_count, max_strokes, max_bytes, pending_analyses = (
+            _parse_record_header(doc, record, 100000, cancelled))
         scope = record.get('budget_scope')
-        if scope not in (None, 'history_and_diagnostics'):
-            raise ValueError('Unsupported retouch history budget scope')
-        legacy_states = (_legacy_background_states(operations, pending_analyses,
-                                                   cursor - undo_count)
-                         if scope is None else None)
-        diagnostic_bytes = (len(legacy_states) * doc.height * doc.width * 4
-                            if legacy_states is not None else 0)
-        if diagnostic_bytes > 4 * 1024 * 1024 * 1024:
-            raise ValueError('Checkpoint diagnostics exceed the history budget')
+        _ensure(scope in (None, 'history_and_diagnostics'), 'Unsupported retouch history budget scope')
+        legacy_states = _legacy_background_states(operations, pending_analyses, cursor - undo_count) if scope is None else None
+        diagnostic_bytes = len(legacy_states) * doc.height * doc.width * 4 if legacy_states is not None else 0
+        _ensure(diagnostic_bytes <= _MAX_HISTORY_BYTES, 'Checkpoint diagnostics exceed the history budget')
         _require_replay_memory(doc, operations, max_bytes, diagnostic_bytes)
         from utils.retouch import RetouchDocument
         replay = RetouchDocument._for_replay(doc, max_strokes=max_strokes, max_bytes=max_bytes)
-        replay._provenance = doc._provenance
-        replay.stacked_image = doc.stacked_image
-        replay._checkpoint_background_states = legacy_states
-        points_count = 0
+        replay._provenance, replay.stacked_image, replay._checkpoint_background_states = (
+            doc._provenance, doc.stacked_image, legacy_states)
+        limit, points_count = max(doc.width, doc.height) * 8 + 2048, 0
         for state, op in enumerate(operations):
             if state in pending_analyses:
                 _replay_background(replay, pending_analyses[state], cancelled, 'empty')
-            if cancelled is not None and cancelled():
-                raise ValueError('Retouch replay cancelled')
-            if not isinstance(op, dict):
-                raise ValueError('Invalid retouch operation')
-            kind = op['type']
-            if kind == 'stroke':
-                frame = _integer(op['frame'], 0, len(replay.frames) - 1)
-                tool = op['tool']
-                if tool not in replay.TOOLS:
-                    raise ValueError('Invalid retouch tool')
-                diameter = _integer(op['diameter'], 1, 2048)
-                hardness = _number(op['hardness'], 0, 1)
-                opacity = _number(op['opacity'], 0.01, 1)
-                exposure = _number(op['exposure'], -2, 2)
-                points = op['points']
-                if not isinstance(points, list) or not points:
-                    raise ValueError('Invalid stroke points')
-                points_count += len(points)
-                if points_count > MAX_POINTS:
-                    raise ValueError('Too many stroke points')
-                limit = max(doc.width, doc.height) * 8 + 2048
-                for point in points:
-                    if not isinstance(point, (list, tuple)) or len(point) != 2:
-                        raise ValueError('Invalid stroke point')
-                    _number(point[0], -limit, limit)
-                    _number(point[1], -limit, limit)
-                replay.set_frame(frame)
-                replay.set_tool(tool)
-                replay.set_brush(diameter, hardness, opacity)
-                replay.exposure = exposure
-                replay.set_color_tolerance(
-                    _integer(op['color_tolerance'], 0, 100) if 'color_tolerance' in op else 0)
-                if 'tolerance_ref' in op:
-                    ref = op['tolerance_ref']
-                    if not isinstance(ref, list) or not 1 <= len(ref) <= 3:
-                        raise ValueError('Invalid color tolerance reference')
-                    for channel in ref:
-                        _number(channel, 0, 255)
-                replay.set_brush_brightness(
-                    _integer(op['brightness'], -50, 50) if 'brightness' in op else 0)
-                if 'auto_brightness_gain' in op:
-                    _number(op['auto_brightness_gain'], 0.5, 2.0)
-                    replay.set_brush_auto_brightness(True)
-                else:
-                    replay.set_brush_auto_brightness(False)
-                if 'source_offset' in op:
-                    so = op['source_offset']
-                    if not isinstance(so, list) or len(so) != 2:
-                        raise ValueError('Invalid source offset')
-                    replay.set_source_offset(
-                        _integer(so[0], -replay.MAX_SOURCE_OFFSET, replay.MAX_SOURCE_OFFSET),
-                        _integer(so[1], -replay.MAX_SOURCE_OFFSET, replay.MAX_SOURCE_OFFSET))
-                else:
-                    replay.reset_source_offset()
-                if tool == 'clone':
-                    clone_mode = op.get('clone_mode', 'area')
-                    if clone_mode not in replay.CLONE_MODES:
-                        raise ValueError('Invalid clone mode')
-                    origin = op['clone_origin']
-                    if not isinstance(origin, (list, tuple)) or len(origin) != 2:
-                        raise ValueError('Invalid clone origin')
-                    ox = _number(origin[0], 0, max(0, doc.width - 1e-6))
-                    oy = _number(origin[1], 0, max(0, doc.height - 1e-6))
-                    replay.set_clone_mode(clone_mode)
-                    replay.set_clone_origin(ox, oy)
-                else:
-                    replay.clear_clone_origin()
-                if not replay.begin_stroke(*points[0]):
-                    raise ValueError('Stroke starts outside its source')
-                for point in points[1:]:
-                    if cancelled is not None and cancelled():
-                        raise ValueError('Retouch replay cancelled')
-                    replay.stroke_to(*point)
-                if replay.end_stroke(_preserve_empty=True) != 'committed':
-                    raise ValueError('Stroke could not be replayed')
-            elif kind == 'tones':
-                exposure = _number(op['exposure'], -2, 2)
-                contrast = _number(op['contrast'], -1, 1)
-                adjustments = {name: _number(op.get(name, 0), -1, 1)
-                               for name in ('highlights', 'shadows', 'saturation', 'temperature')}
-                if replay.adjust_tones(exposure, contrast, cancelled, **adjustments) != 'committed':
-                    raise ValueError('Tone adjustment could not be replayed')
-            elif kind == 'auto_background':
-                _replay_background(replay, op, cancelled, 'committed')
-            elif kind == 'restore_all':
-                if not replay.restore_all():
-                    raise ValueError('Restore could not be replayed')
-            else:
-                raise ValueError('Unknown retouch operation')
+            _cancel_checkpoint(cancelled)
+            points_count = _validate_and_apply_operation(doc, op, limit, points_count, replay=replay, cancelled=cancelled)
         if len(operations) in pending_analyses:
             _replay_background(replay, pending_analyses[len(operations)], cancelled, 'empty')
         for _ in range(len(operations) - cursor):
-            if cancelled is not None and cancelled():
-                raise ValueError('Retouch replay cancelled')
-            if not replay.undo():
-                raise ValueError('Redo branch exceeds the history budget')
-        if len(replay.history._undo) < undo_count or len(replay.history._redo) != redo_count:
-            raise ValueError('Checkpoint history exceeds the history budget')
+            _cancel_checkpoint(cancelled)
+            _ensure(replay.undo(), 'Redo branch exceeds the history budget')
+        _ensure(len(replay.history._undo) >= undo_count and len(replay.history._redo) == redo_count,
+                'Checkpoint history exceeds the history budget')
         if undo_count == 0:
             replay.history._undo.clear()
         else:
             replay.history._undo[:] = replay.history._undo[-undo_count:]
         if legacy_states is not None:
-            # Old v1 records charged tiles alone. Keep their exact retained
-            # history, then give the combined budget explicit diagnostic
-            # headroom, within the same hard limit accepted for new records.
-            map_bytes = sum(replay._background_map_bytes(fill)
-                            for fill in replay._background_fills.values())
-            replay.history.max_bytes = min(4 * 1024 * 1024 * 1024, max_bytes + map_bytes)
-            if replay.history._total_bytes() + map_bytes > replay.history.max_bytes:
-                raise ValueError('Checkpoint diagnostics exceed the history budget')
+            map_bytes = sum(replay._background_map_bytes(fill) for fill in replay._background_fills.values())
+            replay.history.max_bytes = min(_MAX_HISTORY_BYTES, max_bytes + map_bytes)
+            _ensure(replay.history._total_bytes() + map_bytes <= replay.history.max_bytes,
+                    'Checkpoint diagnostics exceed the history budget')
             replay._checkpoint_background_states = None
         replay._enforce_background_budget()
-        if cancelled is not None and cancelled():
-            raise ValueError('Retouch replay cancelled')
+        _cancel_checkpoint(cancelled)
     except (KeyError, TypeError, OverflowError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError('Invalid retouch checkpoint') from exc
     return replay
 
 
 def _legacy_background_states(operations, analyses, first):
-    """Only diagnostics reachable in the legacy record need migration storage."""
-    states = {index + 1 for index, operation in enumerate(operations)
-              if isinstance(operation, dict) and operation.get('type') == 'auto_background'}
+    states = {index + 1 for index, op in enumerate(operations) if isinstance(op, dict) and op.get('type') == 'auto_background'}
     states.update(analyses)
     if not states:
         return None
     earlier = [state for state in states if state <= first]
     baseline = max(earlier) if earlier else None
-    if baseline is not None and any(isinstance(operation, dict)
-                                    and operation.get('type') == 'restore_all'
-                                    for operation in operations[baseline:first]):
+    if baseline is not None and any(isinstance(op, dict) and op.get('type') == 'restore_all' for op in operations[baseline:first]):
         baseline = None
     return {state for state in states if state > first or state == baseline}
 
@@ -470,16 +547,12 @@ def _replay_background(replay, operation, cancelled, expected_status):
     stacked = replay.stacked_image
     if operation.get('from_stacked') and (stacked is None or stacked.shape != replay.working.shape):
         raise ValueError('Stacked image required by checkpoint is missing or has the wrong shape')
-    # Older v1 records analysed the then-current pixels. New operations name
-    # their immutable analysis source explicitly; snapshots never recompute it.
-    # Passing None also keeps older operations independent of live metadata.
     if not operation.get('from_stacked'):
         replay.stacked_image = replay.base if operation.get('from_base') else replay.working
     try:
         status = replay.auto_background(
             operation['preset'], operation['clean'], cancelled,
-            keep_soft_parts=operation.get('keep_soft_parts', False),
-            near_end=operation.get('near_end'))
+            keep_soft_parts=operation.get('keep_soft_parts', False), near_end=operation.get('near_end'))
     finally:
         replay.stacked_image = stacked
     if status == 'cancelled':
@@ -495,42 +568,36 @@ def _replay_background(replay, operation, cancelled, expected_status):
 def _load_project_snapshot(doc, path, pixel_digests, cancelled):
     """Load a snapshot against pixels checked while populating the document."""
     _verified_project_provenance(doc, pixel_digests, cancelled)
-    _install_checkpoint(doc, _load_snapshot(doc, path, cancelled, verified_pixels=True))
+    with open(path, 'rb') as stream:
+        replay = _load_snapshot(doc, stream, cancelled, verified_pixels=True)
+    _install_checkpoint(doc, replay)
 
 
-def load_checkpoint(doc, path, cancelled=None):
-    _install_checkpoint(doc, _replay_checkpoint(doc, path, cancelled))
+def load_checkpoint(doc, path, cancelled=None, *, approved=None):
+    stamp, digest = approved if approved is not None else (None, None)
+    metadata_hash = hashlib.sha256() if digest is not None else None
+    with _open_selected_checkpoint(path, stamp) as (stream, _):
+        replay = _replay_checkpoint(doc, stream, cancelled, metadata_hash)
+        if metadata_hash is not None and metadata_hash.digest() != digest:
+            raise CheckpointChangedError()
+    _cancel_checkpoint(cancelled)
+    _install_checkpoint(doc, replay)
 
 
 def _install_checkpoint(doc, replay):
-    doc.working = replay.working
-    doc.history = replay.history
-    doc.history.base = doc.base
-    doc._operations = replay._operations
-    doc._cursor = replay._cursor
-    # The replayed Auto background steps carry their missing-data maps; maps
-    # from this session's earlier runs no longer describe the loaded image.
-    doc._background_fills = replay._background_fills
-    doc._background_analyses = replay._background_analyses
+    doc.working, doc.history, doc.history.base = replay.working, replay.history, doc.base
+    doc._operations, doc._cursor = replay._operations, replay._cursor
+    doc._background_fills, doc._background_analyses = replay._background_fills, replay._background_analyses
     doc._point_count = replay._point_count
 
 
-def _cancel_checkpoint(cancelled, saving=False):
-    if cancelled is not None and cancelled():
-        raise ValueError('Retouch checkpoint saving cancelled' if saving
-                         else 'Retouch replay cancelled')
-
-
 def _fill_metadata(fill):
-    return {name: getattr(fill, name) for name in (
-        'changed', 'background_frame', 'far_end', 'subject_fraction',
-        'preset_used', 'recorded_share', 'stats')}
+    return {name: getattr(fill, name) for name in _FILL_METADATA_KEYS}
 
 
 class _DigestStream:
     def __init__(self, stream):
-        self.stream = stream
-        self.digest = hashlib.sha256()
+        self.stream, self.digest = stream, hashlib.sha256()
 
     def write(self, data):
         self.digest.update(data)
@@ -546,8 +613,7 @@ def _write_payload(archive, name, array, cancelled):
     with archive.open(name, 'w', force_zip64=True) as stream:
         output = _DigestStream(stream)
         np.lib.format.write_array_header_1_0(output, {
-            'descr': np.lib.format.dtype_to_descr(array.dtype),
-            'fortran_order': False, 'shape': array.shape})
+            'descr': np.lib.format.dtype_to_descr(array.dtype), 'fortran_order': False, 'shape': array.shape})
         for block in pixel_blocks(array):
             _cancel_checkpoint(cancelled, saving=True)
             output.write(memoryview(np.ascontiguousarray(block)).cast('B'))
@@ -556,10 +622,8 @@ def _write_payload(archive, name, array, cancelled):
 
 def _write_snapshot(doc, stream, record, cancelled):
     record['version'] = 2
-    snapshot = {'undo': [], 'redo': [], 'background_fills': []}
-    record['snapshot'] = snapshot
-    payloads = {}
-    record['payloads'] = payloads
+    snapshot, payloads = {'undo': [], 'redo': [], 'background_fills': []}, {}
+    record['snapshot'], record['payloads'] = snapshot, payloads
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
         payloads['working.npy'] = _write_payload(archive, 'working.npy', doc.working, cancelled)
         for direction, entries in (('undo', doc.history._undo), ('redo', doc.history._redo)):
@@ -576,36 +640,36 @@ def _write_snapshot(doc, stream, record, cancelled):
                 name = f'maps/{state}/{layer_name}.npy'
                 payloads[name] = _write_payload(archive, name, layer, cancelled)
         _cancel_checkpoint(cancelled, saving=True)
-        data = json.dumps(record, ensure_ascii=False, allow_nan=False,
-                          separators=(',', ':')).encode('utf-8')
+        data = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
         if len(data) > MAX_FILE_BYTES:
             raise ValueError('Retouch history is too large to save')
         archive.writestr('metadata.json', data)
 
 
 def _admit_archive_directory(stream, cancelled=None):
-    """Bound ZIP's eager central-directory allocation before constructing it."""
     from core.resource_policy import require_memory
     stream.seek(0, os.SEEK_END)
     size = stream.tell()
-    length = min(size, 65557)
+    length = min(size, 22)
     stream.seek(size - length)
-    end = stream.read(length)
-    position = end.rfind(b'PK\x05\x06')
+    end, position = stream.read(length), 0
+    if not (len(end) == 22 and end.startswith(b'PK\x05\x06') and end.endswith(b'\x00\x00')):
+        length = min(size, 65557)
+        stream.seek(size - length)
+        end = stream.read(length)
+        position = end.rfind(b'PK\x05\x06')
     if position < 0 or len(end) - position < 22:
         raise ValueError('Invalid retouch checkpoint archive')
-    fields = struct.unpack('<4s4H2LH', end[position:position + 22])
-    _, disk, directory_disk, disk_count, count, directory_size, offset, comment = fields
-    if disk or directory_disk or disk_count != count or position + 22 + comment != len(end):
+    _, disk, dir_disk, disk_count, count, dir_size, offset, comment = struct.unpack('<4s4H2LH', end[position:position + 22])
+    if disk or dir_disk or disk_count != count or position + 22 + comment != len(end):
         raise ValueError('Unsupported retouch checkpoint archive directory')
     directory_end = size - length + position
     locator = b''
-    # ZipFile checks the locator even when classic fields fit without sentinels.
     if directory_end >= 20:
         stream.seek(directory_end - 20)
         locator = stream.read(20)
     zip64 = locator.startswith(b'PK\x06\x07')
-    if (directory_size == 0xffffffff or offset == 0xffffffff) and not zip64:
+    if (dir_size == 0xffffffff or offset == 0xffffffff) and not zip64:
         raise ValueError('Missing ZIP64 checkpoint directory')
     if zip64:
         if len(locator) != 20:
@@ -621,14 +685,11 @@ def _admit_archive_directory(stream, cancelled=None):
         if (fields[0] != b'PK\x06\x06' or fields[1] != 44 or fields[4] or fields[5]
                 or fields[6] != fields[7] or zip64_offset + 56 != directory_end - 20):
             raise ValueError('Unsupported ZIP64 checkpoint directory')
-        count, directory_size, offset = fields[7], fields[8], fields[9]
+        count, dir_size, offset = fields[7], fields[8], fields[9]
         directory_end = zip64_offset
-    if (not 1 <= count <= MAX_ARCHIVE_MEMBERS or directory_size < count * 46
-            or offset < 0 or offset + directory_size != directory_end):
+    if not 1 <= count <= MAX_ARCHIVE_MEMBERS or dir_size < count * 46 or offset < 0 or offset + dir_size != directory_end:
         raise ValueError('Retouch checkpoint archive directory exceeds its limits')
-    require_memory(directory_size * 4 + count * 1024 + 131072)
-    # ZipFile walks directory bytes rather than trusting the EOCD count.
-    # Confirm that count with fixed-size reads before its eager allocation.
+    require_memory(dir_size * 4 + count * 1024 + 131072)
     position = offset
     for _ in range(count):
         _cancel_checkpoint(cancelled)
@@ -636,8 +697,8 @@ def _admit_archive_directory(stream, cancelled=None):
         header = stream.read(46)
         if len(header) != 46 or header[:4] != b'PK\x01\x02':
             raise ValueError('Invalid checkpoint member directory')
-        name_size, extra_size, comment_size = struct.unpack_from('<3H', header, 28)
-        position += 46 + name_size + extra_size + comment_size
+        name_sz, extra_sz, comment_sz = struct.unpack_from('<3H', header, 28)
+        position += 46 + name_sz + extra_sz + comment_sz
         if position > directory_end:
             raise ValueError('Checkpoint member directory exceeds its bounds')
     if position != directory_end:
@@ -646,40 +707,29 @@ def _admit_archive_directory(stream, cancelled=None):
 
 
 @contextmanager
-def _open_archive(path, cancelled=None):
+def _open_archive(stream, cancelled=None):
     try:
-        with open(path, 'rb') as stream:
-            _admit_archive_directory(stream, cancelled)
-            with zipfile.ZipFile(stream, 'r') as archive:
-                infos = archive.infolist()
-                names = [info.filename for info in infos]
-                if len(set(names)) != len(names) or any(
-                        info.compress_type != zipfile.ZIP_STORED or info.flag_bits & 1
-                        or info.file_size != info.compress_size for info in infos):
-                    raise ValueError('Duplicate or unsupported checkpoint archive members')
-                yield archive
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError,
-            struct.error, EOFError, OverflowError) as exc:
+        _admit_archive_directory(stream, cancelled)
+        with zipfile.ZipFile(stream, 'r') as archive:
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            if len(set(names)) != len(names) or any(
+                    info.compress_type != zipfile.ZIP_STORED or info.flag_bits & 1
+                    or info.file_size != info.compress_size for info in infos):
+                raise ValueError('Duplicate or unsupported checkpoint archive members')
+            yield archive
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, struct.error, EOFError, OverflowError) as exc:
         raise ValueError('Invalid retouch checkpoint archive') from exc
 
 
-def _archive_metadata(archive):
-    from core.resource_policy import require_memory
+def _archive_metadata(archive, metadata_hash=None):
     try:
         info = archive.getinfo('metadata.json')
     except KeyError as exc:
         raise ValueError('Retouch checkpoint metadata is missing') from exc
-    if not 1 <= info.file_size <= MAX_FILE_BYTES:
-        raise ValueError('Retouch checkpoint metadata exceeds its limit')
-    require_memory(info.file_size * 12)
-    try:
-        with archive.open(info) as stream:
-            data = stream.read(info.file_size + 1)
-        if len(data) != info.file_size:
-            raise ValueError('Retouch checkpoint metadata changed while reading')
-        record = json.loads(data)
-    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError('Invalid retouch checkpoint metadata') from exc
+    with archive.open(info) as stream:
+        record = _read_bounded_json(stream, info.file_size, metadata_hash,
+                                    err_label='Invalid retouch checkpoint metadata', exact_size=True)
     if not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] != 2:
         raise ValueError('Unsupported retouch history version')
     return record
@@ -688,66 +738,9 @@ def _archive_metadata(archive):
 def _snapshot_operations(doc, operations):
     if not isinstance(operations, list) or len(operations) > MAX_OPERATIONS:
         raise ValueError('Invalid retouch operation list')
-    points_count = 0
-    limit = max(doc.width, doc.height) * 8 + 2048
+    points_count, limit = 0, max(doc.width, doc.height) * 8 + 2048
     for operation in operations:
-        if not isinstance(operation, dict):
-            raise ValueError('Invalid retouch operation')
-        kind = operation['type']
-        if kind == 'stroke':
-            _integer(operation['frame'], 0, len(doc.frames) - 1)
-            if operation['tool'] not in doc.TOOLS:
-                raise ValueError('Invalid retouch tool')
-            _integer(operation['diameter'], 1, 2048)
-            _number(operation['hardness'], 0, 1)
-            _number(operation['opacity'], 0.01, 1)
-            _number(operation['exposure'], -2, 2)
-            if 'color_tolerance' in operation:
-                _integer(operation['color_tolerance'], 0, 100)
-            if 'tolerance_ref' in operation:
-                ref = operation['tolerance_ref']
-                if not isinstance(ref, list) or not 1 <= len(ref) <= 3:
-                    raise ValueError('Invalid color tolerance reference')
-                for channel in ref:
-                    _number(channel, 0, 255)
-            if 'brightness' in operation:
-                _integer(operation['brightness'], -50, 50)
-            if 'auto_brightness_gain' in operation:
-                _number(operation['auto_brightness_gain'], 0.5, 2.0)
-            if 'source_offset' in operation:
-                so = operation['source_offset']
-                if not isinstance(so, list) or len(so) != 2:
-                    raise ValueError('Invalid source offset')
-                _integer(so[0], -doc.MAX_SOURCE_OFFSET, doc.MAX_SOURCE_OFFSET)
-                _integer(so[1], -doc.MAX_SOURCE_OFFSET, doc.MAX_SOURCE_OFFSET)
-            if operation['tool'] == 'clone':
-                if operation.get('clone_mode', 'area') not in doc.CLONE_MODES:
-                    raise ValueError('Invalid clone mode')
-                origin = operation['clone_origin']
-                if not isinstance(origin, list) or len(origin) != 2:
-                    raise ValueError('Invalid clone origin')
-                _number(origin[0], 0, max(0, doc.width - 1e-6))
-                _number(origin[1], 0, max(0, doc.height - 1e-6))
-            points = operation['points']
-            if not isinstance(points, list) or not points:
-                raise ValueError('Invalid stroke points')
-            points_count += len(points)
-            if points_count > MAX_POINTS:
-                raise ValueError('Too many stroke points')
-            for point in points:
-                if not isinstance(point, list) or len(point) != 2:
-                    raise ValueError('Invalid stroke point')
-                _number(point[0], -limit, limit)
-                _number(point[1], -limit, limit)
-        elif kind == 'tones':
-            _number(operation['exposure'], -2, 2)
-            _number(operation['contrast'], -1, 1)
-            for name in ('highlights', 'shadows', 'saturation', 'temperature'):
-                _number(operation.get(name, 0), -1, 1)
-        elif kind == 'auto_background':
-            _validate_background_operation(operation, len(doc.frames))
-        elif kind != 'restore_all':
-            raise ValueError('Unknown retouch operation')
+        points_count = _validate_and_apply_operation(doc, operation, limit, points_count)
     return points_count
 
 
@@ -757,8 +750,7 @@ def _validate_background_operation(operation, frame_count):
             or type(operation.get('clean')) is not bool
             or type(operation.get('keep_soft_parts', False)) is not bool
             or not (operation.get('near_end') is None
-                    or (type(operation.get('near_end')) is int
-                        and operation['near_end'] in (0, frame_count - 1)))
+                    or (type(operation.get('near_end')) is int and operation['near_end'] in (0, frame_count - 1)))
             or type(operation.get('from_base', False)) is not bool
             or type(operation.get('from_stacked', False)) is not bool
             or (operation.get('from_base') and operation.get('from_stacked'))):
@@ -783,8 +775,7 @@ def _snapshot_fill_metadata(doc, metadata):
             pending.extend(item)
         elif isinstance(item, float) and not math.isfinite(item):
             raise ValueError('Invalid background diagnostic statistics')
-    return {key: metadata[key] for key in ('changed', 'background_frame', 'far_end',
-            'subject_fraction', 'preset_used', 'recorded_share', 'stats')}
+    return {key: metadata[key] for key in _FILL_METADATA_KEYS}
 
 
 def _payload_header(stream, expected_shape, expected_dtype):
@@ -801,14 +792,10 @@ def _payload_header(stream, expected_shape, expected_dtype):
     header = stream.read(header_size)
     if len(header) != header_size:
         raise ValueError('Truncated checkpoint NumPy header')
-    # NumPy checks max_header_size after reading its declared header. Give
-    # its parser only this already bounded header, never the payload stream.
     bounded = io.BytesIO(encoded_length + header)
-    reader = (np.lib.format.read_array_header_1_0 if version == (1, 0)
-              else np.lib.format.read_array_header_2_0)
+    reader = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
     shape, fortran, dtype = reader(bounded, max_header_size=4096)
-    if (shape != expected_shape or any(type(value) is not int for value in shape)
-            or fortran or dtype.hasobject or dtype != expected_dtype):
+    if shape != expected_shape or any(type(v) is not int for v in shape) or fortran or dtype.hasobject or dtype != expected_dtype:
         raise ValueError('Checkpoint payload shape or dtype does not match')
 
 
@@ -817,12 +804,10 @@ def _read_payload(archive, name, target, digest, cancelled):
         source = _DigestStream(stream)
         _payload_header(source, target.shape, target.dtype)
         for target_block in pixel_blocks(target, write=True):
-            view = memoryview(target_block).cast('B')
-            position = 0
+            view, position = memoryview(target_block).cast('B'), 0
             while position < len(view):
                 _cancel_checkpoint(cancelled)
-                block = source.read(min(PAYLOAD_CHUNK_BYTES, len(view) - position))
-                if not block:
+                if not (block := source.read(min(PAYLOAD_CHUNK_BYTES, len(view) - position))):
                     raise ValueError('Truncated checkpoint payload')
                 view[position:position + len(block)] = block
                 position += len(block)
@@ -830,116 +815,75 @@ def _read_payload(archive, name, target, digest, cancelled):
             raise ValueError('Checkpoint payload checksum does not match')
 
 
-def _load_snapshot(doc, path, cancelled, *, verified_pixels=False):
+def _load_snapshot(doc, stream, cancelled, *, verified_pixels=False, metadata_hash=None):
     from core.background_fill import BackgroundFillResult, MissingData
+    from core.frame_storage import frame_region
     from core.resource_policy import require_memory
     from utils.retouch import RetouchDocument, TILE
     try:
-        with _open_archive(path, cancelled) as archive:
-            record = _archive_metadata(archive)
-            if record.get('budget_scope') != 'history_and_diagnostics':
-                raise ValueError('Unsupported retouch history budget scope')
-            expected = {'base': record['base'], 'frames': record['frames']}
-            if expected != doc._provenance:
-                raise ValueError('Base image, processed sources or source geometry do not match the checkpoint')
-            if not verified_pixels:
-                _check_provenance(doc, expected, cancelled)
-            operations = record['operations']
+        with _open_archive(stream, cancelled) as archive:
+            record = _archive_metadata(archive, metadata_hash)
+            _ensure(record.get('budget_scope') == 'history_and_diagnostics', 'Unsupported retouch history budget scope')
+            expected, operations, cursor, undo_count, redo_count, max_strokes, max_bytes, background_analyses = (
+                _parse_record_header(doc, record, MAX_OPERATIONS, cancelled, verify_pixels=not verified_pixels))
+            for op in background_analyses.values():
+                _validate_background_operation(op, len(doc.frames))
             points_count = _snapshot_operations(doc, operations)
-            cursor = _integer(record['cursor'], 0, len(operations))
-            undo_count = _integer(record['undo_count'], 0, cursor)
-            redo_count = _integer(record['redo_count'], 0, len(operations) - cursor)
-            if redo_count != len(operations) - cursor:
-                raise ValueError('Invalid redo history')
-            max_strokes = _integer(record['max_strokes'], 1, MAX_OPERATIONS)
-            max_bytes = _integer(record['max_bytes'], 1, 4 * 1024 * 1024 * 1024)
-            if undo_count + redo_count > max_strokes:
-                raise ValueError('Checkpoint history exceeds its stroke limit')
-            analyses = record.get('background_analyses', [])
-            if not isinstance(analyses, list) or len(analyses) > max_strokes + 2:
-                raise ValueError('Invalid background analyses')
-            background_analyses = {}
-            for analysis in analyses:
-                if not isinstance(analysis, dict):
-                    raise ValueError('Invalid background analysis')
-                state = _integer(analysis['cursor'], 0, len(operations))
-                if state in background_analyses:
-                    raise ValueError('Duplicate background analysis')
-                _validate_background_operation(analysis['operation'], len(doc.frames))
-                background_analyses[state] = analysis['operation']
+            _ensure(undo_count + redo_count <= max_strokes, 'Checkpoint history exceeds its stroke limit')
             snapshot, payloads = record['snapshot'], record['payloads']
-            if not isinstance(snapshot, dict) or not isinstance(payloads, dict):
-                raise ValueError('Invalid retouch snapshot manifest')
-            # These plans contain only geometry and references to small JSON
-            # records. No NumPy payload array exists before all headers pass.
-            plan = [('working.npy', doc.base.shape, doc.base.dtype)]
-            history_plan = {}
-            retained_bytes = 0
+            _ensure(isinstance(snapshot, dict) and isinstance(payloads, dict), 'Invalid retouch snapshot manifest')
+            plan, history_plan, retained_bytes = [('working.npy', doc.base.shape, doc.base.dtype)], {}, 0
             for direction, count in (('undo', undo_count), ('redo', redo_count)):
                 entries = snapshot[direction]
-                if not isinstance(entries, list) or len(entries) != count:
-                    raise ValueError('Invalid snapshot history count')
+                _ensure(isinstance(entries, list) and len(entries) == count, 'Invalid snapshot history count')
                 history_plan[direction] = []
                 for index, coordinates in enumerate(entries):
-                    if not isinstance(coordinates, list) or not coordinates:
-                        raise ValueError('Invalid snapshot history tiles')
-                    keys = set()
-                    entry_plan = []
+                    _ensure(isinstance(coordinates, list) and coordinates, 'Invalid snapshot history tiles')
+                    keys, entry_plan = set(), []
                     history_plan[direction].append(entry_plan)
                     for coordinate in coordinates:
-                        if not isinstance(coordinate, list) or len(coordinate) != 2:
-                            raise ValueError('Invalid snapshot tile coordinate')
+                        _validate_pair(coordinate, list, 'Invalid snapshot tile coordinate')
                         tx = _integer(coordinate[0], 0, (doc.width - 1) // TILE)
                         ty = _integer(coordinate[1], 0, (doc.height - 1) // TILE)
-                        if (tx, ty) in keys:
-                            raise ValueError('Duplicate snapshot history tile')
+                        _ensure((tx, ty) not in keys, 'Duplicate snapshot history tile')
                         keys.add((tx, ty))
-                        shape = (min(TILE, doc.height - ty * TILE),
-                                 min(TILE, doc.width - tx * TILE), *doc.base.shape[2:])
+                        shape = (min(TILE, doc.height - ty * TILE), min(TILE, doc.width - tx * TILE), *doc.base.shape[2:])
                         name = f'{direction}/{index}/{tx}_{ty}.npy'
                         entry_plan.append(((tx, ty), name, shape))
                         plan.append((name, shape, doc.base.dtype))
                         retained_bytes += math.prod(shape) * doc.base.dtype.itemsize
             fills = snapshot['background_fills']
-            if not isinstance(fills, list) or len(fills) > max_strokes + 2:
-                raise ValueError('Invalid snapshot diagnostic states')
+            _ensure(isinstance(fills, list) and len(fills) <= max_strokes + 2, 'Invalid snapshot diagnostic states')
             fill_plan = {}
-            layer_names = ('background', 'hidden', 'out_of_range', 'featureless')
             for fill in fills:
-                if not isinstance(fill, dict):
-                    raise ValueError('Invalid snapshot diagnostics')
+                _ensure(isinstance(fill, dict), 'Invalid snapshot diagnostics')
                 state = _integer(fill['cursor'], 0, len(operations))
-                if state in fill_plan or (state not in background_analyses and (
-                        state == 0 or operations[state - 1].get('type') != 'auto_background')):
-                    raise ValueError('Invalid snapshot diagnostic state')
+                _ensure(state not in fill_plan and (state in background_analyses or (
+                    state != 0 and operations[state - 1].get('type') == 'auto_background')),
+                    'Invalid snapshot diagnostic state')
                 fill_plan[state] = _snapshot_fill_metadata(doc, fill['result'])
-                for layer in layer_names:
+                for layer in _LAYER_NAMES:
                     plan.append((f'maps/{state}/{layer}.npy', (doc.height, doc.width), np.dtype('uint8')))
                     retained_bytes += doc.height * doc.width
-            if not background_analyses.keys() <= fill_plan.keys():
-                raise ValueError('Snapshot background analysis has no diagnostics')
-            if retained_bytes > max_bytes:
-                raise ValueError('Checkpoint history and diagnostics exceed the byte budget')
+            _ensure(background_analyses.keys() <= fill_plan.keys(), 'Snapshot background analysis has no diagnostics')
+            _ensure(retained_bytes <= max_bytes, 'Checkpoint history and diagnostics exceed the byte budget')
             names = {name for name, _shape, _dtype in plan}
-            if set(payloads) != names or set(archive.namelist()) != names | {'metadata.json'}:
-                raise ValueError('Unexpected or missing checkpoint archive payload')
+            _ensure(set(payloads) == names and set(archive.namelist()) == names | {'metadata.json'},
+                    'Unexpected or missing checkpoint archive payload')
             require_memory(retained_bytes + PAYLOAD_CHUNK_BYTES + len(plan) * 256)
             for name, shape, dtype in plan:
                 _cancel_checkpoint(cancelled)
                 digest = payloads[name]
-                if not isinstance(digest, str) or len(digest) != 64 or any(
-                        character not in '0123456789abcdef' for character in digest):
-                    raise ValueError('Invalid checkpoint payload checksum')
+                _ensure(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest),
+                        'Invalid checkpoint payload checksum')
                 info = archive.getinfo(name)
                 with archive.open(info) as stream:
                     _payload_header(stream, shape, dtype)
-                    if info.file_size != stream.tell() + math.prod(shape) * dtype.itemsize:
-                        raise ValueError('Checkpoint payload size does not match')
-            replay = RetouchDocument._for_replay(doc, max_strokes=max_strokes,
-                                                max_bytes=max_bytes, snapshot=True)
-            replay._provenance = doc._provenance
-            replay._operations, replay._cursor, replay._point_count = operations, cursor, points_count
-            replay._background_analyses = background_analyses
+                    _ensure(info.file_size == stream.tell() + math.prod(shape) * dtype.itemsize,
+                            'Checkpoint payload size does not match')
+            replay = RetouchDocument._for_replay(doc, max_strokes=max_strokes, max_bytes=max_bytes, snapshot=True)
+            replay._provenance, replay._operations, replay._cursor = doc._provenance, operations, cursor
+            replay._point_count, replay._background_analyses = points_count, background_analyses
             _read_payload(archive, 'working.npy', replay.working, payloads['working.npy'], cancelled)
             for direction, entries in history_plan.items():
                 destination = replay.history._undo if direction == 'undo' else replay.history._redo
@@ -952,15 +896,12 @@ def _load_snapshot(doc, path, cancelled, *, verified_pixels=False):
                         entry[key] = tile
             for state, metadata in fill_plan.items():
                 layers = []
-                for layer in layer_names:
+                for layer in _LAYER_NAMES:
                     name = f'maps/{state}/{layer}.npy'
                     data = np.empty((doc.height, doc.width), np.uint8)
                     _read_payload(archive, name, data, payloads[name], cancelled)
                     layers.append(data)
-                replay._background_fills[state] = BackgroundFillResult(
-                    image=None, missing=MissingData(*layers), **metadata)
-            from core.frame_storage import frame_region
-            # Compare bounded horizontal bands when rebuilding the dirty tile set.
+                replay._background_fills[state] = BackgroundFillResult(image=None, missing=MissingData(*layers), **metadata)
             for top in range(0, doc.height, TILE):
                 _cancel_checkpoint(cancelled)
                 rows = slice(top, top + TILE)
@@ -970,8 +911,7 @@ def _load_snapshot(doc, path, cancelled, *, verified_pixels=False):
                         if not np.array_equal(base[:, columns], working[:, columns]):
                             replay.history._dirty.add((tx, top // TILE))
             replay._prune_background_fills()
-            if replay._background_fills.keys() != fill_plan.keys():
-                raise ValueError('Snapshot contains unreachable diagnostics')
+            _ensure(replay._background_fills.keys() == fill_plan.keys(), 'Snapshot contains unreachable diagnostics')
             replay.history._reserved_bytes = replay._background_map_bytes(replay.background_fill)
             replay.history.evicted = cursor > undo_count
             if not verified_pixels:
