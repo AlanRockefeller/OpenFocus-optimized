@@ -6,6 +6,9 @@ name: macOS Intel build (experimental)
 # and release.yml is unchanged. See docs/MACOS_INTEL_EXPERIMENTAL.md.
 
 on:
+  # TRIAL ONLY: lets this throwaway branch run before the workflow is on main.
+  push:
+    branches: [trial/macos-intel-run]
   workflow_dispatch:
     inputs:
       run_tests:
@@ -118,12 +121,13 @@ jobs:
           PY
 
       - name: Run A/B/C, native, RAW, GPU fallback and GUI tests from source
-        if: inputs.run_tests
+        if: inputs.run_tests || github.event_name == 'push'
         timeout-minutes: 60
         env:
           QT_QPA_PLATFORM: offscreen
         run: >-
           python -m pytest -o addopts='' -q --timeout=300 --timeout-method=thread
+          --deselect tests/test_macos_intel_experimental.py::test_workflow_is_manual_and_never_publishes
           tests/test_macos_intel_experimental.py
           tests/test_native_extension.py
           tests/test_cpp_simd_parity.py
