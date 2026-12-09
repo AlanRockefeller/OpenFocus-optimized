@@ -39,6 +39,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same way as the exposure-matched frames. On a 110-frame ORF stack the
   reference proxy read 22 % brighter and twice as noisy, so it won a third of
   the depth map, mostly plain background.
+- Drop the update-restore marker when the snapshot saved before an in-place
+  update cannot be restored, for example because its source files were moved.
+  The marker stayed behind, so a later launch silently reopened the last saved
+  session as "restored after update" and ignored files given on the command
+  line.
 
 ## [2.1.6] - 2026-12-08
 
