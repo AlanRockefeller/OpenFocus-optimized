@@ -1711,7 +1711,7 @@ class RenderManager:
         reverse_order = queue_options.get("reverse_order", False) if queue_item is not None else getattr(window, "stack_reverse_order", False)
         reverse_registration = not is_stack_outputs and _ordered_openfocus_registration(alignment_method, method, "desc" if reverse_order else "asc")
         source_recipe = queue_item.source_reference if detached_source else None
-        self._render_gpu_fallback = False
+        self._render_gpu_fallback, self._render_gpu_fallback_reasons = False, ()
         self._render_context = {
             "started_at": monotonic(), "source": source_images, "comparison_source": tuple(stack_images),
             "source_ref": window.raw_images, "restored_queue_source": detached_source,
@@ -1985,6 +1985,7 @@ class RenderManager:
             "shape": list(fusion_result.shape), "dtype": str(fusion_result.dtype), "device": device_name,
             "alignment_seconds": round(float(alignment_time), 3), "fusion_seconds": round(float(fusion_time), 3),
             "registration_performed": effective_registration, "preview": bool(preview), "method": ctx.get("algorithm"),
+            "gpu_fallback_reasons": list(getattr(self, "_render_gpu_fallback_reasons", ())),
         }
         if not preview and not ctx.get("restored_queue_source"):
             _set_window_registration_state(window, processed_images, ctx.get("included", []), ctx.get("frame_ids", []), ctx.get("filenames", []))
@@ -2047,6 +2048,7 @@ class RenderManager:
         result_info = {
             "device": device_name, "alignment_seconds": round(float(alignment_time), 3), "fusion_seconds": round(float(fusion_time), 3),
             "registration_performed": True, "preview": bool(preview), "method": ctx.get("algorithm"), "frame_count": len(processed_images),
+            "gpu_fallback_reasons": list(getattr(self, "_render_gpu_fallback_reasons", ())),
         }
         if preview:
             first = processed_images[0] if processed_images else None
@@ -2457,9 +2459,10 @@ class RenderManager:
             worker.is_cancelled = True
 
     def on_render_cpu_fallback(self, reasons: tuple) -> None:
-        self._render_gpu_fallback = True
+        from core.gpu_fallback import explain_fallback
+        self._render_gpu_fallback, self._render_gpu_fallback_reasons = True, tuple(reasons)
         if not self._render_is_cancelling():
-            self.window.statusBar().showMessage(trans.t("render_gpu_cpu_fallback") + (f" {reasons[-1]}" if reasons else ""), 15000)
+            self.window.statusBar().showMessage(explain_fallback(reasons), 30000)
 
     def on_render_stage(self, stage: str) -> None:
         self._render_progress_stage = stage

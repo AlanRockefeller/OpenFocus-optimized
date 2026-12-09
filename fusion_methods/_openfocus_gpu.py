@@ -50,8 +50,10 @@ from fusion_methods._openfocus_gpu_base import (
     _validate_and_normalize_dtype,
     _wait_event,
     device_status,
+    fallback_listener,
     gpu_available,
     log_fallback,
+    notify_fallback,
     opencl_device_name,
     probe_device_name,
 )

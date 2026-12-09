@@ -539,7 +539,7 @@ def openfocus_c_impl(input_source, img_resize=None, thread_count: int = None, bl
     progress_callback = monotonic_progress(progress_callback)
     try:
         if use_gpu:
-            from fusion_methods._openfocus_gpu import GpuError
+            from fusion_methods._openfocus_gpu import GpuError, notify_fallback
             from fusion_methods._openfocus_gpu_c import GpuC
             from utils.logging_setup import get_logger
             gpu = None
@@ -551,6 +551,7 @@ def openfocus_c_impl(input_source, img_resize=None, thread_count: int = None, bl
                 cause = f': {exc.__cause__}' if exc.__cause__ is not None else ''
                 get_logger(__name__).warning('OpenFocus C GPU fallback to CPU for shape=%s device=%s: %s%s',
                                              shape, getattr(gpu, 'device_name', 'OpenCL'), exc, cause)
+                notify_fallback(exc.__cause__ or exc)
             else:
                 if device_callback is not None:
                     device_callback(gpu.device_name)

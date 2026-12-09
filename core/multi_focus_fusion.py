@@ -465,6 +465,20 @@ class MultiFocusFusion:
         if self.descriptor.environment is not None:
             resolve_runner(self.descriptor.environment)(self)
 
+    def _on_opencl_fallback(self, reasons: list, callback, reason: str) -> None:
+        """Collect why OpenCL work moved to the CPU and tell the caller once per reason."""
+        from core.gpu_fallback import is_expected_cpu, summarize_reason
+        if is_expected_cpu(reason):
+            return
+        reason = summarize_reason(reason)
+        with self._device_lock:
+            if reason in reasons:
+                return
+            reasons.append(reason)
+            snapshot = tuple(reasons)
+        if callback is not None:
+            callback(snapshot)
+
     def _record_openfocus_device(self, device):
         with self._device_lock:
             if self._actual_device is None or self._actual_device == device:
@@ -671,10 +685,14 @@ class MultiFocusFusion:
         """Fuse under one cancellable lease, including preparation and publication."""
         from core.registration import deferred_alignment_timer, deferred_ecc_warp_accelerator
         from utils.logging_setup import image_result_details, log_operation
-        self.fusion_details, inference = None, nullcontext()
+        self.fusion_details, inference, opencl_fallbacks = None, nullcontext(), []
         if self.descriptor.neural:
             from fusion_methods import neural_runtime
             inference = neural_runtime.inference_job(on_cpu_fallback=cpu_fallback_callback)
+        elif self.descriptor.opencl and self.use_gpu:
+            from fusion_methods._openfocus_gpu import fallback_listener
+            inference = fallback_listener(
+                lambda reason: self._on_opencl_fallback(opencl_fallbacks, cpu_fallback_callback, reason))
         with policy.heavy_job(should_cancel), inference, _fs.scratch_directory(), log_operation(
                 'fusion', method=self.algorithm, checkpoint=kwargs.get('model_path') or self.descriptor.weights,
                 use_gpu=self.use_gpu, tile_enabled=self.tile_enabled) as operation:
@@ -707,6 +725,9 @@ class MultiFocusFusion:
                 self._actual_device = neural_runtime.actual_device_report()
                 diag = neural_runtime.device_diagnostics()
                 self._fallback_reasons, cpu_fallback = diag['fallback_reasons'], diag['fallback_cpu']
+            elif opencl_fallbacks:
+                with self._device_lock:
+                    self._fallback_reasons, cpu_fallback = tuple(opencl_fallbacks), True
             if self.fusion_details is not None:
                 self.fusion_details = replace(self.fusion_details, device=self._actual_device or 'CPU',
                                               cpu_fallback=cpu_fallback, fallback_reasons=self._fallback_reasons)

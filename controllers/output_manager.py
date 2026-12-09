@@ -396,7 +396,8 @@ def fusion_device_lines(details):
         neural = False
     lines = [trans.t("info_inference_backend" if neural else "info_fusion_device").format(details.device)]
     if details.cpu_fallback:
-        lines.append(trans.t("render_gpu_cpu_fallback"))
+        from core.gpu_fallback import explain_fallback
+        lines.append(explain_fallback(details.fallback_reasons))
     lines.extend(details.fallback_reasons)
     return lines
 
