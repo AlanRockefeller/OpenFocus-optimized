@@ -61,11 +61,15 @@ def _read(path: Path) -> np.ndarray | None:
     return cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
 
 
+# Without any GPU the CPU is the plan, not a fallback.
+_NO_GPU = ("No available OpenCL GPU", "OpenCL loader unavailable")
+
+
 def _fallbacks(log_dir: Path) -> list[str]:
     reasons = []
     for path in sorted(log_dir.glob("*.log")):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if _FALLBACK in line:
+            if _FALLBACK in line and not any(marker in line for marker in _NO_GPU):
                 reasons.append(line.split(_FALLBACK, 1)[1].lstrip(": ")[:300])
     return reasons
 
@@ -86,7 +90,8 @@ def render(executable: Path, environment: dict, stack: Path, output: Path, metho
     elapsed = time.perf_counter() - started
     text = result.stdout + "\n" + result.stderr
     match = _DEVICE_RE.search(text)
-    fallbacks = _fallbacks(log_dir) + ([text.split(_FALLBACK, 1)[1][:300]] if _FALLBACK in text else [])
+    printed = text.split(_FALLBACK, 1)[1][:300] if _FALLBACK in text else ""
+    fallbacks = _fallbacks(log_dir) + ([printed] if printed and not any(m in printed for m in _NO_GPU) else [])
     return {
         "method": method, "mode": "cpu" if cpu else "auto", "returncode": result.returncode,
         "seconds": round(elapsed, 2), "device": match.group(1) if match else None,
