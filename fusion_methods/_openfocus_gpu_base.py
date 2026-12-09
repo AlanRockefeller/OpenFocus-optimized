@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 import contextvars
 from dataclasses import replace
 import hashlib
@@ -231,9 +232,40 @@ class GpuError(RuntimeError):
     """A device operation failed; the caller may continue on the CPU."""
 
 
+_FALLBACK_LOCK = Lock()
+_FALLBACK_LISTENERS: list = []
+
+
+def notify_fallback(reason) -> None:
+    """Tell active listeners (the running render) that GPU work moved to the CPU."""
+    with _FALLBACK_LOCK:
+        listeners = tuple(_FALLBACK_LISTENERS)
+    for listener in listeners:
+        try:
+            listener(str(reason))
+        except Exception:
+            _LOG.debug('GPU fallback listener failed', exc_info=True)
+
+
+@contextmanager
+def fallback_listener(callback):
+    """Call ``callback(reason)`` for each GPU fallback while the context is open.
+
+    Process-wide rather than per-thread, because GPU work runs on pool threads.
+    """
+    with _FALLBACK_LOCK:
+        _FALLBACK_LISTENERS.append(callback)
+    try:
+        yield
+    finally:
+        with _FALLBACK_LOCK:
+            _FALLBACK_LISTENERS.remove(callback)
+
+
 def log_fallback(error):
     reason = error.__cause__ or error
     get_logger('fusion_methods._openfocus_gpu').warning('OpenFocus GPU fallback to CPU: %s', reason)
+    notify_fallback(reason)
 
 
 def device_status(gpu):

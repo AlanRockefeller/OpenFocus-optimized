@@ -19,6 +19,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [Experimental Intel macOS build](docs/MACOS_INTEL_EXPERIMENTAL.md).
 
 ### Changed
+- When GPU acceleration is on but a render with OpenFocus A, B or C, Guided
+  Filter, GFG-FGF, DCT or DTCWT finishes on the CPU, OpenFocus says why in the
+  status bar, the render details and the command line, and marks the GPU
+  indicator in the lower right with ⚠ until the next render (its tooltip
+  repeats the reason). Reasons are given in plain words: the graphics driver
+  could not prepare the GPU code, the card ran out of memory, stopped
+  responding, or does not support the image; anything else shows the
+  driver's message. A missing GPU is not reported as a fallback.
 - Auto background finds each aligned frame's black warp border from strips
   along the edges once a clean inner rectangle is found, and matches frame
   brightness from one count of the background band minus each frame's border.

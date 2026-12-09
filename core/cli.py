@@ -1165,6 +1165,9 @@ def _fuse_stack_admitted_body(images, args):
     if deferred_align > 0 and args.align != "none":
         _say(f"Registration warp ({args.align}) done in {deferred_align:.1f}s")
     _say(f"Fusion ({args.method}, device={info['device']}) done in {max(0.0, raw_fusion_elapsed - deferred_align):.1f}s")
+    if spec.opencl and getattr(fusion_details, "cpu_fallback", False):
+        from core.gpu_fallback import explain_fallback
+        _say(explain_fallback(fusion_details.fallback_reasons))
     if video_frames is not None:
         _save_stack_video(args, video_frames, args._video_frame_paths)
     return fused

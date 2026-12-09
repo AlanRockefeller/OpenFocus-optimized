@@ -1101,10 +1101,10 @@ class OpenFocus(QMainWindow):
                 capability = neural_runtime.prefer_v4_device(capability)
             result = self.render_manager.last_result if self.render_manager.last_state == 'done' else None
             unadmitted, capability = neural_runtime.unadmitted_accelerator(), neural_runtime.admitted_kind(capability)
-            state, device = 'selected', 'CPU'
+            state, device, fallback = 'selected', 'CPU', ()
             if getattr(self, 'use_gpu', True):
                 if result and result.get('method') == method:
-                    device, state = result['device'], 'actual'
+                    device, state, fallback = result['device'], 'actual', tuple(result.get('gpu_fallback_reasons') or ())
                 elif method not in (None, 'none') and get_fusion(method).opencl:
                     device, state = (opencl_name, 'ready') if opencl else (('…', 'pending') if opencl is None else (device, state))
                 elif self._ai_method_selected():
@@ -1114,6 +1114,10 @@ class OpenFocus(QMainWindow):
                         device, state = '…', 'pending'
             kind = short_render_device_name(device).removeprefix('NVIDIA GeForce ')
             detail = trans.t({'ready': 'neural_provider_ready', 'actual': 'info_proc_unit'}.get(state, 'status_gpu')).format(device)
+            if fallback:
+                # The GPU was expected but the last render finished on the CPU: say why.
+                from core.gpu_fallback import explain_fallback
+                kind, detail = f'{kind} \u26a0', '\n'.join((explain_fallback(fallback), *fallback, detail))
             self.lbl_status_gpu.setText(trans.t('status_gpu').format(kind))
             diagnostics = neural_runtime.device_diagnostics()
             hardware = '\n'.join(f'{name} (DXGI {index})' for index, name, *_ in diagnostics['hardware'])
