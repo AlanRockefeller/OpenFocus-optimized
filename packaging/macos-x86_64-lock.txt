@@ -1,0 +1,54 @@
+# Exact binary wheel set for the experimental Intel macOS (x86_64) desktop build.
+#
+# Used only by .github/workflows/macos-intel-experimental.yml, which downloads
+# these pins with `pip download --platform macosx_13_0_x86_64 --only-binary=:all:`
+# into a wheelhouse, checks every Mach-O inside with tools/check_macho.py, and
+# installs from that wheelhouse alone. Other platforms keep using
+# requirements.txt unchanged.
+#
+# Pins that differ from the newest release because later versions publish no
+# Intel macOS wheel (resolved for CPython 3.12, macOS 13.0, December 2026):
+#   numba 0.62.1 / llvmlite 0.45.1  (arm64 resolves 0.68.1 / 0.50.0)
+#   rawpy 0.25.1, bundling LibRaw 0.21.4  (arm64 resolves 0.28.0)
+# onnxruntime 1.23.x Intel binaries declare macOS 13.4 as their minimum; every
+# other binary here declares 13.0 or older.
+#
+# dtcwt==0.14.0 (pure Python, sdist only) comes from requirements.txt and is
+# built into the wheelhouse separately.
+#
+# Regenerate (from any OS) with:
+#   MACOSX_DEPLOYMENT_TARGET=13.0 uv pip compile requirements.txt \
+#     --python-platform x86_64-apple-darwin --python-version 3.12 \
+#     --only-binary :all: --no-binary dtcwt --no-header --no-annotate
+# then drop the dtcwt line and re-run tools/check_macho.py on the wheels.
+certifi==2026.11.20
+coloredlogs==15.0.1
+flatbuffers==25.12.19
+humanfriendly==10.1
+imagecodecs==2026.1.14
+imageio==2.38.2
+llvmlite==0.45.1
+mpmath==1.3.0
+numba==0.62.1
+numpy==1.26.4
+onnxruntime==1.23.2
+opencv-python==4.11.0.86
+packaging==26.4
+pillow==13.0.0
+pillow-heif==1.9.0
+platformdirs==4.14.9
+protobuf==7.36.2
+psdtags==2024.5.24
+pyopencl==2026.1.5
+pyqt6==6.11.0
+pyqt6-qt6==6.11.2
+pyqt6-sip==13.13.1
+pytools==2026.1.1
+rawpy==0.25.1
+scipy==1.17.1
+siphash24==1.9
+six==1.17.0
+sympy==1.14.0
+threadpoolctl==3.8.0
+tifffile==2024.8.30
+typing-extensions==4.16.0

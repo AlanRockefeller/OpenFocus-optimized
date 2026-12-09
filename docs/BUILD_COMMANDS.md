@@ -24,6 +24,12 @@ After building `OpenFocus.app`, run
 `python packaging/configure_macos_bundle.py dist/OpenFocus.app` before signing
 it. The metadata lets Finder and Dock send project and source files to the app.
 
+An experimental Intel (x86_64) build for macOS 13 or newer is produced only by
+the manually started
+[macOS Intel workflow](../.github/workflows/macos-intel-experimental.yml); see
+[Experimental Intel macOS build](MACOS_INTEL_EXPERIMENTAL.md) for its pinned
+wheels, Mach-O checks, limitations and test checklist.
+
 ## Linux desktop package
 
 Use a clean Python environment for Linux builds. `requirements.txt` selects

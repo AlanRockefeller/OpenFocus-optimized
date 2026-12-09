@@ -1,0 +1,298 @@
+name: macOS Intel build (experimental)
+
+# Manually started acceptance build of the desktop app for Intel Macs
+# (x86_64, macOS 13 or newer). It uploads a .app ZIP and a DMG as workflow
+# artifacts only: nothing is published, mirrored or offered to the updater,
+# and release.yml is unchanged. See docs/MACOS_INTEL_EXPERIMENTAL.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run the A/B/C, native, RAW and GUI test subset from source before packaging
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-intel-experimental-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build macOS (Intel, experimental)
+    if: github.ref_type == 'branch'
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      # Every binary we compile (native extension) targets macOS 13.0.
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PYTHONFAULTHANDLER: '1'
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Report runner and interpreter
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          sysctl -n hw.physicalcpu hw.logicalcpu hw.memsize
+          sysctl -n machdep.cpu.leaf7_features | tr ' ' '\n' | grep -x AVX2 || echo "::warning::runner CPU reports no AVX2"
+          python - <<'PY'
+          import platform, sys, sysconfig
+          print(sys.version)
+          print("machine", platform.machine(), "platform", sysconfig.get_platform())
+          assert platform.machine() == "x86_64", "the interpreter must run natively on x86_64"
+          PY
+
+      - name: Resolve preview build identity
+        id: identity
+        run: >-
+          python tools/release_metadata.py --checkout-sha "$(git rev-parse HEAD)"
+          --github-output "$GITHUB_OUTPUT" --write-build-identity build_identity.py
+
+      - name: Download the pinned macOS 13 x86_64 wheelhouse
+        run: |
+          python -m pip install --upgrade pip
+          # Resolve exactly the audited set for macOS 13.0, even though the
+          # runner itself is newer and would otherwise prefer newer wheels.
+          python -m pip download --only-binary=:all: --no-deps \
+            --platform macosx_13_0_x86_64 --python-version 3.12 --implementation cp \
+            -d wheelhouse -r packaging/macos-x86_64-lock.txt
+          python -m pip wheel --no-deps -w wheelhouse "dtcwt==0.14.0"
+          ls -l wheelhouse
+
+      - name: Verify wheel architectures and minimum macOS
+        run: >-
+          python tools/check_macho.py wheelhouse/*.whl --arch x86_64 --max-minos 13.0
+          --allow '*onnxruntime/capi/*=13.4'
+          --json "$RUNNER_TEMP/macho-wheels.json"
+
+      - name: Install dependencies from the wheelhouse only
+        run: |
+          python -m pip install --no-index --find-links wheelhouse \
+            -r requirements.txt -c packaging/macos-x86_64-lock.txt
+          python -m pip install pyinstaller "cmake>=3.18" ninja "nanobind>=2.0" \
+            "pytest>=8.0" pytest-timeout "PyYAML>=6.0" "packaging>=23.0"
+          python -m pip check
+          python -m pip freeze > "$RUNNER_TEMP/pip-freeze.txt"
+          cat "$RUNNER_TEMP/pip-freeze.txt"
+
+      - name: Build native C++ extension (x86_64)
+        run: |
+          python tools/build_native.py
+          python tools/check_macho.py core/_openfocus_native*.so --arch x86_64 --max-minos 13.0 --verbose
+          python - <<'PY'
+          from core import _openfocus_native as native
+          from core._native import native_available
+          info = native.simd_info()
+          print("native available:", native_available(), "SIMD:", info)
+          assert native_available(), "native extension failed to load"
+          if "AVX2" not in info:
+              print("::warning::native SIMD dispatch reports", info)
+          PY
+
+      - name: Report OpenCL devices
+        run: |
+          python - <<'PY'
+          try:
+              import pyopencl as cl
+              for platform in cl.get_platforms():
+                  print("platform:", platform.name, platform.version)
+                  for device in platform.get_devices():
+                      print("  device:", cl.device_type.to_string(device.type), device.name,
+                            "| unified", bool(device.host_unified_memory),
+                            "| CUs", device.max_compute_units,
+                            "| fp64", "cl_khr_fp64" in device.extensions.split())
+          except Exception as exc:
+              print("OpenCL unavailable:", type(exc).__name__, exc)
+          from core.multi_focus_fusion import ensure_openfocus_gpu_available, openfocus_gpu_name
+          print("OpenFocus GPU:", ensure_openfocus_gpu_available(), openfocus_gpu_name())
+          PY
+
+      - name: Run A/B/C, native, RAW, GPU fallback and GUI tests from source
+        if: inputs.run_tests
+        timeout-minutes: 60
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          python -m pytest -o addopts='' -q --timeout=300 --timeout-method=thread
+          tests/test_macos_intel_experimental.py
+          tests/test_native_extension.py
+          tests/test_cpp_simd_parity.py
+          tests/test_lanczos_warp_native.py
+          tests/test_openfocus_ab.py
+          tests/test_openfocus_parity.py
+          tests/test_openfocus_gpu.py
+          tests/test_cross_platform_gpu_and_memory.py
+          tests/test_macos_document_integration.py
+          tests/test_release_metadata.py
+          tests/test_raw_develop.py
+          tests/test_raw_input.py
+          tests/test_stack_tools.py::TestDustMapDialog::test_native_raw_preview_uses_developed_colors
+          tests/test_gui_lifecycle.py
+          tests/test_control_channel.py::test_default_gui_launch_and_cross_process_client
+          tests/test_control_channel.py::test_default_control_socket_survives_long_temp_directory
+
+      - name: Generate .icns icon
+        run: |
+          mkdir -p icon.iconset
+          sips -z 16 16     assets/OpenFocus.png --out icon.iconset/icon_16x16.png
+          sips -z 32 32     assets/OpenFocus.png --out icon.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/OpenFocus.png --out icon.iconset/icon_32x32.png
+          sips -z 64 64     assets/OpenFocus.png --out icon.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/OpenFocus.png --out icon.iconset/icon_128x128.png
+          sips -z 256 256   assets/OpenFocus.png --out icon.iconset/icon_128x128@2x.png
+          sips -z 256 256   assets/OpenFocus.png --out icon.iconset/icon_256x256.png
+          sips -z 512 512   assets/OpenFocus.png --out icon.iconset/icon_256x256@2x.png
+          sips -z 512 512   assets/OpenFocus.png --out icon.iconset/icon_512x512.png
+          sips -z 1024 1024 assets/OpenFocus.png --out icon.iconset/icon_512x512@2x.png
+          iconutil -c icns icon.iconset -o OpenFocus.icns
+
+      - name: Verify the shipped AI models are present
+        run: |
+          for w in weights/stackmff_final.onnx weights/stackmff_v2_final.onnx weights/stackmff_v3_final.onnx weights/stackmff_v4_flash.onnx; do
+            test -f "$w" || { echo "Missing $w"; exit 1; }
+            size=$(wc -c < "$w")
+            if [ "$size" -lt 600000 ]; then echo "$w is only $size bytes"; exit 1; fi
+          done
+
+      # Keep these arguments identical to the Apple Silicon build in
+      # release.yml; tests/test_macos_intel_experimental.py enforces it.
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm --windowed \
+            --name OpenFocus \
+            --additional-hooks-dir hooks \
+            --icon OpenFocus.icns \
+            --collect-submodules fusion_methods \
+            --hidden-import pyopencl \
+            --collect-submodules locales \
+            --hidden-import core.algorithm_adapters \
+            --hidden-import core._openfocus_native \
+            --hidden-import core.depth_map \
+            --hidden-import core.registration \
+            --hidden-import core.torch_backend \
+            --hidden-import PyQt6.QtCore \
+            --hidden-import PyQt6.QtGui \
+            --hidden-import PyQt6.QtWidgets \
+            --hidden-import PyQt6.QtNetwork \
+            --hidden-import PyQt6.QtSvg \
+            --copy-metadata imageio \
+            --collect-data dtcwt \
+            --exclude-module imageio_ffmpeg \
+            --exclude-module torch \
+            --exclude-module matplotlib \
+            --exclude-module tkinter \
+            --exclude-module IPython \
+            --exclude-module pytest \
+            --exclude-module PyQt6.QtWebEngineCore \
+            --exclude-module PyQt6.Qt3DCore \
+            --exclude-module PyQt6.QtMultimedia \
+            --exclude-module PyQt6.QtBluetooth \
+            --exclude-module PyQt6.QtDesigner \
+            --exclude-module PyQt6.QtQuick \
+            main.py
+
+      - name: Register project and source types, set minimum macOS
+        run: python packaging/configure_macos_bundle.py dist/OpenFocus.app --min-macos 13.0
+
+      - name: Verify bundled runtime resources
+        run: python tools/verify_frozen_resources.py dist/OpenFocus.app/Contents/Resources
+
+      - name: Verify bundled native and PyOpenCL extensions
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          contents = Path("dist/OpenFocus.app/Contents")
+          files = [p for p in contents.rglob("*.so") if not p.is_symlink()]
+          assert any(p.name.startswith("_openfocus_native") for p in files), "native extension missing from bundle"
+          assert any(p.parent.name == "pyopencl" and p.name.startswith("_cl") for p in files), "PyOpenCL missing from bundle"
+          PY
+
+      - name: Verify every bundled Mach-O is x86_64 and runs on macOS 13
+        run: >-
+          python tools/check_macho.py dist/OpenFocus.app --arch x86_64 --max-minos 13.0
+          --allow '*/onnxruntime/capi/*=13.4'
+          --json "$RUNNER_TEMP/macho-bundle.json"
+
+      - name: Ad-hoc codesign
+        run: |
+          codesign --force --deep -s - dist/OpenFocus.app
+          codesign --verify --deep --strict dist/OpenFocus.app
+          lipo -archs dist/OpenFocus.app/Contents/MacOS/OpenFocus
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' dist/OpenFocus.app/Contents/Info.plist
+
+      - name: Verify packaged CLI and desktop control
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/frozen_cli_smoke.py --executable dist/OpenFocus.app/Contents/MacOS/OpenFocus
+
+      - name: Render A/B/C on CPU and the automatic device
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          python tools/abc_device_smoke.py
+          --executable dist/OpenFocus.app/Contents/MacOS/OpenFocus
+          --threads 2 --report "$RUNNER_TEMP/abc-device-smoke.json"
+
+      - name: Package zip (portable)
+        run: ditto -c -k --keepParent dist/OpenFocus.app "OpenFocus-${{ steps.identity.outputs.label }}-macos-x86_64-experimental.zip"
+
+      - name: Create DMG image
+        run: |
+          STAGE="$RUNNER_TEMP/dmg"
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          ditto dist/OpenFocus.app "$STAGE/OpenFocus.app"
+          ln -s /Applications "$STAGE/Applications" || true
+          hdiutil detach "/Volumes/OpenFocus Intel" 2>/dev/null || true
+          DMG="OpenFocus-${{ steps.identity.outputs.label }}-macos-x86_64-experimental.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "OpenFocus Intel" -srcfolder "$STAGE" \
+                 -fs HFS+ -format UDZO -ov "$DMG"; then
+              break
+            fi
+            echo "hdiutil attempt $attempt failed; retrying in 10s"
+            [ "$attempt" = 3 ] && { echo "DMG creation failed after 3 attempts"; exit 1; }
+            sleep 10
+          done
+          hdiutil verify "$DMG"
+          ls -lh "$DMG" ./*.zip
+
+      - name: Report package contents
+        run: |
+          python tools/packaging_report.py \
+            --toc build/OpenFocus/Analysis-00.toc --toc build/OpenFocus/COLLECT-00.toc \
+            --package dist/OpenFocus.app \
+            --package "OpenFocus-${{ steps.identity.outputs.label }}-macos-x86_64-experimental.zip" \
+            --package "OpenFocus-${{ steps.identity.outputs.label }}-macos-x86_64-experimental.dmg" \
+            --output "$RUNNER_TEMP/macos-x86_64-packaging-report.json"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: OpenFocus-macos-x86_64-experimental
+          path: |
+            OpenFocus-*-macos-x86_64-experimental.zip
+            OpenFocus-*-macos-x86_64-experimental.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: macos-x86_64-experimental-reports
+          path: |
+            ${{ runner.temp }}/macho-wheels.json
+            ${{ runner.temp }}/macho-bundle.json
+            ${{ runner.temp }}/abc-device-smoke.json
+            ${{ runner.temp }}/macos-x86_64-packaging-report.json
+            ${{ runner.temp }}/pip-freeze.txt
+          if-no-files-found: ignore
+          retention-days: 14

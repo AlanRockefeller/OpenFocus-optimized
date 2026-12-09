@@ -54,8 +54,8 @@ Authoritative index mapping user-facing OpenFocus capabilities to source entrypo
 
 ## 9. Verification, Guardrails & Developer Tooling
 
-- **Tooling & Workflows**: `tools/verify.py`, `tools/check_arch.py`, `tools/arch_baseline.json`, `tools/verify_manuals.py`, `tools/ui_audit.py`, `tools/parallel_tests.py`, `.github/workflows/pr-checks.yml`
-- **Primary Tests**: `tests/test_architecture.py`, `tests/test_verify_cli.py`, `tests/test_arch_weeds_cleanup.py`
+- **Tooling & Workflows**: `tools/verify.py`, `tools/check_arch.py`, `tools/arch_baseline.json`, `tools/verify_manuals.py`, `tools/ui_audit.py`, `tools/parallel_tests.py`, `.github/workflows/pr-checks.yml`, `.github/workflows/macos-intel-experimental.yml`, `tools/check_macho.py`, `tools/abc_device_smoke.py`, `packaging/macos-x86_64-lock.txt`, `docs/MACOS_INTEL_EXPERIMENTAL.md`
+- **Primary Tests**: `tests/test_architecture.py`, `tests/test_verify_cli.py`, `tests/test_arch_weeds_cleanup.py`, `tests/test_macos_intel_experimental.py`
 
 ## How to Keep This Map Accurate
 

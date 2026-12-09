@@ -1,4 +1,5 @@
 """Register document types and ensure valid bundle version metadata before signing."""
+import argparse
 import plistlib
 import sys
 from pathlib import Path
@@ -11,7 +12,8 @@ if _REPO_ROOT not in sys.path:
 from constants import APP_VERSION
 
 
-def configure_bundle(bundle: Path, version: Optional[str] = None) -> None:
+def configure_bundle(bundle: Path, version: Optional[str] = None, *,
+                     minimum_system: Optional[str] = None) -> None:
     path = bundle / "Contents" / "Info.plist"
     with path.open("rb") as stream:
         info = plistlib.load(stream)
@@ -41,9 +43,21 @@ def configure_bundle(bundle: Path, version: Optional[str] = None) -> None:
         "LSHandlerRank": "None",
         "LSItemContentTypes": ["public.image", "public.movie", "public.folder"],
     }]
+    if minimum_system:
+        # Launch Services refuses older systems with a clear message instead
+        # of a dyld failure. Only builds that pass it change their plist.
+        info["LSMinimumSystemVersion"] = minimum_system
     with path.open("wb") as stream:
         plistlib.dump(info, stream)
 
 
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", type=Path, help="path to OpenFocus.app")
+    parser.add_argument("--min-macos", help="set LSMinimumSystemVersion, e.g. 13.0")
+    args = parser.parse_args(argv)
+    configure_bundle(args.bundle, minimum_system=args.min_macos)
+
+
 if __name__ == "__main__":
-    configure_bundle(Path(sys.argv[1]))
+    main()
