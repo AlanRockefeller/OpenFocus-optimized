@@ -135,6 +135,7 @@ jobs:
           tests/test_openfocus_ab.py
           tests/test_openfocus_parity.py
           tests/test_openfocus_gpu.py
+          tests/test_gpu_fallback_notice.py
           tests/test_cross_platform_gpu_and_memory.py
           tests/test_macos_document_integration.py
           tests/test_release_metadata.py
