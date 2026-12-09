@@ -30,6 +30,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   output.
 
 ### Fixed
+- OpenFocus B renders and B/C depth maps use OpenCL again on Intel GPUs. Two
+  depth kernels compared a signed value with the unsigned result of `abs`,
+  which Intel's OpenCL compiler rejects as ambiguous, so the program failed to
+  build and the work fell back to the CPU. Output is unchanged.
 - With automatic threads, the default, methods A and C decode upcoming camera
   RAW frames ahead again instead of one frame at a time.
 - Auto background no longer stops with "partition array is read-only" under
