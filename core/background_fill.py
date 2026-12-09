@@ -1111,7 +1111,10 @@ def _match_medians(image, sample, count, *, superset=None):
             result[c] = (middle[0] + middle[1]) * 0.5
         else:
             channel = image if image.ndim == 2 else image[..., c]
-            result[c] = np.median(channel[sample], overwrite_input=True)
+            # NumPy 1.x returns a read-only selection from a read-only memory
+            # map, and the in-place partition then refuses it.
+            values = channel[sample]
+            result[c] = np.median(values, overwrite_input=values.flags.writeable)
     if channels == 1:
         result[1:] = result[0]
     if levels == 256:

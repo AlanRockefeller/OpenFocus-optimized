@@ -478,7 +478,14 @@ def require_memory(required_bytes: int, snapshot: Optional[ResourceSnapshot] = N
     """Admit a known new allocation; return the RAM budget the stage may use."""
     if required_bytes < 0:
         raise ValueError("required_bytes must be nonnegative")
-    snapshot = snapshot or probe_resources()
+    if snapshot is None:
+        # Unpacked RAW sessions a render keeps are spare memory it gives back.
+        from core.raw_sessions import admit_releasing_kept
+        return admit_releasing_kept(lambda: _require_memory(required_bytes, probe_resources(), user_limit))
+    return _require_memory(required_bytes, snapshot, user_limit)
+
+
+def _require_memory(required_bytes: int, snapshot: ResourceSnapshot, user_limit: Optional[int]) -> int:
     budget, ceiling = ram_budget(snapshot), ram_ceiling(snapshot)
     if user_limit is not None:
         cap = max(0, int(user_limit))
