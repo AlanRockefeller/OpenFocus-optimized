@@ -35,6 +35,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Auto background no longer stops with "partition array is read-only" under
   NumPy 1.x when only a small background area is left for brightness matching
   and the aligned frames are read-only memory maps.
+- OpenFocus B depth from RAW proxies decodes the exposure reference frame the
+  same way as the exposure-matched frames. On a 110-frame ORF stack the
+  reference proxy read 22 % brighter and twice as noisy, so it won a third of
+  the depth map, mostly plain background.
 
 ## [2.1.6] - 2026-12-08
 

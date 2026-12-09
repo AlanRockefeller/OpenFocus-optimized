@@ -875,6 +875,36 @@ def test_linear_raw_proxy_rational_black_level_and_forbidden_tag_fallback(
         assert fallback is not None and fallback.dtype == np.uint16
 
 
+def test_openfocus_b_proxy_depth_decodes_the_exposure_reference_like_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fusion_methods import openfocus_bc
+
+    # Frame 0 is the exposure reference: all proxies must come from one decoder, or it wins every flat area.
+    _, frames = _write_bayer_dng_stack(tmp_path, count=3, height=512, width=640, exposure_gains=[1.0, 0.8, 1.25])
+    luma_decodes: list[int] = []
+    original_luma, original_depth = raw_proxy.decode_raw_luma_proxy, openfocus_bc._depth
+    proxies: list[list[np.ndarray]] = []
+
+    def counting_luma(*args, **kwargs):
+        luma_decodes.append(1)
+        return original_luma(*args, **kwargs)
+
+    def recording_depth(frames_arg, *args, **kwargs):
+        if not kwargs.get("half_resolution", True):
+            proxies.append([np.asarray(source_frames.resolve_frame(frame)) for frame in frames_arg])
+        return original_depth(frames_arg, *args, **kwargs)
+
+    monkeypatch.setattr(raw_proxy, "decode_raw_luma_proxy", counting_luma)
+    monkeypatch.setattr(openfocus_bc, "_depth", recording_depth)
+    with frame_resolution_cache.render_scope(frames):
+        MultiFocusFusion(algorithm="openfocus_b", use_gpu=False, exposure_match=True,
+                         tile_enabled=False, base_frame="none").fuse(frames, smoothing=3, thread_count=2)
+    assert len(proxies) == 1 and luma_decodes == []
+    means = [float(proxy.mean()) for proxy in proxies[0]]
+    assert max(means) / min(means) < 1.03, means
+
+
 def test_depth_proxy_frames_and_raw_prefetch_respect_process_budget(tmp_path: Path) -> None:
     import shutil
     import tifffile

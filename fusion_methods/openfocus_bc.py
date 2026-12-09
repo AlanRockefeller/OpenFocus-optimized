@@ -231,13 +231,22 @@ def _depth_proxy_frames(frames, shape, should_cancel, thread_count=None):
 
     half_h, half_w = max(1, shape[0] // 2), max(1, shape[1] // 2)
     dummy, inner_frames = np.empty((0,), dtype=np.uint16), []
+    # Depth compares activity across frames, so all proxies must share a decoder: with exposure matching, the
+    # reference frame (no exposure step) takes the RGB branch too instead of the brighter, noisier luma branch.
+    rgb_branch = any(kind == 'exposure' for _root, ops in chains for kind, _p, _s in ops)
 
     for frame, (root_source, ops) in zip(frames, chains):
         def _resolve_proxy(_unused, *, _root=root_source, _ops=ops):
             import cv2
             from fusion_methods._openfocus_pixels import frame_gray_codes
             exp_idx = next((i for i, (kind, _p, _s) in enumerate(_ops) if kind == 'exposure'), None)
-            if exp_idx is not None:
+            if exp_idx is None and rgb_branch:
+                rgb = decode_raw_rgb_proxy(_root, half_w, dtype=_root.dtype, should_cancel=should_cancel)
+                cur = None if rgb is None else apply_proxy_geometry_ops(rgb, _root.shape, _ops, should_cancel=should_cancel)
+                if cur is None:
+                    return None
+                gray = frame_gray_codes(cur, None, should_cancel, depth_color=True)
+            elif exp_idx is not None:
                 _kind, proc, _out_shape = _ops[exp_idx]
                 rgb = decode_raw_rgb_proxy(_root, half_w, dtype=_root.dtype, should_cancel=should_cancel)
                 cur = None if rgb is None else apply_proxy_geometry_ops(rgb, _root.shape, _ops[:exp_idx], should_cancel=should_cancel)
@@ -285,8 +294,7 @@ def _depth_proxy_frames(frames, shape, should_cancel, thread_count=None):
         return _DepthProxyList(inner_frames)
     budget, per_proxy_bytes = memory_budget_bytes(), max(1, half_h * half_w * 8)
     decode_workspace = max(
-        (estimate_raw_proxy_decode_bytes(root_source, half_w, is_luma=not any(k == 'exposure' for k, _, _ in ops))
-         for root_source, ops in chains),
+        (estimate_raw_proxy_decode_bytes(root_source, half_w, is_luma=not rgb_branch) for root_source, _ops in chains),
         default=per_proxy_bytes)
     per_slot_bytes = per_proxy_bytes + max(per_proxy_bytes, decode_workspace)
     depth = min(4, len(inner_frames), max(1, int(thread_count or 4)), max(1, budget // per_slot_bytes))
