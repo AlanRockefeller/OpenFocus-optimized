@@ -277,3 +277,38 @@ def test_account_storage_initialization_failure_can_be_retried(qapp, tmp_path, m
             assert window._require_account() is False and not errors
         finally:
             release.set()
+
+
+def test_app_exits_when_its_window_closes_before_the_event_loop_starts(tmp_path):
+    """Cancelling sign-in from a dialog shown during startup must not leave the process running."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    code = r"""
+import runpy, sys
+import ui.crash_report as crash_report
+import ui.desktop_access as desktop_access
+desktop_access.DesktopAccess.admit = lambda self: True
+def close_during_startup(window):
+    # Stands in for a required sign-in dialog cancelled while startup still runs.
+    window._force_quit = True
+    assert window.close() and window._shutdown_complete
+    print('window closed', flush=True)
+crash_report.offer_previous_crash = close_during_startup
+sys.argv = ['main.py']
+runpy.run_path('main.py', run_name='__main__')
+"""
+    environment = dict(os.environ, PYTHONPATH=str(root), PYTHONIOENCODING="utf-8", QT_QPA_PLATFORM="offscreen",
+                       OPENFOCUS_DATA_DIR=str(tmp_path / "data"), OPENFOCUS_LOG_DIR=str(tmp_path / "logs"),
+                       OPENFOCUS_INSTANCE_NAME=f"OpenFocus-test-startup-close-{os.getpid()}",
+                       OPENFOCUS_CONTROL_FILE=str(tmp_path / "control.json"))
+    try:
+        result = subprocess.run([sys.executable, "-c", code], cwd=root, env=environment, capture_output=True,
+                                text=True, encoding="utf-8", timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"OpenFocus kept running after its window closed during startup: {exc.stdout}") from None
+    assert "window closed" in result.stdout, result.stderr[-2000:]
+    assert result.returncode == 0, result.stderr[-2000:]
