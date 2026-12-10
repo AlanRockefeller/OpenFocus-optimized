@@ -147,8 +147,17 @@ class _LazyRegionSource:
     def __getitem__(self, key):
         if self._resolved is not None:
             return self._resolved[key]
+        from core.frame_resolution_cache import borrow_retained_frame
         from core.frame_storage import frame_region
         from core.source_frames import PreparedFrame, ProcessedFrame, RetainedFrame, _try_resolve_region_direct
+
+        # While the window still holds this frame's aligned pixels, read the
+        # region from them instead of decoding and warping the source again.
+        # Look them up on every read: the window drops them when the stack changes.
+        if isinstance(retained := borrow_retained_frame(self._frame), RetainedFrame):
+            # full_resolution() checks that the source file has not changed.
+            with frame_region(retained.full_resolution(), key) as region:
+                return np.array(region, copy=True)
 
         if (isinstance(self._frame, ProcessedFrame)
                 and not isinstance(self._frame, (PreparedFrame, RetainedFrame))
@@ -967,6 +976,7 @@ class RetouchDocument:
     @staticmethod
     def resolve_source_frame(frame, cancelled=None):
         """Resolve one captured frame, retaining its full-quality pixels."""
+        from core.frame_resolution_cache import borrow_retained_frame
         from core.frame_storage import store_frame
         from core.image_loader import _has_transparency, UnsupportedTransparency
         from core.registration import RegistrationCancelled
@@ -974,7 +984,9 @@ class RetouchDocument:
 
         image = frame.image
         if isinstance(image, (LazySourceFrame, ProcessedFrame)):
-            image = resolve_frame(image, should_cancel=cancelled)
+            # The window may still hold this frame's aligned pixels from the
+            # render; copying them avoids decoding and warping it again.
+            image = resolve_frame(borrow_retained_frame(image), should_cancel=cancelled)
             if cancelled is not None and cancelled():
                 raise RegistrationCancelled()
             if _has_transparency(image):

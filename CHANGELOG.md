@@ -13,6 +13,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
 
 ### Changed
+- Retouch brushes read source pixels from the aligned frames the window still
+  holds after a render, instead of decoding and warping the frame again. On an
+  8-frame 20-megapixel ORF stack aligned with ECC, the first stroke on each
+  source frame took 0.002 s instead of 1.0 s, and later strokes 0.001 s instead
+  of 0.066 s, with identical pixels. Outputs from a stack that is no longer
+  loaded, and stacks too large for the window to keep aligned, read the source
+  as before.
 - Auto background finds each aligned frame's black warp border from strips
   along the edges once a clean inner rectangle is found, and matches frame
   brightness from one count of the background band minus each frame's border.
