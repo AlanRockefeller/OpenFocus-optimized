@@ -853,8 +853,6 @@ def test_ctl_reports_missing_gui(monkeypatch, tmp_path, capsys):
     assert payload["error"]["code"] == "not_running"
 
 
-
-
 def test_dialog_file_command_answers_open_and_directory(server, control_window, tmp_path):
     from PyQt6.QtWidgets import QFileDialog
 
@@ -2891,7 +2889,7 @@ def test_dng_socket_export_waits_for_writer_and_preserves_reply_order(
     entered, release_box = threading.Event(), []
     real_write = linear_dng.write_linear_dng
 
-    def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None):
+    def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None, exif=b""):
         entered.set()
         if not release_box[0].wait(10):
             raise TimeoutError('test did not release writer')
@@ -2933,7 +2931,7 @@ def test_dng_socket_disconnect_cancels_without_overwriting_target(
     image = np.zeros((8, 8, 3), np.uint16)
     entered, cancelled, release_box = threading.Event(), threading.Event(), []
 
-    def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None):
+    def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None, exif=b""):
         entered.set()
         if not release_box[0].wait(10):
             raise TimeoutError('test did not release writer')

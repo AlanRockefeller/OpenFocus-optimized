@@ -18,6 +18,9 @@ import tifffile
 
 from core.resource_policy import require_memory
 from utils.file_modes import atomic_temp_write
+from utils.logging_setup import get_logger
+
+_logger = get_logger(__name__)
 
 _DEVELOP_STRIP_ROWS = 128
 _TIFF_SIGNATURES = (b'II*\x00', b'MM\x00*', b'II+\x00', b'MM\x00+')
@@ -779,6 +782,39 @@ def _rationals(values, signed=False):
     return tuple(result)
 
 
+# IFD0 identity/resolution/Software tags always come from the DNG writer
+# itself; the same tags in source EXIF would duplicate or contradict them.
+_DNG_EXIF_IFD0_DROP = frozenset((271, 272, 274, 282, 283, 296, 305))
+
+
+def _dng_exif_parts(exif):
+    """Sanitized source EXIF as flat DNG tags minus writer-owned IFD0 tags."""
+    from utils.image_utils import _tiff_exif_parts
+
+    return _tiff_exif_parts(exif, exclude_ifd0=_DNG_EXIF_IFD0_DROP)
+
+
+def _attach_dng_exif_ifds(path, nested):
+    """Append EXIF/GPS pointer IFDs to a finished DNG (see image_utils)."""
+    from utils.image_utils import _append_tiff_exif_ifds
+
+    if not nested:
+        return False
+    with open(path, 'r+b') as stream:
+        return _append_tiff_exif_ifds(stream, nested)
+
+
+def _source_exif_bytes(source):
+    """Sanitized EXIF of one source frame, read without decoding pixels."""
+    try:
+        from core.image_loader import _read_exif_bytes
+
+        return _read_exif_bytes(os.fspath(source)) or b""
+    except (ImportError, OSError, TypeError, ValueError):
+        _logger.debug("DNG conversion could not read source EXIF", exc_info=True)
+        return b""
+
+
 def _normalize_dng_compression(compression):
     if compression is None or compression in (1, "1"):
         return None
@@ -791,7 +827,7 @@ def _normalize_dng_compression(compression):
 
 
 def _write_linear_dng_atomic(path, linear_bgr, metadata, *, should_cancel=None,
-                             px_size_um=None, display_preview=None, compression=None):
+                             px_size_um=None, display_preview=None, compression=None, exif=b""):
     """Write the DNG payload and replace the destination atomically."""
     _normalize_dng_compression(compression)
     _validate_image(linear_bgr)
@@ -826,6 +862,8 @@ def _write_linear_dng_atomic(path, linear_bgr, metadata, *, should_cancel=None,
                 tags.append((50778, 'H', 1, 21, False))
         if not any(code in (50728, 50729) for code in profile_codes):
             tags.append((50728, '2I', 3, neutral_values, False))
+    flat_exif_tags, nested_exif = _dng_exif_parts(exif)
+    tags.extend(flat_exif_tags)
     rows_per_strip = min(128, linear_bgr.shape[0])
     require_memory(rows_per_strip * linear_bgr.shape[1] * 12)
     from core.registration import RegistrationCancelled
@@ -849,18 +887,20 @@ def _write_linear_dng_atomic(path, linear_bgr, metadata, *, should_cancel=None,
             if display_preview is not None:
                 cancel()
                 _write_display_ifd(writer, display_preview)
+        cancel()
+        _attach_dng_exif_ifds(temporary, nested_exif)
 
     atomic_temp_write(path, write_dng, prefix='.openfocus-', suffix='.dng',
                       should_cancel=should_cancel, cancel_error=RegistrationCancelled)
 
 
-def write_linear_dng(path, linear_bgr, metadata, *, should_cancel=None, px_size_um=None, compression=None):
+def write_linear_dng(path, linear_bgr, metadata, *, should_cancel=None, px_size_um=None, compression=None, exif=None):
     """Atomically write a 16-bit, three-channel camera-linear DNG."""
     from utils.image_utils import imwrite_auto
     if os.path.splitext(os.fspath(path))[1].lower() != '.dng':
         raise ValueError("Linear DNG output requires a .dng extension")
     _normalize_dng_compression(compression)
-    if not imwrite_auto(path, linear_bgr, linear_dng_metadata=metadata, should_cancel=should_cancel,
+    if not imwrite_auto(path, linear_bgr, exif=exif, linear_dng_metadata=metadata, should_cancel=should_cancel,
                         linear_dng_px_size_um=px_size_um):
         raise OSError(f"Could not write linear DNG: {path}")
 
@@ -989,6 +1029,9 @@ def convert_raw_to_dng(path, source, *, should_cancel=None):
                 cancel()
                 check_source()
                 return
+            source_exif = _source_exif_bytes(source)
+            cancel()
+            check_source()
             with rawpy.RawPy() as raw:
                 raw.open_file(os.fspath(source))
                 cancel()
@@ -998,7 +1041,9 @@ def convert_raw_to_dng(path, source, *, should_cancel=None):
                 linear_sensor = raw.raw_type != rawpy.RawType.Flat
                 if not linear_sensor:
                     cancel()
-                    tags, pixels = _cfa_metadata(raw, source), raw.raw_image_visible
+                    flat_exif_tags, nested_exif = _dng_exif_parts(source_exif)
+                    tags = [*_cfa_metadata(raw, source), *flat_exif_tags]
+                    pixels = raw.raw_image_visible
                     if pixels.dtype != np.uint16 or pixels.ndim != 2 or pixels.shape != (raw.sizes.height, raw.sizes.width):
                         raise ValueError('Unsupported RAW sample representation')
                     if pixels.nbytes > 2**32 - 1024 * 1024:
@@ -1017,13 +1062,15 @@ def convert_raw_to_dng(path, source, *, should_cancel=None):
                         if display_preview is not None:
                             cancel()
                             _write_display_ifd(writer, display_preview, orientation=(1, 2, 4, 3, 5, 8, 6, 7)[raw.sizes.flip])
+                    cancel()
+                    _attach_dng_exif_ifds(path, nested_exif)
                     log_action('converter.dng.format', format='CFA', repeat=raw.raw_pattern.shape,
                                width=pixels.shape[1], height=pixels.shape[0], storage_bits=16, white_level=raw.white_level)
             if linear_sensor:
                 cancel()
                 pixels, metadata = load_linear_raw(source)
                 check_source()
-                _write_linear_dng_atomic(path, pixels, metadata, should_cancel=should_cancel, display_preview=display_preview)
+                _write_linear_dng_atomic(path, pixels, metadata, should_cancel=should_cancel, display_preview=display_preview, exif=source_exif)
                 log_action('converter.dng.format', format='LinearRaw (camera-linear RGB)')
             cancel()
             check_source()

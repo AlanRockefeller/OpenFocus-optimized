@@ -11,6 +11,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
+- Ship native macOS Intel (x86-64) desktop builds alongside Apple Silicon:
+  separate DMG and portable ZIP assets, Intel update deltas, and matching
+  website downloads and `install.sh` support.
 
 ### Changed
 - Auto background finds each aligned frame's black warp border from strips
@@ -46,11 +49,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same way as the exposure-matched frames. On a 110-frame ORF stack the
   reference proxy read 22 % brighter and twice as noisy, so it won a third of
   the depth map, mostly plain background.
-- Drop the update-restore marker when the snapshot saved before an in-place
-  update cannot be restored, for example because its source files were moved.
-  The marker stayed behind, so a later launch silently reopened the last saved
-  session as "restored after update" and ignored files given on the command
-  line.
+- Prevent an occasional crash at the start of a RAW render. The render
+  process's decode threads could each create the settings store at the same
+  moment the first time they read RAW develop settings, which could corrupt
+  memory on Linux.
+- Preserve the sanitized source EXIF (capture date/time, exposure, lens and
+  GPS) in Linear DNG and CFA DNG exports, matching PNG/TIFF/JPEG exports.
+  The strip-EXIF-on-export setting now applies to DNG output as well.
+- Preserve the sanitized source EXIF in layered TIFF exports, and sanitize
+  WebP export EXIF like PNG/TIFF/JPEG (no MakerNotes or stale source
+  pixel-layout tags from JPEG-sourced stacks).
+- Preserve the sanitized source EXIF in JPEG 2000 exports (JP2 EXIF UUID
+  box) and in layered PSD exports (EXIF and XMP image resources).
+- Consume the update-restore marker when an in-place update starts session
+  recovery. Failed and cancelled restores leave later launches on the normal
+  startup path, including files passed on the command line.
 
 ## [2.1.6] - 2026-12-08
 

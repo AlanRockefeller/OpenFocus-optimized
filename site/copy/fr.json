@@ -16,7 +16,7 @@
     "menu": "Menu"
   },
   "hero": {
-    "title": "À chaque pixel,<br>sa vue la plus nette.",
+    "title": "Une nouvelle ère pour<br>les stations de travail<br>professionnelles de<br>focus stacking.",
     "lede": "Dans une série de vues prises à différentes mises au point, chacune n’est nette que sur une partie du sujet. OpenFocus les aligne, repère la vue la plus nette pour chaque pixel et fusionne le tout en une seule image, pour la macrophotographie, la microscopie et le contrôle industriel.",
     "chips": [
       "11 méthodes de fusion",
@@ -30,7 +30,7 @@
     "cta_linux": "Application Linux",
     "cta_github": "Voir sur GitHub",
     "desktop_label": "Versions stables de l’application",
-    "meta": "Windows 10/11 · macOS Apple Silicon · Linux x86-64 avec interface graphique et ligne de commande",
+    "meta": "Windows 10/11 · macOS (Apple Silicon / Intel) · Linux x86-64 avec interface graphique et ligne de commande",
     "shot_alt": "Espace de travail OpenFocus : pile démo 2K de 29 images (© 悦悦GAKU) et comparaison par volet A/B."
   },
   "why": {
@@ -200,7 +200,7 @@
     "optout_body": "Si vous préférez ne pas figurer dans cette liste ou souhaitez être mentionné autrement, laissez un commentaire sur le ticket GitHub lié ou écrivez à support@openfocus.top. Nous mettrons la liste à jour rapidement."
   },
   "footer": {
-    "tagline": "À chaque pixel, sa vue la plus nette.",
+    "tagline": "Une nouvelle ère pour les stations de travail professionnelles de focus stacking.",
     "copyright": "© 2026 OpenFocus Contributors",
     "app_license": "Licence Apache 2.0",
     "model_licenses": "Licences tierces",

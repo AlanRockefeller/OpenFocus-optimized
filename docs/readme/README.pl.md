@@ -6,7 +6,7 @@
 
 <h1 align="center">OpenFocus</h1>
 
-<p align="center"><strong>Każdy piksel z najostrzejszej klatki.</strong></p>
+<p align="center"><strong>Nowa era profesjonalnych stacji roboczych do składania ostrości.</strong></p>
 
 <p align="center">
   Jedenaście algorytmów fuzji, pięć trybów wyrównania, interaktywny Live Preview, powierzchnie głębi 3D oraz retusz z blokadą źródła do makro, mikroskopii i przemysłu — 16 bitów od początku do końca, CLI headless i interfejs w dwunastu językach.
@@ -21,7 +21,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D7?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white" alt="macOS Apple Silicon">
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000?logo=apple&logoColor=white" alt="macOS (Apple Silicon / Intel)">
   <img src="https://img.shields.io/badge/Linux-x86--64-FCC624?logo=linux&logoColor=black" alt="Linux x86-64">
   <a href="https://pypi.org/project/openfocus/"><img src="https://img.shields.io/badge/PyPI-openfocus-3775A9?logo=pypi&logoColor=white" alt="PyPI"></a>
 </p>
@@ -218,9 +218,9 @@ Automatyzuj aplikację przez lokalny kanał chroniony tokenem (<code>openfocus c
 <a id="install"></a>
 ## ⬇️ Instalacja
 
-Pobierz kompilacje dla Windows x64, macOS Apple Silicon i Linux x86-64 ze [strony OpenFocus](https://openfocus.top/#download) lub [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases).
+Pobierz kompilacje dla Windows x64, macOS (Apple Silicon / Intel) i Linux x86-64 ze [strony OpenFocus](https://openfocus.top/#download) lub [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases).
 
-Instalacja z terminala na macOS (Apple Silicon) lub Linux (headless CLI):
+Instalacja z terminala na macOS (Apple Silicon / Intel) lub Linux (headless CLI):
 
 ```bash
 curl -fsSL https://openfocus.top/install.sh | sh

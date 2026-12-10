@@ -6,7 +6,7 @@
 
 <h1 align="center">OpenFocus</h1>
 
-<p align="center"><strong>모든 픽셀에서 가장 선명한 프레임을.</strong></p>
+<p align="center"><strong>전문가용 포커스 스태킹 워크스테이션의 새로운 시대.</strong></p>
 
 <p align="center">
   11가지 융합 알고리즘, 5가지 정렬 옵션, 실시간 라이브 미리보기, 3D 깊이 표면 및 원본 고정 리터치를 제공하는 매크로·현미경·산업용 포커스 스태킹 앱. 전 구간 16비트, 헤드리스 CLI, 12개 언어 UI.
@@ -21,7 +21,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D7?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white" alt="macOS Apple Silicon">
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000?logo=apple&logoColor=white" alt="macOS (Apple Silicon / Intel)">
   <img src="https://img.shields.io/badge/Linux-x86--64-FCC624?logo=linux&logoColor=black" alt="Linux x86-64">
   <a href="https://pypi.org/project/openfocus/"><img src="https://img.shields.io/badge/PyPI-openfocus-3775A9?logo=pypi&logoColor=white" alt="PyPI"></a>
 </p>
@@ -218,9 +218,9 @@
 <a id="install"></a>
 ## ⬇️ 설치
 
-[OpenFocus 웹사이트](https://openfocus.top/#download) 또는 [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases)에서 Windows x64, macOS Apple Silicon, Linux x86-64 빌드를 다운로드하세요.
+[OpenFocus 웹사이트](https://openfocus.top/#download) 또는 [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases)에서 Windows x64, macOS (Apple Silicon / Intel), Linux x86-64 빌드를 다운로드하세요.
 
-macOS(Apple Silicon) 또는 Linux(헤드리스 CLI) 터미널 설치:
+macOS(Apple Silicon / Intel) 또는 Linux(헤드리스 CLI) 터미널 설치:
 
 ```bash
 curl -fsSL https://openfocus.top/install.sh | sh
