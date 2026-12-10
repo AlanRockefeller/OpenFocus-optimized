@@ -33,6 +33,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   magnifier the retouch canvas no longer has.
 
 ### Fixed
+- Refuse to download an in-place update package when its SHA-256 is not known.
+  An update started for a tag or address other than the one the release check
+  offered skipped the size and SHA-256 checks; it now stops with the
+  "download the installer instead" message.
 - With automatic threads, the default, methods A and C decode upcoming camera
   RAW frames ahead again instead of one frame at a time.
 - Auto background no longer stops with "partition array is read-only" under
