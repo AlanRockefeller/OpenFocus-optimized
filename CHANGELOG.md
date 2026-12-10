@@ -36,6 +36,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   magnifier the retouch canvas no longer has.
 
 ### Fixed
+- Cancelling sign-in from a prompt shown while OpenFocus is still starting
+  now quits. The window closed, but the process kept running with no window
+  until it was killed.
 - OpenFocus no longer fails to start when its saved alignment settings hold
   the single shift limit used before it was split into horizontal and
   vertical limits. The saved limit now restores both.
