@@ -289,11 +289,19 @@ def test_app_exits_when_its_window_closes_before_the_event_loop_starts(tmp_path)
     root = Path(__file__).resolve().parents[1]
     code = r"""
 import runpy, sys
+import time
+from PyQt6.QtWidgets import QApplication
+import dialogs.account as account
 import ui.crash_report as crash_report
 import ui.desktop_access as desktop_access
 desktop_access.DesktopAccess.admit = lambda self: True
 def close_during_startup(window):
     # Stands in for a required sign-in dialog cancelled while startup still runs.
+    # The window defers closing while its account check runs: let that finish.
+    deadline = time.monotonic() + 20
+    while any(job.owner is window for job in account._ACTIVE_JOBS) and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
     window._force_quit = True
     assert window.close() and window._shutdown_complete
     print('window closed', flush=True)
@@ -312,3 +320,16 @@ runpy.run_path('main.py', run_name='__main__')
         raise AssertionError(f"OpenFocus kept running after its window closed during startup: {exc.stdout}") from None
     assert "window closed" in result.stdout, result.stderr[-2000:]
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_report_delivery_keeps_its_own_quit_after_an_early_close():
+    """An early close leaves quitting to the queued-report delivery it started."""
+    from ui import shutdown_reports
+
+    assert not shutdown_reports.shutdown_reports_active()
+    marker = object()
+    shutdown_reports._ACTIVE_JOBS.add(marker)
+    try:
+        assert shutdown_reports.shutdown_reports_active()
+    finally:
+        shutdown_reports._ACTIVE_JOBS.discard(marker)

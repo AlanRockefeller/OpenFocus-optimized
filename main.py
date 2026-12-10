@@ -5617,10 +5617,12 @@ if __name__ == "__main__":
             get_settings().setValue("ui/first_run_done", "1")
         QTimer.singleShot(1500, _show_welcome)
 
-    if getattr(window, '_shutdown_complete', False):
+    from ui.shutdown_reports import shutdown_reports_active
+    if getattr(window, '_shutdown_complete', False) and not shutdown_reports_active():
         # The window closed before the event loop started, for example when
         # sign-in was cancelled from a dialog shown during startup. Its quit
         # request came before app.exec() and was lost, so quit once it runs.
+        # A report delivery started by that shutdown quits when it ends.
         QTimer.singleShot(0, app.quit)
     exit_code = app.exec()
     if getattr(window, '_shutting_down', False):

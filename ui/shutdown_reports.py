@@ -48,6 +48,11 @@ class _ShutdownReport(QObject):
             _ACTIVE_JOBS.discard(self)
 
 
+def shutdown_reports_active() -> bool:
+    """True while queued reports are being delivered; that job quits the app when done."""
+    return bool(_ACTIVE_JOBS)
+
+
 def start_shutdown_reports(window):
     """Keep only the event loop alive for up to five seconds after UI closure."""
     settings = get_settings()
