@@ -297,13 +297,21 @@ def parameter_memory_from_json(raw: Any, *, registration=False) -> dict:
             continue
         if not isinstance(values, dict):
             continue
-        valid = {}
+        valid, renamed = {}, {}
         for key, value in values.items():
             try:
-                valid[key] = resolve(method, {key: value})[key]
+                resolved = resolve(method, {key: value})
             except (TypeError, ValueError):
                 continue
-        memory[method] = valid
+            if key in resolved:
+                valid[key] = resolved[key]
+                continue
+            # A setting stored under an older name: keep what it became,
+            # unless the newer names are stored too.
+            defaults = resolve(method, {})
+            renamed.update({new_key: new_value for new_key, new_value in resolved.items()
+                            if new_key not in values and new_value != defaults.get(new_key)})
+        memory[method] = {**renamed, **valid}
     return memory
 
 
