@@ -324,3 +324,42 @@ def test_spawned_repeated_render_and_context_borrowing(qapp, tmp_path, monkeypat
     sources.SOURCE_CACHE.clear()
     gc.collect()
     assert all(not p.exists() for p in paths)
+
+
+def test_retouch_brush_regions_borrow_published_aligned_pixels(tmp_path, monkeypatch):
+    """Brush reads use the window's retained aligned pixels instead of decoding again."""
+    from core import image_loader
+    from utils.retouch import RetouchDocument, _LazyRegionSource
+
+    retained, expected, path = _retained(tmp_path / "brush", monkeypatch)
+    context = build_render_context([retained], expected)
+    descriptor = context.frames[0].image
+    assert not isinstance(descriptor, sources.RetainedFrame)
+    doc = RetouchDocument(expected.copy(), context)
+    key = (slice(2, 9), slice(3, 14))
+
+    cache.publish_retained_frames([retained])
+    with monkeypatch.context() as m:
+        fail = lambda *_a, **_kw: pytest.fail("read the source instead of the retained frame")
+        m.setattr(image_loader, "decode_image", fail)
+        m.setattr(sources, "_try_resolve_region_direct", fail)
+        m.setattr(RetouchDocument, "source_pixels", fail)
+        region = _LazyRegionSource(descriptor, doc, 0)[key]
+        whole = RetouchDocument.resolve_source_frame(context.frames[0]).image
+    np.testing.assert_array_equal(region, expected[key])
+    np.testing.assert_array_equal(whole, expected)
+    assert not np.shares_memory(region, retained.pixels)
+
+    path.write_bytes(b"changed")
+    with pytest.raises(OSError, match="Source changed"):
+        _LazyRegionSource(descriptor, doc, 0)[key]
+
+    # Once the window lets go of the retained frames, reads fall back to the source.
+    r_b, exp_b, _ = _retained(tmp_path / "released", monkeypatch)
+    ctx_b = build_render_context([r_b], exp_b)
+    cache.publish_retained_frames([r_b])
+    del r_b, retained
+    sources.SOURCE_CACHE.clear()
+    gc.collect()
+    doc_b = RetouchDocument(exp_b.copy(), ctx_b)
+    np.testing.assert_array_equal(_LazyRegionSource(ctx_b.frames[0].image, doc_b, 0)[key], exp_b[key])
