@@ -54,7 +54,7 @@ from utils.retouch import (RetouchDocument, _STRIP_EDGE, adjust_tones,
 from utils.ui_utils import ask_confirmation, style_message_box
 from widgets.wipe_compare import WipeCompareWidget
 
-_logger = logging.getLogger(__name__)
+_logger = logging.getLogger(f"openfocus.{__name__}")
 
 _EXPOSURE_KEY = Qt.Key.Key_X
 _TONES_KEY = Qt.Key.Key_T
