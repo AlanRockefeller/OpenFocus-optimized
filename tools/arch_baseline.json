@@ -33,7 +33,7 @@
     "fusion_methods/_openfocus_gpu.py": 1426,
     "fusion_methods/_openfocus_gpu_base.py": 1534,
     "fusion_methods/neural_runtime.py": 962,
-    "main.py": 5655,
+    "main.py": 5650,
     "utils/image_utils.py": 1743,
     "utils/retouch.py": 1815,
     "utils/sample_stacks.py": 1791,

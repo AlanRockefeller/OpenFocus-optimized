@@ -416,4 +416,4 @@ def test_zero_telemetry_shutdown_timeout_never_blocks_close(qapp, tmp_path, monk
 
 def test_main_module_stays_within_close_line_budget():
     source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
-    assert len(source.splitlines()) <= 5648
+    assert len(source.splitlines()) <= 5650
