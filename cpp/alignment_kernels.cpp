@@ -286,7 +286,7 @@ void of_align_gray16_rows_cpp(
     const uint32_t shift = (image.itemsize == 1) ? 8u : 0u;
     uint16_t* ob = static_cast<uint16_t*>(out.data);
     const int64_t take = (image.ndim == 2) ? 1 : image.shape[2];
-    const bool packed_rgb_simd = simd::use_avx2()
+    const bool packed_rgb_simd = simd::use_simd()
         && image.ndim == 3 && take >= 3 && w >= 12
         && (image.itemsize == 1 || image.itemsize == 2)
         && image.stride[2] == 1
@@ -387,13 +387,70 @@ void of_align_down_half_rows_cpp(
     }
 }
 
+void of_align_blur5_cpp(const ArrayView& src, const ArrayView& dst) {
+    const int64_t h = src.shape[0], w = src.shape[1];
+    const auto* input = static_cast<const uint16_t*>(src.data);
+    auto* output = static_cast<uint16_t*>(dst.data);
+    std::vector<uint32_t> row(w + 4);
+    auto reflect = [h](int64_t y) {
+        return y < 0 ? -y : (y >= h ? 2 * h - 2 - y : y);
+    };
+    for (int64_t y = 0; y < h; ++y) {
+        const auto* a = input + reflect(y - 2) * src.stride[0];
+        const auto* b = input + reflect(y - 1) * src.stride[0];
+        const auto* c = input + y * src.stride[0];
+        const auto* d = input + reflect(y + 1) * src.stride[0];
+        const auto* e = input + reflect(y + 2) * src.stride[0];
+        for (int64_t x = 0; x < w; ++x) {
+            const int64_t i = x * src.stride[1];
+            row[x + 2] = a[i] + e[i] + 4u * (b[i] + d[i]) + 6u * c[i];
+        }
+        row[0] = row[4];
+        row[1] = row[3];
+        row[w + 2] = row[w];
+        row[w + 3] = row[w - 1];
+        auto* dest = output + y * dst.stride[0];
+        for (int64_t x = 0; x < w; ++x) {
+            const uint32_t sum = row[x] + row[x + 4] + 4u * (row[x + 1] + row[x + 3]) + 6u * row[x + 2];
+            dest[x * dst.stride[1]] = static_cast<uint16_t>((sum + 128u) >> 8);
+        }
+    }
+}
+
+void of_align_sample_gradient_cpp(
+    const ArrayView& image, const float* u, const float* v, int64_t n, double* out
+) {
+    const auto* src = static_cast<const uint16_t*>(image.data);
+    auto sample = [&](float x, float y) -> double {
+        if (!(x >= 0 && x < image.shape[1] && y >= 0 && y < image.shape[0])) return 0.;
+        int32_t ix, jx, iy, jy;
+        uint32_t fx, fy;
+        bool invalid;
+        axis_sample(x, image.shape[1], ix, jx, fx, invalid);
+        axis_sample(y, image.shape[0], iy, jy, fy, invalid);
+        const auto* a = src + iy * image.stride[0];
+        const auto* b = src + jy * image.stride[0];
+        const int64_t lo = ix * image.stride[1], hi = jx * image.stride[1];
+        const uint32_t top = a[lo] * (256u - fx) + a[hi] * fx;
+        const uint32_t bottom = b[lo] * (256u - fx) + b[hi] * fx;
+        // Keep the fractional intensity until after the central differences.
+        return (top * (256u - fy) + bottom * fy) / 65536.;
+    };
+    for (int64_t i = 0; i < n; ++i) {
+        const float x = u[i], y = v[i];
+        out[i] = sample(x, y);
+        out[n + i] = (sample(x + 1.f, y) - sample(x - 1.f, y)) * .5;
+        out[2 * n + i] = (sample(x, y + 1.f) - sample(x, y - 1.f)) * .5;
+    }
+}
+
 void of_align_fast_downsize_u16_rows_cpp(
     const ArrayView& img, const ArrayView& out, int64_t oy_start, int64_t oy_stop
 ) {
     const int64_t h = img.shape[0];
     const int64_t w = img.shape[1];
     const int64_t ow = out.shape[1];
-    const bool packed_simd = simd::use_avx2()
+    const bool packed_simd = simd::use_simd()
         && img.itemsize == 2 && out.itemsize == 2
         && img.stride[1] == 1 && out.stride[1] == 1 && ow >= 8;
     const uint16_t* ib = static_cast<const uint16_t*>(img.data);
@@ -936,20 +993,8 @@ void of_align_score_grid_4d_slice_cpp(
         const float p0c_k = p08_k;
         const float p1c_k = p18_k;
 
-        const float c_u = (tx0 - (cx_k * p18_k)) - (cy_k * p0c_k);
-        const float c_v = (ty0 - (cy_k * p1c_k)) - (cx_k * p08_k);
-
-        const float aux0 = p18_k * x_lo, aux1 = p18_k * x_hi;
-        const float buy0 = p0c_k * y_lo, buy1 = p0c_k * y_hi;
-        const float u_lo = ((aux0 < aux1 ? aux0 : aux1) + (buy0 < buy1 ? buy0 : buy1)) + c_u;
-        const float u_hi = ((aux0 > aux1 ? aux0 : aux1) + (buy0 > buy1 ? buy0 : buy1)) + c_u;
-
-        const float avx0 = p1c_k * x_lo, avx1 = p1c_k * x_hi;
-        const float bvy0 = p08_k * y_lo, bvy1 = p08_k * y_hi;
-        const float v_lo = ((avx0 < avx1 ? avx0 : avx1) + (bvy0 < bvy1 ? bvy0 : bvy1)) + c_v;
-        const float v_hi = ((avx0 > avx1 ? avx0 : avx1) + (bvy0 > bvy1 ? bvy0 : bvy1)) + c_v;
-
-        if (!(u_hi >= 0.0f && u_lo < wf && v_hi >= 0.0f && v_lo < hf)) {
+        if (!alignment_grid_overlaps(x_lo, x_hi, y_lo, y_hi, cx_k, cy_k, tx0, ty0,
+                                     p08_k, p18_k, wf, hf)) {
             continue;
         }
 
@@ -985,6 +1030,115 @@ void of_align_score_grid_4d_slice_cpp(
     }
     out_best_k[slot] = best_k;
     out_best_sc[slot] = best_sc;
+}
+
+std::pair<int64_t, float> of_align_score_grid_4d_parallel_cpp(
+    const ArrayView& ref, const ArrayView& img_b,
+    const float* xs, int64_t nxx, const float* ys, int64_t nyy,
+    float tx0, float ty0,
+    const float* cx_tab, const float* cy_tab,
+    const ArrayView& p08_tab, const ArrayView& p18_tab,
+    int64_t n0, int64_t n1, int64_t n2, int64_t n3,
+    int64_t k_start, int64_t k_stop, int num_threads
+) {
+    const int64_t total = k_stop - k_start;
+    if (total <= 0) {
+        return {-1, std::numeric_limits<float>::infinity()};
+    }
+    const int64_t h = img_b.shape[0];
+    const int64_t w = img_b.shape[1];
+    const float hf = static_cast<float>(h);
+    const float wf = static_cast<float>(w);
+    const float x_lo = xs[0], x_hi = xs[nxx - 1];
+    const float y_lo = ys[0], y_hi = ys[nyy - 1];
+    const uint16_t* rb = static_cast<const uint16_t*>(ref.data);
+    const uint16_t* bb = static_cast<const uint16_t*>(img_b.data);
+    const float* p08b = static_cast<const float*>(p08_tab.data);
+    const float* p18b = static_cast<const float*>(p18_tab.data);
+    const bool packed_refs = (ref.stride[1] == 1 && img_b.stride[1] == 1);
+
+    if (packed_refs && simd::use_avx2() && nxx >= 8
+            && h <= std::numeric_limits<int32_t>::max()
+            && w <= std::numeric_limits<int32_t>::max()) {
+        int64_t best_k = -1;
+        float best_sc = std::numeric_limits<float>::infinity();
+        simd::align_score_grid_4d_parallel_avx2(
+            rb, ref.stride[0], bb, img_b.stride[0], h, w, xs, nxx, ys, nyy,
+            tx0, ty0, cx_tab, cy_tab,
+            p08b, p08_tab.stride[0], p08_tab.stride[1],
+            p18b, p18_tab.stride[0], p18_tab.stride[1],
+            n0, n1, n2, n3, k_start, k_stop, num_threads, &best_k, &best_sc);
+        return {best_k, best_sc};
+    }
+
+    const int max_workers = clamp_threads(num_threads, std::max<int64_t>(1, total / 16));
+    const int64_t band = std::max<int64_t>(16, total / std::max<int64_t>(1, static_cast<int64_t>(max_workers) * 4));
+    std::vector<int64_t> slot_k(static_cast<size_t>(max_workers), -1);
+    std::vector<float> slot_sc(static_cast<size_t>(max_workers), std::numeric_limits<float>::infinity());
+
+    parallel_bands_indexed(total, band, max_workers, [&](int slot, int64_t b0, int64_t b1) {
+        float best_sc = slot_sc[static_cast<size_t>(slot)];
+        int64_t best_k = slot_k[static_cast<size_t>(slot)];
+        for (int64_t k = k_start + b0; k < k_start + b1; ++k) {
+            int64_t rem = k;
+            const int64_t t0 = rem % n0;
+            rem /= n0;
+            const int64_t t1 = rem % n1;
+            rem /= n1;
+            const int64_t t2 = rem % n2;
+            const int64_t t3 = rem / n2;
+
+            const float cx_k = cx_tab[t0];
+            const float cy_k = cy_tab[t1];
+            const float p08_k = p08b[t3 * p08_tab.stride[0] + t2 * p08_tab.stride[1]];
+            const float p18_k = p18b[t3 * p18_tab.stride[0] + t2 * p18_tab.stride[1]];
+            if (!alignment_grid_overlaps(x_lo, x_hi, y_lo, y_hi, cx_k, cy_k, tx0, ty0,
+                                         p08_k, p18_k, wf, hf)) {
+                continue;
+            }
+            int64_t acc_sum = 0, acc_sq = 0, acc_cnt = 0;
+            if (packed_refs) {
+                accumulate_grid_score_block<true>(
+                    rb, ref.stride[0], 1, bb, img_b.stride[0], 1,
+                    h, w, hf, wf, xs, nxx, ys, nyy,
+                    tx0, ty0, cx_k, cy_k, p08_k, p08_k, p18_k, p18_k,
+                    acc_sum, acc_sq, acc_cnt);
+            } else {
+                accumulate_grid_score_block<false>(
+                    rb, ref.stride[0], ref.stride[1], bb, img_b.stride[0], img_b.stride[1],
+                    h, w, hf, wf, xs, nxx, ys, nyy,
+                    tx0, ty0, cx_k, cy_k, p08_k, p08_k, p18_k, p18_k,
+                    acc_sum, acc_sq, acc_cnt);
+            }
+            if (acc_cnt >= 2) {
+                const double denom = static_cast<double>(static_cast<float>(acc_cnt));
+                const float msq_f = static_cast<float>(static_cast<double>(acc_sq) / denom);
+                const float msu_f = static_cast<float>(static_cast<double>(acc_sum) / denom);
+                const float var_f = msq_f - (msu_f * msu_f);
+                if (var_f >= 0.0f) {
+                    const float sc = std::sqrt(var_f);
+                    if (sc < best_sc || (sc == best_sc && (best_k < 0 || k < best_k))) {
+                        best_sc = sc;
+                        best_k = k;
+                    }
+                }
+            }
+        }
+        slot_k[static_cast<size_t>(slot)] = best_k;
+        slot_sc[static_cast<size_t>(slot)] = best_sc;
+    });
+
+    float best_sc = std::numeric_limits<float>::infinity();
+    int64_t best_k = -1;
+    for (int s = 0; s < max_workers; ++s) {
+        const int64_t sk = slot_k[static_cast<size_t>(s)];
+        const float sc = slot_sc[static_cast<size_t>(s)];
+        if (sk >= 0 && (sc < best_sc || (sc == best_sc && (best_k < 0 || sk < best_k)))) {
+            best_sc = sc;
+            best_k = sk;
+        }
+    }
+    return {best_k, best_sc};
 }
 
 bool of_align_perspective_has_rounding_edge_cpp(

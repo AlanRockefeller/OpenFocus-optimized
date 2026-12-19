@@ -4,8 +4,7 @@ from __future__ import annotations
 import os
 import threading
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QThreadPool, Qt, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtCore import QPoint, QRect, QThreadPool, Qt, pyqtSignal
 import PyQt6.QtWidgets as _qt_widgets
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout,
@@ -24,7 +23,7 @@ from core.algorithms import (
 )
 from core.frame_storage import configure_storage_directory, restore_storage_directory
 from core.multi_focus_fusion import _DEFAULT_TILE_THRESHOLD
-from dialogs.advanced_settings_filter import SettingsFilter
+from dialogs.advanced_settings_filter import SettingsFilter, SettingsSearch
 from dialogs.advanced_settings_profile import (
     PORTABLE_FIELDS, REG_WIDTH_MAX, REG_WIDTH_MIN, ProfileError,
     ProfileIO, ProfileSignals, validate_tile_values,
@@ -96,7 +95,7 @@ _FIELD_SPECS = (
 
 def _section(parent_layout, title=None) -> QFormLayout:
     if title:
-        head = QLabel(title)
+        head = QLabel(title, objectName="settingsSection")
         font = head.font()
         font.setBold(True)
         head.setFont(font)
@@ -122,7 +121,7 @@ def _note(parent_layout, text: str) -> QLabel:
 
 
 def _disclosure(layout, title, control_id, content):
-    button = QToolButton()
+    button = QToolButton(objectName="paramDisclosureButton")
     button.setText(title)
     button.setProperty("controlId", control_id)
     button.setCheckable(True)
@@ -140,8 +139,8 @@ def _disclosure(layout, title, control_id, content):
 class AdvancedSettingsDialog(QDialog):
     """Edit a single draft across independently scrollable preference pages."""
 
-    _gallery_cache_usage_ready = pyqtSignal(int, int)
-    _gallery_cache_cleared = pyqtSignal(int, int, int)
+    _gallery_cache_usage_ready = pyqtSignal(int, object)
+    _gallery_cache_cleared = pyqtSignal(int, object, object)
     _dev_key_verify_finished = pyqtSignal(int, object)
 
     def __init__(self, window, parent=None):
@@ -160,17 +159,10 @@ class AdvancedSettingsDialog(QDialog):
         self._gallery_cache_cleared.connect(self._on_gallery_cache_cleared, Qt.ConnectionType.QueuedConnection)
         self._dev_key_verify_finished.connect(self._on_dev_key_verify_finished, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle(trans.t("advanced_settings_title"))
-        self.resize(min(700, self.screen().availableGeometry().width()), 400)
+        self.resize(min(780, self.screen().availableGeometry().width() - 24), 400)
 
         root = make_vbox(self)
-        self.settings_search = QLineEdit()
-        self.settings_search.setProperty("controlId", "advanced_settings_search")
-        self.settings_search.setAccessibleName(trans.t("settings_search"))
-        self.settings_search.setPlaceholderText(trans.t("settings_search"))
-        self.settings_search.setMaxLength(256)
-        self.settings_search.setClearButtonEnabled(True)
-        self.settings_search.installEventFilter(self)
-        QShortcut(QKeySequence.StandardKey.Find, self).activated.connect(self.settings_search.setFocus)
+        self.settings_search = SettingsSearch(self)
         root.addWidget(self.settings_search)
 
         self.tabs = QTabWidget()
@@ -204,7 +196,7 @@ class AdvancedSettingsDialog(QDialog):
         self.tabs.addTab(self._developer_scroll_page, trans.t("developer_options_tab"))
         self._initial_fields = self._field_values()
 
-        self._no_search_results = QLabel(trans.t("settings_search_empty"), self.tabs)
+        self._no_search_results = QLabel(trans.t("search_empty"), self.tabs)
         self._no_search_results.setObjectName("mutedLabel")
         self._no_search_results.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._no_search_results.setWordWrap(True)
@@ -250,8 +242,8 @@ class AdvancedSettingsDialog(QDialog):
         root.addLayout(footer_row)
         ok_btn.setDefault(True)
         self.tabs.currentChanged.connect(self._on_tab_changed)
-        for sig in (self.manual_tile_disclosure.toggled, self.sensor_cleanup_disclosure.toggled,
-                    self.registration_options_disclosure.toggled, self.ecc_registration_disclosure.toggled,
+        for sig in (self.manual_tile_disclosure.toggled, self.registration_options_disclosure.toggled,
+                    self.ecc_registration_disclosure.toggled, self.homography_registration_disclosure.toggled,
                     self.chk_ask_scale.toggled):
             sig.connect(self._fit_page)
         self.settings_search.textChanged.connect(self._refresh_filter)
@@ -344,12 +336,6 @@ class AdvancedSettingsDialog(QDialog):
             widget.setProperty("controlId", control_id)
         return widget
 
-    def eventFilter(self, watched, event):
-        if (watched is self.settings_search and event.type() == QEvent.Type.KeyPress
-                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)):
-            return True
-        return super().eventFilter(watched, event)
-
     def _refresh_active_filter(self, *_args):
         if self._filters:
             self._refresh_filter()
@@ -369,6 +355,13 @@ class AdvancedSettingsDialog(QDialog):
                     page_filter.apply("", "")
                 self._filters.clear()
                 self._filter_matches.clear()
+            matches = [i for i in range(self.tabs.count()) if self._filter_matches.get(self.tabs.widget(i))]
+            for i in matches:
+                self.tabs.setTabVisible(i, True)
+            if matches and self.tabs.currentIndex() not in matches:
+                self.tabs.setCurrentIndex(matches[0])
+            for i in range(self.tabs.count()):
+                self.tabs.setTabVisible(i, not matches or i in matches)
         finally:
             self._filtering = False
         self._sync_search_feedback()
@@ -503,7 +496,7 @@ class AdvancedSettingsDialog(QDialog):
         if (overflow := self.frameGeometry().bottom() - available.bottom()) > 0:
             self.move(self.x(), max(available.top(), self.y() - overflow))
 
-    def _build_general(self, page_lay):
+    def _build_optional_and_privacy(self, page_lay):
         w = self.window_main
         analytics = getattr(w, "usage_analytics", None)
         optional_features = _section(page_lay, trans.t("adv_optional_features"))
@@ -528,6 +521,8 @@ class AdvancedSettingsDialog(QDialog):
             control_id="chk_usage", tooltip_key="usage_disclosure", help_topic="adv_privacy", form=privacy,
         )
 
+    def _build_general(self, page_lay):
+        w = self.window_main
         storage = _section(page_lay, trans.t("advanced_working_storage"))
         self.storage_directory, _ = self._path_row(
             getattr(w, "storage_directory", ""), placeholder=trans.t("advanced_storage_default"),
@@ -618,10 +613,11 @@ class AdvancedSettingsDialog(QDialog):
         )
         register_help_target(self.btn_open_raw_develop, "adv_raw_decode")
         raw_section.addRow("", self.btn_open_raw_develop)
+        self._build_optional_and_privacy(page_lay)
 
     def _build_fusion(self, page_lay):
         w = self.window_main
-        perf = _section(page_lay)
+        perf = _section(page_lay, trans.t("advanced_tab_performance"))
         self.combo_resources = self._combo(
             ((m, f"advanced_resource_{m}") for m in ("balanced", "responsive", "maximum")),
             getattr(w, "resource_preference", "balanced"), tooltip_key="advanced_resource_hint",
@@ -635,6 +631,7 @@ class AdvancedSettingsDialog(QDialog):
             1, 16, 1, getattr(w, "ai_batch_size", 2), control_id="spin_batch_size",
             help_topic="adv_resources", form=perf, label_key="action_ai_batch_settings",
         )
+        _note(page_lay, trans.t("advanced_resource_hint"))
         self.tile_status = _note(page_lay, "")
         self.tile_status.setProperty("controlId", "effective_tiling_status")
         register_help_target(self.tile_status, "tiles")
@@ -688,17 +685,11 @@ class AdvancedSettingsDialog(QDialog):
             sig.connect(update_tile_controls)
         update_tile_controls()
 
-        from ui.sensor_cleanup import SensorCleanupControls
-        self.sensor_cleanup = SensorCleanupControls(getattr(w, "defect_mask_path", ""), getattr(w, "sensor_denoise", False))
-        self.sensor_cleanup_disclosure = _disclosure(page_lay, trans.t("sensor_section"), "sensor_cleanup_disclosure", self.sensor_cleanup)
-        register_help_target(self.sensor_cleanup_disclosure, "sensor_cleanup")
-        self.finished.connect(lambda _result: self.sensor_cleanup.stop_inspection())
-
     def _build_registration(self, page_lay):
         from ui.algorithm_combo import alignment_label
 
         w = self.window_main
-        reg = _section(page_lay)
+        reg = _section(page_lay, trans.t("advanced_tab_registration"))
         self.spin_reg_width = self._spin(REG_WIDTH_MIN, REG_WIDTH_MAX, 64, getattr(w, "reg_downscale_width", 1024),
                                          tooltip_key="parameter_help_registration_width")
         self.spin_reg_width.setMinimumWidth(max(126, self.spin_reg_width.minimumSizeHint().width()))
@@ -706,32 +697,30 @@ class AdvancedSettingsDialog(QDialog):
 
         getter, memory = getattr(w, "registration_parameters_for", None), getattr(w, "_registration_parameters_by_method", {})
         current_method = getattr(w, "current_alignment_method", None)
-        method = self._ecc_registration_method = ("both" if callable(current_method) and current_method() == "both" else "ecc")
-        values = getter(method) if callable(getter) else desktop_registration_parameters(method, memory.get(method))
-        specs = tuple(s for s in registration_parameter_specs(method) if s.key in ("iterations", "epsilon"))
-        self.ecc_registration_panel = AlgorithmParameterPanel()
-        self.ecc_registration_panel.setProperty("controlId", "ecc_registration_panel")
-        self.ecc_registration_panel.set_parameters(specs, {s.key: values[s.key] for s in specs})
-        self._initial_ecc_fields = self.ecc_registration_panel.values()
-        self.ecc_registration_disclosure = _disclosure(page_lay, alignment_label(get_registration(method)),
-                                                       "ecc_registration_disclosure", self.ecc_registration_panel)
-        register_help_target(self.ecc_registration_disclosure, "registration")
-        register_help_target(self.ecc_registration_panel, "registration")
+        ecc_method = self._ecc_registration_method = ("both" if callable(current_method) and current_method() == "both" else "ecc")
 
-        self._initial_openfocus = getter("openfocus") if callable(getter) else desktop_registration_parameters("openfocus", memory.get("openfocus"))
-        self.openfocus_registration_panel = AlgorithmParameterPanel()
-        self.openfocus_registration_panel.setProperty("controlId", "openfocus_registration_panel")
-        self.openfocus_registration_panel.set_parameters(registration_parameter_specs("openfocus"), self._initial_openfocus)
-        reg_title = alignment_label(get_registration("openfocus"))
-        self.registration_options_disclosure = _disclosure(page_lay, reg_title, "registration_options_disclosure", self.openfocus_registration_panel)
-        register_help_target(self.registration_options_disclosure, "registration")
-        register_help_target(self.openfocus_registration_panel, "registration")
-        self._initial_registration_fields = self.openfocus_registration_panel.values()
+        def _add_reg_section(method_id: str, panel_cid: str, disc_cid: str):
+            vals = getter(method_id) if callable(getter) else desktop_registration_parameters(method_id, memory.get(method_id))
+            panel = self._set_ids(AlgorithmParameterPanel(), control_id=panel_cid)
+            panel.set_parameters(registration_parameter_specs(method_id), vals)
+            disc = _disclosure(page_lay, alignment_label(get_registration(method_id)), disc_cid, panel)
+            for target in (disc, panel):
+                register_help_target(target, "registration")
+            return vals, panel, disc
+
+        self._initial_openfocus, self.openfocus_registration_panel, self.registration_options_disclosure = _add_reg_section("openfocus", "openfocus_registration_panel", "registration_options_disclosure")
+        _, self.ecc_registration_panel, self.ecc_registration_disclosure = _add_reg_section(ecc_method, "ecc_registration_panel", "ecc_registration_disclosure")
+        self._initial_homography, self.homography_registration_panel, self.homography_registration_disclosure = _add_reg_section("homography", "homography_registration_panel", "homography_registration_disclosure")
+        self._initial_registration_fields, self._initial_ecc_fields, self._initial_homography_fields = (
+            self.openfocus_registration_panel.values(), self.ecc_registration_panel.values(), self.homography_registration_panel.values())
         self._sync_legacy_registration_controls()
         self.chk_legacy_features.toggled.connect(self._sync_legacy_registration_controls)
 
+    def _openfocus_registration_unlocked(self):
+        return (not get_registration("openfocus").legacy) or self.chk_legacy_features.isChecked()
+
     def _sync_legacy_registration_controls(self, *_args):
-        enabled = self.chk_legacy_features.isChecked()
+        enabled = self._openfocus_registration_unlocked()
         self.registration_options_disclosure.setEnabled(enabled)
         self.openfocus_registration_panel.setEnabled(enabled)
         self.registration_options_disclosure.setToolTip("" if enabled else trans.t("legacy_alignment_locked_hint"))
@@ -740,7 +729,7 @@ class AdvancedSettingsDialog(QDialog):
 
     def _build_startup(self, page_lay):
         w, manager = self.window_main, getattr(self.window_main, "update_manager", None)
-        other = _section(page_lay)
+        other = _section(page_lay, trans.t("advanced_tab_other").replace("&&", "&"))
         self.chk_restore = self._checkbox("action_restore_last_stack", checked=getattr(w, "restore_last_stack", False),
                                           help_topic="adv_startup", form=other)
         self.chk_ask_scale = self._checkbox("action_ask_load_scale", checked=getattr(w, "ask_load_scale", True),
@@ -1082,14 +1071,18 @@ class AdvancedSettingsDialog(QDialog):
                 return (int(GalleryDiskCache(settings=get_settings()).usage_bytes() or 0),)
             except Exception:
                 logger.debug("Gallery cache usage scan failed", exc_info=True)
-                return (0,)
+                return (None,)
 
         self._spawn_gallery_task(_scan, self._gallery_cache_usage_ready)
 
-    def _on_gallery_cache_usage_ready(self, seq: int, used_bytes: int) -> None:
-        if seq == self._gallery_cache_scan_seq:
+    def _on_gallery_cache_usage_ready(self, seq: int, used_bytes) -> None:
+        if seq != self._gallery_cache_scan_seq:
+            return
+        if used_bytes is None:
+            self._gallery_cache_usage_bytes, self._gallery_cache_scanned = None, False
+        else:
             self._gallery_cache_usage_bytes, self._gallery_cache_scanned = max(0, int(used_bytes)), True
-            self._update_gallery_cache_usage_label()
+        self._update_gallery_cache_usage_label()
 
     def _clear_gallery_cache(self):
         self.btn_clear_gallery_cache.setEnabled(False)
@@ -1105,13 +1098,17 @@ class AdvancedSettingsDialog(QDialog):
                 return int(removed), int(freed)
             except Exception:
                 logger.debug("Gallery cache clear failed", exc_info=True)
-                return 0, 0
+                return None, None
 
         self._spawn_gallery_task(_clear, self._gallery_cache_cleared)
 
-    def _on_gallery_cache_cleared(self, seq: int, removed_files: int, freed_bytes: int) -> None:
+    def _on_gallery_cache_cleared(self, seq: int, removed_files, freed_bytes) -> None:
         self.btn_clear_gallery_cache.setEnabled(True)
         if seq != self._gallery_cache_scan_seq:
+            return
+        if removed_files is None or freed_bytes is None:
+            self.status.setText(trans.t("gallery_settings_cache_clear_failed"))
+            self.status.show()
             return
         self._gallery_cache_usage_bytes, self._gallery_cache_scanned = 0, True
         self._update_gallery_cache_usage_label()
@@ -1170,9 +1167,10 @@ class AdvancedSettingsDialog(QDialog):
     def _show_error(self, message, field):
         self.settings_search.clear()
         for panel, disclosure in (
-            (self.manual_tile_panel, self.manual_tile_disclosure), (self.sensor_cleanup, self.sensor_cleanup_disclosure),
+            (self.manual_tile_panel, self.manual_tile_disclosure),
             (self.ecc_registration_panel, self.ecc_registration_disclosure),
             (self.openfocus_registration_panel, self.registration_options_disclosure),
+            (self.homography_registration_panel, self.homography_registration_disclosure),
         ):
             if panel is field or panel.isAncestorOf(field):
                 disclosure.setChecked(True)
@@ -1189,10 +1187,7 @@ class AdvancedSettingsDialog(QDialog):
         field.setFocus()
 
     def _field_values(self):
-        values = {
-            "defect_mask_path": self.sensor_cleanup.path.text().strip(),
-            "sensor_denoise": self.sensor_cleanup.denoise.isChecked(),
-        }
+        values = {}
         for key, attr, kind in _FIELD_SPECS:
             w = getattr(self, attr)
             values[key] = (w.isChecked() if kind == "chk" else w.currentData() if kind == "combo" else
@@ -1203,10 +1198,11 @@ class AdvancedSettingsDialog(QDialog):
         spins = [e for k, (e, _) in self._tile_fields.items() if e.isEnabled() or k in self._profile_tile_fields]
         spins.extend([self.spin_threads, self.spin_batch_size, self.spin_reg_width,
                       self.spin_retouch_undo_strokes, self.spin_retouch_undo_mib])
-        spins.extend(self.ecc_registration_panel.editors.values())
+        for reg_panel in (self.ecc_registration_panel, self.homography_registration_panel):
+            spins.extend(e for e in reg_panel.editors.values() if isinstance(e, StepperSpinBox))
         if self._is_gallery_tab_visible():
             spins.extend([self.spin_danmaku_font_size, self.spin_danmaku_opacity, self.spin_gallery_cache_limit])
-        if self.chk_legacy_features.isChecked():
+        if self._openfocus_registration_unlocked():
             spins.extend(e for e in self.openfocus_registration_panel.editors.values() if isinstance(e, StepperSpinBox))
         for spin in spins:
             if not spin.lineEdit().hasAcceptableInput():
@@ -1216,9 +1212,6 @@ class AdvancedSettingsDialog(QDialog):
             spin.interpretText()
         if not valid_output_prefix(self.output_prefix.text()):
             self._show_error(trans.t("output_prefix_hint"), self.output_prefix)
-            return None
-        if sensor_error := self.sensor_cleanup.validate(w):
-            self._show_error(sensor_error, self.sensor_cleanup.path)
             return None
         if raw_dng := self.raw_dng_converter_path.text().strip():
             from core.raw_develop import validate_dng_converter_path
@@ -1230,7 +1223,7 @@ class AdvancedSettingsDialog(QDialog):
         for k, (editor, initial) in self._tile_fields.items():
             if (editor.isEnabled() or k in self._profile_tile_fields) and editor.value() != initial:
                 draft[k] = int(editor.value())
-        if self.chk_legacy_features.isChecked():
+        if self._openfocus_registration_unlocked():
             try:
                 of_vals = self.openfocus_registration_panel.values()
             except (TypeError, ValueError) as exc:
@@ -1240,15 +1233,19 @@ class AdvancedSettingsDialog(QDialog):
                 draft["_registration_parameters_by_method"] = {
                     **getattr(w, "_registration_parameters_by_method", {}), "openfocus": {**self._initial_openfocus, **reg_edits},
                 }
-        try:
-            ecc_vals = self.ecc_registration_panel.values()
-        except (TypeError, ValueError) as exc:
-            self._show_error(str(exc), self.ecc_registration_panel)
-            return None
-        if ecc_edits := {k: v for k, v in ecc_vals.items() if v != self._initial_ecc_fields[k]}:
-            memory = draft.setdefault("_registration_parameters_by_method", dict(getattr(w, "_registration_parameters_by_method", {})))
-            for m in ("ecc", "both"):
-                memory[m] = desktop_registration_parameters(m, {**memory.get(m, {}), **ecc_edits})
+        for panel, initial, methods in (
+            (self.ecc_registration_panel, self._initial_ecc_fields, ("ecc", "both")),
+            (self.homography_registration_panel, self._initial_homography_fields, ("homography",)),
+        ):
+            try:
+                vals = panel.values()
+            except (TypeError, ValueError) as exc:
+                self._show_error(str(exc), panel)
+                return None
+            if edits := {k: v for k, v in vals.items() if v != initial[k]}:
+                memory = draft.setdefault("_registration_parameters_by_method", dict(getattr(w, "_registration_parameters_by_method", {})))
+                for m in methods:
+                    memory[m] = desktop_registration_parameters(m, {**memory.get(m, {}), **edits})
         return draft
 
     def _apply(self):

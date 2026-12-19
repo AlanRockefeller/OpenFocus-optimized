@@ -91,7 +91,6 @@ jobs:
             cibw_build: "cp310-* cp311-* cp312-* cp313-*"
           - os: macos-15-intel
             macos_arch: x86_64
-            # onnxruntime ships Intel macOS wheels only for cp312
             cibw_build: "cp312-*"
     steps:
       - uses: actions/checkout@v4
@@ -110,6 +109,7 @@ jobs:
           CIBW_ARCHS_LINUX: x86_64
           CIBW_ARCHS_WINDOWS: AMD64
           CIBW_ARCHS_MACOS: ${{ matrix.macos_arch }}
+          CIBW_ENVIRONMENT_WINDOWS: "CXXFLAGS=/Zc:lambda"
           CIBW_OUTPUT_DIR: wheelhouse
 
       - uses: actions/upload-artifact@v4

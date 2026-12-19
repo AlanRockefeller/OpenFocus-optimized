@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 
 from core.frame_storage import async_upload_view
+from fusion_methods import _frame_prefetch
 from fusion_methods import _openfocus_gpu_base as _base
 from fusion_methods._openfocus_gpu_base import (
     _CL_REFLECT_PRELUDE,
@@ -34,14 +35,12 @@ from fusion_methods._openfocus_gpu_base import (
     _gf_source_staging_bytes,
     _invalidate_shared_context,
     _is_weak_integrated_gpu,
-    _iter_prefetched,
     _nvml_lock,
     _opencl_cache_dir,
     _opencl_device_query,
     _prepare_gpu_upload,
     _prepare_resized_f32,
     _program_cache_path,
-    _read_ahead_item,
     _readback_chunks,
     _release_buffers,
     _supports_tiled_transpose,
@@ -66,7 +65,6 @@ _nvml_atexit_registered = _base._nvml_atexit_registered
 
 _device = _base._device_impl
 _fp32_build_options = _base._fp32_build_options_impl
-_prefetch_window = _base._prefetch_window_impl
 _free_vram = _base._free_vram_impl
 _nvml_free_vram = _base._nvml_free_vram_impl
 _dxgi_free_vram = _base._dxgi_free_vram_impl
@@ -77,7 +75,9 @@ _opencl_pci_address = _base._opencl_pci_address_impl
 _MERGE_KERNEL_NAMES = (
     'activity', 'merge', 'merge_u8_i64', 'merge_u16_u16', 'merge_u8_u16',
     'merge_bgr_rev', 'merge_u8_i64_bgr_rev', 'merge_u16_u16_bgr_rev', 'merge_u8_u16_bgr_rev',
-    'merge_out_u8',
+    'merge_band', 'merge_u8_i64_band', 'merge_u16_u16_band', 'merge_u8_u16_band',
+    'merge_bgr_rev_band', 'merge_u8_i64_bgr_rev_band', 'merge_u16_u16_bgr_rev_band', 'merge_u8_u16_bgr_rev_band',
+    'merge_out_u8', 'merge_acc_to_f32', 'preview_sample',
 )
 _DEPTH_KERNEL_NAMES = (
     'gray_u8', 'gray_u16', 'detail_pool', 'detail_smooth', 'detail_smooth_h',
@@ -104,8 +104,7 @@ def _alloc_upload_ring(gpu, src_bytes, ping_pong):
     bufs = tuple(gpu.cl.Buffer(gpu.ctx, gpu.mf.READ_ONLY, nbytes) for _ in range(2 if ping_pong else 1))
     uploader = (
         _PinnedUploader(gpu.cl, gpu.ctx, gpu.q, getattr(gpu, 'tq', None), 2, nbytes)
-        if ping_pong else None
-    )
+        if ping_pong else None)
     return bufs, uploader
 
 
@@ -137,82 +136,36 @@ def _gf_host_staging(frames, shape, img_resize, out_bytes, readback_bytes, label
     return snapshot, host_budget, source_peak, src_bytes, staging
 
 
-def _prepare_gf_upload(source, height, width, img_resize, resize, label, cancelled,
-                       *, force_f32=False, scale_u16=False):
+def _prepare_gf_upload(source, height, width, img_resize, resize, label, cancelled):
     """Resolve, validate, and optionally resize one frame for OpenCL upload."""
-    from core.source_frames import resolve_frame, without_source_cache_growth
+    from core.source_frames import resolve_frame, without_source_cache_growth, without_storing_resolved_frames
     from fusion_methods.openfocus_ab import _check_cancel
 
     _check_cancel(cancelled)
-    with without_source_cache_growth():
+    with without_source_cache_growth(), without_storing_resolved_frames():
         raw = resolve_frame(source, should_cancel=cancelled)
     _check_cancel(cancelled)
     _check_float_frame(raw)
     if resize:
-        if scale_u16 and raw.dtype == np.uint16:
-            raw = raw.astype(np.float32) * (255.0 / 65535.0)
-        host_src = _prepare_resized_f32(raw, img_resize, force_f32=force_f32)
-        return host_src, 3, ('f32' if force_f32 else _upload_kind(host_src.dtype)), 0
+        host_src = _prepare_resized_f32(raw, img_resize)
+        return host_src, 3, _upload_kind(host_src.dtype), 0
     channels, dtype = _validate_and_normalize_dtype(raw, height, width, label)
     host_src, bgr_rev = _prepare_gpu_upload(raw, dtype)
     del raw
     return host_src, channels, _upload_kind(dtype), (1 if bgr_rev else 0)
 
 
-def _gf_prepare_run(gpu, frames, height, width, img_resize, label, should_cancel, progress_callback,
-                    need_fn, largest_fn):
-    """Compute GF/GFG staging, admit workspace & ping-pong, and emit initial progress."""
-    from fusion_methods.openfocus_ab import _check_cancel
-    from utils.image_utils import fuse_output_dtype
-
-    shape, n, count = (height, width, 3), height * width, len(frames)
-    total_steps = count * 2
-    if progress_callback is not None:
-        progress_callback(0, total_steps)
-    _check_cancel(should_cancel)
-    out_dtype = fuse_output_dtype(frames)
-    is_u8_out = out_dtype == np.uint8
-    out_itemsize = 1 if is_u8_out else 4
-    out_bytes = n * 3 * out_itemsize
-    readback_bytes = min(max(3 * out_itemsize, out_bytes), _base._READBACK_BUFFER_BYTES)
-    snapshot, host_budget, source_peak, src_bytes, staging = _gf_host_staging(
-        frames, shape, img_resize, out_bytes, readback_bytes, label, should_cancel,
-    )
-    need = need_fn(n, src_bytes, readback_bytes)
-    limit, _ = _base._admit_workspace(gpu.device, snapshot, host_budget, staging, need,
-                                      largest_fn(n, src_bytes, readback_bytes), label)
-    _, prefetch_slots, ping_pong = _base._compute_ping_pong(
-        gpu.device, count, need, src_bytes, limit, host_budget, staging, source_peak,
-    )
-    return (shape, n, count, total_steps, out_dtype, is_u8_out, out_itemsize,
-            readback_bytes, src_bytes, prefetch_slots, ping_pong)
+from fusion_methods._openfocus_gpu_dispatch import (  # noqa: E402,F401
+    gf_prepare_run as _gf_prepare_run,
+    gf_readback_output as _gf_readback_output,
+)
 
 
-def _gf_readback_output(gpu, shape, n, out_dtype, out_itemsize, readback_bytes,
-                        kern, run_fn, acc_buf, should_cancel, progress_callback, total_steps):
-    """Read back normalized GF/GFG output in bounded chunks and finalize progress."""
-    from fusion_methods.openfocus_ab import _check_cancel
-
-    _check_cancel(should_cancel)
-    out = np.empty(shape, dtype=out_dtype)
-    dst_buf = gpu.cl.Buffer(gpu.ctx, gpu.mf.WRITE_ONLY, readback_bytes)
-    try:
-        chunk_pixels = max(1, readback_bytes // (3 * out_itemsize))
-        _readback_chunks(gpu.cl, gpu.q, dst_buf, out.reshape(n, 3), n, chunk_pixels,
-                         kern, run_fn, acc_buf, should_cancel)
-    finally:
-        _release_buffers(dst_buf)
-    if progress_callback is not None:
-        progress_callback(total_steps, total_steps)
-    _check_cancel(should_cancel)
-    return out
-
-
-def _run_transpose(q, kernel, tiled, src, dst, w, h):
+def _run_transpose(q, kernel, tiled, src, dst, w, h, wait_for=None):
     if tiled:
-        kernel(q, (((w + 15) // 16) * 16, ((h + 15) // 16) * 16), (16, 16), src, dst, np.int32(w), np.int32(h))
+        kernel(q, (((w + 15) // 16) * 16, ((h + 15) // 16) * 16), (16, 16), src, dst, np.int32(w), np.int32(h), wait_for=wait_for)
     else:
-        kernel(q, (w, h), None, src, dst, np.int32(w), np.int32(h))
+        kernel(q, (w, h), None, src, dst, np.int32(w), np.int32(h), wait_for=wait_for)
 
 
 def _direct_output_target(target, dtype, shape):
@@ -284,11 +237,12 @@ __kernel void activity(__global const ushort *gray, __global const ushort *fine,
     out[i] = (ushort)min(65535ul, 110ul * (g > f ? g - f : f - g) / (denom + 10ul));
 }
 
-#define DEFINE_MERGE(NAME, IMG_T, DEPTH_T, CHECK_BOUNDS, BGR_REV) \
+#define DEFINE_MERGE_IMPL(NAME, IMG_T, DEPTH_T, CHECK_BOUNDS, BGR_REV, EXTRA_ARG, OFF_EXPR) \
 __kernel void NAME(__global ushort *acc, __global const IMG_T *img, \
-                   __global const DEPTH_T *depth, const int width, const int channels, \
-                   const int step, const int index, const int scale, const int first) { \
-    size_t pixel = get_global_id(0); \
+                   __global const DEPTH_T *depth, const ulong n_pixels, const int channels, \
+                   const int step, const int index, const int scale, const int first EXTRA_ARG) { \
+    size_t i = get_global_id(0); if (i >= n_pixels) return; \
+    size_t pixel = (OFF_EXPR) + i; \
     int weight = 1024; \
     if (!first) { \
         long code = (long)depth[pixel]; \
@@ -302,12 +256,17 @@ __kernel void NAME(__global ushort *acc, __global const IMG_T *img, \
         } \
     } \
     for (int c = 0; c < channels; ++c) { \
-        size_t k = pixel * channels + c, sk = BGR_REV ? (pixel * 3 + (2 - c)) : k; \
+        size_t dk = pixel * channels + c, sk = BGR_REV ? (i * 3 + (2 - c)) : (i * channels + c); \
         int value = (int)img[sk] * scale; \
-        acc[k] = (weight == 1024) ? (ushort)value \
-                                  : (ushort)(((int)acc[k] * (1024 - weight) + value * weight) >> 10); \
+        acc[dk] = (weight == 1024) ? (ushort)value \
+                                   : (ushort)(((int)acc[dk] * (1024 - weight) + value * weight) >> 10); \
     } \
 }
+#define _NO_ARG
+#define _OFF_ARG , const ulong pixel_offset
+#define DEFINE_MERGE(NAME, IMG_T, DEPTH_T, CHECK_BOUNDS, BGR_REV) \
+    DEFINE_MERGE_IMPL(NAME, IMG_T, DEPTH_T, CHECK_BOUNDS, BGR_REV, _NO_ARG, 0ul) \
+    DEFINE_MERGE_IMPL(NAME##_band, IMG_T, DEPTH_T, CHECK_BOUNDS, BGR_REV, _OFF_ARG, pixel_offset)
 
 DEFINE_MERGE(merge, ushort, long, 1, 0)
 DEFINE_MERGE(merge_u8_i64, uchar, long, 1, 0)
@@ -323,6 +282,30 @@ __kernel void merge_out_u8(__global const ushort *acc, __global uchar *dst,
     size_t i = get_global_id(0);
     if (i < count) dst[i] = (uchar)(acc[offset + i] >> 8);
 }
+__kernel void merge_acc_to_f32(__global const ushort *acc, __global float *dst,
+                               const int n, const int u8) {
+    size_t i = get_global_id(0);
+    if (i < n) dst[i] = u8 ? (float)(acc[i] >> 8) : (float)acc[i] * (1.0f / 257.0f);
+}
+
+__kernel void preview_sample(__global const ushort *acc, __global uchar *dst,
+                             const int src_w, const int src_h, const int dst_w, const int dst_h,
+                             const int channels) {
+    int x = get_global_id(0), y = get_global_id(1);
+    if (x >= dst_w || y >= dst_h) return;
+    int x0 = (int)((long)x * src_w / dst_w), x1 = (int)((long)(x + 1) * src_w / dst_w);
+    int y0 = (int)((long)y * src_h / dst_h), y1 = (int)((long)(y + 1) * src_h / dst_h);
+    if (x1 <= x0) x1 = x0 + 1;
+    if (y1 <= y0) y1 = y0 + 1;
+    ulong total = (ulong)(x1 - x0) * (ulong)(y1 - y0);
+    for (int c = 0; c < channels; ++c) {
+        ulong sum = 0;
+        for (int yy = y0; yy < y1; ++yy)
+            for (int xx = x0; xx < x1; ++xx)
+                sum += acc[((ulong)yy * src_w + xx) * channels + c];
+        dst[((ulong)y * dst_w + x) * channels + c] = (uchar)min(255ul, (sum * 255ul) / (total * 65535ul));
+    }
+}
 '''
 
 _MERGE_KERNEL_ATTRS = (
@@ -332,13 +315,19 @@ _MERGE_KERNEL_ATTRS = (
     ('merge_u8_i64_bgr_rev_kernel', 'merge_u8_i64_bgr_rev'),
     ('merge_u16_u16_bgr_rev_kernel', 'merge_u16_u16_bgr_rev'),
     ('merge_u8_u16_bgr_rev_kernel', 'merge_u8_u16_bgr_rev'), ('merge_out_u8_kernel', 'merge_out_u8'),
+    ('kernel_band', 'merge_band'), ('merge_u8_i64_band_kernel', 'merge_u8_i64_band'),
+    ('merge_u16_u16_band_kernel', 'merge_u16_u16_band'), ('merge_u8_u16_band_kernel', 'merge_u8_u16_band'),
+    ('kernel_bgr_rev_band', 'merge_bgr_rev_band'), ('merge_u8_i64_bgr_rev_band_kernel', 'merge_u8_i64_bgr_rev_band'),
+    ('merge_u16_u16_bgr_rev_band_kernel', 'merge_u16_u16_bgr_rev_band'), ('merge_u8_u16_bgr_rev_band_kernel', 'merge_u8_u16_bgr_rev_band'),
+    ('merge_acc_to_f32_kernel', 'merge_acc_to_f32'),
+    ('preview_sample_kernel', 'preview_sample'),
 )
 
 
 class Merge:
     """A bounded merge workspace on the process's OpenCL context."""
 
-    def __init__(self, width, channels):
+    def __init__(self, width, channels, *, device_ingest=None, device_epilogue=None):
         try:
             import pyopencl as cl
             from core import resource_policy
@@ -365,6 +354,9 @@ class Merge:
             self._reset_merge_state()
             self.rows = rows
             self.failed = self.used = False
+            self.device_ingest, self.device_epilogue = device_ingest, device_epilogue
+            self._device_work = self._device_codes = self._device_base = None
+            self._device_out = None
         except GpuError:
             raise
         except Exception as exc:
@@ -426,39 +418,52 @@ class Merge:
         axes_bytes = (height + width + oh + ow) * (8 * 12 + 8)
         host_budget = min(int(memory_budget_bytes()),
                           int(resource_policy.ram_ceiling(resource_policy.probe_resources())))
+        from fusion_methods._gpu_ingest_helper import depth_passthrough_ingest, ingest_raw_upload_bytes
+        from fusion_methods._openfocus_gpu_dispatch import half_jpeg_depth_eligible
+        half_jpeg = half_jpeg_depth_eligible(frames, img_resize, preserve_detail)
+        depth_ingest = depth_passthrough_ingest(self.device_ingest, frames, img_resize, height, width, half_jpeg=half_jpeg)
         source_peak = max_src_bytes = 0
-        for frame in frames:
-            resolution = frame_resolution_bytes(frame)
-            if frame_has_mapped_pixels(frame):
-                resolution = max(resolution, frame.nbytes)
-            if img_resize is None and getattr(frame, 'dtype', None) in (np.uint8, np.uint16):
-                if isinstance(frame, np.ndarray):
-                    packed = (frame.flags.c_contiguous
-                              or (frame.ndim == 3 and frame.shape[2] == 3
-                                  and frame[..., ::-1].flags.c_contiguous))
+        if half_jpeg:
+            source_peak, max_src_bytes = oh * ow * 6, oh * ow * 2
+        elif depth_ingest is not None and not getattr(depth_ingest, 'is_streaming', False):
+            max_src_bytes, source_peak = ingest_raw_upload_bytes(frames)
+        else:
+            for frame in frames:
+                if (img_resize is None and not getattr(self.device_ingest, 'passthrough', False)
+                        and type(frame) is SourceFrame and not frame.transforms and frame.scale == 1.0
+                        and frame.orientation == 1 and frame.linear_metadata is None
+                        and frame.ndim == 3 and frame.shape[2] == 3
+                        and frame.dtype in (np.uint8, np.uint16)
+                        and (frame._rgb_tiff_offset is not None or frame._direct_tiff_hint is not None)):
+                    max_src_bytes = max(max_src_bytes, pixels * 2); source_peak = max(source_peak, pixels * 2); continue
+                res = max(frame_resolution_bytes(frame), frame.nbytes) if frame_has_mapped_pixels(frame) else frame_resolution_bytes(frame)
+                if img_resize is None and getattr(frame, 'dtype', None) in (np.uint8, np.uint16):
+                    if isinstance(frame, np.ndarray):
+                        working = frame.nbytes * (1 if (frame.flags.c_contiguous or (frame.ndim == 3 and frame.shape[2] == 3 and frame[..., ::-1].flags.c_contiguous)) else 2)
+                    else:
+                        working = (0 if frame._rgb_tiff_offset is None else frame.nbytes) if type(frame) is SourceFrame else frame.nbytes * 2
+                    max_src_bytes = max(max_src_bytes, int(frame.nbytes))
                 else:
-                    packed = type(frame) is SourceFrame
-                working = frame.nbytes * (1 if packed else 2)
-                max_src_bytes = max(max_src_bytes, int(frame.nbytes))
-            else:
-                channels = 1 if frame.ndim == 2 else int(frame.shape[2])
-                source_codes, target_codes = int(frame.size) * 4, pixels * channels * 4
-                working = max(target_codes + pixels * 4, pixels * 6)
-                if img_resize is not None and frame.dtype.kind != 'f':
-                    working = max(working, 2 * source_codes + target_codes, source_codes + 2 * target_codes)
-                else:
-                    resized = img_resize is not None
-                    rows = min(128, height if resized else frame.shape[0])
-                    row_size = (width if resized else frame.shape[1]) * channels
-                    working = max(working, target_codes + (target_codes if resized else 0)
-                                  + 2 * rows * row_size * max(4, frame.dtype.itemsize))
-                    if resized:
-                        working = max(working, source_codes + target_codes)
-            source_peak = max(source_peak, resolution + working)
+                    channels = 1 if frame.ndim == 2 else int(frame.shape[2])
+                    source_codes, target_codes = int(frame.size) * 4, pixels * channels * 4
+                    working = max(target_codes + pixels * 4, pixels * 6)
+                    if img_resize is not None and frame.dtype.kind != 'f':
+                        working = max(working, 2 * source_codes + target_codes, source_codes + 2 * target_codes)
+                    else:
+                        resized = img_resize is not None
+                        rows = min(128, height if resized else frame.shape[0])
+                        row_size = (width if resized else frame.shape[1]) * channels
+                        working = max(working, target_codes + (target_codes if resized else 0) + 2 * rows * row_size * max(4, frame.dtype.itemsize),
+                                      (source_codes + target_codes) if resized else 0)
+                source_peak = max(source_peak, res + working)
 
         final_staging = max(pixels * 2 + oh * ow * 2, oh * ow * (2 + np.dtype(np.intp).itemsize))
         host_staging = max(source_peak, final_staging + axes_bytes) + _WORKSPACE_RESERVE_BYTES
-        vram_need = pixels * (24 if preserve_detail else 17) + max_src_bytes + axes_bytes + _WORKSPACE_RESERVE_BYTES
+        stream_ch = 1 if frames[0].ndim == 2 else int(frames[0].shape[2])
+        is_stream = depth_ingest is not None
+        fused_gray = is_stream and getattr(depth_ingest, 'interpolation', None) == 'lanczos' and all(getattr(f, 'dtype', None) in (np.uint8, np.uint16) for f in frames)
+        stream_extra = (0 if fused_gray else ((oh * ow * 4) if half_jpeg else (pixels * stream_ch * 6))) if is_stream else 0
+        vram_need = pixels * (24 if preserve_detail else 17) + max_src_bytes + axes_bytes + stream_extra + _WORKSPACE_RESERVE_BYTES
         if (host_staging > host_budget
                 or max(pixels * 8, max_src_bytes, max(height, width) * 64) > int(self.device.max_mem_alloc_size)):
             _LOG.info('OpenFocus full GPU depth exceeds the job memory budget')
@@ -487,27 +492,21 @@ class Merge:
                           'has no verified free VRAM reading' if vram_cap is None else 'exceeds the free VRAM budget')
                 return None
             try:
-                depth_prog, depth_k, filt_k, resamp_k, tiled = _get_or_build_depth_program(
-                    self.cl, self.device, self.context,
-                )
+                depth_prog, depth_k, filt_k, resamp_k, tiled = _get_or_build_depth_program(self.cl, self.device, self.context)
                 self.depth_program = depth_prog
-                prefetch_slots = _prefetch_window(host_budget, host_staging, source_peak, len(frames))
-                extra_host, extra_vram = max(max_src_bytes, pixels * 2), max_src_bytes + pixels * 2
-                ping_pong = (
-                    len(frames) >= 2
-                    and (host_staging + prefetch_slots * source_peak + 2 * extra_host
-                         + (extra_vram if unified else 0)) <= host_budget
-                    and (vram_need + extra_vram) <= vram_cap
-                )
-                engine = _GpuB(self, img_resize, depth_kernels=depth_k, filter_kernels=filt_k,
-                               resample_kernels=resamp_k, tiled_transpose=tiled)
+                prefetch_slots = _frame_prefetch.prefetch_window(host_budget, host_staging, source_peak, len(frames))
+                extra_host, extra_vram = max(max_src_bytes, pixels * 2), max(max_src_bytes, pixels * 2) + pixels * 2
+                vram_ok, enough = (vram_need + extra_vram) <= vram_cap, len(frames) >= 2
+                fits = lambda slots: enough and vram_ok and host_staging + slots * source_peak + 2 * extra_host + (extra_vram if unified else 0) <= host_budget
+                ping_pong = fits(prefetch_slots)
+                if not ping_pong and prefetch_slots >= 2 and fits(prefetch_slots - 1):
+                    prefetch_slots, ping_pong = prefetch_slots - 1, True
+                engine = _GpuB(self, img_resize, depth_kernels=depth_k, filter_kernels=filt_k, resample_kernels=resamp_k, tiled_transpose=tiled)
                 engine._prefetch_slots, engine._ping_pong = prefetch_slots, ping_pong
-                engine._max_upload_bytes, engine._unified_memory = extra_host, unified
-                kw = {'prefetch': prefetch_slots > 0, 'live_preview': live_preview}
-                if not preserve_detail:
-                    kw['preserve_detail'] = False
-                return engine.depth(frames, kernel_size, smoothing, feather, shape,
-                                    len(frames), should_cancel, progress, **kw)
+                engine._max_upload_bytes, engine._unified_memory, engine._decode_item_bytes = extra_host, unified, source_peak
+                kw = {'prefetch': prefetch_slots > 0, 'live_preview': live_preview,
+                      **({} if preserve_detail else {'preserve_detail': False}), **({'half_jpeg': True} if half_jpeg else {})}
+                return engine.depth(frames, kernel_size, smoothing, feather, shape, len(frames), should_cancel, progress, **kw)
             except CallbackFailure as exc:
                 self._drain_queue()
                 raise exc.__cause__
@@ -544,30 +543,48 @@ class Merge:
         """Reserve a whole-image merge, or leave the bounded band path in use."""
         from core import resource_policy
         from core.multi_focus_fusion import memory_budget_bytes
+        from fusion_methods._openfocus_gpu_post import device_workspace_sizes
 
         height, width = shape[:2]
         channels = 1 if len(shape) == 2 else shape[2]
         pixels = int(height) * int(width)
         u16_depth = getattr(depth, 'dtype', None) == np.uint16
         depth_bytes = 2 if u16_depth else 8
-        required = pixels * (depth_bytes + 4 * channels)
+        # Validate the ingest plan before anything is allocated: the workspace
+        # contract below depends on it, and a crop mismatch drops both device
+        # plans for the whole merge.
+        if (self.device_ingest is not None and self.device_ingest.chain is not None
+                and self.device_ingest.dst_shape(height, width) != (height, width)):
+            self.device_ingest = self.device_epilogue = None
+        sizes = device_workspace_sizes(self.device_ingest, self.device_epilogue,
+                                       height, width, channels, code_bytes=2)
+        required = pixels * (depth_bytes + 2 * channels) + sum(sizes)
         host = min(int(memory_budget_bytes()),
                    int(resource_policy.ram_ceiling(resource_policy.probe_resources())))
-        host_staging = pixels * max(depth_bytes, 6 * channels) + _WORKSPACE_RESERVE_BYTES
-        if host_staging > host or pixels * max(depth_bytes, 2 * channels) > int(self.device.max_mem_alloc_size):
+        # One source slot beside the depth codes is the minimum host staging; a
+        # second slot only enables overlapped uploads and is taken when it fits.
+        host_staging = pixels * max(depth_bytes, 2 * channels) + _WORKSPACE_RESERVE_BYTES
+        single = max(pixels * max(depth_bytes, 2 * channels), max(sizes, default=0))
+        if host_staging > host or single > int(self.device.max_mem_alloc_size):
             return False
         self.acquire(should_cancel)
         try:
             extra_src = pixels * channels * 2
+            unified_bytes = 0
             vram_cap, unified = self._vram_cap()
             if unified:
-                admitted = (required + host_staging <= host and required <= vram_cap)
-                ping_pong = (admitted and (required + 2 * extra_src + host_staging <= host)
-                             and (required + extra_src <= vram_cap))
+                # The resident source slots occupy device budget beside the
+                # depth codes, the accumulator and the workspace planes.
+                ping_pong = (required + 2 * extra_src + host_staging <= host
+                             and required + 2 * extra_src <= vram_cap)
+                unified_bytes = extra_src * (2 if ping_pong else 1)
+                admitted = (required + extra_src + host_staging <= host
+                            and required + unified_bytes <= vram_cap)
             else:
-                admitted = (vram_cap is not None and required + _WORKSPACE_RESERVE_BYTES <= vram_cap)
-                ping_pong = (admitted and (required + extra_src + _WORKSPACE_RESERVE_BYTES <= vram_cap)
-                             and (host_staging + extra_src <= host))
+                admitted = (vram_cap is not None
+                            and required + extra_src + _WORKSPACE_RESERVE_BYTES <= vram_cap)
+                ping_pong = (admitted and host_staging + extra_src <= host
+                             and required + 2 * extra_src + _WORKSPACE_RESERVE_BYTES <= vram_cap)
             if not admitted:
                 self.release()
                 return False
@@ -575,21 +592,27 @@ class Merge:
             codes = np.ascontiguousarray(depth, dtype=np.uint16 if u16_depth else np.int64)
             self._reset_merge_state()
             self._merge_ping_pong = ping_pong
-            self._merge_unified_bytes = extra_src * (2 if ping_pong else 1) if unified else 0
+            self._merge_unified_bytes = unified_bytes
             self._merge_depth = cl.Buffer(self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
                                           hostbuf=codes)
             self._merge_acc = cl.Buffer(self.context, cl.mem_flags.READ_WRITE, pixels * channels * 2)
             self._merge_shape, self._merge_u16_depth = shape, u16_depth
+            if self.device_ingest is not None and self.device_ingest.chain is not None:
+                chain = self.device_ingest.chain
+                if not (self.device_ingest.interpolation == 'lanczos' and (self.device_epilogue is None or self.device_epilogue.base_frame_index is None)):
+                    self._device_work = chain._buffer(pixels * channels * 4, chain.mf.READ_WRITE)
+                    self._device_codes = chain._buffer(pixels * channels * 2, chain.mf.READ_WRITE)
+                if self.device_epilogue is not None:
+                    self._device_out = chain._buffer(pixels * channels * np.dtype(self.device_epilogue.out_dtype).itemsize, chain.mf.WRITE_ONLY)
+                    if self.device_epilogue.base_frame_index is not None:
+                        bh, bw, bc = self.device_epilogue.base_small_shape(height, width, channels)
+                        self._device_base = chain._buffer(bh * bw * bc * 4, chain.mf.READ_WRITE)
             return True
         except BaseException as exc:
             if hasattr(self, 'cl') and isinstance(exc, (self.cl.Error, MemoryError)):
                 _invalidate_program_cache(getattr(self, 'context', None))
             self._drain_queue()
-            if getattr(self, '_merge_uploader', None) is not None:
-                self._merge_uploader.close()
-            _release_buffers(self._merge_acc, self._merge_depth, self._merge_src,
-                             getattr(self, '_merge_src_alt', None))
-            self._reset_merge_state()
+            self._release_merge_buffers()
             self.release()
             if not isinstance(exc, Exception):
                 raise
@@ -608,7 +631,10 @@ class Merge:
                 if hosts is not None:
                     hosts[slot] = None
 
-    def resident_frame(self, frame, index, count, scale):
+    def resident_frame(self, frame, index, count, scale): self._resident_frame_impl(frame, index, count, scale, band=None)
+    def resident_frame_band(self, frame, index, count, scale, band): self._resident_frame_impl(frame, index, count, scale, band=band)
+
+    def _resident_frame_impl(self, frame, index, count, scale, *, band):
         try:
             cl = self.cl
             is_u8 = getattr(frame, 'dtype', None) == np.uint8
@@ -632,7 +658,7 @@ class Merge:
             src_attr = '_merge_src' if slot == 0 else '_merge_src_alt'
             bytes_attr = '_merge_src_bytes' if slot == 0 else '_merge_src_alt_bytes'
             src_buf = getattr(self, src_attr, None)
-            if src_buf is None or getattr(self, bytes_attr, 0) != image.nbytes:
+            if src_buf is None or getattr(self, bytes_attr, 0) < image.nbytes:
                 if prev_ev is not None:
                     _wait_event(prev_ev)
                     self._merge_slot_events[slot] = self._merge_slot_hosts[slot] = prev_ev = None
@@ -655,11 +681,32 @@ class Merge:
                 wait_upload = None
             height, width = self._merge_shape[:2]
             channels = 1 if image.ndim == 2 else image.shape[2]
-            event = _enqueue_kernel(
-                kern, self.queue, (height * width,), None, self._merge_acc, src_buf, self._merge_depth,
-                np.int32(width), np.int32(channels), np.int32(65535 // max(1, count - 1)),
-                np.int32(index), np.int32(scale), np.int32(index == 0), wait_for=wait_upload,
-            )
+            step = 65535 // max(1, count - 1)
+            img_buf, event = src_buf, None
+            if self.device_ingest is not None:
+                from fusion_methods._openfocus_gpu_lanczos import merge_device_ingest_frame
+                event = merge_device_ingest_frame(
+                    self, src_buf, image, index, step, scale, bgr_rev, is_u8, wait_upload, band=band)
+                if event is None:
+                    img_buf, kern = self._device_codes, getattr(self, kern_table[0 if is_u8 else 1])
+            if event is None:
+                if band is not None and self.device_ingest is None:
+                    band_table = (
+                        ('merge_u8_u16_band_kernel', 'merge_u16_u16_band_kernel',
+                         'merge_u8_u16_bgr_rev_band_kernel', 'merge_u16_u16_bgr_rev_band_kernel')
+                        if self._merge_u16_depth else
+                        ('merge_u8_i64_band_kernel', 'kernel_band', 'merge_u8_i64_bgr_rev_band_kernel', 'kernel_bgr_rev_band'))
+                    bkern = getattr(self, band_table[(2 if bgr_rev else 0) + (0 if is_u8 else 1)])
+                    n_px, px_off = (band[1] - band[0]) * width, band[0] * width
+                    event = _enqueue_kernel(
+                        bkern, self.queue, (n_px,), None, self._merge_acc, img_buf, self._merge_depth,
+                        np.uint64(n_px), np.int32(channels), np.int32(step), np.int32(index), np.int32(scale),
+                        np.int32(index == 0), np.uint64(px_off), wait_for=wait_upload, pad=True)
+                else:
+                    event = _enqueue_kernel(
+                        kern, self.queue, (height * width,), None, self._merge_acc, img_buf, self._merge_depth,
+                        np.uint64(height * width), np.int32(channels), np.int32(step), np.int32(index),
+                        np.int32(scale), np.int32(index == 0), wait_for=wait_upload, pad=True)
             if ping_pong and event is not None and hasattr(event, 'wait'):
                 if hasattr(self.queue, 'flush'):
                     self.queue.flush()
@@ -692,6 +739,66 @@ class Merge:
         if not direct:
             result[...] = output
 
+    def preview_sample(self, edge=512):
+        """Box-downsample the live accumulator into a small u8 plane for preview."""
+        shape = getattr(self, '_merge_shape', None)
+        if shape is None or getattr(self, '_merge_acc', None) is None:
+            return None
+        height, width = int(shape[0]), int(shape[1])
+        channels = 1 if len(shape) == 2 else int(shape[2])
+        scale = min(1.0, edge / max(width, height))
+        dst_w, dst_h = max(1, round(width * scale)), max(1, round(height * scale))
+        try:
+            out = np.empty((dst_h, dst_w, channels) if channels > 1 else (dst_h, dst_w), np.uint8)
+            buf = self.cl.Buffer(self.context, self.cl.mem_flags.WRITE_ONLY, out.nbytes)
+            _enqueue_kernel(
+                self.preview_sample_kernel, self.queue, (dst_w, dst_h), None,
+                self._merge_acc, buf, np.int32(width), np.int32(height),
+                np.int32(dst_w), np.int32(dst_h), np.int32(channels),
+            )
+            self.cl.enqueue_copy(self.queue, out, buf, is_blocking=True)
+            return out
+        except Exception:
+            _LOG.debug('OpenCL merge preview sample unavailable', exc_info=True)
+            return None
+
+    def finish_merge_device(self, output):
+        """Run base correction + sharpen + quantize on the merge accumulator.
+
+        The f32 conversion lands in the ingest workspace: its last producer
+        completed on this queue, so the buffer is reused in place.  The
+        quantized output is read back exactly once into ``output``.
+        """
+        plan = self.device_epilogue
+        chain = plan.chain
+        try:
+            self._flush_merge_slots()
+            _release_buffers(self._merge_src, self._merge_src_alt)
+            self._merge_src = self._merge_src_alt = None
+            self._merge_src_bytes = self._merge_src_alt_bytes = 0
+            height, width = self._merge_shape[:2]
+            channels = 1 if len(self._merge_shape) == 2 else self._merge_shape[2]
+            samples = height * width * channels
+            is_u8 = np.dtype(output.dtype) == np.uint8
+            self._merge_needs_drain = True
+            if self._device_base is None and not plan.sharpen_strength and not is_u8 and np.dtype(output.dtype) == np.float32:
+                self.merge_acc_to_f32_kernel(self.queue, (samples,), None, self._merge_acc, self._device_out, np.int32(samples), np.int32(0))
+                chain.epilogue_applied = True
+            else:
+                if self._device_work is None:
+                    _release_buffers(self._merge_depth); self._merge_depth = None
+                    self._device_work = chain._buffer(samples * 4, chain.mf.READ_WRITE)
+                self.merge_acc_to_f32_kernel(self.queue, (samples,), None, self._merge_acc, self._device_work, np.int32(samples), np.int32(1 if is_u8 else 0))
+                chain.apply_epilogue_on_device(self.queue, self._device_work, self._device_base, self._device_out,
+                    height=height, width=width, channels=channels, sigma=plan.base_sigma, scale=plan.base_scale,
+                    sharpen_strength=plan.sharpen_strength, out_dtype=output.dtype)
+            self.cl.enqueue_copy(self.queue, output.reshape(-1), self._device_out, is_blocking=True)
+            chain.readbacks += 1
+            plan.applied = True
+            self._merge_needs_drain = False
+        except Exception as exc:
+            self._merge_needs_drain = False
+            self._handle_gpu_error(exc, 'OpenCL GPU merge epilogue failed')
     def finish_merge_u8(self, output):
         dst_buf = None
         try:
@@ -702,7 +809,7 @@ class Merge:
             direct, dest = _direct_output_target(output, np.uint8, self._merge_shape)
             flat = dest.reshape(-1)
             total = int(flat.size)
-            chunk_bytes = min(max(1, total), 8 * 1024 * 1024)
+            chunk_bytes = min(max(1, total), _base._READBACK_BUFFER_BYTES)
             dst_buf = self.cl.Buffer(self.context, self.cl.mem_flags.WRITE_ONLY, chunk_bytes)
             kern, self._merge_needs_drain = self.merge_out_u8_kernel, True
             for start in range(0, total, chunk_bytes):
@@ -719,14 +826,23 @@ class Merge:
         if not direct:
             output[...] = dest
 
+    def _release_merge_buffers(self):
+        """Release every buffer a merge may hold; the caller owns the lock."""
+        uploader = getattr(self, '_merge_uploader', None)
+        if uploader is not None:
+            uploader.close()
+        _release_buffers(self._merge_acc, self._merge_depth, self._merge_src,
+                         getattr(self, '_merge_src_alt', None),
+                         self._device_work, self._device_codes, self._device_base,
+                         self._device_out)
+        self._device_work = self._device_codes = self._device_base = None
+        self._device_out = None
+        self._reset_merge_state()
+
     def end_merge(self):
         if getattr(self, '_merge_needs_drain', False):
             self._drain_queue()
-        if getattr(self, '_merge_uploader', None) is not None:
-            self._merge_uploader.close()
-        _release_buffers(self._merge_acc, self._merge_depth, self._merge_src,
-                         getattr(self, '_merge_src_alt', None))
-        self._reset_merge_state()
+        self._release_merge_buffers()
         self.release()
 
     def band(self, accumulator, image, depth, index, step, scale, first):
@@ -741,9 +857,9 @@ class Merge:
             ab = cl.Buffer(self.context, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=acc)
             ib = cl.Buffer(self.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=img)
             db = cl.Buffer(self.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=dep)
-            self.kernel(self.queue, (depth.size,), None, ab, ib, db, np.int32(depth.shape[1]),
-                        np.int32(1 if image.ndim == 2 else image.shape[2]),
-                        np.int32(step), np.int32(index), np.int32(scale), np.int32(first))
+            _enqueue_kernel(self.kernel, self.queue, (depth.size,), None, ab, ib, db, np.uint64(depth.size),
+                            np.int32(1 if image.ndim == 2 else image.shape[2]),
+                            np.int32(step), np.int32(index), np.int32(scale), np.int32(first), pad=True)
             result = np.empty_like(acc)
             cl.enqueue_copy(self.queue, result, ab, is_blocking=True)
         except Exception as exc:
@@ -783,7 +899,7 @@ __kernel void snap(__global ushort* depth, __global const long* lut, const int s
     int hh = step >> 1;
     long block = (long)depth[i], total = (long)hh + block, snapped = total - total % (long)step, d = block - snapped;
     long sv = ((abs(d) << 10) / (long)hh) * ((d < 0) ? -1L : 1L);
-    long corr = (long)hh * lut[(int)min(1024L, abs(sv))] * ((sv > 0) ? 1L : -1L);
+    long corr = (long)hh * lut[(int)min(1024L, (long)abs(sv))] * ((sv > 0) ? 1L : -1L);
     corr = (corr >= 0) ? (corr >> 10) : -((-corr) >> 10);
     depth[i] = (ushort)((snapped + corr) & 65535L);
 }
@@ -797,7 +913,7 @@ __kernel void detail_pool(__global const ushort* gray, __global ushort* out,
     long mean = (a + b + c + d) / 4, vals[4] = {a, b, c, d}, energy = 0;
     for (int k = 0; k < 4; k++) {
         long v = vals[k], denom = ((max(v, mean) * 100L * 0x80008001L) >> 32) >> 15;
-        energy += min(65535L, 110L * abs(v - mean) / (denom + 10L));
+        energy += min(65535L, 110L * (long)abs(v - mean) / (denom + 10L));
     }
     out[(size_t)y * OW + x] = (ushort)(energy / 4);
 }
@@ -904,8 +1020,8 @@ class _Filter:
         self.kernels = kernels if kernels is not None else {n: cl.Kernel(prg, n) for n in _FILTER_KERNEL_NAMES}
         self._bufs, self._tiled_transpose = {}, tiled_transpose
 
-    def _transpose(self, src_buf, dst_buf, w, h):
-        _run_transpose(self.q, self.kernels['transpose_u16'], self._tiled_transpose, src_buf, dst_buf, w, h)
+    def _transpose(self, src_buf, dst_buf, w, h, wait_for=None):
+        _run_transpose(self.q, self.kernels['transpose_u16'], self._tiled_transpose, src_buf, dst_buf, w, h, wait_for=wait_for)
 
     def _bufs_for(self, h, w, guided):
         key = (h, w, guided)
@@ -920,21 +1036,19 @@ class _Filter:
         self.cl.enqueue_copy(self.q, out, buf, is_blocking=True)
         return out
 
-    def run_buf(self, src_buf, out_buf, h, w, radius):
+    def run_buf(self, src_buf, out_buf, h, w, radius, *, wait_for=None):
         from fusion_methods.openfocus_depth import _weight
         if radius == 0:
             if src_buf is not out_buf:
-                self.cl.enqueue_copy(self.q, out_buf, src_buf)
+                self.cl.enqueue_copy(self.q, out_buf, src_buf, wait_for=wait_for)
             return
         q = int(_weight(radius))
         t = (4096 - q) >> 1
         ta, tb, first = self._bufs_for(h, w, False)
-        self._transpose(src_buf, ta, w, h)
-        self.kernels['filt'](self.q, (h,), None, ta, tb, first, np.int32(w), np.int32(h),
-                             np.int32(max(1, min(int(radius), w))), np.uint32(q), np.uint32(t))
+        self._transpose(src_buf, ta, w, h, wait_for=wait_for)
+        _enqueue_kernel(self.kernels['filt'], self.q, (h,), None, ta, tb, first, np.int32(w), np.int32(h), np.int32(max(1, min(int(radius), w))), np.uint32(q), np.uint32(t), pad=True)
         self._transpose(tb, ta, h, w)
-        self.kernels['filt'](self.q, (w,), None, ta, out_buf, first, np.int32(h), np.int32(w),
-                             np.int32(max(1, min(int(radius), h))), np.uint32(q), np.uint32(t))
+        _enqueue_kernel(self.kernels['filt'], self.q, (w,), None, ta, out_buf, first, np.int32(h), np.int32(w), np.int32(max(1, min(int(radius), h))), np.uint32(q), np.uint32(t), pad=True)
 
     def axis_guided_buf(self, src_buf, guide_buf, out_buf, h, w, main, low, axis=0):
         from fusion_methods.openfocus_depth import _weight
@@ -947,13 +1061,10 @@ class _Filter:
         if axis == 1:
             self._transpose(src_buf, ta, w, h)
             self._transpose(guide_buf, tg, w, h)
-            self.kernels['filt_guided'](self.q, (h,), None, ta, tg, tb, first, np.int32(w), np.int32(h),
-                                        np.int32(max(1, min(int(main), w))), np.uint32(tm), np.uint32(tl))
+            _enqueue_kernel(self.kernels['filt_guided'], self.q, (h,), None, ta, tg, tb, first, np.int32(w), np.int32(h), np.int32(max(1, min(int(main), w))), np.uint32(tm), np.uint32(tl), pad=True)
             self._transpose(tb, out_buf, h, w)
         else:
-            self.kernels['filt_guided'](self.q, (w,), None, src_buf, guide_buf, out_buf, first,
-                                        np.int32(h), np.int32(w), np.int32(max(1, min(int(main), h))),
-                                        np.uint32(tm), np.uint32(tl))
+            _enqueue_kernel(self.kernels['filt_guided'], self.q, (w,), None, src_buf, guide_buf, out_buf, first, np.int32(h), np.int32(w), np.int32(max(1, min(int(main), h))), np.uint32(tm), np.uint32(tl), pad=True)
 
     def run(self, src, radius):
         h, w = src.shape
@@ -977,7 +1088,7 @@ class _HalfResample:
 
     def _axes(self, shape):
         if shape not in self._cache:
-            from fusion_methods._openfocus_resample import half_gray_axes
+            from fusion_methods._openfocus_axes import half_gray_axes
             v, h = half_gray_axes(*shape)
             self._cache[shape] = (
                 v, h, _ro_host_buf(self, v.indices, np.int64), _ro_host_buf(self, v.weights, np.float32),
@@ -994,9 +1105,9 @@ class _HalfResample:
 
     def _dispatch_axes(self, src_buf, vb, out_buf, vix, vw, vc, hix, hw, hc, OH, OW, W, *, wait_for=None):
         _enqueue_kernel(self.kernels['vert'], self.q, (W, OH), None, src_buf, vb, vix, vw, vc,
-                        np.int32(OH), np.int32(W), wait_for=wait_for)
-        self.kernels['horiz'](self.q, (OW, OH), None, vb, out_buf, hix, hw, hc,
-                              np.int32(OH), np.int32(OW), np.int32(W))
+                        np.int32(OH), np.int32(W), wait_for=wait_for, pad=True)
+        _enqueue_kernel(self.kernels['horiz'], self.q, (OW, OH), None, vb, out_buf, hix, hw, hc,
+                        np.int32(OH), np.int32(OW), np.int32(W), pad=True)
 
     def run_buf(self, gray_buf, out_buf, H, W, *, wait_for=None):
         v, h, vix, vw, vc, hix, hw, hc = self._axes((H, W))
@@ -1020,7 +1131,7 @@ class _HalfResample:
 class _ExpandDepth(_HalfResample):
     def run_buf(self, depth_buf, src_shape, dst_shape):
         from core.frame_storage import create_transient_frame
-        from fusion_methods._openfocus_resample import _axis_plan
+        from fusion_methods._openfocus_axes import _axis_plan
         v = _axis_plan(src_shape[0], int(dst_shape[0]), linear=True)
         h = _axis_plan(src_shape[1], int(dst_shape[1]), linear=True)
 
@@ -1080,20 +1191,32 @@ class _GpuB:
             self._cbuf[key] = capacity, buf
         return buf
 
-    def _prepare_gray_input(self, frame, cancelled, height, width):
+    def _prepare_gray_input(self, frame, cancelled, height, width, half_jpeg=False, *, passthrough=False):
+        if half_jpeg:
+            from fusion_methods.openfocus_depth import _try_resolve_half_jpeg_gray
+            if (half := _try_resolve_half_jpeg_gray(frame, (height // 2, width // 2), cancelled)) is not None:
+                return 'half', half, 1, False
+        if passthrough:
+            from fusion_methods._gpu_ingest_helper import prepare_depth_passthrough_raw
+            return prepare_depth_passthrough_raw(frame, height, width, cancelled)
         from fusion_methods._openfocus_pixels import frame_gray_codes
-        from core.source_frames import resolve_frame, without_source_cache_growth
-        with without_source_cache_growth():
+        from core.source_frames import direct_rgb_tiff_gray16, resolve_frame, without_source_cache_growth, without_storing_resolved_frames
+        if (self.img_resize is None and not getattr(self.gpu.device_ingest, 'passthrough', False)
+                and getattr(frame, 'dtype', None) in (np.uint8, np.uint16)
+                and (direct_gray := direct_rgb_tiff_gray16(frame, depth_color=True, should_cancel=cancelled)) is not None):
+            if direct_gray.shape != (height, width): raise ValueError("OpenFocus depth requires frames with matching shapes")
+            return False, direct_gray, 1, False
+        with without_source_cache_growth(), without_storing_resolved_frames():
             pixels = resolve_frame(frame, should_cancel=cancelled)
         if self.img_resize is None:
             if pixels.shape[:2] != (height, width):
                 raise ValueError("OpenFocus depth requires frames with matching shapes")
             if pixels.dtype in (np.uint8, np.uint16):
                 channels = 1 if pixels.ndim == 2 else int(pixels.shape[2])
-                source, _ = _prepare_gpu_upload(pixels)
+                source, bgr_rev = _prepare_gpu_upload(pixels)
                 is_u8 = pixels.dtype == np.uint8
                 del pixels
-                return True, source, channels, is_u8
+                return ('raw_rev' if bgr_rev else True), source, channels, is_u8
         gray = frame_gray_codes(pixels, self.img_resize, cancelled, depth_color=True)
         del pixels
         if gray.shape != (height, width):
@@ -1102,7 +1225,7 @@ class _GpuB:
 
     def _gray_into(self, prepared, gray_buf, height, width, slot=0, *, uploader=None, wait_for=None, cancel=None):
         is_raw, host_buf, channels, is_u8 = prepared
-        if is_raw:
+        if is_raw is True or is_raw == 'raw_rev':
             ib = self._source_buffer(host_buf.nbytes, slot=slot, wait_for=wait_for, cancel=cancel)
             if uploader is not None:
                 upload = uploader.upload(slot, ib, host_buf, wait_for=wait_for, cancel=cancel)
@@ -1112,7 +1235,8 @@ class _GpuB:
                 wait_upload = None
             kern = self.kernels['gray_u8' if is_u8 else 'gray_u16']
             _enqueue_kernel(kern, self.q, (width, height), None, ib, gray_buf, np.int32(height),
-                            np.int32(width), np.int32(channels), np.int32(256 if is_u8 else 1), wait_for=wait_upload)
+                            np.int32(width), np.int32(channels), np.int32(256 if is_u8 else 1),
+                            wait_for=wait_upload, pad=True)
             self.gpu.used = True
             return upload, None
         if uploader is not None:
@@ -1122,7 +1246,7 @@ class _GpuB:
 
     def depth(self, frames, kernel_size, smoothing, feather, shape, count,
               should_cancel, progress_callback=None, *, prefetch=False, live_preview=None,
-              preserve_detail: bool = True):
+              preserve_detail: bool = True, half_jpeg: bool = False):
         prefetch_slots = getattr(self, '_prefetch_slots', 1 if prefetch else 0)
         ping_pong = bool(getattr(self, '_ping_pong', False))
         from fusion_methods.openfocus_depth import _snap_lut
@@ -1160,18 +1284,25 @@ class _GpuB:
             half_buf, fine_buf, act_raw_buf, act_buf, best_buf, depth_buf, votes_buf = (
                 _alloc(m_bytes) for _ in range(7)
             )
+            from fusion_methods._gpu_ingest_helper import depth_passthrough_ingest
+            stream_ingest = depth_passthrough_ingest(self.gpu.device_ingest, frames, self.img_resize, height, width, half_jpeg=half_jpeg)
+            use_pt = stream_ingest is not None and not getattr(stream_ingest, 'is_streaming', False)
+            stream_ch = 1 if frames[0].ndim == 2 else int(frames[0].shape[2])
+            fused_gray = (stream_ingest is not None and getattr(stream_ingest, 'interpolation', None) == 'lanczos'
+                          and all(getattr(f, 'dtype', None) in (np.uint8, np.uint16) for f in frames))
+            dev_work = _alloc(m * 4 if half_jpeg else height * width * stream_ch * 4) if (stream_ingest is not None and not fused_gray) else None
+            dev_codes = _alloc(height * width * stream_ch * 2) if (stream_ingest is not None and not half_jpeg and not fused_gray) else None
             max_upload = int(getattr(self, '_max_upload_bytes', height * width * 2))
+            decode_item_bytes = int(getattr(self, '_decode_item_bytes', max_upload))
             if ping_pong:
-                uploader = _PinnedUploader(
-                    self.cl, self.ctx, self.q, getattr(self.gpu, 'transfer_queue', None), 2, max_upload,
-                )
+                uploader = _PinnedUploader(self.cl, self.ctx, self.q, getattr(self.gpu, 'transfer_queue', None), 2, max_upload)
             if live_preview is not None:
-                reader = _PreviewPlaneReader(self.cl, self.ctx, self.q,
-                                             self.kernels['sample_focus_plane'], (oh, ow), np.uint16)
-            prepared_iter = _iter_prefetched(
-                frames, lambda _i, f, c: self._prepare_gray_input(f, c, height, width),
+                reader = _PreviewPlaneReader(self.cl, self.ctx, self.q, self.kernels['sample_focus_plane'], (oh, ow), np.uint16)
+            prepared_iter = _frame_prefetch._iter_prefetched(
+                frames, lambda _i, f, c: self._prepare_gray_input(f, c, height, width, half_jpeg, passthrough=use_pt),
                 enabled=prefetch, should_cancel=should_cancel,
                 max_in_flight=max(1, max(1, int(prefetch_slots)) if prefetch else 0),
+                item_bytes=decode_item_bytes,
             )
             detail_tmp_buf = self.half._vb(oh, width) if preserve_detail else None
             use_sep_smooth = preserve_detail and 'detail_smooth_h' in self.kernels and 'detail_smooth_v' in self.kernels
@@ -1185,43 +1316,50 @@ class _GpuB:
                     prev_slot_ev = None
                 cancel()
                 gray_buf = gray_bufs[slot]
-                upload, wait_upload = self._gray_into(
-                    prepared, gray_buf, height, width, slot=slot,
-                    uploader=uploader, wait_for=_event_wait_list(prev_slot_ev), cancel=cancel,
-                )
+                if stream_ingest is not None:
+                    from fusion_methods._gpu_ingest_helper import stream_depth_ingest
+                    upload, wait_upload = stream_depth_ingest(
+                        self, stream_ingest, prepared, gray_buf, dev_work, dev_codes, idx, height, width, oh, ow,
+                        slot=slot, uploader=uploader, wait_for=_event_wait_list(prev_slot_ev), cancel=cancel)
+                else:
+                    upload, wait_upload = self._gray_into(
+                        prepared, gray_buf, height, width, slot=slot,
+                        uploader=uploader, wait_for=_event_wait_list(prev_slot_ev), cancel=cancel,
+                    )
                 cancel()
-                if preserve_detail:
-                    _enqueue_kernel(self.kernels['detail_pool'], self.q, (ow, oh), None, gray_buf, pb,
-                                    np.int32(height), np.int32(width), np.int32(oh), np.int32(ow),
-                                    wait_for=wait_upload)
-                    wait_upload = None
-                    if use_sep_smooth:
-                        self.kernels['detail_smooth_h'](self.q, (ow, oh), None, pb, detail_tmp_buf, np.int32(oh), np.int32(ow))
-                        self.kernels['detail_smooth_v'](self.q, (ow, oh), None, detail_tmp_buf, sb, np.int32(oh), np.int32(ow))
-                    else:
-                        self.kernels['detail_smooth'](self.q, (ow, oh), None, pb, sb, np.int32(oh), np.int32(ow))
-                self.gpu.used = True
-                cancel()
-                self.half.run_buf(gray_buf, half_buf, height, width, wait_for=wait_upload)
-                cancel()
-                self.filt.run_buf(half_buf, fine_buf, oh, ow, fine_r)
-                cancel()
-                self.kernels['activity'](self.q, (m,), None, half_buf, fine_buf, act_raw_buf, np.int32(m))
+                if prepared[0] == 'half':
+                    self.gpu.used = True
+                    self.filt.run_buf(gray_buf, fine_buf, oh, ow, fine_r, wait_for=wait_upload)
+                    cancel()
+                    _enqueue_kernel(self.kernels['activity'], self.q, (m,), None, gray_buf, fine_buf, act_raw_buf, np.int32(m), pad=True)
+                else:
+                    if preserve_detail:
+                        _enqueue_kernel(self.kernels['detail_pool'], self.q, (ow, oh), None, gray_buf, pb, np.int32(height), np.int32(width), np.int32(oh), np.int32(ow), wait_for=wait_upload, pad=True)
+                        wait_upload = None
+                        if use_sep_smooth:
+                            _enqueue_kernel(self.kernels['detail_smooth_h'], self.q, (ow, oh), None, pb, detail_tmp_buf, np.int32(oh), np.int32(ow), pad=True)
+                            _enqueue_kernel(self.kernels['detail_smooth_v'], self.q, (ow, oh), None, detail_tmp_buf, sb, np.int32(oh), np.int32(ow), pad=True)
+                        else:
+                            _enqueue_kernel(self.kernels['detail_smooth'], self.q, (ow, oh), None, pb, sb, np.int32(oh), np.int32(ow), pad=True)
+                    self.gpu.used = True
+                    cancel()
+                    self.half.run_buf(gray_buf, half_buf, height, width, wait_for=wait_upload)
+                    cancel()
+                    self.filt.run_buf(half_buf, fine_buf, oh, ow, fine_r)
+                    cancel()
+                    _enqueue_kernel(self.kernels['activity'], self.q, (m,), None, half_buf, fine_buf, act_raw_buf, np.int32(m), pad=True)
                 self.filt.run_buf(act_raw_buf, act_buf, oh, ow, coarse_r)
                 code = idx * step
                 if idx == 0:
                     self.cl.enqueue_copy(self.q, best_buf, act_buf)
-                    last_event = self.kernels['init_activity'](self.q, (m,), None, act_buf, depth_buf,
-                                                               votes_buf, np.uint32(count), np.int32(m))
+                    last_event = _enqueue_kernel(self.kernels['init_activity'], self.q, (m,), None, act_buf, depth_buf, votes_buf, np.uint32(count), np.int32(m), pad=True)
                     if preserve_detail:
                         self.cl.enqueue_copy(self.q, d_best_buf, sb)
-                        last_event = self.kernels['init_detail'](self.q, (m,), None, d_second_buf, d_winner_buf, np.int32(m))
+                        last_event = _enqueue_kernel(self.kernels['init_detail'], self.q, (m,), None, d_second_buf, d_winner_buf, np.int32(m), pad=True)
                 else:
-                    last_event = self.kernels['select_activity'](self.q, (m,), None, act_buf, best_buf, depth_buf,
-                                                                 votes_buf, np.uint16(code), np.uint32(count), np.int32(m))
+                    last_event = _enqueue_kernel(self.kernels['select_activity'], self.q, (m,), None, act_buf, best_buf, depth_buf, votes_buf, np.uint16(code), np.uint32(count), np.int32(m), pad=True)
                     if preserve_detail:
-                        last_event = self.kernels['detail_select'](self.q, (m,), None, sb, d_best_buf, d_second_buf,
-                                                                   d_winner_buf, np.uint16(code), np.int32(m))
+                        last_event = _enqueue_kernel(self.kernels['detail_select'], self.q, (m,), None, sb, d_best_buf, d_second_buf, d_winner_buf, np.uint16(code), np.int32(m), pad=True)
                 deferred = ring.end(slot, last_event, (prepared, upload), keep_pinned_only=True)
                 if reader is not None and live_preview.ready():
                     ring.wait_slot(slot) if deferred else cancel()

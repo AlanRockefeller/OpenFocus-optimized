@@ -4,6 +4,7 @@
 
 import os
 from functools import lru_cache
+import logging
 import platform
 import struct
 import sys
@@ -99,6 +100,7 @@ def cached_compute_gpu():
         kind = neural_device_kind()
         return None if kind is None else neural_runtime.is_accelerator(kind)
     except Exception:
+        logging.getLogger(__name__).debug("accelerator probe failed", exc_info=True)
         return None
 
 
@@ -245,7 +247,12 @@ def _linux_physical_cores() -> int:
         with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
             records = fh.read().strip().split("\n\n")
         pairs = set()
+        subset = affinity is not None and len(affinity) < len(records)
         for record in records:
+            if subset:
+                key, _, value = record.partition("\n")[0].partition(":")
+                if key.strip() == "processor" and int(value) not in affinity:
+                    continue
             fields = {k.strip(): v.strip() for line in record.splitlines() if ":" in line
                       for k, v in (line.split(":", 1),)}
             if affinity is not None and int(fields.get("processor", "-1")) not in affinity:

@@ -18,6 +18,7 @@ from locales import trans
 from ui import styles as ui_styles
 from ui._qt_builders import button_bar, make_group, make_vbox
 from ui.context_help import register_help_target
+from constants import ALIGN_DEFAULT
 from utils.design_tokens import FONT, RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
 
 
@@ -48,18 +49,27 @@ class RenderSubstacksDialog(QDialog):
                 included_indices = inc
 
         self._frame_count = max(MIN_SUBSTACK_SIZE, int(frame_count))
-        self._included_indices = (
-            tuple(int(i) for i in included_indices)
-            if included_indices is not None and len(included_indices) == self._frame_count
-            else tuple(range(self._frame_count))
-        )
+        if included_indices is None:
+            self._included_indices = tuple(range(self._frame_count))
+        elif len(included_indices) == self._frame_count:
+            self._included_indices = tuple(int(i) for i in included_indices)
+        else:
+            effective = parent.effective_stack()[2] if (parent is not None
+                    and callable(getattr(parent, 'effective_stack', None))) else None
+            if effective is not None and len(effective) == self._frame_count:
+                self._included_indices = tuple(int(i) for i in effective)
+            else:
+                raise ValueError(
+                    f'included_indices length {len(included_indices)} does not match '
+                    f'frame_count {self._frame_count} and cannot be resynced from the effective stack'
+                )
         self._fusion_method = fusion_method or (
             parent.current_fusion_method()
             if parent is not None and callable(getattr(parent, "current_fusion_method", None)) else "openfocus_b"
         )
         self._alignment_method = alignment_method or (
             parent.current_alignment_method()
-            if parent is not None and callable(getattr(parent, "current_alignment_method", None)) else "ecc"
+            if parent is not None and callable(getattr(parent, "current_alignment_method", None)) else ALIGN_DEFAULT
         )
         self._theme = theme or getattr(parent, "ui_theme", None) or ui_styles.CURRENT_THEME
         self._ranges: list[SubstackRange] = []
@@ -87,7 +97,7 @@ class RenderSubstacksDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = make_vbox(self, margins=SPACE["lg"], spacing=SPACE["md"])
-        self._title_label = QLabel(objectName="substackDialogTitle")
+        self._title_label = QLabel(objectName="substackDialogTitle", wordWrap=True)
         root.addWidget(self._title_label)
 
         self._split_group, split_grid = make_group("", QGridLayout, margins=SPACE["md"], spacing=SPACE["md"])
@@ -112,14 +122,14 @@ class RenderSubstacksDialog(QDialog):
         self._overlap_label.setBuddy(self.spin_overlap)
 
         split_grid.addWidget(self.radio_chunk_size, 0, 0)
-        split_grid.addWidget(self.spin_chunk_size, 0, 1, Qt.AlignmentFlag.AlignRight)
+        split_grid.addWidget(self.spin_chunk_size, 0, 1)
         split_grid.addWidget(self.radio_count, 1, 0)
-        split_grid.addWidget(self.spin_count, 1, 1, Qt.AlignmentFlag.AlignRight)
+        split_grid.addWidget(self.spin_count, 1, 1)
         sep = QFrame(frameShape=QFrame.Shape.HLine, objectName="substackDivider")
-        split_grid.addWidget(sep, 2, 0, 1, 2)
+        split_grid.addWidget(sep, 2, 0, 1, 3)
         split_grid.addWidget(self._overlap_label, 3, 0)
-        split_grid.addWidget(self.spin_overlap, 3, 1, Qt.AlignmentFlag.AlignRight)
-        split_grid.setColumnStretch(0, 1)
+        split_grid.addWidget(self.spin_overlap, 3, 1)
+        split_grid.setColumnStretch(2, 1)
         root.addWidget(self._split_group)
 
         self._preview_group, preview_layout = make_group("", margins=SPACE["md"], spacing=SPACE["sm"])

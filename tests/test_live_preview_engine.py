@@ -204,6 +204,46 @@ class TestProxyAcquisitionAndMemory:
             assert res.image_rgb.shape == res.image_bgr.shape
 
 
+class TestLazyPixIndices:
+    """_pix_indices must stay unmaterialized after _prepare; only the NumPy gather fallback builds it."""
+
+    def test_gather_helpers_materialize_indices_when_passed_none(self, monkeypatch):
+        import core.live_preview as lp
+        stack = np.random.default_rng(3).integers(0, 256, (4, 12, 16, 3), dtype=np.uint8)
+        idx = np.random.default_rng(4).integers(0, 4, (12, 16), dtype=np.int16)
+        cached = np.arange(12 * 16, dtype=np.int32)
+        # Native or fallback: an explicit cached index array must equal the helper-built one.
+        assert np.array_equal(lp._gather_color_indexed(stack, idx, None), lp._gather_color_indexed(stack, idx, cached))
+        depth = (np.random.default_rng(5).random((12, 16)) * np.float32(3.0)).astype(np.float32)
+        assert np.array_equal(lp._gather_color_continuous(stack, depth, None), lp._gather_color_continuous(stack, depth, cached))
+        monkeypatch.setattr(lp, "_ensure_numba", lambda: False)
+        assert np.array_equal(lp._gather_color_indexed(stack, idx), lp._gather_color_indexed(stack, idx, cached))
+        assert np.array_equal(lp._gather_color_continuous(stack, depth), lp._gather_color_continuous(stack, depth, cached))
+
+    def test_session_pix_indices_stays_none_in_native_and_fallback_modes(self, monkeypatch):
+        import core.live_preview as lp
+        stack = _make_synthetic_focus_stack(n_frames=3, height=160, width=240)
+        session = LivePreviewSession(stack, size="small", align_method="none")
+        try:
+            assert session._pix_indices is None  # native gather kernels never read it
+            native = session.render(LivePreviewRequest(method="openfocus_a", radius=4, smoothing=2.0))
+        finally:
+            session.close()
+        monkeypatch.setattr(lp, "_ensure_numba", lambda: False)
+        session = LivePreviewSession(stack, size="small", align_method="none")
+        try:
+            assert session._pix_indices is None  # fallback materializes inside the gather helpers, not the session
+            fb_a = session.render(LivePreviewRequest(method="openfocus_a", radius=4, smoothing=2.0))
+            fb_b = session.render(LivePreviewRequest(method="openfocus_b", radius=4, smoothing=2.0, feather=2))
+            fb_draft = session.render(LivePreviewRequest(method="openfocus_a", radius=4, smoothing=2.0, draft=True))
+        finally:
+            session.close()
+        assert fb_a.image_bgr.shape == native.image_bgr.shape
+        assert fb_a.image_bgr.dtype == np.uint8
+        assert fb_b.image_bgr.shape == native.image_bgr.shape
+        assert fb_draft.is_draft and fb_draft.image_bgr.shape[0] < native.image_bgr.shape[0]
+
+
 class TestCachedTransformsAndAlignment:
     def test_cached_matrix_rescaling_aligns_shifted_stack(self):
         # Create full-res stack (960x1440) with known pixel shifts, then supply exact inverse full-res matrices.
@@ -310,13 +350,13 @@ class TestFusionMethodsAndParameters:
         # All 5 vertical bands are equally sized, so every slice should contribute meaningfully.
         assert np.all(hist > 0.05)
 
-    def test_openfocus_a_radius_sensitivity_and_inert_smoothing(self, session: LivePreviewSession):
-        r1 = session.render(LivePreviewRequest(method="openfocus_a", radius=2, smoothing=0.0))
-        r2 = session.render(LivePreviewRequest(method="openfocus_a", radius=24, smoothing=0.0))
+    def test_openfocus_a_radius_and_smoothing_sensitivity(self, session: LivePreviewSession):
+        r1 = session.render(LivePreviewRequest(method="openfocus_a", radius=2, smoothing=1.0))
+        r2 = session.render(LivePreviewRequest(method="openfocus_a", radius=24, smoothing=1.0))
         r3 = session.render(LivePreviewRequest(method="openfocus_a", radius=24, smoothing=8.0))
         assert not np.array_equal(r1.image_bgr, r2.image_bgr)
-        # Smoothing is intentionally inert in OpenFocus A, matching fusion_methods/openfocus_a.py.
-        assert np.array_equal(r2.image_bgr, r3.image_bgr)
+        # Smoothing box-filters the OpenFocus A focus response during live preview.
+        assert not np.array_equal(r2.image_bgr, r3.image_bgr)
 
     def test_openfocus_b_parameter_sensitivity(self, session: LivePreviewSession):
         base = session.render(LivePreviewRequest(method="openfocus_b", radius=4, smoothing=2.0, feather=0))
@@ -329,7 +369,7 @@ class TestFusionMethodsAndParameters:
         assert not np.array_equal(diff_smooth.image_bgr, diff_feather.image_bgr)
 
     def test_openfocus_c_smoothing_sensitivity(self, session: LivePreviewSession):
-        c0 = session.render(LivePreviewRequest(method="openfocus_c", smoothing=0.0))
+        c0 = session.render(LivePreviewRequest(method="openfocus_c", smoothing=1.0))
         c1 = session.render(LivePreviewRequest(method="openfocus_c", smoothing=12.0))
         assert not np.array_equal(c0.image_bgr, c1.image_bgr)
 
@@ -705,3 +745,52 @@ def test_cached_transform_warp_emits_midstage_progress_before_frame16_finishes(m
     assert not err
     assert (8, 16, "warp") in events
     assert (16, 16, "warp") in events
+
+
+class TestAdaptiveProxyEdgeAndClassicMethods:
+    """Task 1.1-1.3: adaptive proxy floor, decode budget, classic methods, sensor denoise."""
+
+    def test_adaptive_proxy_edge_below_threshold_returns_requested(self):
+        from core._live_preview_helpers import adaptive_proxy_edge
+        assert adaptive_proxy_edge(29, 720, 16 * 1024 * 1024, 16 * 1024 * 1024, 64 * 64) == 720
+
+    def test_adaptive_proxy_edge_small_budget_floors_at_256(self):
+        from core._live_preview_helpers import adaptive_proxy_edge
+        edge = adaptive_proxy_edge(100, 1024, 1024 * 1024, 1024 * 1024, 64 * 64)
+        assert 256 <= edge < 1024
+        edge300 = adaptive_proxy_edge(300, 1024, 1024 * 1024, 1024 * 1024, 64 * 64)
+        assert 256 <= edge300 < 1024
+
+    def test_uniform_depth_histogram_shape_and_sum(self):
+        from core._live_preview_helpers import uniform_depth_histogram
+        hist = uniform_depth_histogram(10, 2, 6)
+        assert hist.shape == (10,)
+        assert float(hist.sum()) == pytest.approx(1.0)
+        assert float(hist[0]) == 0.0 and float(hist[9]) == 0.0
+
+    def test_deep_stack_guided_filter_renders_with_flat_histogram(self):
+        stack = [np.full((64, 64, 3), i, np.uint8) for i in range(100)]
+        with LivePreviewSession(stack, size='small', align_method='none', max_cache_bytes=16 * 1024 * 1024) as session:
+            result = session.render(LivePreviewRequest(method='guided_filter'))
+            assert result.image_bgr.dtype == np.uint8
+            assert result.image_bgr.shape[:2] == session.proxy_shape[:2]
+            assert result.depth_histogram.shape == (100,)
+            assert float(result.depth_histogram.sum()) == pytest.approx(1.0)
+
+    def test_gfgfgf_smoke_renders(self):
+        stack = [np.full((64, 64, 3), i, np.uint8) for i in range(8)]
+        with LivePreviewSession(stack, size='small', align_method='none') as session:
+            result = session.render(LivePreviewRequest(method='gfgfgf'))
+            assert result.image_bgr.dtype == np.uint8
+            assert result.depth_histogram.shape == (8,)
+
+    def test_sensor_denoise_request_field_and_render(self):
+        from core.live_preview import LivePreviewRequest
+        req = LivePreviewRequest(method='openfocus_b', sensor_denoise=True)
+        assert req.sensor_denoise is True
+        stack = [np.full((64, 64, 3), i, np.uint8) for i in range(5)]
+        with LivePreviewSession(stack, size='small', align_method='none') as session:
+            plain = session.render(LivePreviewRequest(method='openfocus_b'))
+            denoised = session.render(LivePreviewRequest(method='openfocus_b', sensor_denoise=True))
+            assert denoised.image_bgr.dtype == np.uint8
+            assert denoised.image_bgr.shape == plain.image_bgr.shape

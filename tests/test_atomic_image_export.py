@@ -356,7 +356,7 @@ def test_lazy_multipage_export_releases_pages_and_converts_only_bands(
     conversions = []
     original = cv2.cvtColor
 
-    def resolve(frame):
+    def resolve(frame, should_cancel=None):
         if previous:
             assert previous[-1]() is None, 'writer retained the preceding decoded page'
         page = expected[frame.index].copy()
@@ -550,7 +550,7 @@ def test_multipage_format_selection_uses_complete_known_bound(
 def test_desktop_multipage_tiff_keeps_each_page_metadata(qapp, tmp_path, monkeypatch, target, strip_exif):
     from controllers import export_manager
     from controllers.output_manager import OutputRecord
-    from tests.test_batch_export_contract import host
+    from tests.test_batch_export_contract import _destroy_export_window, host
     from tests.test_pro_exports_icc_labels import _make_channel_swapped_icc_profile
 
     window = host(qapp)
@@ -602,7 +602,7 @@ def test_desktop_multipage_tiff_keeps_each_page_metadata(qapp, tmp_path, monkeyp
         for index, i in enumerate(indices):
             saved.seek(index)
             assert saved.getexif().get(271) == (None if strip_exif else f'Camera {i}')
-    window.close()
+    _destroy_export_window(window, qapp)
 
 
 def test_multipage_metadata_sizes_choose_bigtiff_before_streaming(tmp_path, monkeypatch, bounded):

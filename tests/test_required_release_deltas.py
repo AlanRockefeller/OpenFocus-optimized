@@ -33,6 +33,10 @@ def test_verified_draft_can_be_held_for_release_acceptance(monkeypatch, tmp_path
 @pytest.mark.parametrize('tag,required_base,older_base', [
     ('v2.1.5', 'v2.1.4', 'v2.1.3'),
     ('v2.1.6', 'v2.1.5', 'v2.1.4'),
+    ('v2.1.7', 'v2.1.6', 'v2.1.5'),
+    ('v2.1.8', 'v2.1.7', 'v2.1.6'),
+    ('v2.1.9', 'v2.1.8', 'v2.1.7'),
+    ('v2.2.0', 'v2.1.9', 'v2.1.8'),
 ])
 def test_release_gate_requires_the_exact_delta_for_each_platform(
         tmp_path, missing_platform, tag, required_base, older_base):

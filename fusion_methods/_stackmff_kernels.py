@@ -1,19 +1,38 @@
-"""CPU Numba kernels for StackMFF RGB TIFF packing, luma, resizing, and color reconstruction."""
+"""CPU kernels for StackMFF RGB TIFF packing, luma, resizing, and color reconstruction.
+
+Packing, luma, and StackMFF-V2 reconstruction kernels dispatch to the C++
+``core._openfocus_native`` misc kernels when built, then to Numba, and
+otherwise raise ``StackMFFKernelUnavailable`` so every call site keeps its
+pure-NumPy reference. The remaining weighted/resize kernels stay Numba-only
+and degrade to the same exception when numba is absent. The module imports
+cleanly without numba.
+"""
 
 import numpy as np
-from numba.core.compiler_lock import global_compiler_lock
 
+from core import _native
 from core.algorithm_adapters import DEPTH_KERNEL_STARTUP_BYTES
 from core.resource_policy import probe_memory, require_memory
-from fusion_methods._depth_kernel import njit
 from fusion_methods.neural_common import (
     StackMFFKernelUnavailable, disable_stackmff_kernels, load_stackmff_kernels,
 )
+
+try:
+    from fusion_methods._depth_kernel import njit
+    from numba.core.compiler_lock import global_compiler_lock
+    _HAS_NUMBA = True
+except ImportError:
+    _HAS_NUMBA = False
 
 _SCALE_U16 = np.float32(255.0 / 65535.0)
 
 
 def _optional_kernel(function):
+    if not _HAS_NUMBA:
+        def unavailable(*args, **kwargs):
+            raise StackMFFKernelUnavailable()
+        unavailable.__name__ = function.__name__
+        return unavailable
     dispatcher = njit(nogil=True)(function)
     compile_signature = dispatcher.compile
 
@@ -34,24 +53,29 @@ def _optional_kernel(function):
     return dispatcher
 
 
-@njit(nogil=True, inline='always')
-def _write_bgr_f32(dst, dy, dx, b, g, r, has_gain, g32, clamp_max):
-    if has_gain:
-        zero, top = np.float32(0.0), np.float32(clamp_max)
-        b = min(top, max(zero, np.float32(b * g32))) if b == b else b
-        g = min(top, max(zero, np.float32(g * g32))) if g == g else g
-        r = min(top, max(zero, np.float32(r * g32))) if r == r else r
-    dst[dy, dx, 0], dst[dy, dx, 1], dst[dy, dx, 2] = b, g, r
+if _HAS_NUMBA:
 
+    @njit(nogil=True, inline='always')
+    def _write_bgr_f32(dst, dy, dx, b, g, r, has_gain, g32, clamp_max):
+        if has_gain:
+            zero, top = np.float32(0.0), np.float32(clamp_max)
+            b = min(top, max(zero, np.float32(b * g32))) if b == b else b
+            g = min(top, max(zero, np.float32(g * g32))) if g == g else g
+            r = min(top, max(zero, np.float32(r * g32))) if r == r else r
+        dst[dy, dx, 0], dst[dy, dx, 1], dst[dy, dx, 2] = b, g, r
 
-@njit(nogil=True, inline='always')
-def _read_bgr_f32(src, y, x, c0, c1, c2, is_f32, is_u16):
-    if is_f32:
-        return src[y, x, c0], src[y, x, c1], src[y, x, c2]
-    if is_u16:
-        s = _SCALE_U16
-        return np.float32(src[y, x, c0]) * s, np.float32(src[y, x, c1]) * s, np.float32(src[y, x, c2]) * s
-    return np.float32(src[y, x, c0]), np.float32(src[y, x, c1]), np.float32(src[y, x, c2])
+    @njit(nogil=True, inline='always')
+    def _read_bgr_f32(src, y, x, c0, c1, c2, is_f32, is_u16):
+        if is_f32:
+            return src[y, x, c0], src[y, x, c1], src[y, x, c2]
+        if is_u16:
+            s = _SCALE_U16
+            return np.float32(src[y, x, c0]) * s, np.float32(src[y, x, c1]) * s, np.float32(src[y, x, c2]) * s
+        return np.float32(src[y, x, c0]), np.float32(src[y, x, c1]), np.float32(src[y, x, c2])
+
+    @njit(nogil=True, inline='always')
+    def _bt601_u8_luma(r, g, b):
+        return np.float32((int(r) * 9798 + int(g) * 19235 + int(b) * 3735 + 16384) >> 15) / np.float32(255.0)
 
 
 def _make_pack_rgb_to_bgr(name, *, is_u16=False, to_f32=True, indexed=False):
@@ -89,7 +113,27 @@ def _make_pack_rgb_to_bgr(name, *, is_u16=False, to_f32=True, indexed=False):
 
     fn = (_indexed if indexed else _window) if to_f32 else (_indexed_u8 if indexed else _window_u8)
     fn.__name__ = name
-    return _optional_kernel(fn)
+    njit_fn = _optional_kernel(fn)
+    native_name = 'of_smf_pack_rgb_indexed' if indexed else 'of_smf_pack_rgb_window'
+    if indexed:
+        def dispatcher(src_rgb, rows, cols, dst_bgr, *gain):
+            native = _native.misc_kernel(native_name)
+            if native is not None:
+                native(src_rgb, rows, cols, dst_bgr, gain[0] if gain else 1.0, is_u16, to_f32)
+                return
+            njit_fn(src_rgb, rows, cols, dst_bgr, *gain)
+    else:
+        def dispatcher(src_rgb, y0, x0, h, w, dst_bgr, *gain):
+            native = _native.misc_kernel(native_name)
+            if native is not None:
+                native(src_rgb, y0, x0, h, w, dst_bgr, gain[0] if gain else 1.0, is_u16, to_f32)
+                return
+            njit_fn(src_rgb, y0, x0, h, w, dst_bgr, *gain)
+    dispatcher.__name__ = name
+    # ``py_func`` keeps the pre-native introspection contract: tests rebuild a
+    # cold dispatcher from the underlying Python function.
+    dispatcher.py_func = fn
+    return dispatcher
 
 
 pack_rgb_u16_to_bgr_f32 = _make_pack_rgb_to_bgr('pack_rgb_u16_to_bgr_f32', is_u16=True)
@@ -100,27 +144,45 @@ pack_rgb_u8_to_bgr_u8 = _make_pack_rgb_to_bgr('pack_rgb_u8_to_bgr_u8', to_f32=Fa
 pack_rgb_u8_to_bgr_u8_indexed = _make_pack_rgb_to_bgr('pack_rgb_u8_to_bgr_u8_indexed', to_f32=False, indexed=True)
 
 
-@njit(nogil=True, inline='always')
-def _bt601_u8_luma(r, g, b):
-    return np.float32((int(r) * 9798 + int(g) * 19235 + int(b) * 3735 + 16384) >> 15) / np.float32(255.0)
+def _make_rgb_u8_to_luma(name, *, indexed=False):
+    if indexed:
+        def _impl(src_rgb, rows, cols, dst_luma):
+            for dy in range(rows.shape[0]):
+                sy = rows[dy]
+                for dx in range(cols.shape[0]):
+                    sx = cols[dx]
+                    dst_luma[dy, dx] = _bt601_u8_luma(src_rgb[sy, sx, 0], src_rgb[sy, sx, 1], src_rgb[sy, sx, 2])
+    else:
+        def _impl(src_rgb, y0, x0, h, w, dst_luma):
+            for dy in range(h):
+                sy = y0 + dy
+                for dx in range(w):
+                    sx = x0 + dx
+                    dst_luma[dy, dx] = _bt601_u8_luma(src_rgb[sy, sx, 0], src_rgb[sy, sx, 1], src_rgb[sy, sx, 2])
+    _impl.__name__ = name
+    njit_fn = _optional_kernel(_impl)
+    native_name = 'of_smf_rgb_u8_to_luma_indexed' if indexed else 'of_smf_rgb_u8_to_luma_window'
+    if indexed:
+        def dispatcher(src_rgb, rows, cols, dst_luma):
+            native = _native.misc_kernel(native_name)
+            if native is not None:
+                native(src_rgb, rows, cols, dst_luma)
+                return
+            njit_fn(src_rgb, rows, cols, dst_luma)
+    else:
+        def dispatcher(src_rgb, y0, x0, h, w, dst_luma):
+            native = _native.misc_kernel(native_name)
+            if native is not None:
+                native(src_rgb, y0, x0, h, w, dst_luma)
+                return
+            njit_fn(src_rgb, y0, x0, h, w, dst_luma)
+    dispatcher.__name__ = name
+    dispatcher.py_func = _impl
+    return dispatcher
 
 
-@_optional_kernel
-def rgb_u8_to_luma(src_rgb, y0, x0, h, w, dst_luma):
-    for dy in range(h):
-        sy = y0 + dy
-        for dx in range(w):
-            sx = x0 + dx
-            dst_luma[dy, dx] = _bt601_u8_luma(src_rgb[sy, sx, 0], src_rgb[sy, sx, 1], src_rgb[sy, sx, 2])
-
-
-@_optional_kernel
-def rgb_u8_to_luma_indexed(src_rgb, rows, cols, dst_luma):
-    for dy in range(rows.shape[0]):
-        sy = rows[dy]
-        for dx in range(cols.shape[0]):
-            sx = cols[dx]
-            dst_luma[dy, dx] = _bt601_u8_luma(src_rgb[sy, sx, 0], src_rgb[sy, sx, 1], src_rgb[sy, sx, 2])
+rgb_u8_to_luma = _make_rgb_u8_to_luma('rgb_u8_to_luma')
+rgb_u8_to_luma_indexed = _make_rgb_u8_to_luma('rgb_u8_to_luma_indexed', indexed=True)
 
 
 def precompute_antialias_taps(old, scale):
@@ -283,7 +345,17 @@ def _make_u8_to_luma_rows(name, *, is_rgb=False):
                 dst_luma[y, x] = _bt601_u8_luma(src[y, x, c0], src[y, x, c1], src[y, x, c2])
 
     _impl.__name__ = name
-    return _optional_kernel(_impl)
+    njit_fn = _optional_kernel(_impl)
+
+    def dispatcher(src, dst_luma, y_start, y_stop):
+        native = _native.misc_kernel('of_smf_u8_to_luma_rows')
+        if native is not None:
+            native(src, dst_luma, y_start, y_stop, is_rgb)
+            return
+        njit_fn(src, dst_luma, y_start, y_stop)
+    dispatcher.__name__ = name
+    dispatcher.py_func = _impl
+    return dispatcher
 
 
 bgr_u8_to_luma_rows = _make_u8_to_luma_rows('bgr_u8_to_luma_rows')
@@ -303,7 +375,17 @@ def _make_pack_rows_f32(name, *, is_rgb=False, is_u16=False):
                 )
 
     _impl.__name__ = name
-    return _optional_kernel(_impl)
+    njit_fn = _optional_kernel(_impl)
+
+    def dispatcher(src, y_start, y_stop, dst_bgr):
+        native = _native.misc_kernel('of_smf_pack_rows_f32')
+        if native is not None:
+            native(src, y_start, y_stop, dst_bgr, is_rgb, is_u16)
+            return
+        njit_fn(src, y_start, y_stop, dst_bgr)
+    dispatcher.__name__ = name
+    dispatcher.py_func = _impl
+    return dispatcher
 
 
 pack_bgr_u16_to_bgr_f32_rows = _make_pack_rows_f32('pack_bgr_u16_to_bgr_f32_rows', is_u16=True)
@@ -312,8 +394,7 @@ pack_rgb_u16_to_bgr_f32_rows = _make_pack_rows_f32('pack_rgb_u16_to_bgr_f32_rows
 pack_rgb_u8_to_bgr_f32_rows = _make_pack_rows_f32('pack_rgb_u8_to_bgr_f32_rows', is_rgb=True)
 
 
-@_optional_kernel
-def v2_weighted_sum_layers(probs_flat, p_start, p_stop, out_flat):
+def _v2_weighted_sum_layers_impl(probs_flat, p_start, p_stop, out_flat):
     n_layers, block = probs_flat.shape[0], 1024
     for b0 in range(p_start, p_stop, block):
         b1 = min(p_stop, b0 + block)
@@ -328,6 +409,22 @@ def v2_weighted_sum_layers(probs_flat, p_start, p_stop, out_flat):
             wn = np.float32(n + 1)
             for i in range(b0, b1):
                 out_flat[i] = np.float32(out_flat[i] + np.float32(probs_flat[n, i] * wn))
+
+
+_v2_weighted_sum_layers_njit = _optional_kernel(_v2_weighted_sum_layers_impl)
+
+
+def v2_weighted_sum_layers(probs_flat, p_start, p_stop, out_flat):
+    native = _native.misc_kernel('of_v2_weighted_sum_layers')
+    if native is not None:
+        native(probs_flat, p_start, p_stop, out_flat)
+        return
+    _v2_weighted_sum_layers_njit(probs_flat, p_start, p_stop, out_flat)
+
+
+v2_weighted_sum_layers.__name__ = 'v2_weighted_sum_layers'
+# ``py_func`` keeps the pre-native introspection contract.
+v2_weighted_sum_layers.py_func = _v2_weighted_sum_layers_impl
 
 
 def _make_v2_scatter(name, *, is_rgb=False, is_u16=False, is_f32=False, out_f32=True):
@@ -352,7 +449,25 @@ def _make_v2_scatter(name, *, is_rgb=False, is_u16=False, is_f32=False, out_f32=
 
     fn = _f32 if out_f32 else _u8
     fn.__name__ = name
-    return _optional_kernel(fn)
+    njit_fn = _optional_kernel(fn)
+    if out_f32:
+        def dispatcher(src, idx_strip, layer, out_strip, gain, clamp_max):
+            native = _native.misc_kernel('of_v2_scatter_strip')
+            if native is not None:
+                native(src, idx_strip, layer, out_strip, is_rgb, gain, clamp_max)
+                return
+            njit_fn(src, idx_strip, layer, out_strip, gain, clamp_max)
+    else:
+        def dispatcher(src, idx_strip, layer, out_strip):
+            native = _native.misc_kernel('of_v2_scatter_strip')
+            if native is not None:
+                native(src, idx_strip, layer, out_strip, is_rgb, 1.0, 255.0)
+                return
+            njit_fn(src, idx_strip, layer, out_strip)
+    dispatcher.__name__ = name
+    # ``py_func`` keeps the pre-native introspection contract.
+    dispatcher.py_func = fn
+    return dispatcher
 
 
 v2_scatter_strip_rgb_u16_to_f32 = _make_v2_scatter('v2_scatter_strip_rgb_u16_to_f32', is_rgb=True, is_u16=True)

@@ -24,9 +24,11 @@ from PyQt6.QtWidgets import (
 )
 
 from core.algorithms import FUSION_DEFAULT, get_fusion, live_preview_fusion_ids, resolve_fusion_parameters
+from core.live_preview import session_get_source_frame, session_proxy_size, session_render, unpack_render_result
 from locales import trans
 from ui import styles
 from ui._qt_builders import make_button, make_card, make_hbox, make_vbox
+from constants import ALIGN_DEFAULT
 from ui.algorithm_parameters import AlgorithmParameterPanel
 from ui.context_help import register_help_target
 from utils.design_tokens import FONT, RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
@@ -669,7 +671,7 @@ class _ParamSliderRow(QWidget):
         super().__init__(parent)
         self._minimum, self._maximum = int(minimum), int(maximum)
         root, header = make_vbox(self, margins=0, spacing=2), make_hbox(margins=0, spacing=6)
-        self.label = QLabel(label_text, self)
+        self.label = QLabel(self)
         self.spin = StepperSpinBox(self, minimum=minimum, maximum=maximum, step=1, decimals=0, value=value)
         self.spin.setFixedWidth(74)
         header.addWidget(self.label, 1)
@@ -681,7 +683,7 @@ class _ParamSliderRow(QWidget):
         self.slider.setPageStep(max(1, (maximum - minimum) // 10))
         self.slider.setValue(value)
         root.addWidget(self.slider)
-        self._set_accessible_names(label_text)
+        self.set_label(label_text)
         self.slider.valueChanged.connect(lambda v: self._sync_changed(self.spin, int(v)))
         self.spin.valueChanged.connect(lambda v: self._sync_changed(self.slider, int(round(v))))
 
@@ -747,9 +749,11 @@ class _LivePreviewWorker(QThread):
             self._cancel_active_render()
             self._cond.notify_all()
 
-    def request_render(self, request_id: int, method: str, params: Mapping[str, Any], substack_range: Optional[tuple[int, int]] = None, *, draft: bool = False) -> None:
+    def request_render(self, request_id: int, method: str, params: Mapping[str, Any], substack_range: Optional[tuple[int, int]] = None, *, draft: bool = False, sensor_denoise: bool = False,
+                       use_gpu: bool = True, base_frame: str = "none", sort_mode: str = "asc", exposure_match: bool = True) -> None:
         with self._cond:
-            self._pending_render = (int(request_id), str(method), dict(params), tuple(substack_range) if substack_range is not None else None, bool(draft))
+            self._pending_render = (int(request_id), str(method), dict(params), tuple(substack_range) if substack_range is not None else None, bool(draft), bool(sensor_denoise),
+                                    bool(use_gpu), str(base_frame), str(sort_mode), bool(exposure_match))
             self._cancel_active_render()
             self._cond.notify_all()
 
@@ -764,7 +768,7 @@ class _LivePreviewWorker(QThread):
         if session is None:
             return None
         try:
-            return _session_get_source_frame(session, index, aligned=aligned)
+            return session_get_source_frame(session, index, aligned=aligned)
         except Exception as exc:
             _logger.debug("get_source_frame(%s) failed: %s", index, exc)
             return None
@@ -842,7 +846,7 @@ class _LivePreviewWorker(QThread):
                 return
             with self._session_lock:
                 self._session, self._session_size_key = session, size_key
-            self.prepareReady.emit(gen, *_session_proxy_size(session))
+            self.prepareReady.emit(gen, *session_proxy_size(session))
         except Exception as exc:
             if not self._stop_flag and not self._cancel_prepare.is_set():
                 self._emit_non_cancel_error(gen, exc)
@@ -860,7 +864,8 @@ class _LivePreviewWorker(QThread):
         if not cancelled():
             self.sourceReady.emit(generation, index, proxy)
 
-    def _run_render(self, request_id: int, method: str, params: dict, substack_range: Optional[tuple[int, int]], draft: bool = False, *, generation: int, cancel_event: Optional[threading.Event] = None) -> None:
+    def _run_render(self, request_id: int, method: str, params: dict, substack_range: Optional[tuple[int, int]], draft: bool = False, sensor_denoise: bool = False,
+                    use_gpu: bool = True, base_frame: str = "none", sort_mode: str = "asc", exposure_match: bool = True, *, generation: int, cancel_event: Optional[threading.Event] = None) -> None:
         with self._session_lock:
             session = self._session
         cancel_fn = lambda: self._stop_flag or self._cancel_prepare.is_set() or (cancel_event is not None and cancel_event.is_set())
@@ -868,60 +873,19 @@ class _LivePreviewWorker(QThread):
             return
         try:
             t0 = time.perf_counter()
-            result = _session_render(session, method=method, params=params, substack_range=substack_range, draft=draft, should_cancel=cancel_fn)
+            result = session_render(session, method=method, params=params, substack_range=substack_range,
+                                   draft=draft, sensor_denoise=sensor_denoise, use_gpu=use_gpu,
+                                   base_frame=base_frame, sort_mode=sort_mode, exposure_match=exposure_match,
+                                   should_cancel=cancel_fn)
             if cancel_fn() or result is None:
                 return
-            bgr, hist, res_ms, is_draft = _unpack_render_result(result, (time.perf_counter() - t0) * 1000.0, fallback_draft=draft)
+            bgr, hist, res_ms, is_draft = unpack_render_result(result, (time.perf_counter() - t0) * 1000.0, fallback_draft=draft)
             if bgr is not None:
                 h, w = bgr.shape[:2]
                 self.frameReady.emit(request_id, bgr, hist, res_ms, w, h, method, is_draft)
         except Exception as exc:
             if not cancel_fn():
                 self._emit_non_cancel_error(generation, exc)
-
-
-def _session_proxy_size(session) -> tuple[int, int]:
-    for attr in ("proxy_size", "frame_size", "resolution"):
-        val = val() if callable(val := getattr(session, attr, None)) else val
-        if isinstance(val, (tuple, list)) and len(val) == 2:
-            return int(val[0]), int(val[1])
-    if (frame := _session_get_source_frame(session, 0, aligned=True)) is not None and hasattr(frame, "shape"):
-        return int(frame.shape[1]), int(frame.shape[0])
-    return (0, 0)
-
-
-def _session_get_source_frame(session, index: int, *, aligned: bool = True) -> Optional[np.ndarray]:
-    if callable(getter := getattr(session, "get_source_frame", None)):
-        try:
-            return getter(index, aligned=aligned)
-        except TypeError:
-            return getter(index) if aligned else None
-    frames = getattr(session, "aligned_frames", None) or getattr(session, "frames", None)
-    return frames[index] if (frames is not None and 0 <= index < len(frames)) else None
-
-
-def _session_render(session, *, method: str, params: dict, substack_range, draft: bool = False, should_cancel=None):
-    if not callable(render_fn := getattr(session, "render", None)):
-        raise RuntimeError("LivePreviewSession has no render() method")
-    try:
-        from core.live_preview import LivePreviewRequest
-        req = LivePreviewRequest(method=method, substack_range=substack_range, draft=bool(draft), parameters=dict(params))
-        return _call_with_fallback(render_fn, (req,), ({"cancel_check": should_cancel}, {"should_cancel": should_cancel}, {}))
-    except (ImportError, TypeError):
-        pass
-    legacy = {"method": method, "radius": int(params.get("radius", 8)), "smoothing": float(params.get("smoothing", 4.0)), "feather": int(params.get("feather", 3)), "substack_range": substack_range}
-    return _call_with_fallback(
-        render_fn, (),
-        ({"method": method, "parameters": dict(params), "substack_range": substack_range, "draft": bool(draft)}, {**legacy, "draft": bool(draft)}, legacy),
-    )
-
-
-def _unpack_render_result(result, fallback_ms: float, *, fallback_draft: bool = False) -> tuple[Optional[np.ndarray], Optional[np.ndarray], float, bool]:
-    if isinstance(result, np.ndarray):
-        return result, None, fallback_ms, bool(fallback_draft)
-    image = next((v for attr in ("image_bgr", "image", "fused") if (v := getattr(result, attr, None)) is not None), None)
-    elapsed = getattr(result, "elapsed_ms", None)
-    return image, getattr(result, "depth_histogram", None), float(elapsed) if elapsed is not None else fallback_ms, bool(getattr(result, "is_draft", fallback_draft))
 
 
 class LivePreviewDialog(QDialog):
@@ -933,7 +897,7 @@ class LivePreviewDialog(QDialog):
     def __init__(
         self, window_main: Any = None, *, images: Sequence[Any] = (), filenames: Sequence[str] = (),
         source_indices: Optional[Sequence[int]] = None, initial_method: str = "openfocus_b",
-        method_params: Optional[Mapping[str, Mapping[str, Any]]] = None, alignment_method: str = "ecc",
+        method_params: Optional[Mapping[str, Mapping[str, Any]]] = None, alignment_method: str = ALIGN_DEFAULT,
         registration_params: Optional[Mapping[str, Any]] = None, cached_transforms: Optional[Sequence[Any]] = None,
         aligned_frames: Optional[Sequence[Any]] = None, initial_substack: Optional[tuple[int, int]] = None,
         source_revision: int = 0, theme: Optional[str] = None, session_factory: Optional[Callable[..., Any]] = None,
@@ -946,6 +910,7 @@ class LivePreviewDialog(QDialog):
         self._source_content_revision = getattr(window_main, "source_content_revision", 0)
         self._raw_identities = tuple(id(img) for img in getattr(window_main, "raw_images", ()) or ())
         self._source_revision, self._stack_identities = int(source_revision), tuple(id(img) for img in self._images)
+        self._sensor_denoise = bool(getattr(window_main, "sensor_denoise", False))
         self._alignment_method, self._registration_params = alignment_method or "none", dict(registration_params or {})
         self._cached_transforms = list(cached_transforms) if cached_transforms is not None else None
         self._aligned_frames = list(aligned_frames) if aligned_frames is not None else None
@@ -977,6 +942,7 @@ class LivePreviewDialog(QDialog):
         self._prepare_gen = self._request_seq = 0
         self._refine_timer = self._make_timer(140, lambda: self._on_render_timer(False))
         self._param_debounce_timer = self._make_timer(40, lambda: self._on_render_timer(True))
+        self._draft_timer = self._make_timer(30, lambda: self._submit_render(draft=True))
 
         self.setObjectName("livePreviewDialog")
         self.setWindowTitle(trans.t("live_preview_title"))
@@ -1014,6 +980,7 @@ class LivePreviewDialog(QDialog):
     def _stop_timers(self) -> None:
         self._param_debounce_timer.stop()
         self._refine_timer.stop()
+        self._draft_timer.stop()
 
     def _configure_initial_size(self) -> None:
         tw, th = 1220, 760
@@ -1158,7 +1125,7 @@ class LivePreviewDialog(QDialog):
 
         params_card, params_lay, self.lbl_params_title = self._make_card(trans.t("live_preview_section_params"))
         self.row_radius = self._add_param_slider(params_card, params_lay, "radius", "label_of_radius", 1, 50, 8, int)
-        self.row_smoothing = self._add_param_slider(params_card, params_lay, "smoothing", "label_of_smoothing", 0, 34, 4, float)
+        self.row_smoothing = self._add_param_slider(params_card, params_lay, "smoothing", "label_of_smoothing", 1, 34, 4, float)
         self.row_feather = self._add_param_slider(params_card, params_lay, "feather", "label_of_feather", 0, 10, 3, int)
         self.generic_params_panel = AlgorithmParameterPanel(params_card)
         self.generic_params_panel.setVisible(False)
@@ -1172,8 +1139,13 @@ class LivePreviewDialog(QDialog):
         self.btn_next_slice = make_button("▶", lambda: self._step_source_slice(1), object_name="stepButton", parent=stack_card)
         for b in (self.btn_prev_slice, self.btn_next_slice):
             b.setFixedSize(26, 26)
+        self.btn_prev_slice.setToolTip(trans.t("label_preview_prev"))
+        self.btn_prev_slice.setAccessibleName(trans.t("label_preview_prev"))
+        self.btn_next_slice.setToolTip(trans.t("label_preview_next"))
+        self.btn_next_slice.setAccessibleName(trans.t("label_preview_next"))
         self.stack_slider = QSlider(Qt.Orientation.Horizontal, stack_card)
         self.stack_slider.setProperty("controlId", "live_preview_stack_slider")
+        self.stack_slider.setAccessibleName(trans.t("label_preview_frame"))
         self.stack_slider.setRange(0, max(0, self._frame_count - 1))
         self.stack_slider.setValue(self._browse_index)
         self.stack_slider.valueChanged.connect(self._on_stack_slider_changed)
@@ -1221,16 +1193,22 @@ class LivePreviewDialog(QDialog):
 
         footer = QWidget(self)
         footer.setObjectName("dialogButtonBar")
-        footer_lay = make_hbox(footer, margins=(SPACE["md"], SPACE["sm"], SPACE["md"], SPACE["sm"]), spacing=SPACE["sm"])
+        footer_lay = make_vbox(footer, margins=(SPACE["md"], SPACE["sm"], SPACE["md"], SPACE["sm"]), spacing=SPACE["sm"])
+        self.lbl_status = _lbl(footer, "", object_name="mutedLabel", wrap=True)
+        self.lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_status.hide()
+        action_row = make_hbox(margins=0, spacing=SPACE["sm"])
         self.btn_close = self._btn("btn_close", self.close, cid="live_preview_btn_close", parent=footer)
-        self.lbl_status = _lbl(footer, "", object_name="mutedLabel")
         self.btn_apply = self._btn("live_preview_btn_apply", self._on_apply_parameters, cid="live_preview_btn_apply", parent=footer)
         self.btn_enqueue = self._btn("live_preview_btn_enqueue", self._on_enqueue_render, cid="live_preview_btn_enqueue", parent=footer)
         self.btn_enqueue.setVisible(callable(getattr(self.window_main, "enqueue_render_job", None)))
         self.btn_apply_render = self._btn("live_preview_btn_apply_render", self._on_apply_and_render, obj="primaryButton", cid="live_preview_btn_apply_render", parent=footer, escape_amp=True)
-        footer_lay.addWidget(self.btn_close)
-        footer_lay.addWidget(self.lbl_status, 1)
-        _add_all(footer_lay, self.btn_apply, self.btn_enqueue, self.btn_apply_render)
+        action_row.addWidget(self.btn_close)
+        action_row.addStretch(1)
+        _add_all(action_row, self.btn_apply, self.btn_enqueue, self.btn_apply_render)
+        footer_lay.addWidget(self.lbl_status)
+        footer_lay.addLayout(action_row)
         for widget, topic in (
             (self.lbl_size, "live_preview_size"), (self.combo_size, "live_preview_size"),
             (self.btn_split_compare, "live_preview_split"), (method_card, "fusion"),
@@ -1317,8 +1295,8 @@ class LivePreviewDialog(QDialog):
         self.generic_params_panel.setVisible(False)
         for key, row, cast, allowed in (
             ("radius", self.row_radius, int, True),
-            ("smoothing", self.row_smoothing, lambda v: int(round(v)), self._method != "openfocus_a"),
-            ("feather", self.row_feather, int, True),
+            ("smoothing", self.row_smoothing, lambda v: int(round(v)), True),
+            ("feather", self.row_feather, int, False),
         ):
             visible = allowed and key in spec_by_key
             row.setVisible(visible)
@@ -1327,13 +1305,17 @@ class LivePreviewDialog(QDialog):
                 row.set_range(int(p.minimum), int(p.maximum))
                 row.set_value(cast(params.get(key, p.default)))
 
+    def _show_status(self, text: str) -> None:
+        self.lbl_status.setText(text)
+        self.lbl_status.setVisible(bool(text))
+
     def _update_substack_ui(self) -> None:
         s, e = self._substack_range
         n, valid, warning = self._frame_count, (e - s >= 1), trans.t("live_preview_need_two_frames")
         if not valid:
-            self.lbl_status.setText(warning)
+            self._show_status(warning)
         elif self.lbl_status.text() == warning:
-            self.lbl_status.clear()
+            self._show_status("")
         for btn in (self.btn_apply, self.btn_apply_render, self.btn_enqueue):
             btn.setEnabled(valid)
         self.lbl_substack_range.setText(trans.t("live_preview_substack_range").format(start=s + 1, end=e + 1, total=n) if s <= e else "")
@@ -1408,7 +1390,17 @@ class LivePreviewDialog(QDialog):
         s, e = self._substack_range
         if self._session_ready and not self._closing and e - s >= 1:
             self._request_seq += 1
-            self._worker.request_render(self._request_seq, self._method, dict(self._method_params[self._method]), self._substack_range, draft=bool(draft))
+            parent = self.window_main if self.window_main is not None else self
+            if callable(getter := getattr(parent, "brightness_option_for", None)):
+                exposure_match = bool(getter("exposure_match", self._method))
+            else:
+                exposure_match = bool(getattr(parent, "exposure_match", True))
+            self._worker.request_render(self._request_seq, self._method, dict(self._method_params[self._method]), self._substack_range,
+                                        draft=bool(draft), sensor_denoise=self._sensor_denoise,
+                                        use_gpu=bool(getattr(parent, "use_gpu", True)),
+                                        base_frame=str(getattr(parent, "base_frame", "none")),
+                                        sort_mode=str(getattr(parent, "sort_mode", "asc")),
+                                        exposure_match=exposure_match)
 
     def _schedule_render_after_edit(self) -> None:
         if self._view_mode != "fused":
@@ -1416,7 +1408,8 @@ class LivePreviewDialog(QDialog):
             self._update_stack_browser_ui()
         self._stop_timers()
         if self._is_dragging:
-            self._submit_render(draft=True)
+            # Coalesce rapid slider ticks into one draft render every ~30ms.
+            self._draft_timer.start()
             self._refine_timer.start()
         else:
             self._param_debounce_timer.start()
@@ -1474,7 +1467,7 @@ class LivePreviewDialog(QDialog):
     def _on_worker_failed(self, gen: int, message: str) -> None:
         if not self._closing and gen == self._prepare_gen:
             self.loading_overlay.hide()
-            self.lbl_status.setText(trans.t("live_preview_error").format(error=message))
+            self._show_status(trans.t("live_preview_error").format(error=message))
 
     def _on_preview_size_changed(self, _index: int) -> None:
         if (size_key := self.combo_size.currentData()) and size_key != self._preview_size:
@@ -1693,7 +1686,7 @@ class LivePreviewDialog(QDialog):
         if self.btn_apply.isEnabled():
             self._sync_to_main_window()
             self._record_applied_telemetry()
-            self.lbl_status.setText(trans.t("live_preview_applied_status"))
+            self._show_status(trans.t("live_preview_applied_status"))
 
     def _on_enqueue_render(self) -> None:
         if not self.btn_enqueue.isEnabled():
@@ -1703,7 +1696,7 @@ class LivePreviewDialog(QDialog):
         if self.window_main is not None and callable(enq := getattr(self.window_main, "enqueue_render_job", None)):
             if enq(method=payload["method"], align_method=self._alignment_method, method_params=payload["params"], align_params=dict(self._registration_params) if self._registration_params else None, frame_indices=payload["frame_indices"]) is None:
                 return
-        self.lbl_status.setText(trans.t("live_preview_enqueued_status"))
+        self._show_status(trans.t("live_preview_enqueued_status"))
 
     def _on_apply_and_render(self) -> None:
         if not self.btn_apply_render.isEnabled():

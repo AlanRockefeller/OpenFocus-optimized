@@ -737,14 +737,13 @@ class ControlServer(QObject):
 
     _SIMPLE_DIALOGS = {
         "settings": ("dialogs.advanced_settings", "AdvancedSettingsDialog"),
+        "render_settings": ("dialogs.render_settings", "RenderSettingsDialog"),
         "depth": ("dialogs.depthmap", "DepthMapDialog"),
         "feedback": ("dialogs.feedback", "FeedbackDialog"),
         "scalebar": ("dialogs.scalebar", "ScaleBarDialog"),
         "watermark": ("dialogs.watermark", "WatermarkDialog"),
         "converter": ("dialogs.batch_converter", "BatchConverterDialog"),
         "mosaic": ("dialogs.mosaic", "MosaicDialog"),
-        "method_help": ("dialogs.help", "RenderMethodHelpDialog"),
-        "registration_help": ("dialogs.help", "RegistrationHelpDialog"),
         "environment": ("dialogs.about", "EnvironmentInfoDialog"),
         "contact": ("dialogs.about", "ContactInfoDialog"),
     }
@@ -1266,8 +1265,7 @@ class ControlServer(QObject):
             getattr(dialog, "_pixel_worker", None) is not None or getattr(dialog, "_region_worker", None) is not None
         ):
             return True
-        if getattr(getattr(dialog, "sensor_cleanup", None), "_pending", False):
-            return True
+        if getattr(getattr(dialog, "sensor_cleanup", None), "_pending", False): return True
         return any(
             getattr(getattr(dialog, attr, None), "isRunning", lambda: False)()
             for attr in ("_worker", "worker", "_export_worker")

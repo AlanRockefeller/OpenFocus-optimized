@@ -340,7 +340,6 @@ def _nb_score_grid_4d_slice(ref, img_b, xs, ys, tx0, ty0, cx_tab, cy_tab, p08_ta
     f256, zero_f = np.float32(256), np.float32(0.0)
     nyy, nxx = ys.shape[0], xs.shape[0]
     x_lo, x_hi = xs[0], xs[nxx - 1]
-    y_lo, y_hi = ys[0], ys[nyy - 1]
 
     best_sc = np.float32(np.inf)
     best_k = np.int64(-1)
@@ -371,15 +370,15 @@ def _nb_score_grid_4d_slice(ref, img_b, xs, ys, tx0, ty0, cx_tab, cy_tab, p08_ta
 
     for k in range(k_start, k_stop):
         cx_k = cx_tab[t0]
-        c_u = np.float32(np.float32(tx0 - np.float32(cx_k * p18_k)) - np.float32(cy_k * p08_k))
-        c_v = np.float32(np.float32(ty0 - np.float32(cy_k * p18_k)) - np.float32(cx_k * p08_k))
-
-        ax0, ax1 = np.float32(p18_k * x_lo), np.float32(p18_k * x_hi)
-        by0, by1 = np.float32(p08_k * y_lo), np.float32(p08_k * y_hi)
-        u_lo = np.float32(np.float32(min(ax0, ax1) + min(by0, by1)) + c_u)
-        u_hi = np.float32(np.float32(max(ax0, ax1) + max(by0, by1)) + c_u)
-        v_lo = np.float32(np.float32(min(ax0, ax1) + min(by0, by1)) + c_v)
-        v_hi = np.float32(np.float32(max(ax0, ax1) + max(by0, by1)) + c_v)
+        dx0, dx1 = x_lo - cx_k, x_hi - cx_k
+        ux0, ux1 = dx0 * p18_k, dx1 * p18_k
+        vx0, vx1 = dx0 * p08_k, dx1 * p08_k
+        uy0, uy1 = u_dy_row[0], u_dy_row[nyy - 1]
+        vy0, vy1 = v_dy_row[0], v_dy_row[nyy - 1]
+        u_lo = min(ux0, ux1) + min(uy0, uy1) + tx0
+        u_hi = max(ux0, ux1) + max(uy0, uy1) + tx0
+        v_lo = min(vy0, vy1) - max(vx0, vx1) + ty0
+        v_hi = max(vy0, vy1) - min(vx0, vx1) + ty0
 
         if u_hi >= zero_f and u_lo < w_f and v_hi >= zero_f and v_lo < h_f:
             for ix_i in range(nxx):
@@ -662,6 +661,24 @@ def gray16_u16(image, out=None):
     return gray16_u16_rows(image, out, 0, image.shape[0])
 
 
+def blur5_u16(image):
+    mod = _native()
+    if mod is None or not hasattr(mod, 'of_align_blur5'):
+        return None
+    result = np.empty(image.shape, dtype=np.uint16)
+    mod.of_align_blur5(_as_ndarray(image), result)
+    return result
+
+
+def sample_gradient_u16(image, u, v):
+    mod = _native()
+    if mod is None or not hasattr(mod, 'of_align_sample_gradient'):
+        return None
+    result = np.empty((3, u.size), dtype=np.float64)
+    mod.of_align_sample_gradient(_as_ndarray(image), u, v, result)
+    return result
+
+
 def down_half_rows(src, out, oy_start, oy_stop):
     mod, s, d = _native(), _as_ndarray(src), _as_ndarray(out)
     if mod is not None and s.dtype == np.uint16 and d.dtype == np.uint16 and s.ndim == d.ndim == 2:
@@ -905,6 +922,45 @@ def score_grid_4d_slice(ref, img_b, xs, ys, tx0, ty0, cx_tab, cy_tab, p08_tab, p
         r, b, xs, ys, tx0, ty0, cx_tab, cy_tab, p08_tab, p18_tab,
         int(n0), int(n1), int(n2), int(n3), int(k_start), int(k_stop), ok, osc, int(slot),
     )
+
+
+def has_grid_4d_parallel() -> bool:
+    mod = _native()
+    return mod is not None and hasattr(mod, 'of_align_score_grid_4d_parallel')
+
+
+def score_grid_4d_parallel(ref, img_b, xs, ys, tx0, ty0, cx_tab, cy_tab, p08_tab, p18_tab,
+                           n0, n1, n2, n3, k_start, k_stop, num_threads):
+    mod = _native()
+    r, b = _as_ndarray(ref), _as_ndarray(img_b)
+    p08t, p18t = _as_ndarray(p08_tab), _as_ndarray(p18_tab)
+    if (mod is None or not hasattr(mod, 'of_align_score_grid_4d_parallel')
+            or r.dtype != np.uint16 or b.dtype != np.uint16 or r.ndim != 2 or b.ndim != 2
+            or p08t.dtype != np.float32 or p18t.dtype != np.float32):
+        return None
+    f32 = tuple(
+        np.ascontiguousarray(_as_ndarray(arr), dtype=np.float32)
+        for arr in (xs, ys, cx_tab, cy_tab)
+    )
+    return mod.of_align_score_grid_4d_parallel(
+        r, b, f32[0], f32[1], float(np.float32(tx0)), float(np.float32(ty0)),
+        f32[2], f32[3], p08t, p18t,
+        int(n0), int(n1), int(n2), int(n3), int(k_start), int(k_stop), int(num_threads),
+    )
+
+
+def score_grid_4d_waves(args, total, samples, workers, check_cancel, should_cancel):
+    """Run score_grid_4d_parallel across cancellation-bounded waves."""
+    best_k, best_score = -1, np.float32(np.inf)
+    wave = total if should_cancel is None else min(total, max(1, 4_194_304 // samples) * workers)
+    for lo in range(0, total, wave):
+        check_cancel(should_cancel)
+        res = score_grid_4d_parallel(*args, lo, min(total, lo + wave), workers)
+        if res is not None:
+            k_win, sc_win = int(res[0]), np.float32(res[1])
+            if k_win >= 0 and (sc_win < best_score or (sc_win == best_score and (best_k < 0 or k_win < best_k))):
+                best_k, best_score = k_win, sc_win
+    return best_k, best_score
 
 
 def perspective_has_rounding_edge(inverse, x0, x1, y0, y1, bins, tolerance):

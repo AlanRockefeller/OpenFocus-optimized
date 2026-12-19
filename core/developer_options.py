@@ -3,21 +3,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from http.client import HTTPException
 import json
 import socket
 import sys
-from typing import Any, Callable, Mapping, Optional
-import urllib.error
-import urllib.parse
-import urllib.request
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from constants import app_display_version
 from utils import account_client as _account_client
-from utils.gallery_client import HttpResponse
 from utils.logging_setup import get_logger
 from utils.settings_store import get_settings
-from utils.tls import classify_network_error, https_handlers
+
+if TYPE_CHECKING:
+    from utils.gallery_client import HttpResponse
 
 _logger = get_logger(__name__)
 FEATURE_COMMUNITY: str = "community"
@@ -32,10 +29,6 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _REVOKED_ERROR_CODES = frozenset({
     "invalid_key", "key_revoked", "revoked", "key_expired", "expired", "unauthorized", "forbidden",
 })
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -67,6 +60,8 @@ def mask_key_prefix(key: str) -> str:
     return f"{cleaned[:2 if len(cleaned) <= 6 else (4 if len(cleaned) <= 10 else 8)]}..."
 
 def _validate_base_url(url: str) -> str:
+    import urllib.parse
+
     parsed = urllib.parse.urlsplit(url)
     if (not parsed.netloc or parsed.username or parsed.password or parsed.query
             or parsed.fragment or parsed.path not in ("", "/")):
@@ -89,6 +84,16 @@ def _default_headers(bearer_token: Optional[str] = None) -> dict[str, str]:
 
 def _default_transport(method: str, url: str, headers: Mapping[str, str],
                        body: Optional[bytes], timeout: float) -> HttpResponse:
+    import urllib.error
+    import urllib.request
+    from urllib.request import HTTPRedirectHandler
+    from utils.gallery_client import HttpResponse
+    from utils.tls import https_handlers
+
+    class _NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
     req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     try:
         with urllib.request.build_opener(_NoRedirect(), *https_handlers()).open(req, timeout=timeout) as resp:
@@ -176,6 +181,10 @@ def verify_developer_key_remote(
     timeout: float = DEFAULT_TIMEOUT_SEC, bearer_token: Optional[str] = None,
 ) -> DeveloperKeyVerificationResult:
     """Verify an admin-issued developer key via ``POST /api/v1/developer/verify-key``."""
+    import urllib.error
+    from http.client import HTTPException
+    from utils.tls import classify_network_error
+
     if not (cleaned := (key or "").strip()):
         return _fail("invalid", "empty_key")
     url = f"{_validate_base_url(base_url or _account_client.BASE_URL)}{DEVELOPER_VERIFY_ROUTE}"
@@ -236,6 +245,7 @@ def _read_bool(store: Any, key: str, default: bool = False) -> bool:
         raw = store.value(key, default)
         return raw if isinstance(raw, bool) else str(raw).strip().lower() in ("true", "1", "yes", "on")
     except Exception:
+        _logger.debug("Developer option %s read failed", key, exc_info=True)
         return default
 
 def _read_str(store: Any, key: str) -> str:
@@ -244,6 +254,7 @@ def _read_str(store: Any, key: str) -> str:
             return ""
         return raw.strip() if isinstance(raw := store.value(key, ""), str) else ""
     except Exception:
+        _logger.debug("Developer option %s read failed", key, exc_info=True)
         return ""
 
 def load_developer_grant(*, settings: Any = None) -> Optional[DeveloperGrant]:
@@ -256,6 +267,7 @@ def load_developer_grant(*, settings: Any = None) -> Optional[DeveloperGrant]:
         grant = DeveloperGrant.from_dict(data)
         return grant if grant.server_validated and grant.features else None
     except Exception:
+        _logger.debug("Persisted developer grant rejected", exc_info=True)
         return None
 
 def load_developer_key_secret(*, settings: Any = None) -> str:

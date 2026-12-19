@@ -7,18 +7,16 @@ from dataclasses import replace
 from time import monotonic
 from typing import Any, Optional
 
-import cv2
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import QInputDialog, QMessageBox, QProgressDialog
 
-from core.source_frames import materialize_frames, resolve_frame
 from locales import trans
 from ui import styles as ui_styles
 from ui.progress import show_waiting
-from utils import scalebar, show_error_box, show_message_box, show_warning_box
+from utils import show_error_box, show_message_box, show_warning_box
 from utils.export_paths import create_stack_directory, frame_export_name
 from utils.file_dialogs import FileDialog
-from utils.frame_pixels import is_qobject_alive, run_pixel_worker, window_unavailable
+from utils.frame_pixels import PixelProgress, is_qobject_alive, run_pixel_worker, window_unavailable
 from utils.image_utils import ImageWriteError, get_imwrite_params, imwrite_auto  # noqa: F401
 from utils.platform_utils import configure_native_worker_stack
 from utils.ui_utils import style_message_box
@@ -29,6 +27,8 @@ _LAZY_IMPORTS = {
     'DurationDialog': ('dialogs', 'DurationDialog'),
     'HtmlAnimationDialog': ('dialogs.html_animation', 'HtmlAnimationDialog'),
     'StackVideoExportDialog': ('dialogs.stack_video_export', 'StackVideoExportDialog'),
+    'resolve_frame': ('core.source_frames', 'resolve_frame'), 'materialize_frames': ('core.source_frames', 'materialize_frames'),
+    'scalebar': ('utils', 'scalebar'), '_export_guards': ('utils', '_export_guards'),
 }
 
 
@@ -124,13 +124,13 @@ def _develop_linear_image_and_frames(image, context, metadata, cancelled, *, mat
     image = develop_linear(image, metadata)
     if context is not None and getattr(context, "frames", None):
         if materialize_lazy:
-            developed = materialize_frames((develop_linear(f.image, metadata) for f in context.frames), should_cancel=cancelled)
+            developed = _resolve_lazy("materialize_frames")((develop_linear(f.image, metadata) for f in context.frames), should_cancel=cancelled)
         else:
             developed = []
             for frame in context.frames:
                 if cancelled():
                     raise ValueError("Layered PSD export cancelled")
-                developed.append(develop_linear(resolve_frame(frame.image, should_cancel=cancelled), metadata))
+                developed.append(develop_linear(_resolve_lazy("resolve_frame")(frame.image, should_cancel=cancelled), metadata))
         context = replace(
             context,
             frames=tuple(replace(f, image=px) for f, px in zip(context.frames, developed)),
@@ -175,29 +175,27 @@ class LayeredTiffWorker(QThread):
             _preflight_structure(self.image, self.context, self.icc_profile, cancelled)
             metadata = getattr(self.context, "linear_dng_metadata", None)
             sources = [self.image, *(frame.image for frame in self.context.frames)]
-            developed_bytes = 0
-            if metadata is not None:
-                from core.resource_policy import ResourceLimitError, probe_resources, ram_ceiling, require_memory
+            from core.resource_policy import ResourceLimitError, probe_resources, ram_ceiling, require_memory
 
-                developed_bytes = sum(s.nbytes for s in sources)
-                pixels = self.image.shape[0] * self.image.shape[1]
-                largest = max(s.shape[0] * s.shape[1] for s in sources)
-                layers = pixels * 6 * self.image.dtype.itemsize + sum(
-                    f.image.shape[0] * f.image.shape[1] * 4 * self.image.dtype.itemsize for f in self.context.frames
-                )
-                strips = max(min(128, s.shape[0]) * s.shape[1] * 80 for s in sources)
-                needed = developed_bytes + layers * 8 + largest * 24 + strips + len(self.icc_profile) * 2 + 16 * 1024 * 1024
-                try:
-                    require_memory(needed, user_limit=MAX_WORKING_BYTES)
-                except ResourceLimitError as exc:
-                    raise LayeredExportTooLarge(needed, min(MAX_WORKING_BYTES, ram_ceiling(probe_resources()))) from exc
+            developed_bytes = sum(s.nbytes for s in sources) if metadata is not None else 0
+            pixels = self.image.shape[0] * self.image.shape[1]
+            largest = max(s.shape[0] * s.shape[1] for s in sources)
+            layers = pixels * 6 * self.image.dtype.itemsize + sum(
+                f.image.shape[0] * f.image.shape[1] * 4 * self.image.dtype.itemsize for f in self.context.frames
+            )
+            strips = max(min(128, s.shape[0]) * s.shape[1] * 80 for s in sources)
+            needed = developed_bytes + layers * 8 + largest * 24 + strips + len(self.icc_profile) * 2 + 16 * 1024 * 1024
+            try:
+                require_memory(needed, user_limit=MAX_WORKING_BYTES)
+            except ResourceLimitError as exc:
+                raise LayeredExportTooLarge(needed, min(MAX_WORKING_BYTES, ram_ceiling(probe_resources()))) from exc
 
-            image = resolve_frame(self.image, should_cancel=cancelled)
+            image = _resolve_lazy("resolve_frame")(self.image, should_cancel=cancelled)
             _cancelled(cancelled)
             if image.shape != self.image.shape or image.dtype != self.image.dtype:
                 raise ValueError("Resolved result does not match its descriptor")
             lazy = [f.image for f in self.context.frames if isinstance(f.image, (SourceFrame, ProcessedFrame))]
-            originals = iter(materialize_frames(lazy, should_cancel=cancelled, staging_bytes=developed_bytes) if lazy else ())
+            originals = iter(_resolve_lazy("materialize_frames")(lazy, should_cancel=cancelled, staging_bytes=developed_bytes) if lazy else ())
             frames = []
             for frame in self.context.frames:
                 _cancelled(cancelled)
@@ -256,7 +254,7 @@ class LayeredPsdWorker(QThread):
 
             cancelled = self._cancelled.is_set
             sources_to_protect = _protect_sources(self.path, self.source_paths, self.context)
-            image = resolve_frame(self.image, should_cancel=cancelled)
+            image = _resolve_lazy("resolve_frame")(self.image, should_cancel=cancelled)
             metadata = getattr(self.context, "linear_dng_metadata", None) if self.context is not None else None
             profile = self.icc_profile or b""
             context = self.context
@@ -266,7 +264,7 @@ class LayeredPsdWorker(QThread):
             def prepare_result(pixels):
                 if self.annotations["labels"]:
                     pixels = self.labels.prepare_bgr_image("output", pixels, 0, output_id=self.output_id)
-                pixels = scalebar.burn(pixels, self.annotations["scale"], strict=True)
+                pixels = _resolve_lazy("scalebar").burn(pixels, self.annotations["scale"], strict=True)
                 if self.annotations["watermark"]:
                     from utils import watermark
                     pixels = watermark.burn(
@@ -499,19 +497,19 @@ class ExportManager:
         context: Optional[dict[str, Any]] = None,
     ) -> str:
         now = datetime.datetime.now()
+        w = self.window
         f_tag, a_tag = self._fusion_tag(fusion_method), self._align_tag(alignment_method)
-        default_name = f"OpenFocus_{now.strftime('%Y%m%d_%H%M%S')}_{f_tag}_{a_tag}"
-        prefix = getattr(self.window, "output_name_prefix", "")
-        template = (getattr(self.window, "output_filename_template", "") or "").strip()
+        method_id = fusion_method if fusion_method is not None else w.current_fusion_method()
+        params_getter = getattr(w, "fusion_parameters_for", None)
+        fusion_params = params_getter(method_id) if callable(params_getter) and method_id and method_id != "none" else {}
+        from core.filename_template import apply_output_naming, build_default_output_filename, build_template_context
+        default_name = build_default_output_filename(now, f_tag, a_tag, method_id=method_id, fusion_params=fusion_params)
+        prefix = getattr(w, "output_name_prefix", "")
+        template = (getattr(w, "output_filename_template", "") or "").strip()
         if not template:
             from utils.export_paths import prefix_output_name
             return prefix_output_name(prefix, default_name)
 
-        from core.filename_template import apply_output_naming, build_template_context
-        w = self.window
-        method_id = fusion_method if fusion_method is not None else w.current_fusion_method()
-        params_getter = getattr(w, "fusion_parameters_for", None)
-        fusion_params = params_getter(method_id) if callable(params_getter) and method_id and method_id != "none" else {}
         filenames = (context or {}).get("source_files")
         if filenames is None:
             filenames = getattr(w, "image_filenames", None) or getattr(w, "image_source_paths", None) or ()
@@ -857,7 +855,7 @@ class ExportManager:
             title=trans.t("contrast_map_title"), default_name=default_stem + ".png",
             filters=";;".join(formats), extra_sources=extra_sources,
             resolve_path=resolve_path,
-            writer=lambda p, opts: export_contrast_map(p, resolve_frame(target_image), bit_depth=opts[0], colormap=opts[1]),
+            writer=lambda p, opts: export_contrast_map(p, _resolve_lazy("resolve_frame")(target_image), bit_depth=opts[0], colormap=opts[1]),
             remember_mode="before",
         )
 
@@ -968,7 +966,7 @@ class ExportManager:
         if metadata is None and result_to_save is window.fusion_result:
             metadata = (getattr(getattr(window, "render_manager", None), "_render_context", None) or {}).get("linear_dng_metadata")
 
-        cfg = scalebar.export_cfg(window, target="output", record=record)
+        cfg = _resolve_lazy("scalebar").export_cfg(window, target="output", record=record)
         from utils import watermark
         wm_cfg = watermark.export_cfg(window, target="output", record=record)
         default_filename = default_filename or self.generate_default_filename()
@@ -1008,35 +1006,34 @@ class ExportManager:
             profile = getattr(render_context, "icc_profile", b"") if render_context is not None else b""
             float32_tiff = selected_filter == tiff32_filter
             wm_exif_meta = watermark.context_exif_meta(window, target="output", record=record) if wm_cfg else None
+            progress = PixelProgress()
 
             def write_result():
-                image, icc = resolve_frame(result_to_save), profile
+                image, icc = _resolve_lazy("resolve_frame")(result_to_save), profile
+                _resolve_lazy("_export_guards").admit_export_pipeline(image, has_scalebar=not baked, has_labels=not baked, has_linear_meta=metadata is not None)
                 if metadata is not None:
                     from utils.image_utils import srgb_icc_profile
                     from utils.linear_dng import develop_linear
-                    image, icc = develop_linear(image, metadata), srgb_icc_profile()
+                    image, icc = develop_linear(image, metadata, should_cancel=lambda: progress.cancelled), srgb_icc_profile()
                 ext = os.path.splitext(file_path)[1].lower()
                 if image.ndim == 3 and image.shape[2] == 4 and ext != ".png":
                     raise ValueError(trans.t("transparent_desktop_unsupported").format(path=file_path))
                 if not baked:
-                    image = scalebar.burn(
+                    image = _resolve_lazy("scalebar").burn(
                         labels.prepare_bgr_image("output", image, 0, output_id=record.output_id if record else None),
                         cfg, strict=True,
                     )
                 if wm_cfg:
                     image = watermark.burn(image, wm_cfg, exif_meta=wm_exif_meta, value=1)
-                if float32_tiff and ext in (".tif", ".tiff"):
-                    from utils.image_utils import to_normalized_float32
-                    image = to_normalized_float32(image)
                 with log_operation("export_image_write", path=file_path, extension=ext, shape=image.shape, dtype=str(image.dtype)) as op:
-                    written = imwrite_auto(file_path, image, get_imwrite_params(ext), exif=source_exif, icc_profile=icc, strip_exif=strip_exif)
+                    written = imwrite_auto(file_path, image, get_imwrite_params(ext), exif=source_exif, icc_profile=icc, strip_exif=strip_exif, should_cancel=lambda: progress.cancelled, float32_output=float32_tiff and ext in (".tif", ".tiff"))
                     if not written:
                         op.fail()
                     return written
 
             self._safe_export_path(file_path, record.source_paths if record is not None else ())
             started = monotonic()
-            if run_pixel_worker(window, trans.t("action_save"), write_result):
+            if run_pixel_worker(window, trans.t("action_save"), write_result, progress=progress, cancellable=True):
                 _record_telemetry("export_image", "success", frames=[result_to_save])
                 from utils.output_share import notify_saved_path
                 notify_saved_path(window, file_path, elapsed_ms=_elapsed_ms(started))
@@ -1048,6 +1045,7 @@ class ExportManager:
                 )
         except Exception as exc:
             _record_telemetry("export_image", "failed", error_code=exc)
+            import cv2
             from utils.logging_setup import get_logger
             get_logger(__name__).exception(
                 "Image export metadata error: %s" if isinstance(exc, ImageWriteError) else "Image export failed: %s", file_path,
@@ -1086,7 +1084,7 @@ class ExportManager:
             export_record.watermark_initialized = True
         window.output_manager.start_linear_dng_export(
             export_record, record, file_path, labels,
-            px_size_um=(None if record is not None else scalebar.effective_px_um(window)),
+            px_size_um=(None if record is not None else _resolve_lazy("scalebar").effective_px_um(window)),
         )
 
     def save_aligned_frames_as(self, frames, filenames, label: str = "", *, destination=None,
@@ -1146,7 +1144,7 @@ class ExportManager:
                     return None
                 raise ValueError(message)
             labels = labels.snapshot(frame_ids_override={"registered": identities})
-        cfg = scalebar.export_cfg(window, target=target, record=record) if annotate else None
+        cfg = _resolve_lazy("scalebar").export_cfg(window, target=target, record=record) if annotate else None
         from utils import watermark
         wm_cfg = None if getattr(record, "watermark_baked", False) else watermark.export_cfg(
             window, target="source" if target == "input" else target, record=record
@@ -1208,7 +1206,7 @@ class ExportManager:
                             should_cancel=should_cancel, preserve_writer_permissions=True,
                         )
                     else:
-                        image = _read_image_any(frame) if baked else resolve_frame(frame, should_cancel=should_cancel)
+                        image = _read_image_any(frame) if baked else _resolve_lazy("resolve_frame")(frame, should_cancel=should_cancel)
                         if image is None:
                             raise OSError(f"Cannot read {frame}")
                         if metadata is not None and not baked:
@@ -1217,7 +1215,7 @@ class ExportManager:
                         if image.ndim == 3 and image.shape[2] == 4 and extension != "png":
                             raise ValueError(trans.t("transparent_desktop_unsupported").format(path=path))
                         if labels is not None:
-                            image = scalebar.burn(labels.prepare_bgr_image(target, image, index), cfg, strict=True)
+                            image = _resolve_lazy("scalebar").burn(labels.prepare_bgr_image(target, image, index), cfg, strict=True)
                         if wm_cfg:
                             wm_meta = watermark.context_exif_meta(
                                 window, target="source" if target == "input" else target, record=record, frame_index=index,
@@ -1529,10 +1527,8 @@ class ExportManager:
         if checked_indices == ():
             show_warning_box(window, trans.t("action_save_multipage_tiff"), trans.t("video_export_no_frames"))
             return
-        default_name = (
-            self.generate_default_filename() if label_target == "registered"
-            else self._input_stack_filename(images, checked_indices)
-        ) + ".tif"
+        default_name = (self.generate_default_filename() if label_target == "registered"
+                        else self._input_stack_filename(images, checked_indices)) + ".tif"
         if checked_indices is not None:
             images = tuple(images[i] for i in checked_indices)
         labels, cfg, wm_cfg, wm_context = _stack_export_annotations(window, label_target, record, checked_indices)
@@ -1547,9 +1543,10 @@ class ExportManager:
             file_path = os.path.splitext(file_path)[0] + ".tif"
         remember_image_save(file_path)
 
+        from utils.frame_pixels import PixelProgress, invoke_pixel_worker
+        progress = PixelProgress() if len(images) > 1 else None
         try:
             self._safe_export_path(file_path, record.source_paths if record is not None else ())
-            from utils.frame_pixels import PixelProgress, invoke_pixel_worker
             from utils.image_utils import srgb_icc_profile
             frame_exif, frame_icc, source_exif = _stack_frame_metadata(window, record, label_target, source_count)
             profile = (
@@ -1562,7 +1559,6 @@ class ExportManager:
                 for idx in (range(source_count) if checked_indices is None else checked_indices)
             )
             strip_exif = bool(getattr(window, "strip_exif_on_export", False))
-            progress = PixelProgress() if len(images) > 1 else None
             started = monotonic()
             saved = invoke_pixel_worker(
                 run_pixel_worker, window, trans.t("action_save_multipage_tiff"),
@@ -1570,8 +1566,9 @@ class ExportManager:
                     file_path, images, labels, label_target, cfg, metadata,
                     watermark_cfg=wm_cfg, progress=progress, page_metadata=page_metadata,
                     watermark_context=wm_context, strip_exif=strip_exif,
+                    should_cancel=(lambda: progress.cancelled) if progress is not None else None,
                 ),
-                progress=progress,
+                progress=progress, cancellable=len(images) > 1,
             )
             if _window_unavailable(window):
                 return
@@ -1586,6 +1583,10 @@ class ExportManager:
                 _record_telemetry("export_layered_tiff", "failed", frames=images, error_code="io_error")
                 show_error_box(window, trans.t("msg_save_failed_title"), trans.t("msg_save_failed_text"), trans.t("msg_save_failed_info_write"))
         except Exception as exc:
+            if progress is not None and progress.cancelled:
+                _record_telemetry("export_layered_tiff", "cancelled", frames=images)
+                window.statusBar().showMessage(trans.t("compare_cancelled"), 8000)
+                return
             _record_telemetry("export_layered_tiff", "failed", frames=images, error_code=exc)
             if not _window_unavailable(window):
                 show_error_box(window, trans.t("msg_error"), trans.t("msg_save_failed_text"), image_write_error_text(exc))
@@ -1643,12 +1644,9 @@ class ExportManager:
         if not file_path:
             return
 
-        self._start_pixel_progress(
-            "html_anim_progress_dialog", "action_export_html_animation", "html_anim_exporting", self._cancel_html_animation,
-        )
-        self.html_anim_worker = HtmlAnimationWorker(
-            file_path, frames, names, fused_img if options.include_fused_frame else None, options, linear_dng_metadata=metadata,
-        )
+        self._start_pixel_progress("html_anim_progress_dialog", "action_export_html_animation", "html_anim_exporting", self._cancel_html_animation)
+        self.html_anim_worker = HtmlAnimationWorker(file_path, frames, names, fused_img if options.include_fused_frame else None, options, linear_dng_metadata=metadata)
+        self.html_anim_worker.progress.connect(lambda d, t: (dlg := self.html_anim_progress_dialog) is not None and is_qobject_alive(dlg) and dlg.set_progress(d, t))
         self.html_anim_worker.completed.connect(self._on_html_animation_saved)
         self.html_anim_worker.finished.connect(self._html_animation_thread_finished)
         self._html_export_started_at = monotonic()
@@ -1694,7 +1692,7 @@ def _stack_export_annotations(window, target, record, checked_indices=None):
 
     annotation_target = "source" if target == "input" else target
     baked = bool(record and record.annotations_baked)
-    scale = None if baked else scalebar.export_cfg(window, target=annotation_target, record=record)
+    scale = None if baked else _resolve_lazy("scalebar").export_cfg(window, target=annotation_target, record=record)
     wm_cfg = watermark.export_cfg(window, target=annotation_target, record=record)
     dynamic_watermark = wm_cfg and watermark.has_exif_macros(wm_cfg["text"])
     snapshot = window.label_manager.snapshot() if not baked or dynamic_watermark else None
@@ -1756,10 +1754,11 @@ def _stack_frame_metadata(window, record, target, count):
 
 
 def _write_lazy_multipage_tiff(path, frames, labels, target, cfg, metadata=None, profile=b"",
-                               watermark_cfg=None, progress=None, *, page_metadata=None,
+                               watermark_cfg=None, progress=None, should_cancel=None, *, page_metadata=None,
                                strip_exif=False, watermark_context=None,
                                compression: int = _TIFF_COMPRESSION_NONE):
     """Resolve one source at a time; the unified TIFF writer converts bands."""
+    import cv2
     from core.image_loader import _has_transparency
 
     page_specs = None
@@ -1777,14 +1776,14 @@ def _write_lazy_multipage_tiff(path, frames, labels, target, cfg, metadata=None,
 
     def pages():
         for index, frame in enumerate(frames):
-            image = resolve_frame(frame)
+            image = _resolve_lazy("resolve_frame")(frame, should_cancel=should_cancel)
             if metadata is not None:
                 from utils.linear_dng import develop_linear
                 image = develop_linear(image, metadata)
             if _has_transparency(image):
                 raise ValueError(trans.t("transparent_desktop_unsupported").format(path=path))
             if labels is not None:
-                image = scalebar.burn(labels.prepare_bgr_image(target, image, index), cfg, strict=True)
+                image = _resolve_lazy("scalebar").burn(labels.prepare_bgr_image(target, image, index), cfg, strict=True)
             if watermark_cfg:
                 from utils import watermark
                 exif, value = watermark_context(index) if watermark_context else (None, None)
@@ -1797,12 +1796,13 @@ def _write_lazy_multipage_tiff(path, frames, labels, target, cfg, metadata=None,
     return imwrite_auto(
         path, pages=pages(), params=[cv2.IMWRITE_TIFF_COMPRESSION, compression],
         exif=b"", icc_profile=profile, page_specs=page_specs,
-        page_metadata=page_metadata, strip_exif=strip_exif,
+        page_metadata=page_metadata, strip_exif=strip_exif, should_cancel=should_cancel,
     )
 
 
 def _read_image_any(path: str):
     """Read an image from a Unicode path (cv2.imread cannot on Windows)."""
+    import cv2
     import numpy as _np
     try:
         data = _np.fromfile(path, dtype=_np.uint8)

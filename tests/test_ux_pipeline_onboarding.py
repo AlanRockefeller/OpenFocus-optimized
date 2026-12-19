@@ -18,32 +18,34 @@ def test_openfocus_a_hides_noop_smoothing_while_preserving_value(qapp):
 
     panel = AlgorithmParameterPanel()
     try:
+        # OpenFocus A smooths its response now, so the basic panel exposes smoothing.
         panel.set_parameters(get_fusion("openfocus_a").parameters, {"radius": 10, "smoothing": 6.0})
         assert "radius" in panel.editors
-        assert "smoothing" not in panel.editors
+        assert "smoothing" in panel.editors
         assert panel.values() == {"radius": 10, "smoothing": 6.0}
 
-        # OpenFocus B still exposes smoothing because it uses it.
+        # OpenFocus B keeps feather out of the basic panel but preserves its value.
         panel.set_parameters(get_fusion("openfocus_b").parameters, {"radius": 8, "smoothing": 5.0, "feather": 2})
         assert "smoothing" in panel.editors
-        assert panel.values()["smoothing"] == 5.0
+        assert "feather" not in panel.editors
+        assert panel.values() == {"radius": 8, "smoothing": 5.0, "feather": 2}
     finally:
         panel.deleteLater()
         qapp.processEvents()
 
 
-def test_registration_help_dialog_marks_archived_methods(qapp):
+def test_registration_context_help_marks_archived_methods(qapp):
     from core.algorithms import registration_algorithms
-    from dialogs.help import RegistrationHelpDialog
     from locales import trans
+    from ui.context_help import IllustratedHelpDialog
 
-    dialog = RegistrationHelpDialog()
+    dialog = IllustratedHelpDialog("registration")
     try:
         lines = {line.strip() for line in dialog.text_browser.document().toPlainText().splitlines()}
         archived = trans.t("legacy_label")
         for spec in registration_algorithms():
             name = trans.t(spec.label_key)
-            if spec.id in ('homography', 'openfocus', 'both'):
+            if spec.id in ('homography', 'both'):
                 assert f"{name} ({archived})" in lines
             else:
                 assert name in lines
@@ -71,14 +73,13 @@ def test_advanced_settings_gates_openfocus_registration_and_clarifies_tiles(qapp
 
     dialog = AdvancedSettingsDialog(host)
     try:
-        assert trans.t("legacy_label") in dialog.registration_options_disclosure.text()
-        assert not dialog.registration_options_disclosure.isEnabled()
-        assert not dialog.openfocus_registration_panel.isEnabled()
-        assert dialog.registration_options_disclosure.toolTip() == trans.t("legacy_alignment_locked_hint")
+        assert trans.t("legacy_label") not in dialog.registration_options_disclosure.text()
+        assert dialog.registration_options_disclosure.isEnabled()
+        assert dialog.openfocus_registration_panel.isEnabled()
+        assert dialog.registration_options_disclosure.toolTip() == ""
         assert not dialog.manual_tile_scope_note.isHidden()
 
         dialog.chk_experimental_features.setChecked(True)
-        assert not dialog.registration_options_disclosure.isEnabled()
         dialog.chk_legacy_features.setChecked(True)
         assert dialog.registration_options_disclosure.isEnabled()
         assert dialog.openfocus_registration_panel.isEnabled()
@@ -87,15 +88,14 @@ def test_advanced_settings_gates_openfocus_registration_and_clarifies_tiles(qapp
         dialog.registration_options_disclosure.setChecked(True)
         assert dialog.registration_options_disclosure.isChecked()
         dialog.openfocus_registration_panel.editors['max_shift_x_ratio'].setValue(.2)
-        dialog.openfocus_registration_panel.editors['rotation'].lineEdit().setText('')
         dialog.chk_legacy_features.setChecked(False)
-        assert not dialog.registration_options_disclosure.isChecked()
-        assert not dialog.registration_options_disclosure.isEnabled()
+        assert dialog.registration_options_disclosure.isChecked()
+        assert dialog.registration_options_disclosure.isEnabled()
         dialog.chk_restore.setChecked(True)
         dialog._apply()
         assert dialog.result() == QDialog.DialogCode.Accepted
         assert host.restore_last_stack
-        assert not hasattr(host, '_registration_parameters_by_method')
+        assert host._registration_parameters_by_method['openfocus']['max_shift_x_ratio'] == pytest.approx(.2)
     finally:
         dialog.reject()
         dialog.deleteLater()

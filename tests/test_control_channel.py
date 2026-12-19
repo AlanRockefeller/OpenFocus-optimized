@@ -637,9 +637,14 @@ def test_render_all_names_outputs_after_the_method_used(server, stack_frames, mo
     assert wait_until(lambda: window.btn_render.isEnabled(), timeout=75)
     outputs = call(server, 'output.list')['result']['records']
     assert len(outputs) == 2
-    for output, tag in zip(outputs, ('OpenFocusB', 'OpenFocusA')):
+    from core.filename_template import format_fusion_params_tag
+    for output, method, tag in zip(outputs, ('openfocus_b', 'openfocus_a'), ('OpenFocusB', 'OpenFocusA')):
         name = output['label']
-        assert re.fullmatch(rf'Trial_OpenFocus_\d{{8}}_\d{{6}}_{tag}_NoAlign', name)
+        params_tag = format_fusion_params_tag(method, window.fusion_parameters_for(method))
+        stem = rf'Trial_\d{{8}}_\d{{6}}_{tag}'
+        if params_tag:
+            stem += '_' + re.escape(params_tag)
+        assert re.fullmatch(stem, name)
         assert window.output_list.item(output['index']).text() == name
         call(server, 'output.select', index=output['index'])
         _, filename = window.export_manager.selected_output()
@@ -709,7 +714,7 @@ def test_settings_tab_inventory_and_navigation(server):
             assert controls[control_id]["value"] == initial_options[option]
             assert not controls[control_id]["visible"]
 
-        page_controls = ("chk_experimental_features", "sensor_cleanup_disclosure",
+        page_controls = ("chk_experimental_features", "manual_tile_disclosure",
                          "registration_options_disclosure", "chk_include_beta",
                          "edit_developer_key")
         for index in (1, 2, 3, 4, 0):
@@ -743,7 +748,6 @@ def test_settings_tab_inventory_and_navigation(server):
 
 
 @pytest.mark.parametrize("index,disclosure,panel", [
-    (1, "sensor_cleanup_disclosure", {"class": "SensorCleanupControls"}),
     (2, "registration_options_disclosure", {"control_id": "openfocus_registration_panel"}),
 ])
 def test_settings_disclosures_via_control(server, index, disclosure, panel):
@@ -1681,8 +1685,8 @@ def test_wipe_clears_after_deleting_last_fusion_result(control_window, monkeypat
 
 
 def test_dialog_accept_reports_pending_mask_inspection(server):
-    assert call(server, "dialog.open", name="settings")["ok"]
-    dialog = server._dialogs["settings"]
+    assert call(server, "dialog.open", name="render_settings")["ok"]
+    dialog = server._dialogs["render_settings"]
     dialog.sensor_cleanup._pending = True
     try:
         result = call(server, "dialog.accept")
@@ -2220,6 +2224,7 @@ def test_render_start_reports_sensor_cleanup_validation(server, control_window, 
     control_window.image_filenames = ['a.tif', 'b.tif']
     control_window.excluded_frames = set()
     control_window.sensor_denoise = True
+    control_window.defect_mask_path = 'mask.png'
     control_window.roi_mode_active = roi
     control_window.roi_aligned_images = frames if roi else []
     control_window.source_transforms = [] if roi else [{'operation': 'flat_field'}]
@@ -2889,12 +2894,11 @@ def test_dng_socket_export_waits_for_writer_and_preserves_reply_order(
     entered, release_box = threading.Event(), []
     real_write = linear_dng.write_linear_dng
 
-    def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None, exif=b""):
+    def delayed_write(*args, **kwargs):
         entered.set()
         if not release_box[0].wait(10):
             raise TimeoutError('test did not release writer')
-        return real_write(path, pixels, profile, should_cancel=should_cancel,
-                          px_size_um=px_size_um)
+        return real_write(*args, **kwargs)
 
     with _dng_socket_export_env(server, control_window, monkeypatch, image, delayed_write) as (record, socket, release):
         release_box.append(release)
@@ -2931,7 +2935,7 @@ def test_dng_socket_disconnect_cancels_without_overwriting_target(
     image = np.zeros((8, 8, 3), np.uint16)
     entered, cancelled, release_box = threading.Event(), threading.Event(), []
 
-    def delayed_write(path, pixels, profile, *, should_cancel=None, px_size_um=None, exif=b""):
+    def delayed_write(path, _pixels, _profile, *, should_cancel, **_kwargs):
         entered.set()
         if not release_box[0].wait(10):
             raise TimeoutError('test did not release writer')
@@ -3006,7 +3010,7 @@ def test_control_channel_guards_experimental_fusion_and_archived_alignment(serve
             assert control_window.current_fusion_method() == before
         else:
             assert reply['result']['id'] == spec.id
-    for method in ('homography', 'openfocus', 'both'):
+    for method in ('homography', 'both'):
         response = call(server, 'align.set', id=method)
         assert response['error']['code'] == 'invalid_argument'
         assert response['error']['message'] == trans.t('legacy_alignment_locked_hint')

@@ -8,12 +8,19 @@ namespace simd {
 
 bool use_avx2();
 bool use_avx2_fma();
+// True when any row-kernel backend can run: AVX2 on x86-64, NEON on ARM64.
+bool use_simd();
 void set_force_scalar(bool force);
+// Raw view of the set_force_scalar flag for the NEON and AVX-512 probes.
+bool is_force_scalar();
 std::string simd_info();
 
 void lanczos4_interior_c3_u16_avx2(const uint16_t* src, int64_t sstep, const int16_t* xy,
                                    const uint16_t* phase, const float* wtab, const int* idx, int n,
                                    uint16_t* out);
+void lanczos4_interior_c3_u8_avx2(const uint8_t* src, int64_t sstep, const int16_t* xy,
+                                   const uint16_t* phase, const int16_t* wtab, const int* idx, int n,
+                                   uint8_t* out);
 void lanczos4_block_positions_avx2(const double* m, int64_t x, int64_t y, int bw, int16_t* xy,
                                    uint16_t* phase);
 bool lanczos4_strips_c3_u16_avx2(const uint16_t* src, int64_t sstep, const int16_t* xy,
@@ -314,6 +321,18 @@ void align_score_grid_4d_packed_avx2(
     int64_t k_start, int64_t k_stop,
     int64_t* out_best_k, float* out_best_sc, int64_t slot);
 
+void align_score_grid_4d_parallel_avx2(
+    const uint16_t* rb, int64_t ref_sy,
+    const uint16_t* bb, int64_t b_sy, int64_t h, int64_t w,
+    const float* xs, int64_t nxx, const float* ys, int64_t nyy,
+    float tx0, float ty0,
+    const float* cx_tab, const float* cy_tab,
+    const float* p08b, int64_t p08_sy, int64_t p08_sx,
+    const float* p18b, int64_t p18_sy, int64_t p18_sx,
+    int64_t n0, int64_t n1, int64_t n2, int64_t n3,
+    int64_t k_start, int64_t k_stop, int num_threads,
+    int64_t* out_best_k, float* out_best_sc);
+
 void resample_u16_vert_acc_row_avx2_fma(
     const uint16_t* sline, float* row_buf, int64_t sw, float wval);
 
@@ -377,5 +396,283 @@ void ecc_ic_pass_all_in_row_p8_avx2(
     double u0, double inv_s, double v,
     double& rs_iw, double& rs_iw2, double& rs_tiw, double* raw_g);
 
+// AVX-512 runtime dispatch ---------------------------------------------------
+//
+// simd_avx512.cpp provides 512-bit versions of only the row kernels where the
+// measured Zen 4 result is a net win: the horizontal upsample (1c and 3c) and
+// the u8 output quantization. The downsample rows and the f32 output row stay
+// on AVX2 because 512-bit code is neutral or slower there. The inline
+// dispatchers below redirect those three entry points when the CPU supports
+// AVX-512F/BW/VL at runtime; otherwise the AVX2 code runs unchanged.
+// OPENFOCUS_SIMD_IMPL_TU is defined for the SIMD implementation files, whose
+// own definitions keep the AVX2 names and therefore skip the redirection.
+bool use_avx512();
+
+void pyr_up_horiz_1c_row_avx512(
+    const float* sr, float* dr, int64_t ix_start, int64_t pair_stop,
+    float e0, float e1, float e2, float e3);
+
+void pyr_up_horiz_3c_row_avx512(
+    const float* sr, float* dr, int64_t ix_start, int64_t pair_stop,
+    float e0, float e1, float e2, float e3);
+
+void pyr_output_f32_to_u8_row_avx512(const float* sr, uint8_t* dr, int64_t elems);
+
+// ARM64 NEON runtime dispatch -----------------------------------------------
+//
+// simd_neon.cpp provides NEON versions of the row kernels the call sites gate
+// behind use_simd(): the pyramid up/down sample rows, the output conversion
+// rows and the two float quantizers. On x86-64 the file compiles to forwarding
+// stubs and use_neon() is false, so the dispatchers pick AVX-512 first and
+// fall through to AVX2 exactly as before. The dispatchers are also active on
+// ARM64: there use_avx512() is false and use_neon() decides between the NEON
+// kernels and the scalar-guarded AVX2 names.
+bool use_neon();
+
+void pyr_up_horiz_1c_row_neon(
+    const float* sr, float* dr, int64_t ix_start, int64_t pair_stop,
+    float e0, float e1, float e2, float e3);
+
+void pyr_up_horiz_3c_row_neon(
+    const float* sr, float* dr, int64_t ix_start, int64_t pair_stop,
+    float e0, float e1, float e2, float e3);
+
+void pyr_output_f32_to_u8_row_neon(const float* sr, uint8_t* dr, int64_t elems);
+
+void pyr_output_f32_to_f32_row_neon(const float* sr, float* dr, int64_t elems);
+
+void pyr_down_horiz_f32_3c_row_neon(
+    const float* sr, float* h_row, int64_t ix_stop, float d0, float d1);
+
+void quantize_f32_to_u16_row_neon(
+    const float* sr, uint16_t* dr, int64_t elems, float scale_f32);
+
+void quantize_f32_to_u8_row_neon(const float* sr, uint8_t* dr, int64_t elems);
+
+void pyr_down_vertical_row_f32_neon(
+    const float* p0, const float* p1, const float* p2, const float* p3,
+    float* dst, int64_t elems, float d0, float d1);
+
+void pyr_reconstruct_row_f32_neon(
+    const float* hr0, const float* hr1, const float* hr2, const float* hr3, const float* hr4,
+    float* tr, int64_t elems,
+    float w0, float w1, float w2, float w3, float w4, float point_one);
+
+bool pyr_any_gt_u16_neon(const uint16_t* wr, const uint16_t* br, int64_t width);
+
+void pyr_merge_f32_3c_row_neon(
+    const uint16_t* wr, uint16_t* br, uint16_t* win_row,
+    const float* dr, float* ar, int64_t width, uint16_t index);
+
+uint64_t sum_u8_row_neon(const uint8_t* p, int64_t n);
+uint64_t sum_u16_row_neon(const uint16_t* p, int64_t n);
+
+void exposure_gain_f32_row_neon(
+    const float* sr, float* dr, int64_t elems, float gain, float limit);
+
+void exposure_gain_u8_row_neon(
+    const uint8_t* sr, uint8_t* dr, int64_t elems, float gain, float limit);
+
+void exposure_gain_u16_row_neon(
+    const uint16_t* sr, uint16_t* dr, int64_t elems, float gain, float limit);
+
+void align_gray16_rgb_row_neon(
+    const void* src, bool is_u8, uint16_t* dst, int64_t w, int64_t src_px_stride);
+
+void align_fast_downsize_u16_row_neon(
+    const uint16_t* r0, const uint16_t* r1, uint16_t* dst, int64_t ow, int64_t w);
+
+#if !defined(OPENFOCUS_SIMD_IMPL_TU)
+inline void pyr_up_horiz_1c_row_dispatch(
+    const float* sr, float* dr, int64_t ix_start, int64_t pair_stop,
+    float e0, float e1, float e2, float e3
+) {
+    if (use_avx512()) {
+        pyr_up_horiz_1c_row_avx512(sr, dr, ix_start, pair_stop, e0, e1, e2, e3);
+    } else if (use_neon()) {
+        pyr_up_horiz_1c_row_neon(sr, dr, ix_start, pair_stop, e0, e1, e2, e3);
+    } else {
+        pyr_up_horiz_1c_row_avx2(sr, dr, ix_start, pair_stop, e0, e1, e2, e3);
+    }
+}
+
+inline void pyr_up_horiz_3c_row_dispatch(
+    const float* sr, float* dr, int64_t ix_start, int64_t pair_stop,
+    float e0, float e1, float e2, float e3
+) {
+    if (use_avx512()) {
+        pyr_up_horiz_3c_row_avx512(sr, dr, ix_start, pair_stop, e0, e1, e2, e3);
+    } else if (use_neon()) {
+        pyr_up_horiz_3c_row_neon(sr, dr, ix_start, pair_stop, e0, e1, e2, e3);
+    } else {
+        pyr_up_horiz_3c_row_avx2(sr, dr, ix_start, pair_stop, e0, e1, e2, e3);
+    }
+}
+
+inline void pyr_output_f32_to_u8_row_dispatch(const float* sr, uint8_t* dr, int64_t elems) {
+    if (use_avx512()) {
+        pyr_output_f32_to_u8_row_avx512(sr, dr, elems);
+    } else if (use_neon()) {
+        pyr_output_f32_to_u8_row_neon(sr, dr, elems);
+    } else {
+        pyr_output_f32_to_u8_row_avx2(sr, dr, elems);
+    }
+}
+
+// The f32 output row, the downsample row and the two quantizers have no
+// AVX-512 kernels, so their dispatchers only choose between NEON and AVX2.
+inline void pyr_output_f32_to_f32_row_dispatch(const float* sr, float* dr, int64_t elems) {
+    if (use_neon()) {
+        pyr_output_f32_to_f32_row_neon(sr, dr, elems);
+    } else {
+        pyr_output_f32_to_f32_row_avx2(sr, dr, elems);
+    }
+}
+
+inline void pyr_down_horiz_f32_3c_row_dispatch(
+    const float* sr, float* h_row, int64_t ix_stop, float d0, float d1
+) {
+    if (use_neon()) {
+        pyr_down_horiz_f32_3c_row_neon(sr, h_row, ix_stop, d0, d1);
+    } else {
+        pyr_down_horiz_f32_3c_row_avx2(sr, h_row, ix_stop, d0, d1);
+    }
+}
+
+inline void quantize_f32_to_u16_row_dispatch(
+    const float* sr, uint16_t* dr, int64_t elems, float scale_f32
+) {
+    if (use_neon()) {
+        quantize_f32_to_u16_row_neon(sr, dr, elems, scale_f32);
+    } else {
+        quantize_f32_to_u16_row_avx2(sr, dr, elems, scale_f32);
+    }
+}
+
+inline void quantize_f32_to_u8_row_dispatch(const float* sr, uint8_t* dr, int64_t elems) {
+    if (use_neon()) {
+        quantize_f32_to_u8_row_neon(sr, dr, elems);
+    } else {
+        quantize_f32_to_u8_row_avx2(sr, dr, elems);
+    }
+}
+
+inline void pyr_down_vertical_row_f32_dispatch(
+    const float* p0, const float* p1, const float* p2, const float* p3,
+    float* dst, int64_t elems, float d0, float d1
+) {
+    if (use_neon()) {
+        pyr_down_vertical_row_f32_neon(p0, p1, p2, p3, dst, elems, d0, d1);
+    } else {
+        pyr_down_vertical_row_f32_avx2(p0, p1, p2, p3, dst, elems, d0, d1);
+    }
+}
+
+inline void pyr_reconstruct_row_f32_dispatch(
+    const float* hr0, const float* hr1, const float* hr2, const float* hr3, const float* hr4,
+    float* tr, int64_t elems,
+    float w0, float w1, float w2, float w3, float w4, float point_one
+) {
+    if (use_neon()) {
+        pyr_reconstruct_row_f32_neon(hr0, hr1, hr2, hr3, hr4, tr, elems, w0, w1, w2, w3, w4, point_one);
+    } else {
+        pyr_reconstruct_row_f32_avx2(hr0, hr1, hr2, hr3, hr4, tr, elems, w0, w1, w2, w3, w4, point_one);
+    }
+}
+
+inline bool pyr_any_gt_u16_dispatch(const uint16_t* wr, const uint16_t* br, int64_t width) {
+    return use_neon() ? pyr_any_gt_u16_neon(wr, br, width) : pyr_any_gt_u16_avx2(wr, br, width);
+}
+
+inline void pyr_merge_f32_3c_row_dispatch(
+    const uint16_t* wr, uint16_t* br, uint16_t* win_row,
+    const float* dr, float* ar, int64_t width, uint16_t index
+) {
+    if (use_neon()) {
+        pyr_merge_f32_3c_row_neon(wr, br, win_row, dr, ar, width, index);
+    } else {
+        pyr_merge_f32_3c_row_avx2(wr, br, win_row, dr, ar, width, index);
+    }
+}
+
+inline uint64_t sum_u8_row_dispatch(const uint8_t* p, int64_t n) {
+    return use_neon() ? sum_u8_row_neon(p, n) : sum_u8_row_avx2(p, n);
+}
+
+inline uint64_t sum_u16_row_dispatch(const uint16_t* p, int64_t n) {
+    return use_neon() ? sum_u16_row_neon(p, n) : sum_u16_row_avx2(p, n);
+}
+
+inline void exposure_gain_f32_row_dispatch(
+    const float* sr, float* dr, int64_t elems, float gain, float limit
+) {
+    if (use_neon()) {
+        exposure_gain_f32_row_neon(sr, dr, elems, gain, limit);
+    } else {
+        exposure_gain_f32_row_avx2(sr, dr, elems, gain, limit);
+    }
+}
+
+inline void exposure_gain_u8_row_dispatch(
+    const uint8_t* sr, uint8_t* dr, int64_t elems, float gain, float limit
+) {
+    if (use_neon()) {
+        exposure_gain_u8_row_neon(sr, dr, elems, gain, limit);
+    } else {
+        exposure_gain_u8_row_avx2(sr, dr, elems, gain, limit);
+    }
+}
+
+inline void exposure_gain_u16_row_dispatch(
+    const uint16_t* sr, uint16_t* dr, int64_t elems, float gain, float limit
+) {
+    if (use_neon()) {
+        exposure_gain_u16_row_neon(sr, dr, elems, gain, limit);
+    } else {
+        exposure_gain_u16_row_avx2(sr, dr, elems, gain, limit);
+    }
+}
+
+inline void align_gray16_rgb_row_dispatch(
+    const void* src, bool is_u8, uint16_t* dst, int64_t w, int64_t src_px_stride
+) {
+    if (use_neon()) {
+        align_gray16_rgb_row_neon(src, is_u8, dst, w, src_px_stride);
+    } else {
+        align_gray16_rgb_row_avx2(src, is_u8, dst, w, src_px_stride);
+    }
+}
+
+inline void align_fast_downsize_u16_row_dispatch(
+    const uint16_t* r0, const uint16_t* r1, uint16_t* dst, int64_t ow, int64_t w
+) {
+    if (use_neon()) {
+        align_fast_downsize_u16_row_neon(r0, r1, dst, ow, w);
+    } else {
+        align_fast_downsize_u16_row_avx2(r0, r1, dst, ow, w);
+    }
+}
+
+// Redirect call sites to the dispatchers. The SIMD implementation files are
+// compiled with OPENFOCUS_SIMD_IMPL_TU, so their own definitions keep the names.
+#define pyr_up_horiz_1c_row_avx2 pyr_up_horiz_1c_row_dispatch
+#define pyr_up_horiz_3c_row_avx2 pyr_up_horiz_3c_row_dispatch
+#define pyr_output_f32_to_u8_row_avx2 pyr_output_f32_to_u8_row_dispatch
+#define pyr_output_f32_to_f32_row_avx2 pyr_output_f32_to_f32_row_dispatch
+#define pyr_down_horiz_f32_3c_row_avx2 pyr_down_horiz_f32_3c_row_dispatch
+#define quantize_f32_to_u16_row_avx2 quantize_f32_to_u16_row_dispatch
+#define quantize_f32_to_u8_row_avx2 quantize_f32_to_u8_row_dispatch
+#define pyr_down_vertical_row_f32_avx2 pyr_down_vertical_row_f32_dispatch
+#define pyr_reconstruct_row_f32_avx2 pyr_reconstruct_row_f32_dispatch
+#define pyr_any_gt_u16_avx2 pyr_any_gt_u16_dispatch
+#define pyr_merge_f32_3c_row_avx2 pyr_merge_f32_3c_row_dispatch
+#define sum_u8_row_avx2 sum_u8_row_dispatch
+#define sum_u16_row_avx2 sum_u16_row_dispatch
+#define exposure_gain_f32_row_avx2 exposure_gain_f32_row_dispatch
+#define exposure_gain_u8_row_avx2 exposure_gain_u8_row_dispatch
+#define exposure_gain_u16_row_avx2 exposure_gain_u16_row_dispatch
+#define align_gray16_rgb_row_avx2 align_gray16_rgb_row_dispatch
+#define align_fast_downsize_u16_row_avx2 align_fast_downsize_u16_row_dispatch
+#endif
 }
 }

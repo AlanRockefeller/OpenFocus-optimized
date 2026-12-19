@@ -539,8 +539,8 @@ def _patched_render_manager(monkeypatch, window, ai_available=False):
      lambda image: cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)),
     ({'operation': 'flat_field'}, lambda image: image // 2),
 ])
-@pytest.mark.parametrize('mask,denoise', [('mask.png', False), ('', True)])
-def test_sensor_cleanup_rejects_transformed_square_stack(qapp, monkeypatch, history, operation, mask, denoise):
+@pytest.mark.parametrize('mask,denoise,aborted', [('mask.png', False, True), ('', True, False)])
+def test_sensor_cleanup_rejects_transformed_square_stack(qapp, monkeypatch, history, operation, mask, denoise, aborted):
     from controllers import render_manager as render_module
     from locales import trans
 
@@ -554,13 +554,14 @@ def test_sensor_cleanup_rejects_transformed_square_stack(qapp, monkeypatch, hist
     warnings = []
     monkeypatch.setattr(render_module, 'show_warning_box', lambda *args: warnings.append(args))
 
-    assert manager.start_render() == 'sensor_history_unsupported'
-    assert warnings[0][2] == trans.t('sensor_history_unsupported')
-    assert manager.worker is None
-    assert window.btn_render.isEnabled() and window.combo_fusion.isEnabled()
-    window.defect_mask_path = ''
-    window.sensor_denoise = False
-    assert manager.start_render() == 'started'
+    assert manager.start_render() == ('sensor_history_unsupported' if aborted else 'started')
+    if aborted:
+        assert warnings[0][2] == trans.t('sensor_history_unsupported')
+        assert manager.worker is None
+        assert window.btn_render.isEnabled() and window.combo_fusion.isEnabled()
+        window.defect_mask_path = ''
+        window.sensor_denoise = False
+        assert manager.start_render() == 'started'
 
 
 @pytest.mark.parametrize('history,roi', [(['modified pixels'], False), ([], True)])
@@ -574,6 +575,7 @@ def test_sensor_cleanup_rejection_restores_controls(qapp, monkeypatch, history, 
     window.roi_mode_active = roi
     window.roi_aligned_images = frames if roi else []
     window.sensor_denoise = True
+    window.defect_mask_path = 'mask.png'
     manager, _ = _patched_render_manager(monkeypatch, window)
     manager._compare_mode = True
     manager._compare_queue = ['dct']
@@ -1562,7 +1564,7 @@ def _retouch_shutdown_window(monkeypatch, force):
                 protected_records=lambda: (),
             )
             self.render_manager = SimpleNamespace(cancel_pending_start=lambda: None, worker=None)
-            self.usage_analytics = SimpleNamespace(shutdown=lambda: record("shutdown"))
+            self.usage_analytics = SimpleNamespace(shutdown=lambda *_args, **_kwargs: record("shutdown"))
 
         def _confirm_discard_project_changes(self, *_args):
             return record("project")
@@ -2071,7 +2073,6 @@ def test_old_comparison_timer_cannot_cancel_a_restarted_run(qapp, monkeypatch):
 def test_styles_status_bar_buttons_spinbox_padding_and_panel_caption_font(qapp, monkeypatch):
     from ui import styles
     from ui.image_panels import _panel_qss
-    from ui.right_panel import _MethodHelpButton
     from utils.design_tokens import ui_font_sizes
 
     for theme in ("light", "dark", "gray"):
@@ -2085,12 +2086,6 @@ def test_styles_status_bar_buttons_spinbox_padding_and_panel_caption_font(qapp, 
     assert f"font-size: {expected_caption}pt;" in panel_qss
     assert "font-size: 9pt;" not in panel_qss
 
-    help_btn = _MethodHelpButton(None, "help_method_title")
-    try:
-        assert help_btn.objectName() == "helpButton"
-        assert help_btn.styleSheet() == ""
-    finally:
-        help_btn.deleteLater()
 
 
 def test_crop_only_guards_substacks_compare_and_depth_map_in_main_window(qapp, monkeypatch):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +26,10 @@ from core.filename_template import (
     DEFAULT_FILENAME_TEMPLATE,
     TEMPLATE_TOKENS,
     apply_output_naming,
+    build_default_output_filename,
     build_template_context,
+    example_template_context,
+    format_fusion_params_tag,
     format_output_filename,
 )
 from locales import trans
@@ -87,7 +91,7 @@ def test_filename_template_all_tokens():
     rendered = format_output_filename(full_template, ctx)
     assert rendered == (
         "IMG_0001_IMG_0001_IMG_0012_Beetle_Macro_OpenFocusB_ECC_"
-        "12_20261127_091530_4000_3000_8_4"
+        "12_20261127_091530_4000_3000_8_4_R8_S4"
     )
     # Case-insensitive matching
     assert format_output_filename("[folder]-[method]-[frames]", ctx) == "Beetle_Macro-OpenFocusB-12"
@@ -164,10 +168,145 @@ def test_export_manager_uses_template_and_prefix():
     name = mgr.generate_default_filename()
     assert name == "exp1_Mineral_A_OpenFocusB_ECC_4f_80x64"
 
-    # Empty template falls back to legacy default format
+    # Empty template falls back to compact default format
     window.output_filename_template = ""
     legacy = mgr.generate_default_filename()
-    assert legacy.startswith("exp1_OpenFocus_")
+    assert re.fullmatch(r"exp1_\d{8}_\d{6}_OpenFocusB_R5_S3", legacy)
+
+
+def test_format_fusion_params_tag_per_method():
+    assert format_fusion_params_tag("openfocus_a", {"radius": 1, "smoothing": 1}) == "R1_S1"
+    assert format_fusion_params_tag("openfocus_b", {"radius": 8, "smoothing": 4}) == "R8_S4"
+    assert format_fusion_params_tag("openfocus_c", {"smoothing": 4}) == "S4"
+    assert format_fusion_params_tag("guided_filter", {"kernel_size": 31}) == "K31"
+    assert format_fusion_params_tag("gfgfgf", {"kernel_size": 7}) == "K7"
+    assert format_fusion_params_tag("dct", {"kernel_size": 7}) == "K7"
+    assert format_fusion_params_tag("dtcwt", {"N": 4}) == "N4"
+    assert format_fusion_params_tag("stackmffv4", {"mode": "soft"}) == "soft"
+    assert format_fusion_params_tag(
+        "stackmffv3", {"mode": "soft", "inference_scale": "dual"}) == "soft_dual"
+    # single-scale inference is the default and stays out of the tag
+    assert format_fusion_params_tag(
+        "stackmffv3", {"mode": "hard", "inference_scale": "single"}) == "hard"
+
+
+def test_format_fusion_params_tag_omissions_and_formatting():
+    # Methods without parameters (or disabled fusion) yield an empty tag
+    assert format_fusion_params_tag("stackmff", {}) == ""
+    assert format_fusion_params_tag("stackmffv2", {"placeholder": 1, "unused": ""}) == ""
+    assert format_fusion_params_tag("none", {"radius": 8}) == ""
+    assert format_fusion_params_tag(None, {"radius": 8}) == ""
+    assert format_fusion_params_tag("", {"radius": 8}) == ""
+    # Non-mapping or missing params yield an empty tag
+    assert format_fusion_params_tag("openfocus_a", None) == ""
+    assert format_fusion_params_tag("openfocus_a", "radius=8") == ""
+    # Whole floats collapse to integers, fractional values keep precision
+    assert format_fusion_params_tag("openfocus_a", {"radius": 8.0, "smoothing": 4.0}) == "R8_S4"
+    assert format_fusion_params_tag("openfocus_a", {"radius": 8, "smoothing": 4.5}) == "R8_S4.5"
+    # Smoothing takes precedence over kernel_size, radius is always kept
+    assert format_fusion_params_tag("openfocus_b", {"radius": 6, "smoothing": 2, "kernel_size": 9}) == "R6_S2"
+    assert format_fusion_params_tag("guided_filter", {"kernel_size": 31, "levels": 3}) == "K31_N3"
+
+
+def test_default_output_filename_param_tags():
+    now = datetime.datetime(2026, 12, 14, 17, 2, 21)
+    stamp = "20261214_170221"
+    assert build_default_output_filename(
+        now, "OpenFocusA", "OpenFocusAlign",
+        method_id="openfocus_a", fusion_params={"radius": 1, "smoothing": 1}) == \
+        f"{stamp}_OpenFocusA_R1_S1"
+    assert build_default_output_filename(
+        now, "OpenFocusB", "OpenFocusAlign",
+        method_id="openfocus_b", fusion_params={"radius": 8, "smoothing": 4}) == \
+        f"{stamp}_OpenFocusB_R8_S4"
+    assert build_default_output_filename(
+        now, "OpenFocusC", "OpenFocusAlign",
+        method_id="openfocus_c", fusion_params={"smoothing": 4}) == \
+        f"{stamp}_OpenFocusC_S4"
+    assert build_default_output_filename(
+        now, "GuidedFilter", "OpenFocusAlign",
+        method_id="guided_filter", fusion_params={"kernel_size": 31}) == \
+        f"{stamp}_GuidedFilter_K31"
+    assert build_default_output_filename(
+        now, "GFGFGF", "NoAlign",
+        method_id="gfgfgf", fusion_params={"kernel_size": 7}) == \
+        f"{stamp}_GFGFGF_K7"
+    assert build_default_output_filename(
+        now, "DCT", "NoAlign",
+        method_id="dct", fusion_params={"kernel_size": 7}) == \
+        f"{stamp}_DCT_K7"
+    assert build_default_output_filename(
+        now, "DTCWT", "NoAlign",
+        method_id="dtcwt", fusion_params={"N": 4}) == \
+        f"{stamp}_DTCWT_N4"
+    assert build_default_output_filename(
+        now, "StackMFFV4", "OpenFocusAlign",
+        method_id="stackmffv4", fusion_params={"mode": "soft"}) == \
+        f"{stamp}_StackMFFV4_soft"
+    assert build_default_output_filename(
+        now, "StackMFFV3", "OpenFocusAlign",
+        method_id="stackmffv3", fusion_params={"mode": "soft", "inference_scale": "dual"}) == \
+        f"{stamp}_StackMFFV3_soft_dual"
+
+
+def test_default_output_filename_omits_param_segment_cleanly():
+    now = datetime.datetime(2026, 12, 14, 17, 2, 21)
+    assert build_default_output_filename(now, "None", "NoAlign", method_id="none") == \
+        "20261214_170221_None"
+    assert build_default_output_filename(
+        now, "StackMFF", "NoAlign", method_id="stackmff", fusion_params={}) == \
+        "20261214_170221_StackMFF"
+    assert build_default_output_filename(
+        now, "StackMFFV2", "NoAlign", method_id="stackmffv2", fusion_params=None) == \
+        "20261214_170221_StackMFFV2"
+    # No double underscores anywhere in the parameterless default
+    name = build_default_output_filename(now, "None", "NoAlign")
+    assert "__" not in name
+
+
+def test_params_token_resolution():
+    ctx = {"METHOD": "openfocus_b", "ALIGN": "ECC",
+           "fusion_params": {"radius": 8, "smoothing": 4}}
+    assert format_output_filename("[METHOD]_[PARAMS]_[ALIGN]", ctx) == "openfocus_b_R8_S4_ECC"
+    # Explicit PARAMS wins over derived tags
+    ctx_explicit = {"METHOD": "dct", "PARAMS": "custom_tag", "fusion_params": {"kernel_size": 7}}
+    assert format_output_filename("[METHOD]_[PARAMS]", ctx_explicit) == "dct_custom_tag"
+    # Parameterless methods render the token empty without doubling underscores
+    ctx_none = {"METHOD": "None", "fusion_params": {}}
+    assert format_output_filename("OpenFocus_[METHOD]_[PARAMS]_NoAlign", ctx_none) == \
+        "OpenFocus_None_NoAlign"
+    # Legacy preview contexts only carry top-level RADIUS/SMOOTHING tokens
+    assert format_output_filename("[PARAMS]", example_template_context()) == "R8_S4"
+    # The default template resolves cleanly through the full context builder
+    ctx_full = build_template_context(
+        filenames=["A_01.tif"], method="OpenFocusB", align="OpenFocusAlign",
+        fusion_params={"radius": 8, "smoothing": 4},
+        now=datetime.datetime(2026, 12, 14, 17, 2, 21))
+    assert format_output_filename(DEFAULT_FILENAME_TEMPLATE, ctx_full) == \
+        "20261214_170221_OpenFocusB_R8_S4"
+
+
+def test_export_manager_default_filename_includes_param_tags():
+    from controllers.export_manager import ExportManager
+
+    window = SimpleNamespace(
+        current_fusion_method=lambda: "openfocus_b",
+        current_alignment_method=lambda: "ecc",
+        fusion_parameters_for=lambda _m: {"radius": 8, "smoothing": 4},
+        output_name_prefix="",
+        output_filename_template="",
+    )
+    mgr = ExportManager(window)
+    assert re.fullmatch(r"\d{8}_\d{6}_OpenFocusB_R8_S4", mgr.generate_default_filename())
+
+    # Windows without a parameter provider omit the segment cleanly
+    del window.fusion_parameters_for
+    assert re.fullmatch(r"\d{8}_\d{6}_OpenFocusB", mgr.generate_default_filename())
+
+    # Alignment-only exports never carry parameter tags
+    window.current_fusion_method = lambda: "none"
+    window.current_alignment_method = lambda: "none"
+    assert re.fullmatch(r"\d{8}_\d{6}_None", mgr.generate_default_filename())
 
 
 def test_completion_sound_headless_and_force(monkeypatch):
@@ -652,8 +791,12 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
     def validate(paths, **kwargs):
         seen['sources'] = tuple(paths)
 
-    def clean(frame, *, defect_mask_path, sensor_denoise, **kwargs):
+    def clean(frame, *, defect_mask_path, sensor_denoise=False, **kwargs):
         seen['cleanup'] = defect_mask_path, sensor_denoise
+        return frame
+
+    def denoise(frame, **kwargs):
+        seen['post_denoise'] = True
         return frame
 
     class Registration:
@@ -681,6 +824,7 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
     monkeypatch.setattr(sensor_cleanup, 'load_sensor_defect_mask', lambda *a, **kw: 'loaded mask')
     monkeypatch.setattr(sensor_cleanup, 'require_sensor_cleanup_stack', lambda *a, **kw: None)
     monkeypatch.setattr(sensor_cleanup, 'cleanup_sensor_image', clean)
+    monkeypatch.setattr(sensor_cleanup, 'denoise_fused_frame', denoise)
     monkeypatch.setattr(output_sharpen, 'sharpen_output', sharpen)
     monkeypatch.setattr(registration, 'ImageRegistration', Registration)
     monkeypatch.setattr(multi_focus_fusion, 'MultiFocusFusion', Fusion)
@@ -689,7 +833,7 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
         result = _default_render_stack(candidate, engine.config, lambda: False)
         assert Path(result).is_file()
         assert seen['repair'] and seen['sources'] == paths
-        assert seen['cleanup'] == ('loaded mask', True)
+        assert seen['cleanup'] == ('loaded mask', False) and seen.get('post_denoise') is True
         assert seen['strength'] == 30
         assert seen['registration']['parameters'] == {'interpolation': 'linear'}
         assert seen['registration']['downscale_width'] == 512
@@ -1420,7 +1564,7 @@ def test_watch_methods_restore_by_folder_pair(qapp, tmp_path, monkeypatch):
     try:
         assert selected(dialog) == ('dct', 'ecc')  # Legacy settings contained only paths.
         dialog.fusion_combo.setCurrentIndex(dialog.fusion_combo.findData('none'))
-        dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('openfocus'))
+        dialog.align_combo.setCurrentIndex(dialog.align_combo.findData('homography'))
         assert dialog.start_monitoring()
     finally:
         dialog.close()
@@ -1432,19 +1576,19 @@ def test_watch_methods_restore_by_folder_pair(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(watch_folder._qt_widgets.QMessageBox, 'warning', lambda _parent, _title, message: warnings.append(message))
     reopened = watch_folder.WatchFolderDialog(parent)
     try:
-        assert selected(reopened) == ('none', 'openfocus')
+        assert selected(reopened) == ('none', 'homography')
         assert not reopened.align_combo.model().item(reopened.align_combo.currentIndex()).isEnabled()
         assert not reopened.start_monitoring()
         assert warnings == [trans.t('legacy_alignment_locked_hint')]
         reopened.output_dir_edit.setText(str(tmp_path / 'other'))
         assert selected(reopened) == ('dct', 'ecc')
-        assert [reopened.align_combo.itemData(i) for i in range(reopened.align_combo.count())] == ['none', 'ecc']
+        assert [reopened.align_combo.itemData(i) for i in range(reopened.align_combo.count())] == ['none', 'ecc', 'openfocus']
         reopened.output_dir_edit.setText(str(destination / '..' / destination.name))
-        assert selected(reopened) == ('none', 'openfocus')
+        assert selected(reopened) == ('none', 'homography')
         parent.legacy_features = True
         reopened.refresh_alignment_choices()
         assert reopened.start_monitoring()
-        assert (reopened.engine.config.fusion_method, reopened.engine.config.alignment_method) == ('none', 'openfocus')
+        assert (reopened.engine.config.fusion_method, reopened.engine.config.alignment_method) == ('none', 'homography')
     finally:
         reopened.close()
 
@@ -1454,7 +1598,7 @@ def test_watch_methods_restore_by_folder_pair(qapp, tmp_path, monkeypatch):
     store.setValue(WATCH_FOLDER_METHODS_KEY, json.dumps(preferences))
     fallback = watch_folder.WatchFolderDialog(parent)
     try:
-        assert selected(fallback) == ('dct', 'openfocus')
+        assert selected(fallback) == ('dct', 'homography')
         for index in range(MAX_WATCH_FOLDER_PAIRS):
             fallback.output_dir_edit.setText(str(tmp_path / f'destination-{index}'))
             assert fallback.start_monitoring()

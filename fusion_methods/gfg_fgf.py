@@ -1,11 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace as _dc_replace
 from functools import partial
 import os
 
 import cv2
 import numpy as np
 
-from core.frame_storage import capture_scratch, create_frame, run_with_scratch, store_frame
+from core.frame_storage import capture_scratch, create_frame, frame_region, run_with_scratch, store_frame
 from fusion_methods._cpu_common import (
     EMPTY_F32_LUT,
     ROW_PARALLEL_PIXELS as _ROW_PARALLEL_PIXELS,
@@ -25,16 +26,20 @@ from fusion_methods._cpu_common import (
     valid_raw_channels as _valid_raw_channels,
 )
 from fusion_methods.dct import _ensure_color_image
+from fusion_methods.gff import memory_bounded_frame_workers, needs_serial_frames
 from utils.image_utils import fuse_output_dtype
+from utils.logging_setup import get_logger
 
 
 def _load_kernels():
-    """Load cached Numba kernels when the startup compiler budget allows."""
+    """Load cached native kernels when the startup compiler budget allows."""
     from core.resource_policy import ResourceLimitError
     try:
         from fusion_methods import _gfg_kernels
         return _gfg_kernels
-    except (ImportError, ResourceLimitError):
+    except (ImportError, ResourceLimitError) as error:
+        get_logger(__name__).warning('GFG-FGF: native kernels unavailable (%s); '
+                                     'falling back to single-threaded OpenCV bands', error)
         return None
 
 
@@ -173,7 +178,8 @@ def _norm_lut(raw):
 
 def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int = None,
                 min_frame_focus=0.0, should_cancel=None, progress_callback=None,
-                use_gpu: bool = False, device_callback=None, *, _focus_only=False):
+                use_gpu: bool = False, device_callback=None, device_ingest=None, device_epilogue=None,
+                *, _focus_only=False):
     """GFG-FGF focus stack fusion (OpenCL GPU with multi-core streaming CPU fallback)."""
     check_cancel = lambda: _check_cancel_fn(should_cancel)
     check_cancel()
@@ -192,16 +198,20 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
 
     if use_gpu and not _focus_only:
         from fusion_methods._openfocus_gpu_gfg import GpuGfg
+        kw = {'device_ingest': device_ingest} if device_ingest is not None else {}
         result = try_gpu_fuse(GpuGfg, stack_ori, img_resize, kernel_size, min_frame_focus,
                               should_cancel=should_cancel, progress_callback=progress_callback,
-                              device_callback=device_callback)
+                              device_callback=device_callback, **kw)
         if result is not None:
             return result
+    from fusion_methods._gpu_ingest_helper import require_streaming_device_path
+    require_streaming_device_path(device_ingest, False, 'GFG-FGF')
 
     from core.registration import carry_warp_accelerator
     from core.source_frames import process_frame, resolve_frame, without_source_cache_growth
 
     if img_resize is not None and (stack_ori[0].shape[1], stack_ori[0].shape[0]) != img_resize:
+        source_frames = stack_ori
         shape = (img_resize[1], img_resize[0], 3)
         stack_ori = [
             (check_cancel(), process_frame(
@@ -210,6 +220,8 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
             ))[1]
             for img in stack_ori
         ]
+        for pos, (frame, source) in enumerate(zip(stack_ori, source_frames)):
+            stack_ori[pos] = _dc_replace(frame, source=source)
 
     num_imgs = len(stack_ori)
     total_steps = num_imgs if _focus_only else num_imgs * 2
@@ -234,6 +246,9 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
     row_parallel = kernels is not None and pixels >= _ROW_PARALLEL_PIXELS and max_workers > 1
     row_workers = max_workers if row_parallel else 1
     frame_workers = 1 if (row_parallel or pixels >= 4_000_000) else min(max_workers, 8)
+    frame_workers = memory_bounded_frame_workers(stack_ori, pixels, frame_workers)
+    # ``pixels`` is rebound to a borrowed image region below; capture the flag now.
+    stream_serial = needs_serial_frames(stack_ori, pixels)
     prefetch_slots = (compute_prefetch_slots(num_imgs, pixels, 20, max_workers, max_slots=2)
                       if (row_parallel and num_imgs >= 2) else 0)
 
@@ -264,16 +279,17 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
         return res
 
     first_raw = _resolve_raw(0)
-    if first_raw.ndim == 2:
-        channel_idx = 0
-    elif first_raw.ndim == 3 and first_raw.shape[2] >= 3 and first_raw.dtype in (np.uint8, np.uint16):
-        channel_idx = int(np.argmax([int(first_raw[:, :, c].sum(dtype=np.uint64)) for c in range(3)]))
-    elif first_raw.ndim == 3 and first_raw.shape[2] >= 3 and np.issubdtype(first_raw.dtype, np.floating):
-        channel_idx = int(np.argmax([float(first_raw[:, :, c].sum(dtype=np.float64)) for c in range(3)]))
-    else:
-        first_norm = normalized_pixels(_ensure_color_image(first_raw))
-        channel_idx = int(np.argmax(first_norm.sum(axis=(0, 1), dtype=np.float64)))
-        del first_norm
+    with frame_region(first_raw) as pixels:
+        if pixels.ndim == 2:
+            channel_idx = 0
+        elif pixels.ndim == 3 and pixels.shape[2] >= 3 and pixels.dtype in (np.uint8, np.uint16):
+            channel_idx = int(np.argmax([int(pixels[:, :, c].sum(dtype=np.uint64)) for c in range(3)]))
+        elif pixels.ndim == 3 and pixels.shape[2] >= 3 and np.issubdtype(pixels.dtype, np.floating):
+            channel_idx = int(np.argmax([float(pixels[:, :, c].sum(dtype=np.float64)) for c in range(3)]))
+        else:
+            first_norm = normalized_pixels(_ensure_color_image(pixels))
+            channel_idx = int(np.argmax(first_norm.sum(axis=(0, 1), dtype=np.float64)))
+            del first_norm
     del first_raw
 
     strip_pool = ThreadPoolExecutor(max_workers=row_workers) if row_parallel else None
@@ -284,19 +300,25 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
 
         def compute_focus_score(idx):
             check_cancel()
-            gray_img = _extract_channel_from_raw(_resolve_raw(idx), channel_idx)
-            if kernels is not None:
-                return idx, float(kernels.scharr_focus_score_exact(gray_img))
-            gx = cv2.filter2D(gray_img, cv2.CV_32F, kx, borderType=cv2.BORDER_REFLECT)
-            gy = cv2.filter2D(gray_img, cv2.CV_32F, ky, borderType=cv2.BORDER_REFLECT)
-            return idx, np.mean(gx[1:-1, 1:-1] ** 2 + gy[1:-1, 1:-1] ** 2)
+            raw = _resolve_raw(idx)
+            try:
+                with frame_region(raw) as pixels:
+                    gray_img = _extract_channel_from_raw(pixels, channel_idx)
+                    if kernels is not None:
+                        return idx, float(kernels.scharr_focus_score_exact(gray_img))
+                    gx = cv2.filter2D(gray_img, cv2.CV_32F, kx, borderType=cv2.BORDER_REFLECT)
+                    gy = cv2.filter2D(gray_img, cv2.CV_32F, ky, borderType=cv2.BORDER_REFLECT)
+                    return idx, np.mean(gx[1:-1, 1:-1] ** 2 + gy[1:-1, 1:-1] ** 2)
+            finally:
+                del raw
 
         if min_frame_focus > 0:
             if row_parallel:
                 gray_scratch = np.empty((h, w), dtype=np.float32)
                 for idx in range(num_imgs):
                     raw = _resolve_raw(idx)
-                    _extract_channel_from_raw(raw, channel_idx, gray_scratch, strip_pool)
+                    with frame_region(raw) as pixels:
+                        _extract_channel_from_raw(pixels, channel_idx, gray_scratch, strip_pool)
                     del raw
                     if h > 2 and w > 2:
                         step = max(64, (h - 2 + row_workers - 1) // row_workers)
@@ -336,7 +358,8 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
                 progress_callback=progress_callback, progress_offset=0,
                 total_steps=total_steps, total_items=num_imgs,
             ):
-                _extract_channel_from_raw(raw, channel_idx, gray_buf, strip_pool)
+                with frame_region(raw) as pixels:
+                    _extract_channel_from_raw(pixels, channel_idx, gray_buf, strip_pool)
                 del raw
                 fv = first_valid
                 if use_fused_pass2:
@@ -376,7 +399,15 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
                 check_cancel()
                 if scale > 0 and focus_vals[i] < scale * max_focus:
                     return i, None
-                return i, gfg_focus_map(_extract_channel_from_raw(_resolve_raw(i), channel_idx), g_msz, g_gsz, g_eps)
+                raw = _resolve_raw(i)
+                try:
+                    with frame_region(raw) as pixels:
+                        gray_img = _extract_channel_from_raw(pixels, channel_idx)
+                        afm = gfg_focus_map(gray_img, g_msz, g_gsz, g_eps)
+                        del gray_img
+                finally:
+                    del raw
+                return i, afm
 
             with ThreadPoolExecutor(max_workers=frame_workers) as executor:
                 for start in range(0, num_imgs, frame_workers):
@@ -442,7 +473,7 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
             sub_h, sub_w = sub_y1 - sub_y0, sub_x1 - sub_x0
             I_sub, p_sub = np.empty((sub_h, sub_w), dtype=np.float32), np.empty((sub_h, sub_w), dtype=np.float32)
             _dispatch_strips(strip_exec, row_workers, 0, sub_h,
-                             lambda s, e: kernels.area4_channel_and_mask_roi(
+                             lambda s, e, arr=arr, I_sub=I_sub, p_sub=p_sub: kernels.area4_channel_and_mask_roi(
                                  arr, lut, mode, channel_idx, idm_map, i,
                                  sub_y0, sub_x0, sub_h, sub_w, I_sub, p_sub, s, e),
                              check_cancel, min_rows=16)
@@ -454,7 +485,7 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
             out_y0, out_y1 = max(0, smy0 * 4 - 4), min(h, smy1 * 4 + 4)
             out_x0, out_x1 = max(0, smx0 * 4 - 4), min(w, smx1 * 4 + 4)
             _dispatch_strips(strip_exec, row_workers, out_y0, out_y1,
-                             lambda s, e: kernels.upsample4_accum_roi_rows(
+                             lambda s, e, arr=arr, mean_a=mean_a, mean_b=mean_b: kernels.upsample4_accum_roi_rows(
                                  arr, lut, mode, channel_idx, mean_a, mean_b, h_sub, w_sub,
                                  smy0, smy1, smx0, smx1, out_x0, out_x1, imfu_result, sum_fdms, s, e),
                              check_cancel, min_rows=64)
@@ -467,32 +498,56 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
                 progress_callback=progress_callback, progress_offset=num_imgs,
                 total_steps=total_steps, total_items=num_imgs,
             ):
-                _fuse_active_roi_frame(i, raw, strip_pool)
+                with frame_region(raw) as pixels:
+                    _fuse_active_roi_frame(i, pixels, strip_pool)
+                del raw
         else:
-            def compute_fusion_component(i):
-                check_cancel()
-                if not wins[i]:
-                    return None
-                raw = _resolve_raw(i)
-                guide = _extract_channel_from_raw(raw, channel_idx)
-                fdm = _run_guided_filter(guide, (idm_map == i).astype(np.float32), g_gsz, g_eps)
-                del guide
-                return i, raw, fdm
-
-            with ThreadPoolExecutor(max_workers=frame_workers) as executor:
-                for start in range(0, num_imgs, frame_workers):
+            if stream_serial:
+                # Stream one frame at a time so peak RAM stays O(frame), never O(stack).
+                for i in range(num_imgs):
                     check_cancel()
-                    stop = min(num_imgs, start + frame_workers)
-                    active = [i for i in range(start, stop) if wins[i]]
-                    for res in executor.map(partial(run_with_scratch, scratch, compute_fusion_component), active):
-                        check_cancel()
-                        if res is None:
-                            continue
-                        _i, raw, fdm_weight = res
-                        _accumulate_raw(raw, fdm_weight)
-                        del raw, res, fdm_weight
+                    if wins[i]:
+                        raw = _resolve_raw(i)
+                        fdm = None
+                        try:
+                            with frame_region(raw) as pixels:
+                                guide = _extract_channel_from_raw(pixels, channel_idx)
+                                fdm = _run_guided_filter(guide, (idm_map == i).astype(np.float32), g_gsz, g_eps)
+                                del guide
+                                _accumulate_raw(pixels, fdm)
+                        finally:
+                            del raw, fdm
                     if progress_callback is not None:
-                        progress_callback(num_imgs + stop, total_steps)
+                        progress_callback(num_imgs + i + 1, total_steps)
+            else:
+                def compute_fusion_component(i):
+                    check_cancel()
+                    if not wins[i]:
+                        return None
+                    raw = _resolve_raw(i)
+                    with frame_region(raw) as pixels:
+                        guide = _extract_channel_from_raw(pixels, channel_idx)
+                        fdm = _run_guided_filter(guide, (idm_map == i).astype(np.float32), g_gsz, g_eps)
+                        del guide
+                    return i, raw, fdm
+
+                with ThreadPoolExecutor(max_workers=frame_workers) as executor:
+                    for start in range(0, num_imgs, frame_workers):
+                        check_cancel()
+                        stop = min(num_imgs, start + frame_workers)
+                        active = [i for i in range(start, stop) if wins[i]]
+                        for res in executor.map(partial(run_with_scratch, scratch, compute_fusion_component), active):
+                            check_cancel()
+                            if res is None:
+                                continue
+                            _i, raw, fdm_weight = res
+                            try:
+                                with frame_region(raw) as pixels:
+                                    _accumulate_raw(pixels, fdm_weight)
+                            finally:
+                                del raw, res, fdm_weight
+                        if progress_callback is not None:
+                            progress_callback(num_imgs + stop, total_steps)
 
         def _fill_zero_fallback(zero_mask, i, raw):
             image = _ensure_color_image(raw)
@@ -518,15 +573,18 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
                 zero_mask = sum_fdms <= 1e-6
                 for i in np.unique(idm_map[zero_mask]):
                     raw = _resolve_raw(int(i))
-                    if _valid_raw_channels(raw):
-                        mode, arr, lut = _norm_lut(raw)
-                        for row_s in range(0, h, 128):
-                            check_cancel()
-                            kernels.fill_zero_weight_rows(arr, lut, mode, idm_map, sum_fdms, int(i),
-                                                          imfu_result, row_s, min(h, row_s + 128))
-                    else:
-                        _fill_zero_fallback(zero_mask, i, raw)
-                    del raw
+                    try:
+                        with frame_region(raw) as pixels:
+                            if _valid_raw_channels(pixels):
+                                mode, arr, lut = _norm_lut(pixels)
+                                for row_s in range(0, h, 128):
+                                    check_cancel()
+                                    kernels.fill_zero_weight_rows(arr, lut, mode, idm_map, sum_fdms, int(i),
+                                                                  imfu_result, row_s, min(h, row_s + 128))
+                            else:
+                                _fill_zero_fallback(zero_mask, i, pixels)
+                    finally:
+                        del raw
             if row_parallel:
                 _dispatch_strips(strip_pool, row_workers, 0, h,
                                  lambda s, e: kernels.quantize_gfg_rows(imfu_result, out, s, e),
@@ -548,7 +606,12 @@ def gfgfgf_impl(input_source, img_resize=None, kernel_size=7, thread_count: int 
             if not nonzero_mask.all():
                 zero_mask = ~nonzero_mask
                 for i in np.unique(idm_map[zero_mask]):
-                    _fill_zero_fallback(zero_mask, i, _resolve_raw(int(i)))
+                    raw = _resolve_raw(int(i))
+                    try:
+                        with frame_region(raw) as pixels:
+                            _fill_zero_fallback(zero_mask, i, pixels)
+                    finally:
+                        del raw
             for c in range(3):
                 ch_data = imfu_result[:, :, c]
                 for row_s in range(0, h, 128):

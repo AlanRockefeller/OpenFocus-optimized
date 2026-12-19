@@ -266,7 +266,7 @@ def test_depth_open_and_switch_require_explicit_compute(depth_dialog, qapp, monk
             _select(dialog.method_combo, selected)
             from core.algorithms import get_fusion
             assert set(dialog.fusion_parameter_panel.editors) == {
-                spec.key for spec in get_fusion(selected).depth.parameters}
+                spec.key for spec in get_fusion(selected).depth.parameters if spec.key != "feather"}
             item = dialog.method_combo.model().item(dialog.method_combo.currentIndex())
             if item.isEnabled():
                 _idle_actions(dialog)
@@ -380,10 +380,10 @@ def test_openfocus_depth_smoothing_edit_changes_measurement(
     frames = _openfocus_transition_frames()
     # Compile both the guided filter and the estimator's row kernels before
     # the first click starts the bounded wait for the Qt worker to publish.
-    compute_focus_index(frames, method, {control: 0}, thread_count=1)
+    compute_focus_index(frames, method, {control: 1}, thread_count=1)
     dialog, _ = depth_dialog(method, frames)
     editor = dialog.fusion_parameter_panel.editors[control]
-    editor.setValue(0)
+    editor.setValue(1)
     _click_and_finish(qapp, dialog)
     unsmoothed = dialog._index01.copy()
     editor.setValue(8)

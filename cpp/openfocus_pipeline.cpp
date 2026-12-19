@@ -286,7 +286,7 @@ double exposure_mean(const ArrayView& image, int num_threads, Convert convert, F
     const bool packed_color = channels == 3 && image.stride[1] == 3
                               && (channel_stride == 1 || channel_stride == -1);
     using SumT = decltype(convert(SampleT{}));
-    const bool use_simd = simd::use_avx2() && width * take_c >= 32;
+    const bool use_simd = simd::use_simd() && width * take_c >= 32;
     auto sum_band = [&](int64_t start, int64_t stop) {
         SumT local = 0;
         for (int64_t y = start; y < stop; ++y) {
@@ -353,7 +353,7 @@ double of_exposure_mean_cpp(
             const float normalized = static_cast<float>(value) * scale;
             return static_cast<double>(normalized);
         }, [](const uint16_t* pixels, int64_t elems, double* sum) {
-            return simd::sum_u16_normalized_row_avx2(pixels, elems, sum);
+            return simd::use_avx2() && simd::sum_u16_normalized_row_avx2(pixels, elems, sum);
         });
     }
     return exposure_mean<uint16_t>(image, num_threads, [](uint16_t value) {
@@ -438,7 +438,7 @@ void of_apply_exposure_gain_cpp(
             }
         }
     }
-    const bool use_avx2 = packed && (!keep_alpha) && simd::use_avx2() && row_elems >= 8;
+    const bool use_avx2 = packed && (!keep_alpha) && simd::use_simd() && row_elems >= 8;
 
     if (image.is_float && output.is_float && image.itemsize == 4 && output.itemsize == 4) {
         const float limit = 255.0f;
@@ -485,7 +485,9 @@ void of_apply_exposure_gain_cpp(
         uint8_t lut[256];
         for (int i = 0; i < 256; ++i) {
             const float v = std::clamp(static_cast<float>(i) * gain, 0.0f, limit);
-            lut[i] = static_cast<uint8_t>(static_cast<int32_t>(v));
+            // Round to nearest like the Python _exposure_lut tier so every
+            // exposure tier exits with the same transfer table.
+            lut[i] = static_cast<uint8_t>(std::nearbyintf(v));
         }
         parallel_bands(rows, 128, threads, [&](int64_t b0, int64_t b1) {
             const int64_t y0 = start + b0;
@@ -538,7 +540,7 @@ void of_apply_exposure_gain_cpp(
                     } else {
                         for (int64_t i = 0; i < row_elems; ++i) {
                             const float v = std::clamp(static_cast<float>(sr[i]) * gain, 0.0f, limit);
-                            dr[i] = static_cast<uint16_t>(static_cast<int32_t>(v));
+                            dr[i] = static_cast<uint16_t>(std::nearbyintf(v));
                         }
                     }
                 }
@@ -548,7 +550,7 @@ void of_apply_exposure_gain_cpp(
         std::vector<uint16_t> lut(65536);
         for (int i = 0; i < 65536; ++i) {
             const float v = std::clamp(static_cast<float>(i) * gain, 0.0f, limit);
-            lut[static_cast<size_t>(i)] = static_cast<uint16_t>(static_cast<int32_t>(v));
+            lut[static_cast<size_t>(i)] = static_cast<uint16_t>(std::nearbyintf(v));
         }
         parallel_bands(rows, 128, threads, [&](int64_t b0, int64_t b1) {
             const int64_t y0 = start + b0;
@@ -627,7 +629,7 @@ void of_quantize_output_cpp(
     constexpr float kScaleF32 = static_cast<float>(65535.0 / 255.0);
     constexpr double kScaleF64 = 65535.0 / 255.0;
 
-    const bool use_avx2_q = simd::use_avx2() && row_elems >= 8;
+    const bool use_avx2_q = simd::use_simd() && row_elems >= 8;
 
     parallel_bands(height, 128, threads, [&](int64_t start, int64_t stop) {
 #ifdef OPENFOCUS_HAS_SSE2

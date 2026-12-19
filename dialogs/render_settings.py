@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import QCheckBox, QDialog, QFrame, QLabel, QScrollArea, QSi
 from locales import trans
 from ui._qt_builders import button_bar, make_button, make_group, make_hbox, make_vbox
 from ui.context_help import register_help_target
+from ui.sensor_cleanup import SensorCleanupControls
 from utils import resource_path
 from utils.design_tokens import SPACE, palette
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, MAX_SHARPEN_STRENGTH
@@ -45,6 +46,7 @@ class RenderSettingsDialog(QDialog):
             ("render_section_workflow", "reverse_order", "auto_defect_repair"),
             ("render_section_brightness", "exposure_match", "exposure_match_rgb", "base_correct"),
             ("render_section_output", "sharpen_output"),
+            ("sensor_section",),
         )
         self._sections = []
         self._options = {name: QCheckBox() for _, *names in sections for name in names}
@@ -85,10 +87,14 @@ class RenderSettingsDialog(QDialog):
                     group_layout.addWidget(self._exposure_rgb_row)
                 else:
                     group_layout.addLayout(row)
-            if names[0] == "sharpen_output":
+            if names and names[0] == "sharpen_output":
                 sharpen_box = self._make_sharpen_controls()
                 register_help_target(sharpen_box, "opt_sharpen_output")
                 group_layout.addWidget(sharpen_box)
+            elif title_key == "sensor_section":
+                self.sensor_cleanup = SensorCleanupControls(
+                    getattr(window, "defect_mask_path", ""), getattr(window, "sensor_denoise", False))
+                group_layout.addWidget(self.sensor_cleanup)
         scroll.setWidget(page)
         self._scroll = scroll
         root.addWidget(scroll, 1)
@@ -105,6 +111,7 @@ class RenderSettingsDialog(QDialog):
         if self._settings_button is not None:
             self._settings_button.installEventFilter(self)
             self.btn_apply.setEnabled(self._settings_button.isEnabled())
+            self.sensor_cleanup.setEnabled(self._settings_button.isEnabled())
         self._exposure_match.toggled.connect(self.sync_exposure_options)
         self._load_draft()
         self.retranslate()
@@ -137,7 +144,7 @@ class RenderSettingsDialog(QDialog):
             "", lambda: self._strength_slider.setValue(DEFAULT_SHARPEN_STRENGTH),
             object_name="secondaryButton", control_id="render_settings_strength_reset", auto_default=False,
         )
-        layout.addWidget(self._strength_reset, 0, Qt.AlignmentFlag.AlignLeft)
+        row.addWidget(self._strength_reset)
         self._sharpen_risk = QLabel(wordWrap=True)
         self._sharpen_risk.setObjectName('mutedLabel')
         layout.addWidget(self._sharpen_risk)
@@ -160,11 +167,22 @@ class RenderSettingsDialog(QDialog):
         self._initial_strength = self._window.sharpen_strength
         self._strength_slider.setValue(self._initial_strength)
         self._display_strength(self._initial_strength)
+        self._initial_sensor = (getattr(self._window, "defect_mask_path", "") or '',
+                                bool(getattr(self._window, "sensor_denoise", False)))
+        self.sensor_cleanup.set_values(*self._initial_sensor)
         self.sync_exposure_options()
 
     def accept(self):
         if not self.btn_apply.isEnabled():
             return
+        if error := self.sensor_cleanup.validate(self._window):
+            self.sensor_cleanup.extent.setText(error)
+            self.sensor_cleanup.path.setFocus()
+            return
+        sensor_path, sensor_denoise = self.sensor_cleanup.path.text().strip(), self.sensor_cleanup.denoise.isChecked()
+        if (sensor_path, sensor_denoise) != self._initial_sensor:
+            self._window.defect_mask_path = sensor_path
+            self._window.sensor_denoise = sensor_denoise
         self._strength_spin.interpretText()
         for source, option in self._workspace_options.items():
             if option.isChecked() != self._initial_checks[option]:
@@ -181,6 +199,7 @@ class RenderSettingsDialog(QDialog):
     def sync_exposure_options(self) -> None:
         """Refresh the RGB row after changes to exposure or the fusion method."""
         current_method = getattr(self._window, "current_fusion_method", None)
+        self._exposure_rgb_row.setVisible(self._exposure_match.isChecked())
         self._exposure_rgb_row.setEnabled(
             self._exposure_match.isEnabled()
             and self._exposure_match.isChecked()
@@ -214,6 +233,7 @@ class RenderSettingsDialog(QDialog):
     def eventFilter(self, watched, event):  # noqa: N802 (Qt casing)
         if watched is self._settings_button and event.type() == QEvent.Type.EnabledChange:
             self.btn_apply.setEnabled(watched.isEnabled())
+            self.sensor_cleanup.setEnabled(watched.isEnabled())
         if (option := self._workspace_options.get(watched)) is not None:
             if event.type() == QEvent.Type.ToolTipChange:
                 option.setToolTip(watched.toolTip())
@@ -243,6 +263,7 @@ class RenderSettingsDialog(QDialog):
             self._labels[name].setText(label)
         for source, option in self._workspace_options.items():
             option.setToolTip(source.toolTip())
+        self.sensor_cleanup.retranslate()
         strength, hint = trans.t('render_sharpen_strength'), trans.t('render_sharpen_strength_hint')
         self._strength_label.setText(strength)
         self._strength_label.setToolTip(hint)

@@ -19,11 +19,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.fusion_live_preview import PREVIEW_MODE_TILES
 from locales import trans
 from ui._qt_builders import button_bar, make_button, make_hbox, make_vbox
-from ui.right_panel import ElidingLabel
-import ui.styles as styles
 from utils.design_tokens import RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
 from widgets.magnifier_label import MagnifierLabel
 from widgets.sharpness_curve import SharpnessCurveWidget
@@ -32,6 +29,8 @@ from widgets.wipe_compare import WipeCompareWidget
 
 def _panel_qss(theme: str) -> str:
     """Title bar, canvas and control bar for one image panel."""
+    import ui.styles as styles
+
     t = palette(theme)
     caption_pt = ui_font_sizes(styles.CURRENT_FONT_SIZE)["caption"]
     return styles._rules([
@@ -217,7 +216,12 @@ class _LiveFusionPreviewPage(QWidget):
         trans.languageChanged.connect(self._update_status)
 
     def show_frame(self, gray, width, height, done, total, blending):
-        self._image = QImage(gray, width, height, width, QImage.Format.Format_Grayscale8)
+        from core.fusion_live_preview import PREVIEW_MODE_RGB
+
+        if blending == PREVIEW_MODE_RGB:
+            self._image = QImage(gray, width, height, width * 3, QImage.Format.Format_BGR888)
+        else:
+            self._image = QImage(gray, width, height, width, QImage.Format.Format_Grayscale8)
         self._gray = gray
         self._progress = done, total, blending
         self._update_status()
@@ -229,6 +233,8 @@ class _LiveFusionPreviewPage(QWidget):
         self.update()
 
     def _update_status(self):
+        from core.fusion_live_preview import PREVIEW_MODE_TILES
+
         if self._progress is None:
             return
         done, total, mode = self._progress
@@ -465,7 +471,8 @@ class _WipeBar(QWidget):
         self._label_b.setText(trans.t("wipe_side_b"))
         win = self._container.window()
         if getattr(win, "wipe_active", False) and hasattr(win, "_update_wipe_images"):
-            QTimer.singleShot(0, win._update_wipe_images)
+            from PyQt6 import sip
+            QTimer.singleShot(0, lambda: None if sip.isdeleted(win) else win._update_wipe_images())
 
 
 class _ExposureReferenceBadge(QLabel):
@@ -623,6 +630,7 @@ def create_source_panel() -> SourcePanel:
 
 def create_result_panel() -> ResultPanel:
     from ui.context_help import register_help_target
+    from ui.right_panel import ElidingLabel
 
     info_label = ElidingLabel("")
     container, layout, title_bar, title_layout, title, image_label, control_bar, _ctrl_layout, slider = (

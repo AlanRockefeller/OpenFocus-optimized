@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import tifffile
-from numba import njit
+from fusion_methods._depth_kernel import njit
 
 from core import openfocus_alignment as alignment
 from core import resource_policy, source_frames
@@ -17,7 +17,8 @@ from core.registration import ImageRegistration, RegistrationCancelled, alignmen
 from fusion_methods import _openfocus_pyramid as pyr
 from fusion_methods import _openfocus_resample as resample
 from fusion_methods._depth_kernel import _pack_rows_T, _unpack_rows_T, axis_block
-from fusion_methods._openfocus_resample import _axis_plan, _fma_f32, _repeated_columns, half_gray, half_gray_axes
+from fusion_methods._openfocus_axes import _axis_plan, half_gray_axes
+from fusion_methods._openfocus_resample import _fma_f32, _repeated_columns, half_gray
 from fusion_methods.openfocus_a import openfocus_a_impl
 from fusion_methods.openfocus_depth import _filter
 from utils import align_cache
@@ -68,8 +69,7 @@ def cached_plan(tmp_path):
 def test_a_identity_uses_the_source_depth_exit(dtype, shape):
     values = np.arange(np.prod(shape) * 3, dtype=np.uint32).reshape(shape + (3,))
     frame = (values * 13 % (256 if dtype == np.uint8 else 65536)).astype(dtype)
-    expected = np.maximum(frame.astype(np.int16) - 1, 0).astype(np.uint8) if dtype == np.uint8 else frame
-    np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl([frame, frame.copy()], thread_count=1), dtype == np.uint16), expected)
+    np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl([frame, frame.copy()], thread_count=1), dtype == np.uint16), frame)
 
 
 def test_a_smoothing_float_mixed_and_mapped_accumulators(monkeypatch):
@@ -78,16 +78,20 @@ def test_a_smoothing_float_mixed_and_mapped_accumulators(monkeypatch):
 
     pattern = np.where(np.indices((65, 67)).sum(axis=0) % 2, 200, 20).astype(np.uint8)
     for sm in (0, 1, 5, 20):
-        np.testing.assert_array_equal(openfocus_a_impl([np.full(pattern.shape, 80, np.uint8), pattern], kernel_size=17, blend_smoothing=sm, thread_count=1), pattern - 1)
+        np.testing.assert_array_equal(openfocus_a_impl([np.full(pattern.shape, 80, np.uint8), pattern], kernel_size=17, blend_smoothing=sm, thread_count=1), pattern)
 
     for ch in (1, 3):
         shape = (33, 35) if ch == 1 else (33, 35, ch)
         floats = [np.random.default_rng(978).uniform(0, 255, shape).astype(np.float32) for _ in range(3)]
         ints = [np.rint(f * np.float32(257)).astype(np.uint16) for f in floats]
-        np.testing.assert_array_equal(openfocus_a_impl(floats, thread_count=1), openfocus_a_impl(ints, thread_count=1))
+        # The float32 stack keeps unquantized pixels; the uint16 stack rounds
+        # them onto the 1/257 code grid, so the two exits agree only up to
+        # that quantization plus the induced response differences.
+        np.testing.assert_allclose(openfocus_a_impl(floats, thread_count=1),
+                                   openfocus_a_impl(ints, thread_count=1), atol=0.25, rtol=0)
 
     pat33 = np.where(np.indices((33, 35)).sum(axis=0) % 2, 200, 20).astype(np.uint8)
-    np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl([np.full(pat33.shape, 10000, np.uint16), pat33], thread_count=1), True), pat33.astype(np.uint16) << 8)
+    np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl([np.full(pat33.shape, 10000, np.uint16), pat33], thread_count=1), True), pat33.astype(np.uint16) * 257)
 
     frames = [np.clip(30000 + np.random.default_rng(422).integers(-600, 601, (97, 103, 3)), 0, 65535).astype(np.uint16) for _ in range(4)]
     expected = openfocus_a.openfocus_a_impl(frames, thread_count=1)
@@ -110,9 +114,8 @@ def test_a_reduces_flat_background_noise_and_preserves_focused_texture(dtype):
         f[72:120, 72:120] = base
     frames[3][72:120, 72:120] = pattern
     res = quantize_fuse_output(openfocus_a_impl(frames, thread_count=1), dtype == np.uint16)
-    exp_bg = base - (1 if dtype == np.uint8 else 0)
-    assert np.mean((res[:32, :32].astype(np.int64) - exp_bg) ** 2) < np.mean((frames[0][:32, :32].astype(np.int64) - exp_bg) ** 2) * 0.6
-    np.testing.assert_array_equal(res[80:112, 80:112], (pattern - 1 if dtype == np.uint8 else pattern)[8:40, 8:40])
+    assert np.mean((res[:32, :32].astype(np.int64) - base) ** 2) < np.mean((frames[0][:32, :32].astype(np.int64) - base) ** 2) * 0.6
+    np.testing.assert_array_equal(res[80:112, 80:112], pattern[8:40, 8:40])
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
@@ -121,7 +124,7 @@ def test_a_keeps_low_contrast_detail_with_one_or_more_focused_frames(dtype, focu
     shape, scale = (129, 131), (1 if dtype == np.uint8 else 256)
     pattern = np.where(np.indices(shape).sum(axis=0) % 2, 124 * scale, 116 * scale).astype(dtype)
     frames = [np.full(shape, 120 * scale, dtype) for _ in range(8 - focused_frames)] + [pattern.copy() for _ in range(focused_frames)]
-    np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl(frames, thread_count=1), dtype == np.uint16), pattern - 1 if dtype == np.uint8 else pattern)
+    np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl(frames, thread_count=1), dtype == np.uint16), pattern)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
@@ -184,8 +187,7 @@ def test_c_banded_pyramid_matches_full_separable_passes(shape):
     pyr._down(fine, coarse, lambda: None)
     np.testing.assert_array_equal(coarse, _pyramid_axis(_pyramid_axis(fine, coarse.shape[1], 1, False), coarse.shape[0], 0, False))
     exp = _pyramid_axis(_pyramid_axis(coarse, w, 1, True), h, 0, True)
-    denom = exp + np.float32(0.1)
-    exp_detail = (fine - exp) / denom
+    exp_detail = fine - exp
     strength = sum(np.abs(exp_detail[:, :, c]) for c in range(ch)) * np.float32(3 / ch)
     exp_w = np.minimum(np.float32(65535), strength * np.float32(21845)).astype(np.uint16)
     if h > 2:
@@ -197,7 +199,7 @@ def test_c_banded_pyramid_matches_full_separable_passes(shape):
     np.testing.assert_array_equal(detail, exp_detail)
     np.testing.assert_array_equal(weights, exp_w)
     pyr._synthesize(coarse, detail, None, lambda: None)
-    np.testing.assert_array_equal(detail, np.clip(denom * exp_detail + exp, 0, 1))
+    np.testing.assert_array_equal(detail, exp_detail + exp)
 
 
 def test_native_depth_feather_and_fixture_parity():
@@ -353,7 +355,7 @@ def test_resample_column_runs_and_b_fusion_parity(resources, monkeypatch):
         res = openfocus_b_impl(frames, thread_count=4, use_gpu=False)
         calls = []
         per_pixel = lambda *a: (calls.append(threading.get_ident()), _per_pixel(*a))[1]
-        per_pixel.signatures = _per_pixel_resample_rows.signatures
+        per_pixel.signatures = getattr(_per_pixel_resample_rows, "signatures", ())
         with monkeypatch.context() as patch:
             patch.setattr(resample, "_resample_rows", per_pixel)
             np.testing.assert_array_equal(res, openfocus_b_impl(frames, thread_count=4, use_gpu=False))
@@ -412,11 +414,10 @@ def _ref_synth(coarse: np.ndarray, fine: np.ndarray, with_weight: bool):
                 for k in range(first, last):
                     lo = np.float32(lo + np.float32(horiz[top + k, x, c] * weights[k]))
                 lo = np.float32(lo / total)
-                denom = np.float32(lo + np.float32(0.1))
                 if not with_weight:
-                    target[y, x, c] = min(np.float32(1), max(np.float32(0), np.float32(np.float32(denom * target[y, x, c]) + lo)))
+                    target[y, x, c] = np.float32(target[y, x, c] + lo)
                 else:
-                    v = np.float32(np.float32(target[y, x, c] - lo) / denom)
+                    v = np.float32(target[y, x, c] - lo)
                     target[y, x, c] = v
                     if c < 3:
                         strength = np.float32(strength + abs(v))
@@ -986,3 +987,59 @@ def test_native_fast_downsize_and_wide_search_match_numpy_fallback(monkeypatch):
     np.testing.assert_array_equal(nat_mag[0], py_mag[0])
     np.testing.assert_array_equal(nat_rot[0], py_rot[0])
     assert nat_mag[1] == py_mag[1] and nat_rot[1] == py_rot[1]
+
+
+@pytest.mark.parametrize("smoothing", [1.0, 4.0])
+def test_c_coarsest_preserves_focused_color_when_first_frame_is_defocused(smoothing):
+    """Detail-weighted coarsest accumulation must not inherit a defocused first frame's color cast."""
+    from fusion_methods import _openfocus_gpu
+    from fusion_methods.openfocus_bc import openfocus_c_impl
+
+    h, w = 128, 128
+    defocused = np.full((h, w, 3), (210, 195, 40), dtype=np.uint8)
+    yy, xx = np.mgrid[0:h, 0:w]
+    pattern = ((np.sin(xx * 0.45) * np.cos(yy * 0.45)) * 18.0).astype(np.float32)
+    focused = np.clip(np.stack([38.0 + pattern, 42.0 + pattern, 46.0 + pattern], axis=2), 0, 255).astype(np.uint8)
+    stack = [defocused, focused, focused.copy()]
+
+    cpu_out = openfocus_c_impl(stack, blend_smoothing=smoothing * 0.6, use_gpu=False, thread_count=1)
+    assert float(np.abs(cpu_out.astype(np.float32).mean(axis=(0, 1)) - focused.astype(np.float32).mean(axis=(0, 1))).max()) < 8.0
+    if _openfocus_gpu.gpu_available():
+        gpu_out = openfocus_c_impl(stack, blend_smoothing=smoothing * 0.6, use_gpu=True, thread_count=1)
+        assert float(np.abs(gpu_out.astype(np.float32) - cpu_out.astype(np.float32)).max()) <= 1.0
+
+
+def test_c_preserves_neutral_dark_band_next_to_chromatic_bokeh():
+    """Additive detail + coarse soft-Welford merge must keep dark shadows neutral beside bright cyan bokeh."""
+    from fusion_methods import _openfocus_gpu
+    from fusion_methods.openfocus_bc import openfocus_c_impl
+
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w]
+    vein = (xx >= 96) & (xx < 160)
+    tex = ((np.sin(xx * 0.9) * np.cos(yy * 0.9)) * 8.0).astype(np.float32)
+    bright = np.zeros((h, w, 3), np.float32)
+    bright[:, :, 0] = 200.0 + tex
+    bright[:, :, 1] = 155.0 + tex
+    bright[:, :, 2] = 32.0 + tex * 0.2
+    sharp = bright.copy()
+    for c in range(3):
+        sharp[vein, c] = 36.0 + tex[vein] * 0.5
+
+    # Simulate a focus stack: bright cyan bokeh bleeds over the dark vein in out-of-focus frames
+    frames = []
+    for k in range(12):
+        if k in (5, 6):
+            frames.append(np.clip(sharp, 0, 255).astype(np.uint8))
+        else:
+            sigma = 4.0 + abs(k - 5.5) * 3.0
+            frames.append(np.clip(cv2.GaussianBlur(sharp, (0, 0), sigma), 0, 255).astype(np.uint8))
+
+    cpu_out = openfocus_c_impl(frames, blend_smoothing=4.0, use_gpu=False, thread_count=2)
+    vein_bgr = cpu_out[32:-32, 108:148].astype(np.float32).mean(axis=(0, 1))
+    # Must stay neutral charcoal (~[36, 36, 36]), without a warm reddish-brown shift (R >> B)
+    assert float(vein_bgr[2] - vein_bgr[0]) < 4.0, f"Reddish shadow shift detected: {vein_bgr}"
+    assert float(np.abs(vein_bgr - 36.0).max()) < 6.0, f"Dark band luminance drifted: {vein_bgr}"
+    if _openfocus_gpu.gpu_available():
+        gpu_out = openfocus_c_impl(frames, blend_smoothing=4.0, use_gpu=True, thread_count=2)
+        assert float(np.abs(gpu_out.astype(np.float32) - cpu_out.astype(np.float32)).max()) <= 1.0

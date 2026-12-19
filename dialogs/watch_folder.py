@@ -18,6 +18,7 @@ from constants import AI_BATCH_SIZE, REG_DOWNSCALE_WIDTH, TILE_BLOCK_SIZE, TILE_
 from controllers.render_manager import _base_frame
 from core.algorithms import FUSION_DEFAULT, fusion_algorithms, get_fusion
 from core.capture_review import CaptureReport, compile_step_pattern
+from core.raw_develop import load_raw_develop_settings
 from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
 from locales import trans
 from ui import styles as ui_styles
@@ -175,9 +176,7 @@ class WatchFolderDialog(QDialog):
         self.btn_start, self.btn_pause, self.btn_stop = left_btns
         controls.addStretch(1)
         self.btn_open_output = make_button("", self._open_output_folder, control_id="watch_btn_open_output")
-        self.btn_clear_log = make_button("", self.clear_log, control_id="watch_btn_clear_log")
         controls.addWidget(self.btn_open_output)
-        controls.addWidget(self.btn_clear_log)
         upper_layout.addLayout(controls)
 
         self.capture_group, capture_layout = make_group("", margins=(10, 8, 10, 10), spacing=6)
@@ -211,8 +210,10 @@ class WatchFolderDialog(QDialog):
         self.activity_table.setItemDelegateForColumn(2, _WatchStatusDelegate(self.activity_table))
         log_layout.addWidget(self.activity_table, 1)
 
-        log_actions, (self.btn_retry,) = button_bar((("", self._retry_selected, {"control_id": "watch_btn_retry"}),),
-                                                     stretch_before=False, stretch_after=True)
+        log_actions, (self.btn_clear_log, self.btn_retry) = button_bar((
+            ("", self.clear_log, {"control_id": "watch_btn_clear_log"}),
+            ("", self._retry_selected, {"control_id": "watch_btn_retry"}),
+        ), stretch_before=False, stretch_after=True)
         self.activity_table.itemSelectionChanged.connect(self._sync_retry_action)
         log_layout.addLayout(log_actions)
 
@@ -407,6 +408,7 @@ class WatchFolderDialog(QDialog):
             defect_mask_path=str(getattr(w, "defect_mask_path", "") or ""),
             sensor_denoise=bool(getattr(w, "sensor_denoise", False)),
             auto_defect_repair=bool(getattr(w, "auto_defect_repair", False)),
+            raw_develop=load_raw_develop_settings().to_dict(),
         )
 
     def start_monitoring(self) -> bool:

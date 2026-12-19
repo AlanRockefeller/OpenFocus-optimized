@@ -1,4 +1,5 @@
 """One execution plan for every heavy pipeline stage."""
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import math
@@ -18,9 +19,12 @@ _DEFAULT_FRAME_RAM_BUDGET_BYTES = FRAME_RAM_BUDGET_BYTES
 BUDGET_RATIO = 0.45
 RESERVE_BYTES = 1024 ** 3
 RESERVE_RATIO = 0.15
-RESERVE_CAP_BYTES = 4 * 1024 ** 3
+RESERVE_CAP_BYTES = 1536 * 1024 * 1024  # available_ram already nets out running processes; 1.5 GiB cap avoids over-rejecting 16 GB+ machines with 3-4 GB free (<=10 GiB machines and the 1 GiB floor unchanged)
 VRAM_RESERVE_RATIO = 0.15
 VRAM_RESERVE_BYTES = 512 * 1024 ** 2
+# OpenCL device workspace headroom, distinct from the host/VRAM admission reserves above.
+OPENCL_WORKSPACE_RESERVE_BYTES = 16 * 1024 * 1024
+# OpenCL VRAM reads reuse the GPU-base device probe when a context can be made cheaply.
 VRAM_BUDGET_RATIO = 0.70
 PREFERENCE_BALANCED, PREFERENCE_RESPONSIVE, PREFERENCE_MAXIMUM = "balanced", "responsive", "maximum"
 PREFERENCES = (PREFERENCE_BALANCED, PREFERENCE_RESPONSIVE, PREFERENCE_MAXIMUM)
@@ -298,11 +302,33 @@ def probe_memory() -> ResourceSnapshot:
                             process_rss=int(memory.process_rss_bytes() or 0),
                             commit_headroom=commit_headroom, process_commit_headroom=process_commit_headroom)
 
+def _opencl_memory() -> tuple:
+    """OpenCL device VRAM without compiling kernels or building a context."""
+    try:
+        cl = __import__('pyopencl')
+        from fusion_methods import _openfocus_gpu_base as base
+        for platform in cl.get_platforms():
+            try:
+                devices = platform.get_devices(device_type=cl.device_type.GPU)
+            except Exception:
+                continue
+            for device in devices:
+                try:
+                    reading = base._hook('_free_vram', base._free_vram_impl)(device)
+                except Exception:
+                    continue
+                if reading and reading[1] > 0:
+                    return reading
+    except (ImportError, OSError, RuntimeError):
+        pass
+    return 0, 0
+
 def probe_resources(device_kind: Optional[str] = None) -> ResourceSnapshot:
     """Read the machine once. Every field may be zero when unknowable."""
     cores, logical, limit, topology_known = cpu_limits()
     ram, kind = probe_memory(), str(device_kind or "CPU").upper()
     free_vram, total_vram = (_directml_memory() if kind == 'DIRECTML'
+                             else _opencl_memory() if kind == 'OPENCL'
                              else _gpu_memory(kind) if kind in ('CUDA', 'ROCM', 'XPU', 'OPENVINO', 'TENSORRT', 'TORCH_CUDA')
                              else (0, 0))
     return replace(ram, physical_cores=max(1, int(cores)), logical_cpus=max(1, int(logical)),
@@ -418,7 +444,43 @@ def _memory_limit_template(key: str) -> str:
         log_debug('memory_limit_translation_unavailable', key=key)
     return _MEMORY_LIMIT_FALLBACKS[key]
 
-def _format_memory_limit_error(required_bytes: int, snapshot: ResourceSnapshot, ceiling: int) -> str:
+_ADMISSION_CONTEXT_KEYS = ('estimator', 'method', 'frames', 'shape', 'mode')
+
+def _sanitize_admission_context(context: Optional[Mapping[str, object]]) -> dict:
+    """Keep only short, non-PII fields that are safe to embed in admission errors and reports."""
+    if not context:
+        return {}
+    safe: dict[str, Any] = {}
+    for key in _ADMISSION_CONTEXT_KEYS:
+        value = context.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            safe[key] = value
+        elif isinstance(value, str) and 0 < len(value) <= 64:
+            safe[key] = value
+        elif isinstance(value, tuple) and value and all(
+                isinstance(item, int) and not isinstance(item, bool) for item in value):
+            safe[key] = value
+    return safe
+
+def _admission_context_suffix(safe: dict) -> str:
+    """Compact driver hint appended to the localized limit message; empty without context."""
+    if not safe:
+        return ""
+    estimator, details = safe.get('estimator'), []
+    if safe.get('method') is not None:
+        details.append(str(safe['method']))
+    if safe.get('frames') is not None:
+        details.append(f"{safe['frames']} frames")
+    if estimator is not None and details:
+        return f" [{estimator}: {', '.join(details)}]"
+    if estimator is not None:
+        return f" [{estimator}]"
+    return " [" + ", ".join(f"{key}={value!r}" for key, value in safe.items()) + "]"
+
+def _format_memory_limit_error(required_bytes: int, snapshot: ResourceSnapshot, ceiling: int,
+                               context: Optional[Mapping[str, object]] = None) -> str:
     if not snapshot.ram_known:
         return _memory_limit_template('memory_limit_unknown')
     reserve = _desktop_reserve(snapshot)
@@ -440,17 +502,19 @@ def _format_memory_limit_error(required_bytes: int, snapshot: ResourceSnapshot, 
         key = 'memory_limit_commit'
     else:
         key = 'memory_limit_desktop_reserve_zero' if physical_ceiling == 0 else 'memory_limit_physical'
+    suffix = _admission_context_suffix(_sanitize_admission_context(context))
     try:
-        return _memory_limit_template(key).format(**fields)
+        return _memory_limit_template(key).format(**fields) + suffix
     except (KeyError, ValueError, IndexError):
-        return _MEMORY_LIMIT_FALLBACKS[key].format(**fields)
+        return _MEMORY_LIMIT_FALLBACKS[key].format(**fields) + suffix
 
 _ADMISSION_BYTES_LIMIT = 10**15
 _ADMISSION_BYTE_FIELDS = frozenset((
     'required_bytes', 'available_ram_bytes', 'total_ram_bytes', 'available_commit_bytes',
     'process_commit_headroom_bytes', 'ram_ceiling'))
 
-def _memory_rejection_details(required_bytes, snapshot, ceiling):
+def _memory_rejection_details(required_bytes, snapshot, ceiling, context=None):
+    # Context keys live here and in the error message suffix only; report gates keep bytes.
     try:
         details: dict[str, Any] = {'resource_status': 'insufficient' if snapshot.ram_known else 'unknown'}
         values = {'required_bytes': required_bytes}
@@ -465,7 +529,10 @@ def _memory_rejection_details(required_bytes, snapshot, ceiling):
         if snapshot.ram_known:
             values['ram_ceiling'] = ceiling
         details.update({k: min(int(v), _ADMISSION_BYTES_LIMIT) for k, v in values.items() if v >= 0})
+        safe = _sanitize_admission_context(context)
+        details.update({k: v for k, v in safe.items() if k not in details})
     except Exception:
+        log_debug('resource_admission_details_failed')
         return None
     try:
         log_action('resource_admission', **details)
@@ -474,18 +541,12 @@ def _memory_rejection_details(required_bytes, snapshot, ceiling):
     return details
 
 def require_memory(required_bytes: int, snapshot: Optional[ResourceSnapshot] = None,
-                   user_limit: Optional[int] = None) -> int:
+                   user_limit: Optional[int] = None, *,
+                   context: Optional[Mapping[str, object]] = None) -> int:
     """Admit a known new allocation; return the RAM budget the stage may use."""
     if required_bytes < 0:
         raise ValueError("required_bytes must be nonnegative")
-    if snapshot is None:
-        # Unpacked RAW sessions a render keeps are spare memory it gives back.
-        from core.raw_sessions import admit_releasing_kept
-        return admit_releasing_kept(lambda: _require_memory(required_bytes, probe_resources(), user_limit))
-    return _require_memory(required_bytes, snapshot, user_limit)
-
-
-def _require_memory(required_bytes: int, snapshot: ResourceSnapshot, user_limit: Optional[int]) -> int:
+    snapshot = snapshot or probe_memory()
     budget, ceiling = ram_budget(snapshot), ram_ceiling(snapshot)
     if user_limit is not None:
         cap = max(0, int(user_limit))
@@ -495,8 +556,8 @@ def _require_memory(required_bytes: int, snapshot: ResourceSnapshot, user_limit:
             return budget
         if ceiling > 0 and required_bytes <= ceiling:
             return max(1, int(required_bytes))
-    raise ResourceLimitError(_format_memory_limit_error(required_bytes, snapshot, ceiling),
-                             admission=_memory_rejection_details(required_bytes, snapshot, ceiling))
+    raise ResourceLimitError(_format_memory_limit_error(required_bytes, snapshot, ceiling, context),
+                             admission=_memory_rejection_details(required_bytes, snapshot, ceiling, context))
 
 def _adaptive_frame_ram_cap(snapshot: ResourceSnapshot) -> int:
     total_ram = getattr(snapshot, 'total_ram', 0) or 0
@@ -550,6 +611,37 @@ def frame_ram_budget(snapshot: ResourceSnapshot) -> int:
         cap = min(cap, max(0, int(_ACTIVE_PROCESS_BUDGET.frame_ram)))
     return max(0, int(cap))
 
+_INFLIGHT_DECODE_LOCK = threading.Lock()
+_INFLIGHT_DECODE_BYTES = 0
+
+def _inflight_decode_bytes() -> int:
+    with _INFLIGHT_DECODE_LOCK:
+        return _INFLIGHT_DECODE_BYTES
+
+@contextmanager
+def reserve_decode_bytes(nbytes: int):
+    """Ledger one active decode/prefetch window against the shared frame-RAM pool.
+
+    Concurrent prefetchers converge on what is left instead of each opening its
+    own full window; a reservation never refuses, it only informs.
+    """
+    global _INFLIGHT_DECODE_BYTES
+    nbytes = max(0, int(nbytes))
+    if nbytes == 0:
+        yield 0
+        return
+    with _INFLIGHT_DECODE_LOCK:
+        _INFLIGHT_DECODE_BYTES += nbytes
+    try:
+        yield nbytes
+    finally:
+        with _INFLIGHT_DECODE_LOCK:
+            _INFLIGHT_DECODE_BYTES -= nbytes
+
+def available_decode_budget(snapshot: ResourceSnapshot) -> int:
+    """Frame-RAM headroom left for new decode windows after in-flight reservations."""
+    return max(0, frame_ram_budget(snapshot) - _inflight_decode_bytes())
+
 def registration_working_set(height, width, worker_bytes):
     """Reference gray buffer and one active pair-estimation workspace."""
     return height * width * 4, worker_bytes
@@ -600,7 +692,9 @@ def plan_execution(workload: Workload, snapshot: Optional[ResourceSnapshot] = No
     capacity = cpu_capacity(snapshot, preference)
     ceiling = min(capacity, int(user_threads)) if user_threads is not None and user_threads > 0 else capacity
     fixed, per_worker = estimate_working_set(workload)
-    ram = require_memory(fixed + per_worker, snapshot, ram_budget_override)
+    ram = require_memory(fixed + per_worker, snapshot, ram_budget_override,
+                         context={'estimator': 'fusion_plan', 'method': workload.algorithm,
+                                  'frames': workload.frames})
     tasks = (workload.outer_tasks if workload.outer_tasks is not None
              else (ceiling if workload.block_size else max(1, workload.frames)))
     workers = 1 if workload.parallel_layer == "native" else min(ceiling, max(1, int(tasks)))
@@ -744,10 +838,20 @@ def fits_in_budget(required_bytes: int, budget: int) -> bool:
     return required_bytes >= 0 and (required_bytes == 0 or (budget > 0 and required_bytes <= budget))
 
 _HEAVY_JOB_LOCK = threading.RLock()
+_HEAVY_JOB_WAIT_LOCK = threading.Lock()
+_HEAVY_JOB_FOREGROUND_WAITERS = 0
+
+
+def heavy_job_waiting() -> bool:
+    """True while a foreground heavy job is waiting to acquire the global lock."""
+    return _HEAVY_JOB_FOREGROUND_WAITERS > 0
+
 
 @contextmanager
 def heavy_job(should_cancel=None, *, preempt_background: bool = True):
     """Serialize heavy job lifetimes, allowing same-thread nested stages."""
+    global _HEAVY_JOB_FOREGROUND_WAITERS
+
     def check_cancel():
         if should_cancel is not None and should_cancel():
             from core.registration import RegistrationCancelled
@@ -757,12 +861,22 @@ def heavy_job(should_cancel=None, *, preempt_background: bool = True):
         cancel_prewarm = getattr(sys.modules.get('core.render_process'), 'cancel_prewarm', None)
         if callable(cancel_prewarm):
             cancel_prewarm()
+    check_cancel()
     waited = 0
-    while True:
-        check_cancel()
-        if _HEAVY_JOB_LOCK.acquire(timeout=0.05):
-            break
-        waited += 1
+    if not _HEAVY_JOB_LOCK.acquire(blocking=False):
+        if preempt_background:
+            with _HEAVY_JOB_WAIT_LOCK:
+                _HEAVY_JOB_FOREGROUND_WAITERS += 1
+        try:
+            while True:
+                if _HEAVY_JOB_LOCK.acquire(timeout=0.05):
+                    break
+                waited += 1
+                check_cancel()
+        finally:
+            if preempt_background:
+                with _HEAVY_JOB_WAIT_LOCK:
+                    _HEAVY_JOB_FOREGROUND_WAITERS -= 1
     try:
         if waited:
             log_debug('heavy_job.waited', waited_ms=waited * 50)
