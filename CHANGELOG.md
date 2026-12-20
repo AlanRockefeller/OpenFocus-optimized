@@ -22,6 +22,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame already finds it ground-level, instead of switching to the far frame.
   On a 6-frame grass stack the far frame had put the subject just under the
   90 % limit and darkened the gaps between the blades.
+- Camera RAW renders aligned with ECC develop each frame from the sensor data
+  that alignment already decoded instead of decoding the file again, while
+  memory allows. Fusion first gives back whatever memory its own plan needs.
+  On a 110-frame 20-megapixel ORF stack, method C took 182 s instead of 286 s
+  and method B 247 s instead of 278 s, with identical output.
 
 ### Fixed
 - Cancelling sign-in from a prompt shown while OpenFocus is still starting
