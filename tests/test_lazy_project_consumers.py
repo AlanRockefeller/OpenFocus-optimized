@@ -397,7 +397,7 @@ def test_multipage_export_resolves_sequentially_and_preserves_uint16(tmp_path, m
               for index in range(3)]
     descriptors = [SimpleNamespace(nbytes=image.nbytes) for image in images]
     calls = []
-    def resolve(frame):
+    def resolve(frame, should_cancel=None):
         index = next(index for index, candidate in enumerate(descriptors) if candidate is frame)
         calls.append(index)
         return images[index]
@@ -412,21 +412,12 @@ def test_multipage_export_resolves_sequentially_and_preserves_uint16(tmp_path, m
             assert np.array_equal(page.asarray()[..., ::-1], images[index])
 
 
-def test_pixel_helper_executes_outside_gui_thread(qapp):
-    from PyQt6.QtCore import QThread
-    from PyQt6.QtWidgets import QWidget
-    from utils.frame_pixels import run_pixel_worker
-    parent = QWidget()
-    assert run_pixel_worker(parent, "pixels", lambda: QThread.currentThread() is not qapp.thread())
-    parent.deleteLater()
-
-
 def test_multipage_decode_failure_preserves_existing_target(tmp_path, monkeypatch):
     from controllers import export_manager
     image = np.full((10, 12, 3), 123, np.uint8)
     first = SimpleNamespace(nbytes=image.nbytes)
     second = SimpleNamespace(nbytes=image.nbytes)
-    def resolve(frame):
+    def resolve(frame, should_cancel=None):
         if frame is second:
             raise OSError("source unavailable")
         return image

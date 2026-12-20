@@ -260,7 +260,7 @@ def verify_remote_assets(release, desktop, identity_name, token):
 def required_jobs_success(attempt_jobs, sha):
     """Check the most recent attempt of every required desktop job."""
     required = {f"release-tests / pytest ({os_name})" for os_name in
-                ("ubuntu-latest", "windows-latest", "macos-latest")}
+                ("ubuntu-latest", "windows-latest", "macos-latest", "macos-15-intel")}
     required.update({"release-tests / Installed wheel without GUI",
                      "release-tests / Release test summary", "Publish GitHub Release"})
     found = {}
@@ -416,6 +416,6 @@ if __name__ == "__main__":
             pypi_main(sys.argv[2:])
         except (ReleaseIdentityError, OSError, ValueError, KeyError) as exc:
             print(f"::error::{exc}", file=sys.stderr)
-            raise SystemExit(1)
+            raise SystemExit(1) from exc
     else:
         raise SystemExit(main())

@@ -33,6 +33,11 @@ def test_verified_draft_can_be_held_for_release_acceptance(monkeypatch, tmp_path
 @pytest.mark.parametrize('tag,required_base,older_base', [
     ('v2.1.5', 'v2.1.4', 'v2.1.3'),
     ('v2.1.6', 'v2.1.5', 'v2.1.4'),
+    ('v2.1.7', 'v2.1.6', 'v2.1.5'),
+    ('v2.1.8', 'v2.1.7', 'v2.1.6'),
+    ('v2.1.9', 'v2.1.8', 'v2.1.7'),
+    ('v2.2.0', 'v2.1.9', 'v2.1.8'),
+    ('v2.2.1', 'v2.2.0', 'v2.1.9'),
 ])
 def test_release_gate_requires_the_exact_delta_for_each_platform(
         tmp_path, missing_platform, tag, required_base, older_base):
@@ -52,6 +57,10 @@ def test_release_gate_requires_the_exact_delta_for_each_platform(
 
     required = delta_name(tag, required_base, missing_platform)
     sizes = dict.fromkeys(EXECUTABLES, 4096)
+    if missing_platform == 'macos-x86_64' and not publisher.macos_intel_required(required_base):
+        # Bases that predate Intel macOS builds cannot provide an Intel delta.
+        assert required not in publisher._validate_delta_assets(directory, tag, sizes)
+        return
     with pytest.raises(ValueError, match=re.escape(required)):
         publisher._validate_delta_assets(directory, tag, sizes)
     build_delta(base, target, directory / required, base_tag=required_base, target_tag=tag, platform=missing_platform)

@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from core.models.attention_workspace import V4_TORCH_CHUNK_SIZE, v4_torch_workspace_bytes
+from core.models.attention_workspace import V4_TORCH_CHUNK_SIZE
 
 
 class LayerNorm2d(nn.Module):
@@ -757,6 +757,10 @@ class StreamFocusNet(nn.Module):
         Returns ``(fused [H, W, C] float32 on CPU, focus [H, W] float32 on CPU or None)``.
         """
         N, H, W, C = frames_cpu.shape
+        if (N >= 24 and max(H, W) > 1024 and mode != 'hard'):
+            from core.models.stackmff_v4.streaming import sparse_stream_fuse_v4
+            return sparse_stream_fuse_v4(self, frames_cpu, mode=mode, sigma=sigma, bgr=bgr,
+                                         want_focus=want_focus)
         param = self.enc1[0].weight
         device = param.device
         dtype = param.dtype

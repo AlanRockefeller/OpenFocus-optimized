@@ -16,6 +16,10 @@ import tempfile
 import zipfile
 from typing import Callable, Optional
 
+from utils.logging_setup import get_logger
+
+_logger = get_logger(__name__)
+
 PORTABLE_MARKER = "OpenFocus.portable"
 GPU_VARIANT_MARKER = "OpenFocus.gpu-variant"
 STAGING_PREFIX = "OpenFocus_update_"
@@ -177,12 +181,13 @@ def _valid_macos_bundle(bundle: str) -> bool:
                         return True
         return False
     except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
+        _logger.debug("macOS bundle validation failed", exc_info=True)
         return False
 
 
 def verify_update_candidate(candidate_root: str, platform: str, *, patch: bool = False) -> bool:
     """Check the bundle layout and validate the signature of a patched macOS app."""
-    if platform == "macos-arm64":
+    if platform in ("macos-arm64", "macos-x86_64"):
         if not _valid_macos_bundle(candidate_root):
             return False
         if not patch:
@@ -275,7 +280,7 @@ def extract_zip(zip_path: str, dest_root: str, on_progress: Optional[Callable[[i
                 link = link_bytes.decode("utf-8")
                 _validate_symlink(root, target, link, "Archive symlink escapes the staging directory")
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                if os.path.lexists(target) and not os.path.isdir(target):
+                if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
                     os.unlink(target)
                 os.symlink(link, target)
             else:

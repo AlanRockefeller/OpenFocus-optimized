@@ -2027,6 +2027,26 @@ class TestCliNativeRaw:
         _save_native(str(tmp_path / "developed.tiff"), pixels, metadata)
         assert "color is approximate" in capsys.readouterr().err
 
+    def test_native_cli_save_native_dng_preserves_exif(self, tmp_path):
+        import tifffile
+        from PIL import Image
+        from core.cli import _save_native
+        from utils.linear_dng import LinearDNGMetadata
+
+        metadata = LinearDNGMetadata(
+            ((0.8293, -0.1611, -0.1132), (-0.4759, 1.2711, 0.2275), (-0.1013, 0.2415, 0.5509)),
+            (1024 / 1853, 1.0, 1024 / 1667), "Example", "Camera")
+        ex = Image.Exif()
+        ex.endian = "<"
+        ex[306] = "2026:10:15 18:21:27"
+        ex[0x8769] = {0x9003: "2026:10:15 18:21:27", 0x8827: 400}
+        output = tmp_path / "native.dng"
+        _save_native(str(output), np.full((8, 8, 3), 10000, dtype=np.uint16), metadata, exif=ex.tobytes())
+        with tifffile.TiffFile(output) as tif:
+            assert tif.pages[0].tags[306].value == "2026:10:15 18:21:27"
+            assert tif.pages[0].tags[34665].value["DateTimeOriginal"] == "2026:10:15 18:21:27"
+            assert tif.pages[0].tags[34665].value["ISOSpeedRatings"] == 400
+
     @pytest.mark.parametrize("alignment", ["none", "ecc"])
     @pytest.mark.parametrize("tiled", [False, True])
     def test_native_cli_preserves_sensor_codes_and_depth_sources(
@@ -2246,3 +2266,39 @@ class TestCliVideoExport:
         help_text = capsys.readouterr().out
         assert "--video-out sweep.mp4 --video-fps 24" in help_text
         assert "Video export is silent and requires FFmpeg" in help_text
+
+
+def test_cli_sensor_denoise_runs_once_on_the_fused_output(tmp_path, monkeypatch):
+    from core import cli
+    from utils import sensor_cleanup
+
+    paths = _write_flat_stack(tmp_path / "stack", count=2, values=(30, 31), shape=(16, 16, 3))
+    frames = [cv2.imread(path, cv2.IMREAD_UNCHANGED) for path in paths]
+    args = cli.build_parser().parse_args(["-i", "unused", "-o", "unused.png",
+                                          "--experimental", "-m", "dct"])
+    baseline = cli._fuse_stack_admitted([frame.copy() for frame in frames], args)
+    expected = sensor_cleanup.cleanup_sensor_image(baseline, sensor_denoise=True)
+    args.sensor_denoise = True
+    calls = []
+    cleanup = sensor_cleanup.cleanup_sensor_image
+    monkeypatch.setattr(sensor_cleanup, "cleanup_sensor_image",
+                        lambda img, *a, **k: (calls.append(int(img[0, 0, 0])), cleanup(img, *a, **k))[1])
+    result = cli._fuse_stack_admitted([frame.copy() for frame in frames], args)
+    assert calls == [int(baseline[0, 0, 0])]
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_cli_grouped_sensor_denoise_runs_once_on_the_combined_output(tmp_path, monkeypatch):
+    from core import cli
+    from utils import sensor_cleanup
+
+    paths = _write_flat_stack(tmp_path / "stack", count=4, values=(30, 31, 32, 33), shape=(16, 16, 3))
+    args = cli.build_parser().parse_args(["-i", str(tmp_path / "stack"), "-o", str(tmp_path / "out.png"),
+                                          "--experimental", "-m", "dct", "--group-size", "2",
+                                          "--sensor-denoise"])
+    calls = []
+    cleanup = sensor_cleanup.cleanup_sensor_image
+    monkeypatch.setattr(sensor_cleanup, "cleanup_sensor_image",
+                        lambda img, *a, **k: (calls.append(int(img[0, 0, 0])), cleanup(img, *a, **k))[1])
+    cli._fuse_grouped(paths, args)
+    assert len(calls) == 1

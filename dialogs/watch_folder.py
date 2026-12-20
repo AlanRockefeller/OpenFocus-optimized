@@ -14,17 +14,18 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QWidget,
 )
 
-from constants import AI_BATCH_SIZE, REG_DOWNSCALE_WIDTH, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD
+from constants import AI_BATCH_SIZE, REG_DOWNSCALE_WIDTH, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD, RESOURCE_PREFERENCE_DEFAULT
 from controllers.render_manager import _base_frame
 from core.algorithms import FUSION_DEFAULT, fusion_algorithms, get_fusion
 from core.capture_review import CaptureReport, compile_step_pattern
+from core.raw_develop import load_raw_develop_settings
 from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
 from locales import trans
 from ui import styles as ui_styles
 from ui._qt_builders import button_bar, make_button, make_group, make_hbox, make_vbox
 from ui.algorithm_combo import apply_method_availability, desktop_alignment_lock_reason, fill_alignment_combo, fill_fusion_combo
 from ui.context_help import register_help_target
-from utils.design_tokens import WEIGHT, palette, ui_font_sizes
+from utils.design_tokens import palette, ui_font_sizes
 from utils.file_dialogs import FileDialog
 from utils.logging_setup import get_logger
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH
@@ -175,9 +176,7 @@ class WatchFolderDialog(QDialog):
         self.btn_start, self.btn_pause, self.btn_stop = left_btns
         controls.addStretch(1)
         self.btn_open_output = make_button("", self._open_output_folder, control_id="watch_btn_open_output")
-        self.btn_clear_log = make_button("", self.clear_log, control_id="watch_btn_clear_log")
         controls.addWidget(self.btn_open_output)
-        controls.addWidget(self.btn_clear_log)
         upper_layout.addLayout(controls)
 
         self.capture_group, capture_layout = make_group("", margins=(10, 8, 10, 10), spacing=6)
@@ -211,8 +210,10 @@ class WatchFolderDialog(QDialog):
         self.activity_table.setItemDelegateForColumn(2, _WatchStatusDelegate(self.activity_table))
         log_layout.addWidget(self.activity_table, 1)
 
-        log_actions, (self.btn_retry,) = button_bar((("", self._retry_selected, {"control_id": "watch_btn_retry"}),),
-                                                     stretch_before=False, stretch_after=True)
+        log_actions, (self.btn_clear_log, self.btn_retry) = button_bar((
+            ("", self.clear_log, {"control_id": "watch_btn_clear_log"}),
+            ("", self._retry_selected, {"control_id": "watch_btn_retry"}),
+        ), stretch_before=False, stretch_after=True)
         self.activity_table.itemSelectionChanged.connect(self._sync_retry_action)
         log_layout.addLayout(log_actions)
 
@@ -388,7 +389,7 @@ class WatchFolderDialog(QDialog):
             play_sound=bool(getattr(w, "render_complete_sound", False)),
             ledger_path=os.path.join(output_dir, ".openfocus_watch_ledger.json") if output_dir else None,
             thread_count=int(getattr(w, "thread_count", 0) or 0),
-            resource_preference=str(getattr(w, "resource_preference", "balanced") or "balanced"),
+            resource_preference=str(getattr(w, "resource_preference", RESOURCE_PREFERENCE_DEFAULT) or RESOURCE_PREFERENCE_DEFAULT),
             use_gpu=bool(getattr(w, "use_gpu", True)),
             capture_step_pattern=self.step_pattern_edit.text().strip(),
             fusion_parameters=dict(fusion_params(fusion_method)) if callable(fusion_params) else {},
@@ -407,6 +408,7 @@ class WatchFolderDialog(QDialog):
             defect_mask_path=str(getattr(w, "defect_mask_path", "") or ""),
             sensor_denoise=bool(getattr(w, "sensor_denoise", False)),
             auto_defect_repair=bool(getattr(w, "auto_defect_repair", False)),
+            raw_develop=load_raw_develop_settings().to_dict(),
         )
 
     def start_monitoring(self) -> bool:
@@ -630,47 +632,35 @@ class WatchFolderDialog(QDialog):
         self._show_capture_report(self.engine.capture_review.report)
 
     def _refresh_status_badge(self) -> None:
-        tokens = palette(self._theme)
+        from ui._qt_builders import repolish
+
         key_map = {
-            "idle": ("watch_folder_status_idle", tokens["textMuted"], tokens["surfaceActive"], tokens["border"]),
-            "watching": ("watch_folder_status_watching", tokens["accentSoftText"], tokens["accentSoft"], tokens["accent"]),
-            "paused": ("watch_folder_status_paused", tokens["textMuted"], tokens["surfaceActive"], tokens["border"]),
-            "processing": ("watch_folder_status_processing", tokens["accentSoftText"], tokens["accentSoft"], tokens["accent"]),
+            "idle": ("watch_folder_status_idle", False),
+            "watching": ("watch_folder_status_watching", True),
+            "paused": ("watch_folder_status_paused", False),
+            "processing": ("watch_folder_status_processing", True),
         }
-        t_key, fg, bg, border = key_map.get(self._status_code, key_map["idle"])
+        t_key, active = key_map.get(self._status_code, key_map["idle"])
         count = self.engine.waiting_frames
         if self._status_code == "watching" and count:
             config = self.engine.config
             text = trans.t("watch_folder_wait_expected_frames").format(count=count, expected=max(config.min_frames, config.expected_frames))
-            _, fg, bg, border = key_map["idle"]
+            active = False
         else:
             text = trans.t(t_key)
         self.lbl_status_badge.setText(text)
-        self.lbl_status_badge.setStyleSheet(
-            f"QLabel#watchStatusBadge {{ color: {fg}; background-color: {bg};"
-            f" border: 1px solid {border}; border-radius: 10px; padding: 4px 12px; font-weight: 600; }}"
-        )
+        self.lbl_status_badge.setProperty("watchActive", active)
+        repolish(self.lbl_status_badge)
 
     def apply_theme(self, theme: str = "light") -> None:
         """Apply Light, Dark, or Gray palette styling to this dialog."""
         self._theme = theme if theme in ("light", "dark", "gray") else "light"
-        t, f = palette(self._theme), ui_font_sizes(ui_styles.CURRENT_FONT_SIZE)
+        f = ui_font_sizes(ui_styles.CURRENT_FONT_SIZE)
         title_font = QFont(self.lbl_title.font())
         title_font.setPointSize(f["title"])
         title_font.setBold(True)
         self.lbl_title.setFont(title_font)
-        self.setStyleSheet(f"""
-            QDialog#watchFolderDialog {{ background-color: {t['bg']}; color: {t['text']}; }}
-            QDialog#watchFolderDialog QScrollArea#watchConfigScroll,
-            QDialog#watchFolderDialog QWidget#watchConfigContent {{ background: transparent; border: none; }}
-            QDialog#watchFolderDialog QLabel#watchTitleLabel {{
-                color: {t['text']}; font-size: {f['title']}pt; font-weight: {WEIGHT['semibold']}; background: transparent;
-            }}
-            QDialog#watchFolderDialog QLabel#watchCountBadge {{
-                color: {t['textMuted']}; background-color: {t['surfaceSunken']};
-                border: 1px solid {t['border']}; border-radius: 10px; padding: 4px 12px; font-weight: 500;
-            }}
-        """)
+        self.setStyleSheet(ui_styles.watch_folder_qss(self._theme))
         self.settle_spin.reapply_theme()
         self.expected_frames_spin.reapply_theme()
         self._refresh_status_badge()

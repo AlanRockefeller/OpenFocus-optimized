@@ -18,7 +18,9 @@ def load_native() -> Any:
     with _lock:
         if not _loaded:
             try:
-                _module = importlib.import_module("core._openfocus_native")
+                module = importlib.import_module("core._openfocus_native")
+                # ABI 2 pins the complete native export contract.
+                _module = module if module.abi_version() == 2 else None
             except Exception:
                 _module = None
             _loaded = True
@@ -36,3 +38,37 @@ def native_info() -> dict[str, Any]:
     if mod is None:
         return {"available": False}
     return {"available": True, "abi_version": int(mod.abi_version()), "compiler": str(mod.compiler_info())}
+
+# Small per-band kernels shared by the DCT, StackMFF, and image-utility kernel
+# modules (cpp/misc_kernels.*). ``misc_kernel`` is the clean wrapper surface:
+# it resolves one export by name and hands back None whenever the native
+# extension is unavailable, so callers keep their Numba and pure-NumPy tiers.
+_MISC_KERNEL_NAMES = frozenset((
+    "of_block_variance_u8_band",
+    "of_block_variance_f32",
+    "of_dct_argmax_update_blocks",
+    "of_dct_median_filter_i32_band",
+    "of_dct_copy_selected_blocks",
+    "of_smf_pack_rgb_window",
+    "of_smf_pack_rgb_indexed",
+    "of_smf_rgb_u8_to_luma_window",
+    "of_smf_rgb_u8_to_luma_indexed",
+    "of_smf_u8_to_luma_rows",
+    "of_smf_pack_rows_f32",
+    "of_v2_weighted_sum_layers",
+    "of_v2_scatter_strip",
+    "of_sum_u16_2d_norm_f64",
+    "of_sum_u16_3ch_norm_f64",
+    "of_apply_lut_bgr_rev_rows",
+    "of_apply_lut_exchange_red_blue_rows",
+    "of_apply_lut_bgra_rows",
+    "of_u16_bgr_rev_to_display_u8",
+))
+
+
+def misc_kernel(name: str) -> Any:
+    """Return the named misc C++ kernel, or ``None`` when it is unavailable."""
+    mod = load_native()
+    if mod is None or name not in _MISC_KERNEL_NAMES:
+        return None
+    return getattr(mod, name, None)

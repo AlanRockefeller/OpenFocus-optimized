@@ -1,6 +1,8 @@
 """Streaming depth estimation returning a continuous frame index."""
+from constants import RESOURCE_PREFERENCE_DEFAULT
 import ctypes
 from functools import lru_cache
+import os
 import sys
 
 import numpy as np
@@ -31,8 +33,6 @@ _DEPTH_HOOKS = (
     )),
     ('fusion_methods._openfocus_resample', (
         ('_resample_rows', '_DEFAULT_RESAMPLE_ROWS'),
-        ('_fill_half_axis', '_DEFAULT_FILL_HALF_AXIS'),
-        ('_fill_linear_axis', '_DEFAULT_FILL_LINEAR_AXIS'),
     )),
 )
 
@@ -96,15 +96,10 @@ def _depth_native_hooks_default():
     return True
 
 
-def _native_axis_plan_i32(native, source_length, target_length, linear=False):
-    taps = 2 if linear else 8
-    indices_i64 = np.zeros((target_length, taps), dtype=np.int64)
-    weights = np.zeros((target_length, taps), dtype=np.float32)
-    counts_i64 = np.empty(target_length, dtype=np.int64)
-    (native.of_fill_linear_axis if linear else native.of_fill_half_axis)(
-        int(source_length), indices_i64, weights, counts_i64)
-    return (np.ascontiguousarray(indices_i64, dtype=np.int32),
-            weights, np.ascontiguousarray(counts_i64, dtype=np.int32))
+def _native_axis_plan_i32(source_length, target_length, linear=False):
+    from fusion_methods._openfocus_axes import _axis_plan
+    plan = _axis_plan(source_length, target_length, linear)
+    return plan.indices.astype(np.int32), plan.weights, plan.counts.astype(np.int32)
 
 
 def _codes_to_depth(codes, step, cancel):
@@ -136,6 +131,207 @@ def _resolve_with_warp(frame, warp, should_cancel):
             return resolve_frame(frame, should_cancel=should_cancel)
         finally:
             _deferred_ecc_gpu.reset(token)
+
+
+_HALF_JPEG_MIN_DIMENSION = 2048
+_HALF_JPEG_PASS_WORKERS = 6
+
+
+def _half_jpeg_source(frame):
+    """The unaltered large-JPEG ``SourceFrame`` behind a geometry-only chain, else ``None``.
+
+    Tolerates the processor wrappers a half-resolution depth pass can replay on a
+    DCT-scaled decode (crop, perspective, OpenFocus alignment/translation and a
+    concrete exposure gain); EXIF orientation is re-applied after the decode.
+    """
+    from functools import partial
+
+    from core import openfocus_alignment as _oa
+    from core.image_loader import _JPEG_EXTENSIONS
+    from core.registration import PerspectiveWarp
+    from core.source_frames import (
+        PreparedFrame, ProcessedFrame, RetainedFrame, SourceFrame, _crop_pixels, _ExposureGain)
+
+    ops = []
+    current = frame
+    while isinstance(current, ProcessedFrame):
+        if isinstance(current, (PreparedFrame, RetainedFrame)):
+            return None
+        processor = current.processor
+        if isinstance(processor, _ExposureGain):
+            if processor.gain == 1.0 and not processor.normalize:
+                current = current.source
+                continue
+            if processor.gain is None or processor.normalize:
+                return None
+            ops.append(('exposure', processor, current.shape))
+        elif isinstance(processor, PerspectiveWarp):
+            ops.append(('perspective', processor, current.shape))
+        elif isinstance(processor, partial) and processor.func is _crop_pixels:
+            ops.append(('crop', processor.keywords, current.shape))
+        elif isinstance(processor, partial) and processor.func in (
+                _oa._ORIGINAL_APPLY_ALIGNMENT, _oa.apply_alignment):
+            if not hasattr(processor.keywords.get('transform'), 'f8'):
+                return None
+            ops.append(('openfocus_align', processor.keywords, current.shape))
+        elif isinstance(processor, partial) and processor.func in (
+                _oa._ORIGINAL_APPLY_TRANSLATION, _oa.apply_translation):
+            transform = processor.keywords.get('transform')
+            if not (hasattr(transform, 'dx') and hasattr(transform, 'dy')):
+                return None
+            ops.append(('openfocus_translate', processor.keywords, current.shape))
+        else:
+            return None
+        current = current.source
+    if type(current) is not SourceFrame:
+        return None
+    source = current
+    if (source.transforms or source.scale != 1.0 or not source.path or not source.fingerprint
+            or source.linear_metadata is not None or source._rgb_tiff_offset is not None
+            or len(source.shape) != 3 or source.shape[2] != 3
+            or np.dtype(source.dtype) != np.dtype(np.uint8)
+            or source._jpeg_single_scan is not True
+            or os.path.splitext(source.path)[1].lower() not in _JPEG_EXTENSIONS):
+        return None
+    # The chain unwinds outermost-first; reverse it so apply_proxy_geometry_ops
+    # replays the geometry in forward application order.
+    return source, tuple(reversed(ops))
+
+
+def _half_jpeg_pass_eligible(frame):
+    """Cheap header-only check: may this frame decode at 1/2 DCT scale for depth?"""
+    from core.precision import BIT_EXACT, precision_mode
+    if precision_mode() == BIT_EXACT:
+        return False
+    chain = _half_jpeg_source(frame)
+    return (chain is not None
+            and max(int(chain[0].shape[0]), int(chain[0].shape[1])) >= _HALF_JPEG_MIN_DIMENSION)
+
+
+def _half_jpeg_gray_compat(ops):
+    """True when every op replays identically on a 2-D uint16 luma plane."""
+    for kind, payload, _shape in ops:
+        if kind == 'exposure':
+            # Tuple gains index individual channels; normalize changes the domain.
+            if (payload.normalize or payload.gain is None
+                    or isinstance(payload.gain, (tuple, list))):
+                return False
+        elif kind not in ('crop', 'perspective', 'openfocus_align', 'openfocus_translate'):
+            return False
+    return True
+
+
+def _half_jpeg_gray(image):
+    """``(R+G+B) * 85`` luma of a decoded uint8 image in the uint16 depth domain."""
+    from core._native import load_native
+    native = load_native()
+    if (native is not None and hasattr(native, 'of_gray_rows')
+            and image.ndim == 3 and image.shape[2] >= 3):
+        gray = np.empty(image.shape[:2], dtype=np.uint16)
+        native.of_gray_rows(np.ascontiguousarray(image[:, :, :3]), gray, 0, image.shape[0], 256, True)
+        return gray
+    gray = image[:, :, 0].astype(np.uint16)
+    gray += image[:, :, 1]
+    gray += image[:, :, 2]
+    gray *= 85
+    return gray
+
+
+def _try_resolve_half_jpeg_gray(frame, target_hw, should_cancel):
+    """Half-resolution uint16 luma decoded straight from a large single-scan JPEG.
+
+    Reads the file with an ``IMREAD_REDUCED_COLOR_2`` DCT-scaled decode (roughly
+    an order of magnitude less RAM than a full 8K decode) and grays as
+    ``(R+G+B) * 85`` -- the decoder's own gray conversion applies ITU-R BT.601
+    weights and diverges from full-resolution OpenFocus B on chromatic pixels --
+    then replays geometry-only alignment operations at proxy scale on that single
+    uint16 luma plane whenever every op is luma-compatible (tuple exposure gains
+    and normalize still replay on the three uint8 channels), and returns luma
+    of shape ``target_hw`` in the 0..65535 depth domain. Any frame that does not
+    meet the fast-path contract (bit-exact precision, non-JPEG or pixel-altered
+    sources, cached pixels, pending GPU alignment) yields ``None`` so the caller
+    falls through to the exact full-resolution path.
+    """
+    from core.precision import BIT_EXACT, precision_mode
+
+    if precision_mode() == BIT_EXACT:
+        return None
+    chain = _half_jpeg_source(frame)
+    if chain is None:
+        return None
+    source, ops = chain
+    height, width = int(source.shape[0]), int(source.shape[1])
+    if max(height, width) < _HALF_JPEG_MIN_DIMENSION:
+        return None
+    from core import frame_resolution_cache as _resolution_cache
+    from fusion_methods.openfocus_ab import _check_cancel
+
+    scope = _resolution_cache.current()
+    if ((scope is not None and scope.get(frame, should_cancel=should_cancel) is not None)
+            or source.cached_pixels() is not None):
+        return None
+    import cv2
+
+    target = (max(1, int(target_hw[0])), max(1, int(target_hw[1])))
+    _check_cancel(should_cancel)
+    source.validate_source()
+    with open(source.path, 'rb') as stream:
+        raw = stream.read(os.fstat(stream.fileno()).st_size)
+    image = cv2.imdecode(np.frombuffer(raw, np.uint8),
+                         cv2.IMREAD_REDUCED_COLOR_2 | cv2.IMREAD_IGNORE_ORIENTATION)
+    del raw
+    _check_cancel(should_cancel)
+    if image is None:
+        return None
+    source.validate_source()
+    orientation = int(source.orientation)
+    if orientation != 1:
+        from core.image_loader import _apply_orientation_value
+        image = _apply_orientation_value(image, orientation)
+    if ops and _half_jpeg_gray_compat(ops):
+        # Collapse to luma first so every op replays one uint16 plane, not three
+        # uint8 planes.
+        from core.raw_proxy import apply_proxy_geometry_ops
+        gray = apply_proxy_geometry_ops(_half_jpeg_gray(image), source.shape, ops,
+                                        should_cancel=should_cancel)
+        if gray is None or gray.dtype != np.uint16:
+            return None
+    else:
+        if ops:
+            from core.raw_proxy import apply_proxy_geometry_ops
+            image = apply_proxy_geometry_ops(image, source.shape, ops, should_cancel=should_cancel)
+            if image is None or image.dtype != np.uint8:
+                return None
+        gray = _half_jpeg_gray(image)
+    if gray.shape != target:
+        gray = cv2.resize(gray, (target[1], target[0]), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(gray, dtype=np.uint16)
+
+
+def _half_jpeg_pass_workers(frames, target, thread_count):
+    """Worker ceiling for a half-resolution JPEG pass; its planes are only ~10 MB each."""
+    from fusion_methods._openfocus_execution import frame_parallelism_allowed, uses_rows
+    if uses_rows() or not frame_parallelism_allowed() or thread_count == 1 or len(frames) < 2:
+        return 1
+    from core import resource_policy as policy
+    from core.multi_focus_fusion import memory_budget_bytes
+
+    height, width = int(target[0]), int(target[1])
+    fixed = 4 * 1024 * 1024 + height * width * 12
+    per_worker = height * width * 80
+    budget = min(memory_budget_bytes(), policy.frame_ram_budget(policy.probe_memory()))
+    if fixed + 2 * per_worker > budget:
+        return 1
+    try:
+        plan = policy.plan_execution(
+            policy.Workload(algorithm='openfocus_b', frames=len(frames), height=height, width=width,
+                            fixed_bytes=fixed, per_worker_bytes=per_worker,
+                            outer_tasks=min(len(frames), _HALF_JPEG_PASS_WORKERS)),
+            preference=RESOURCE_PREFERENCE_DEFAULT,
+            user_threads=thread_count, ram_budget_override=budget)
+    except policy.ResourceLimitError:
+        return 1
+    return max(1, min(int(plan.workers), _HALF_JPEG_PASS_WORKERS))
 
 
 def _build_guide_lut(hist, size):
@@ -182,8 +378,8 @@ def _fast_depth_map_half_native(
     workers = _frame_pass_workers(frames, None, 'openfocus_b', thread_count, activity_only=True)
     job = _current.get()
     n_threads = max(1, int(job.workers if (job is not None and job.row_mode) else workers))
-    v_half = _native_axis_plan_i32(native, gh, hh, linear=False)
-    h_half = _native_axis_plan_i32(native, gw, hw, linear=False)
+    v_half = _native_axis_plan_i32(gh, hh)
+    h_half = _native_axis_plan_i32(gw, hw)
 
     fine_parameter, coarse_parameter = _depth_radii(kernel_size)
     extent = np.float32(max(hh, hw))
@@ -207,21 +403,29 @@ def _fast_depth_map_half_native(
     best_nd, depth_nd, votes_nd = _as_nd(best), _as_nd(depth), _as_nd(votes)
     db_nd, ds_nd, dw_nd = _as_nd(detail_best), _as_nd(detail_second), _as_nd(detail_winner)
     warp = _deferred_ecc_gpu.get()
+    shortcut_target = None
+    if not preserve_detail and warp is None:
+        shortcut_target = (hh, hw)
     for index in range(count):
         cancel()
-        pixels = _resolve_with_warp(frames[index], warp, should_cancel)
-        cancel()
-        if pixels.shape[:2] != shape:
-            raise ValueError('OpenFocus depth requires frames with matching shapes')
-        if pixels.dtype not in (np.uint8, np.uint16) or pixels.ndim not in (2, 3):
-            raise TypeError('Unsupported pixel format for native fast depth')
-        src_scale = 256 if pixels.dtype == np.uint8 else 1
         first = index == 0
         det_target = (db_nd if first else detail_buf) if preserve_detail else None
-        with frame_region(pixels) as source:
-            native.of_b_prepare_half_and_detail(
-                _as_nd(source), half_buf, det_target, *v_half, *h_half, int(src_scale), n_threads)
-        del pixels
+        gray = (_try_resolve_half_jpeg_gray(frames[index], shortcut_target, should_cancel)
+                if shortcut_target is not None else None)
+        if gray is not None:
+            half_buf[...] = gray
+        else:
+            pixels = _resolve_with_warp(frames[index], warp, should_cancel)
+            cancel()
+            if pixels.shape[:2] != shape:
+                raise ValueError('OpenFocus depth requires frames with matching shapes')
+            if pixels.dtype not in (np.uint8, np.uint16) or pixels.ndim not in (2, 3):
+                raise TypeError('Unsupported pixel format for native fast depth')
+            src_scale = 256 if pixels.dtype == np.uint8 else 1
+            with frame_region(pixels) as source:
+                native.of_b_prepare_half_and_detail(
+                    _as_nd(source), half_buf, det_target, *v_half, *h_half, int(src_scale), n_threads)
+            del pixels, source
         cancel()
         native.of_b_activity_and_select(
             half_buf, best_nd if first else work_buf, det_target, best_nd, depth_nd, votes_nd,
@@ -263,8 +467,8 @@ def _fast_depth_map_half_native(
     cancel()
     full_depth = create_frame((gh, gw), np.uint16)
     native.of_resample_u16_parallel(
-        depth_nd, _as_nd(full_depth), *_native_axis_plan_i32(native, hh, gh, linear=True),
-        *_native_axis_plan_i32(native, hw, gw, linear=True), n_threads)
+        depth_nd, _as_nd(full_depth), *_native_axis_plan_i32(hh, gh, linear=True),
+        *_native_axis_plan_i32(hw, gw, linear=True), n_threads)
     del depth, depth_nd
     return _finish_depth_output(full_depth, step, cancel, gpu, device_callback, return_codes)
 
@@ -433,20 +637,31 @@ def _activity_frames(frames, img_resize, kernel_size, thread_count, should_cance
     shape = frames[0].shape[:2] if img_resize is None else (int(img_resize[1]), int(img_resize[0]))
     axes = None
     if half_resolution:
-        from fusion_methods._openfocus_resample import half_gray_axes
+        from fusion_methods._openfocus_axes import half_gray_axes
         axes = half_gray_axes(*shape)
+    shortcut_target = None
+    if half_resolution and img_resize is None and not preserve_detail and warp is None:
+        shortcut_target = (max(1, int(shape[0]) // 2), max(1, int(shape[1]) // 2))
+        if all(_half_jpeg_pass_eligible(frame) for frame in frames):
+            workers = max(workers, _half_jpeg_pass_workers(frames, shortcut_target, thread_count))
     fine_parameter, coarse_parameter = _depth_radii(kernel_size)
 
     def produce(index, cancelled):
         def cancel():
             _check_cancel(cancelled)
 
-        pixels = _resolve_with_warp(frames[index], warp, cancelled)
-        with frame_region(pixels) as source:
-            gray = frame_gray_codes(source, img_resize, cancelled, depth_color=True)
-        del pixels
-        if gray.shape != shape:
-            raise ValueError('OpenFocus depth requires frames with matching shapes')
+        gray = (_try_resolve_half_jpeg_gray(frames[index], shortcut_target, cancelled)
+                if shortcut_target is not None else None)
+        if gray is None:
+            pixels = _resolve_with_warp(frames[index], warp, cancelled)
+            with frame_region(pixels) as source:
+                gray = frame_gray_codes(source, img_resize, cancelled, depth_color=True)
+            del pixels
+            if gray.shape != shape:
+                raise ValueError('OpenFocus depth requires frames with matching shapes')
+            if half_resolution and not preserve_detail:
+                from fusion_methods._openfocus_resample import half_gray
+                gray = half_gray(gray, cancelled, axes=axes)
         detail = None
         if preserve_detail:
             from core._native import load_native
@@ -464,7 +679,7 @@ def _activity_frames(frames, img_resize, kernel_size, thread_count, should_cance
             half_out = create_frame((height, width), np.uint16) if fuse_half else None
             gray_nd, half_nd = (_as_nd(gray), _as_nd(half_out)) if fuse_half else (None, None)
 
-            def measure_detail(start, stop, workspace):
+            def measure_detail(start, stop, workspace, gray=gray):
                 cancel()
                 pooled, columns = workspace
                 first, last = max(0, start - 2), min(height, stop + 2)
@@ -483,10 +698,8 @@ def _activity_frames(frames, img_resize, kernel_size, thread_count, should_cance
                       scratch_bytes=width * (2 * scratch_rows + (8 if fuse_half else 4)) + (gray.shape[1] * 4 if fuse_half else 0),
                       workspace=lambda: (create_frame((scratch_rows, width), np.uint16), np.empty(width, np.int32)),
                       width=width)
+            del measure_detail
             gray = half_out if fuse_half else (_resamp.half_gray(gray, cancelled, axes=axes) if half_resolution else gray)
-        elif half_resolution:
-            from fusion_methods._openfocus_resample import half_gray
-            gray = half_gray(gray, cancelled, axes=axes)
         extent = np.float32(max(gray.shape))
         fine = _filter(gray, np.float32(extent * fine_parameter / np.float32(100)), cancel)
         diff = fine
@@ -509,7 +722,7 @@ def _activity_frames(frames, img_resize, kernel_size, thread_count, should_cance
                         gpu.release()
                 activity_rows(gray, fine, diff, start, stop)
         else:
-            run_bands(gray.shape[0], 128, lambda s, e: (cancel(), activity_rows(gray, fine, diff, s, e)))
+            run_bands(gray.shape[0], 128, lambda s, e, gray=gray, fine=fine: (cancel(), activity_rows(gray, fine, diff, s, e)))
         del gray, fine
         return _filter(diff, np.float32(extent * coarse_parameter / np.float32(100)), cancel, overwrite=True), detail
 
@@ -545,16 +758,24 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
 
     if gpu is not None and half_resolution:
         from fusion_methods._openfocus_gpu import GpuError, log_fallback
+        streaming_gpu = bool(getattr(getattr(gpu, 'device_ingest', None), 'is_streaming', False))
         try:
             kw = {'live_preview': _live_preview, **({} if preserve_detail else {'preserve_detail': False})}
             accelerated = gpu.full_depth(frames, shape, img_resize, kernel_size, smoothing, feather,
                                          should_cancel, progress_callback, **kw)
         except GpuError as exc:
+            if streaming_gpu:
+                raise
             gpu.failed = True
             log_fallback(exc)
             accelerated = None
         if accelerated is not None:
             return _finish_depth_output(accelerated, step, cancel, gpu, device_callback, return_codes)
+        if streaming_gpu:
+            raise GpuError('OpenFocus B streaming device ingest requires GPU full-depth workspace')
+    elif getattr(getattr(gpu, 'device_ingest', None), 'is_streaming', False):
+        from fusion_methods._openfocus_gpu_base import GpuError
+        raise GpuError('OpenFocus B streaming device ingest requires GPU half-resolution depth')
 
     smooth = _smooth_param(smoothing)
     native = __import__('core._native', fromlist=['load_native']).load_native() if _depth_native_hooks_default() else None
@@ -596,7 +817,7 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
                     if detail.shape != activity.shape:
                         run_bands(detail.shape[0], 128,
                                   lambda s, e: (cancel(), initialize_detail_rows(detail_second, detail_winner, s, e)))
-                run_bands(activity.shape[0], 128, lambda s, e: (
+                run_bands(activity.shape[0], 128, lambda s, e, activity=activity: (
                     cancel(),
                     initialize_detail_rows(detail_second, detail_winner, s, e) if (preserve_detail and detail.shape == activity.shape) else None,
                     initialize_activity_rows(activity, depth, votes, reciprocal, s, e)))
@@ -608,7 +829,7 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
                 if preserve_detail and not same_det:
                     run_bands(detail.shape[0], 128,
                               lambda s, e: (cancel(), select_detail_rows(detail, detail_best, detail_second, detail_winner, code, s, e)))
-                run_bands(activity.shape[0], 128, lambda s, e: (
+                run_bands(activity.shape[0], 128, lambda s, e, activity=activity, best=best: (
                     cancel(),
                     select_detail_rows(detail, detail_best, detail_second, detail_winner, code, s, e) if same_det else None,
                     select_activity_rows(activity, best, depth, votes, code, reciprocal, s, e)))
@@ -623,7 +844,7 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
         produced.close()
     cancel()
     if preserve_detail:
-        run_bands(best.shape[0], 128, lambda s, e: (cancel(), detail_confidence_rows(best, detail_best, detail_second, s, e)))
+        run_bands(best.shape[0], 128, lambda s, e, best=best: (cancel(), detail_confidence_rows(best, detail_best, detail_second, s, e)))
         del detail_best
     if votes is not None:
         hist = np.zeros(65536, np.int64)
@@ -631,7 +852,7 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
             confidence_hist_rows(best, votes, hist, rows.start, rows.stop)
         del votes
         guide_lut = _build_guide_lut(hist, best.size)
-        run_bands(best.shape[0], 128, lambda s, e: (cancel(), guide_rows(best, guide_lut, s, e)))
+        run_bands(best.shape[0], 128, lambda s, e, best=best: (cancel(), guide_rows(best, guide_lut, s, e)))
         low = np.float32(extent * np.float32(smooth * np.float32(64)) / np.float32(100))
         for _ in range(2):
             depth = _filter(depth, scale, cancel, best, low)

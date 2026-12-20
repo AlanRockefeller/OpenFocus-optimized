@@ -1,8 +1,6 @@
 """Shared layout for the project’s contact and support dialogs."""
 from html import escape
 
-import cv2
-import numpy as np
 from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QRect, Qt
 from PyQt6.QtGui import QImage, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import QFrame, QLabel, QScrollArea, QWidget
@@ -11,7 +9,7 @@ from dialogs import _community_download as downloads
 from locales import trans
 from ui import styles
 from ui._qt_builders import button_bar, make_card, make_vbox
-from utils.design_tokens import RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
+from utils.design_tokens import SPACE, palette
 
 
 def _colors(dialog):
@@ -19,40 +17,9 @@ def _colors(dialog):
 
 
 def apply_community_theme(dialog):
-    colors = _colors(dialog)
-    f = ui_font_sizes(styles.CURRENT_FONT_SIZE)
-    dialog.setStyleSheet(f"""
-        QDialog#communityDialog, QWidget#communityContent, QScrollArea#communityScroll {{
-            background: {colors['bg']};
-        }}
-        QFrame#communityCard {{
-            background: {colors['surface']};
-            border: 1px solid {colors['border']};
-            border-radius: {RADIUS['lg']}px;
-        }}
-        QLabel#communityTitle {{
-            font-size: {f['display']}pt; font-weight: {WEIGHT['bold']};
-            color: {colors['text']};
-        }}
-        QLabel#communitySection {{
-            font-size: {f['subtitle']}pt; font-weight: {WEIGHT['semibold']};
-            color: {colors['text']};
-        }}
-        QLabel#communityMuted {{ color: {colors['textMuted']}; }}
-        QLabel#communityAccent {{ color: {colors['accentSoftText']}; }}
-        QLabel#communityLink {{ border: 1px solid transparent; }}
-        QLabel#communityLink:focus {{
-            border-color: {colors['borderFocus']}; border-radius: {RADIUS['xs']}px;
-        }}
-        QListWidget#communityNames {{ background: transparent; border: none; }}
-        QListWidget#communityNames::item {{
-            padding: {SPACE['sm']}px; border-radius: {RADIUS['sm']}px;
-            background: {colors['surfaceSunken']}; color: {colors['text']};
-        }}
-        QListWidget#communityNames::item:selected {{
-            background: {colors['accentSoft']}; color: {colors['accentSoftText']};
-        }}
-    """)
+    theme = getattr(dialog.parentWidget(), 'ui_theme', styles.CURRENT_THEME)
+    colors = palette(theme)
+    dialog.setStyleSheet(styles.community_dialog_qss(theme))
     for label in dialog.findChildren(QLabel, 'communityLink'):
         _color_link(label, colors['accentSoftText'])
 
@@ -129,7 +96,7 @@ class _QrLabel(QLabel):
         self.setObjectName(slot)
         self.setAccessibleName(title)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setStyleSheet('background: white;')
+        self.setProperty('qrCanvas', True)
         self.setFixedSize(size, size)
         self.hide()
 
@@ -171,6 +138,8 @@ def _qr_region(image):
         painter.end()
         image = opaque
     gray = image.convertToFormat(QImage.Format.Format_Grayscale8)
+    import cv2
+    import numpy as np
     bits = gray.constBits()
     bits.setsize(gray.sizeInBytes())
     rows = np.frombuffer(bits, dtype=np.uint8).reshape(gray.height(), gray.bytesPerLine())

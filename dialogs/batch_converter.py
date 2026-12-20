@@ -17,6 +17,7 @@ from core.batch_converter import (
     INPUT_EXTENSIONS, OUTPUT_EXTENSIONS, OUTPUT_FORMAT_ORDER,
     convert_batch, output_directory, same_output_format, thumbnail_rgb,
 )
+from core.raw_develop import load_raw_develop_settings
 from core.resource_policy import heavy_job
 from dialogs._converter_recovery import load_workspace, save_workspace
 from locales import trans
@@ -50,12 +51,13 @@ class ConverterWorker(QThread):
         self.output_mode, self.max_edge, self.scale, self.retries = output_mode, max_edge, scale, retries
 
     def run(self):
+        raw_settings = load_raw_develop_settings()
         if self.retries is None:
             result = convert_batch(
                 self.sources, self.directory, self.ext,
                 self.isInterruptionRequested, self.item.emit, self.progress.emit,
                 output_mode=self.output_mode, max_edge=self.max_edge, scale=self.scale,
-                skip_same_format=True, recovery_paths=(None,) * len(self.sources),
+                skip_same_format=True, recovery_paths=(None,) * len(self.sources), raw_settings=raw_settings,
             )
             spec = (self.output_mode, self.directory, self.ext, self.max_edge, self.scale)
             for record in result["items"]:
@@ -76,6 +78,7 @@ class ConverterWorker(QThread):
                 tuple(self.sources[i] for i in indices), directory, ext,
                 self.isInterruptionRequested, emit, lambda p: self.progress.emit(offset + p),
                 output_mode=mode, max_edge=max_edge, scale=scale, skip_same_format=True, recovery_paths=paths,
+                raw_settings=raw_settings,
             )
             for index, record in zip(indices, result["items"]):
                 record["index"], record["spec"] = index, spec
@@ -223,22 +226,25 @@ class BatchConverterDialog(QDialog):
 
         format_row = make_hbox()
         format_row.addWidget(self.format)
-        size_label = QLabel(trans.t("mosaic_output_scale"))
-        format_row.addWidget(size_label)
+        format_row.addStretch()
+        format_label = QLabel(trans.t("batch_output_format"))
+        format_label.setBuddy(self.format)
+        form.addRow(format_label, format_row)
+
         self.output_size = QComboBox()
         self.output_size.addItem(trans.t("converter_original"), "original")
         for k in (2, 4, 8):
             self.output_size.addItem(trans.t("converter_long_edge").format(k=k, pixels=k * 1024), k * 1024)
         self.output_size.addItem(trans.t("converter_percentage"), "percent")
-        size_label.setBuddy(self.output_size)
-        format_row.addWidget(self.output_size)
         self.percent = QSpinBox(minimum=1, maximum=100, value=50, suffix=" %")
         self.percent.setAccessibleName(trans.t("converter_percentage"))
-        format_row.addWidget(self.percent)
-        format_row.addStretch()
-        format_label = QLabel(trans.t("batch_output_format"))
-        format_label.setBuddy(self.format)
-        form.addRow(format_label, format_row)
+        size_row = make_hbox()
+        size_row.addWidget(self.output_size)
+        size_row.addWidget(self.percent)
+        size_row.addStretch()
+        size_label = QLabel(trans.t("mosaic_output_scale"))
+        size_label.setBuddy(self.output_size)
+        form.addRow(size_label, size_row)
 
         self.format_example = QLineEdit(readOnly=True, frame=False)
         form.addRow(trans.t("converter_output_example"), self.format_example)
@@ -692,7 +698,10 @@ class BatchConverterDialog(QDialog):
             "failed" if result["scheduler_error"] or counts["failed"] or counts["partial"]
             else "cancelled" if result.get("user_cancelled", False) else "success"
         )
-        record_feature_event(feature="batch_converter", outcome=outcome, source="gui")
+        error_code = result["scheduler_error"] or None
+        if error_code is None and outcome == "failed":
+            error_code = next((rec["errors"][-1] for rec in result["items"] if rec.get("errors")), None)
+        record_feature_event(feature="batch_converter", outcome=outcome, source="gui", error_code=error_code)
         summary = " · ".join(f"{trans.t('converter_status_' + s)}: {counts[s]}" for s in _TERMINAL_STATUSES)
         if result["scheduler_error"]:
             summary += "\n" + trans.t("converter_scheduler_error").format(error=result["scheduler_error"])

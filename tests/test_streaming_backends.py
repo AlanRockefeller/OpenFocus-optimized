@@ -10,7 +10,13 @@ import weakref
 import cv2
 import numpy as np
 import pytest
-from scipy.ndimage import median_filter
+from utils.ndimage import median_filter_nearest
+
+
+def median_filter(arr, size=3, mode="nearest"):
+    if mode != "nearest":
+        raise ValueError(f"unsupported mode: {mode}")
+    return median_filter_nearest(arr, size)
 
 from core.registration import RegistrationCancelled
 from fusion_methods import dct, gff, gfg_fgf
@@ -46,7 +52,6 @@ def _color(frame):
 
 def _dtype(frames):
     return np.uint8 if frames[0].dtype == np.uint8 else np.float32
-
 
 
 def _gff_reference(frames):
@@ -182,7 +187,6 @@ def test_baseline_pixels_and_input_ownership(kind, method, smoothing):
     if is16:
         assert any(np.any(f % 257) for f in raw)
         assert actual.dtype == np.float32
-
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
@@ -367,13 +371,6 @@ def test_depth_override_selects_source_without_recomputing(monkeypatch, method, 
     np.testing.assert_allclose(actual, expected, atol=0.004)
     with pytest.raises(ValueError, match="depth_override"):
         OPENFOCUS[method](frames, depth_override=np.zeros((1, 1), np.float32))
-
-
-
-
-
-
-
 
 
 @pytest.mark.parametrize("method", ["b"])

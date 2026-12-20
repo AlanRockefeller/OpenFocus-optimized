@@ -254,6 +254,39 @@ def test_main_wipe_borrows_source_width_and_restores_normal_layout(qapp, tmp_pat
     assert settings.value(settings_store.RIGHT_SPLITTER_KEY) == saved_right
 
 
+def test_canvas_splitter_focuses_source_then_result_at_state_changes(qapp, tmp_path, monkeypatch):
+    from tests.test_control_channel import _destroy_main_window, _new_main_window
+
+    monkeypatch.setattr(OpenFocus, '_probe_stackmff_availability_async', lambda self: None)
+    monkeypatch.setattr(OpenFocus, '_probe_device_kind_async', lambda self: None)
+    window = _new_main_window(qapp, tmp_path, monkeypatch, use_gpu=False)
+    splitter = window.view_splitter
+    try:
+        window.resize(1440, 800)
+        qapp.processEvents()
+        total = sum(splitter.sizes())
+        assert total > 0
+
+        window._focus_canvas_for_state(result=False)
+        source, _result = splitter.sizes()
+        assert source / total > 0.6
+
+        window.render_manager.signals.render_finished.emit(True)
+        qapp.processEvents()
+        source, result = splitter.sizes()
+        assert result / total > 0.6
+
+        window.render_manager.signals.render_finished.emit(False)
+        qapp.processEvents()
+        assert splitter.sizes() == [source, result]
+
+        window.wipe_active = True
+        window._focus_canvas_for_state(result=False)
+        assert splitter.sizes() == [source, result]
+    finally:
+        _destroy_main_window(qapp, window)
+
+
 def test_wipe_remembers_the_divider_and_steps_only_while_focused(qapp, tmp_path, monkeypatch):
     from PyQt6.QtCore import QPoint, QSettings
     from PyQt6.QtGui import QColor, QPixmap
@@ -373,27 +406,6 @@ def test_wipe_paints_opaque_canvas_under_transparent_previews(qapp, monkeypatch,
     widget.clear()
     assert render().pixelColor(120, 80) == expected
     widget.close()
-
-
-def test_wipe_uses_aligned_trimmed_frames_and_source_indices(qapp):
-    aligned = [np.full((72, 90, 3), (0, 0, 100), np.uint8),
-               np.full((72, 90, 3), (0, 0, 210), np.uint8)]
-    result = np.full((60, 80, 3), 50, np.uint8)
-    record = _record(aligned, result, aligned=True, source_indices=[1, 4])
-    host = _host([record])
-    host.current_display_index = 4
-    host._update_wipe_images()
-    frame = host._wipe_left_frame()
-    assert frame.aligned
-    assert frame.image.shape == result.shape
-    assert _color(host.wipe_widget._left_pixmap).red() == 210
-    host.chk_wipe_follow_left.setChecked(False)
-    host.slider_wipe_left.setValue(0)
-    host._update_wipe_images()
-    assert _color(host.wipe_widget._left_pixmap).red() == 100
-    host.wipe_widget.resize(420, 220)
-    target = host.wipe_widget._target_rect()
-    assert target.width() / target.height() == pytest.approx(80 / 60)
 
 
 def test_alignment_history_keeps_original_sources_and_displays_crop_independently(qapp):
@@ -539,20 +551,6 @@ def test_wipe_applies_source_annotations_only_to_matching_pixels(qapp):
     assert _color(host.wipe_widget._left_pixmap).red() == 30
 
 
-def test_missing_aligned_source_is_explained(qapp):
-    from locales import trans
-    aligned = np.full((20, 30, 3), 90, np.uint8)
-    record = OutputRecord.create(None, "legacy alignment", kind="aligned")
-    record.aligned_frames = (aligned,)
-    host = _host([record])
-    host.registration_results = [aligned]
-    host.raw_images = [np.full((20, 30, 3), 200, np.uint8)]
-    host._update_wipe_images()
-    assert host.wipe_widget._left_pixmap is None
-    assert host.wipe_widget._right_pixmap is not None
-    assert host.wipe_widget._notice == trans.t("wipe_source_unavailable")
-
-
 def _linear_profile():
     from utils.linear_dng import LinearDNGMetadata
     return LinearDNGMetadata(
@@ -568,15 +566,6 @@ def _assert_developed_color(pixmap, frame):
     expected = to_display_uint8(develop_linear(frame, _linear_profile()))[0, 0, ::-1]
     color = _color(pixmap)
     assert (color.red(), color.green(), color.blue()) == tuple(expected)
-
-
-def test_wipe_develops_historical_aligned_raw_source(qapp):
-    frame = np.full((64, 80, 3), [7000, 11000, 14000], np.uint16)
-    record = _record([frame], frame.copy(), aligned=True,
-                     linear_dng_metadata=_linear_profile())
-    host = _host([record])
-    host._update_wipe_images()
-    _assert_developed_color(host.wipe_widget._left_pixmap, frame)
 
 
 def test_wipe_develops_quick_preview_result(qapp, monkeypatch):

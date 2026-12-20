@@ -6,7 +6,7 @@
 
 <h1 align="center">OpenFocus</h1>
 
-<p align="center"><strong>Для каждого пикселя — самый резкий кадр.</strong></p>
+<p align="center"><strong>Новая эра профессиональных рабочих станций для фокус-стекинга.</strong></p>
 
 <p align="center">
   Одиннадцать алгоритмов слияния, пять режимов выравнивания, интерактивный Live Preview, 3D-карты глубины и ретушь с привязкой к исходным кадрам — 16 бит от начала до конца, headless CLI и интерфейс на 12 языках.
@@ -21,7 +21,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D7?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white" alt="macOS Apple Silicon">
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000?logo=apple&logoColor=white" alt="macOS (Apple Silicon / Intel)">
   <img src="https://img.shields.io/badge/Linux-x86--64-FCC624?logo=linux&logoColor=black" alt="Linux x86-64">
   <a href="https://pypi.org/project/openfocus/"><img src="https://img.shields.io/badge/PyPI-openfocus-3775A9?logo=pypi&logoColor=white" alt="PyPI"></a>
 </p>
@@ -218,9 +218,9 @@
 <a id="install"></a>
 ## ⬇️ Установка
 
-Скачайте сборки для Windows x64, macOS Apple Silicon и Linux x86-64 на [сайте OpenFocus](https://openfocus.top/#download) или в [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases).
+Скачайте сборки для Windows x64, macOS (Apple Silicon / Intel) и Linux x86-64 на [сайте OpenFocus](https://openfocus.top/#download) или в [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases).
 
-Установка из терминала на macOS (Apple Silicon) или Linux (headless CLI):
+Установка из терминала на macOS (Apple Silicon / Intel) или Linux (headless CLI):
 
 ```bash
 curl -fsSL https://openfocus.top/install.sh | sh

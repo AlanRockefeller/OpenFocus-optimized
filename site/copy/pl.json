@@ -16,7 +16,7 @@
     "menu": "Menu"
   },
   "hero": {
-    "title": "Każdy piksel<br>z najostrzejszego ujęcia.",
+    "title": "Nowa era profesjonalnych<br>stacji roboczych do<br>składania ostrości.",
     "lede": "W serii zdjęć z różnymi płaszczyznami ostrości każde ujęcie pokazuje ostro tylko część sceny. OpenFocus wyrównuje zdjęcia, wybiera najostrzejsze ujęcie dla każdego piksela i składa z nich jeden obraz. Przydaje się w makrofotografii, mikroskopii i inspekcji przemysłowej.",
     "chips": [
       "11 metod składania",
@@ -30,7 +30,7 @@
     "cta_linux": "Aplikacja na Linuxa",
     "cta_github": "Zobacz na GitHubie",
     "desktop_label": "Stabilne wersje aplikacji do pobrania:",
-    "meta": "Windows 10/11 · macOS na Apple Silicon · Linux x86-64: aplikacja i CLI",
+    "meta": "Windows 10/11 · macOS (Apple Silicon / Intel) · Linux x86-64: aplikacja i CLI",
     "shot_alt": "Okno OpenFocus: stos demo 2K z 29 klatek (© 悦悦GAKU) z aktywnym porównaniem A/B."
   },
   "why": {
@@ -200,7 +200,7 @@
     "optout_body": "Jeśli wolisz zniknąć z listy lub chcesz zmienić sposób podpisania, dodaj komentarz do powiązanego zgłoszenia na GitHubie lub napisz na support@openfocus.top. Zaktualizujemy wpis możliwie szybko."
   },
   "footer": {
-    "tagline": "Każdy piksel z najostrzejszego ujęcia.",
+    "tagline": "Nowa era profesjonalnych stacji roboczych do składania ostrości.",
     "copyright": "© 2026 Współtwórcy OpenFocus",
     "app_license": "Licencja Apache 2.0",
     "model_licenses": "Licencje firm trzecich",

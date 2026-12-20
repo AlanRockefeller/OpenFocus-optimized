@@ -1,34 +1,15 @@
 import errno
 import os
-import shutil
 import sys
-import tempfile
 import threading
 import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 
-from constants import CLI_SUBCOMMANDS
+from constants import CLI_SUBCOMMANDS, app_display_version, RESOURCE_PREFERENCE_DEFAULT
 
 # Must precede numpy/torch imports so MKL and torch OpenMP runtimes coexist.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-
-if __name__ == "__main__":
-    import multiprocessing
-    multiprocessing.freeze_support()
-    if sys.argv[1:] == ['--prepare-depth-cache']:
-        from fusion_methods._depth_warmup import warm_depth_cache
-        sys.exit(0 if warm_depth_cache() else 1)
-    if sys.platform == "win32" and "--shell-server" in sys.argv[1:]:
-        from core.windows_shell import run_drop_target
-        try:
-            run_drop_target()
-        except Exception as exc:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(None, str(exc), "OpenFocus", 0x10)
-            sys.exit(1)
-        sys.exit(0)
-
 
 # Windowed PyInstaller builds may set streams to None even with inherited handles.
 def _is_cli_invocation(argv):
@@ -87,6 +68,25 @@ sys.stdout = _output_stream(sys.stdout, -11)
 sys.stderr = _output_stream(sys.stderr, -12)
 
 if __name__ == "__main__":
+    if sys.argv[1:] in (['--version'], ['-V']):
+        sys.stdout.write(app_display_version() + "\n")
+        sys.exit(0)
+    import multiprocessing
+    multiprocessing.freeze_support()
+    if sys.argv[1:] == ['--prepare-depth-cache']:
+        from fusion_methods._depth_warmup import warm_depth_cache
+        sys.exit(0 if warm_depth_cache() else 1)
+    if sys.platform == "win32" and "--shell-server" in sys.argv[1:]:
+        from core.windows_shell import run_drop_target
+        try:
+            run_drop_target()
+        except Exception as exc:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, str(exc), "OpenFocus", 0x10)
+            sys.exit(1)
+        sys.exit(0)
+
+if __name__ == "__main__":
     from utils.logging_setup import setup_logging, get_logger, log_session_start, log_action
     from utils.diagnostics import install_exception_hooks
     setup_logging()
@@ -104,8 +104,7 @@ if __name__ == "__main__":
                 raise ValueError("Invalid Explorer import request file")
             with open(_shell_request, encoding="utf-8") as _stream:
                 _shell_paths = _shell_json.load(_stream)
-            if (not isinstance(_shell_paths, list) or not _shell_paths
-                    or not all(isinstance(p, str) for p in _shell_paths)):
+            if (not isinstance(_shell_paths, list) or not _shell_paths or not all(isinstance(p, str) for p in _shell_paths)):
                 raise ValueError("Invalid Explorer import request")
         except (OSError, ValueError) as _exc:
             import ctypes
@@ -153,6 +152,8 @@ if __name__ == "__main__":
     _instance_lock.setStaleLockTime(0)
     _deadline, _owns_instance = _time.monotonic() + 60, False
     while True:
+        if not _owns_instance and _instance_lock.tryLock(0):
+            _owns_instance = True
         probe = QLocalSocket()
         probe.connectToServer(_server_name)
         if probe.waitForConnected(200):
@@ -177,9 +178,6 @@ if __name__ == "__main__":
             sys.exit(0)
         if _owns_instance:
             break
-        if _instance_lock.tryLock(0):
-            _owns_instance = True
-            continue
         if _time.monotonic() >= _deadline:
             detail = "OpenFocus is still starting. Please try the import again."
             QMessageBox.warning(None, "OpenFocus",
@@ -207,39 +205,26 @@ from PyQt6.QtWidgets import (
     QMenu, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QSplitter, QTextBrowser, QWidget,
 )
 from constants import (
-    AI_BATCH_SIZE, REG_DOWNSCALE_WIDTH, TILE_BLOCK_SIZE, TILE_OVERLAP,
-    TILE_THRESHOLD, WINDOW_HEIGHT, WINDOW_WIDTH,
+    AI_BATCH_SIZE, ALIGN_DEFAULT, REG_DOWNSCALE_WIDTH, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD, WINDOW_HEIGHT, WINDOW_WIDTH,
 )
-from controllers.export_manager import ExportManager
-from controllers.label_manager import LabelManager
-from controllers.output_manager import OutputManager
-from controllers.source_manager import SourceManager
-from controllers.transform_manager import TransformManager
 from core.algorithms import (
-    CROP_ONLY_ALIGNMENT, FUSION_DEFAULT, desktop_registration_parameters, fusion_algorithms,
-    fusion_defaults, get_fusion, get_registration, live_preview_fusion_ids,
-    registration_algorithms, registration_parameter_specs, resolve_fusion_parameters,
+    CROP_ONLY_ALIGNMENT, FUSION_DEFAULT, desktop_registration_parameters, fusion_algorithms, fusion_defaults,
+    get_fusion, get_fusion_or_none, get_registration, live_preview_fusion_ids, registration_algorithms,
+    registration_parameter_specs, resolve_fusion_parameters,
 )
 from core.app import OpenFocusApplication, _serve_instance_request, process_command_line_args
 from core.display_profiles import display_profile_for
 from core.experimental import (
-    alignment_is_experimental, alignment_is_legacy, alignment_is_locked, experimental_enabled,
-    fusion_is_legacy, legacy_enabled,
+    alignment_is_experimental, alignment_is_legacy, alignment_is_locked, experimental_enabled, fusion_is_legacy, legacy_enabled,
 )
-from core.frame_storage import configure_storage_directory, restore_storage_directory, set_storage_fallback_notifier
 from locales import trans
 from ui._qt_builders import add_actions, make_button, make_hbox, make_vbox
 from ui.algorithm_combo import desktop_alignment_lock_reason, desktop_fusion_lock_reason, fill_alignment_combo, retranslate_fusion_combo
-from ui.image_panels import create_result_panel, create_source_panel
-from ui.menus import refresh_mosaic_action, setup_menus
-from ui.right_panel import bind_right_panel, create_right_panel, set_panel_label
 from utils import (
     get_default_font, get_monospace_font_family, get_ui_font_family, resource_path,
     show_error_box, show_message_box, show_warning_box, style_message_box, recovery,
 )
-from utils.feature_telemetry import record_feature_event
 from utils.file_dialogs import FileDialog
-from utils.image_utils import cv2_to_pixmap
 from utils.logging_setup import get_logger
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, validate_sharpen_strength
 from utils.platform_utils import get_ui_font_families
@@ -252,22 +237,18 @@ from utils.ui_utils import ask_confirmation
 
 if TYPE_CHECKING:
     from controllers.batch_manager import BatchManager
-    from controllers.render_manager import RenderManager
     from controllers.update_manager import UpdateManager
 
 _LAZY_IMPORTS = {
-    'cv2': ('cv2', None),
-    'ImageStackLoader': ('core', 'ImageStackLoader'),
+    'cv2': ('cv2', None), 'ImageStackLoader': ('core', 'ImageStackLoader'),
     'is_ai_fusion_available': ('core', 'is_ai_fusion_available'),
-    'RenderManager': ('controllers.render_manager', 'RenderManager'),
-    'BatchManager': ('controllers.batch_manager', 'BatchManager'),
-    'UpdateManager': ('controllers.update_manager', 'UpdateManager'),
-    'STATE_DOWNLOADING': ('controllers.update_manager', 'STATE_DOWNLOADING'),
-    'STATE_FAILED': ('controllers.update_manager', 'STATE_FAILED'),
-    'STATE_READY': ('controllers.update_manager', 'STATE_READY'),
-    'STATE_STAGING': ('controllers.update_manager', 'STATE_STAGING'),
-    'STATE_CANCELLING': ('controllers.update_manager', 'STATE_CANCELLING'),
-    'STATE_CANCELLED': ('controllers.update_manager', 'STATE_CANCELLED'),
+    'RenderManager': ('controllers.render_manager', 'RenderManager'), 'BatchManager': ('controllers.batch_manager', 'BatchManager'),
+    'UpdateManager': ('controllers.update_manager', 'UpdateManager'), 'ExportManager': ('controllers.export_manager', 'ExportManager'),
+    'LabelManager': ('controllers.label_manager', 'LabelManager'), 'OutputManager': ('controllers.output_manager', 'OutputManager'),
+    'SourceManager': ('controllers.source_manager', 'SourceManager'), 'TransformManager': ('controllers.transform_manager', 'TransformManager'),
+    'STATE_DOWNLOADING': ('controllers.update_manager', 'STATE_DOWNLOADING'), 'STATE_FAILED': ('controllers.update_manager', 'STATE_FAILED'),
+    'STATE_READY': ('controllers.update_manager', 'STATE_READY'), 'STATE_STAGING': ('controllers.update_manager', 'STATE_STAGING'),
+    'STATE_CANCELLING': ('controllers.update_manager', 'STATE_CANCELLING'), 'STATE_CANCELLED': ('controllers.update_manager', 'STATE_CANCELLED'),
 }
 
 
@@ -315,8 +296,8 @@ _RESULT_PANEL_ATTRS = (
 )
 _RIGHT_PANEL_ATTRS = (
     ("right_splitter", "splitter"), "btn_reset", "btn_render", "btn_live_preview", "btn_enqueue",
-    "btn_render_queue", "btn_render_more", ("btn_compare_all", "btn_compare"), "btn_method_help",
-    "btn_reg_help", "btn_context_help", "combo_fusion", "combo_align", "chk_base_correct",
+    "btn_render_queue", "btn_render_more", ("btn_compare_all", "btn_compare"),
+    "btn_find_command", "btn_context_help", "combo_fusion", "combo_align", "chk_base_correct",
     "chk_exposure_match", "chk_exposure_match_rgb", "chk_auto_defect_repair", "chk_sharpen_output",
     "chk_reverse_order", "fusion_parameter_panel", "registration_parameter_panel",
     "lbl_reg_align_area", "btn_reg_align_area", "btn_reg_clear_align_area", "source_images_label",
@@ -415,8 +396,7 @@ _ORIG_QMESSAGEBOX = QMessageBox
 
 def _ask_choice_box(
     parent, title: str, text: str, buttons: tuple[tuple[str, QMessageBox.ButtonRole], ...],
-    *, icon=QMessageBox.Icon.Question, default_idx: int | None = None, escape_idx: int | None = None,
-    detailed_text: str = "",
+    *, icon=QMessageBox.Icon.Question, default_idx: int | None = None, escape_idx: int | None = None, detailed_text: str = "",
 ):
     """Display a styled QMessageBox and return the clicked button and button list."""
     msg_cls = QMessageBox if QMessageBox is not _ORIG_QMESSAGEBOX else _qt_widgets.QMessageBox
@@ -653,19 +633,29 @@ def _peek_lazy_attr(window, attr: str, private_attr: str):
     return getattr(window, attr, None)
 
 
+def _lazy_fn(module_name: str, attr: str):
+    def _call(*args, **kwargs):
+        fn = getattr(__import__(module_name, fromlist=[attr]), attr)
+        globals()[attr] = fn
+        return fn(*args, **kwargs)
+    return _call
+
+cv2_to_pixmap = _lazy_fn('utils.image_utils', 'cv2_to_pixmap')
+record_feature_event = _lazy_fn('utils.feature_telemetry', 'record_feature_event')
+configure_storage_directory = _lazy_fn('core.frame_storage', 'configure_storage_directory')
+
 def _restore_storage_directory(window):
+    from core.frame_storage import restore_storage_directory
     try:
         configure_storage_directory(window.storage_directory)
     except OSError as exc:
+        import tempfile
         path = window.storage_directory
         restore_storage_directory(path)
         if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1)):
             return trans.t("advanced_storage_invalid").format(error=str(exc))
         return trans.t("advanced_storage_fallback").format(path=path, error=str(exc), fallback=tempfile.gettempdir())
     return None
-
-
-
 
 class OpenFocus(QMainWindow):
     storage_fallback_notice = pyqtSignal(str, str, str)
@@ -697,22 +687,22 @@ class OpenFocus(QMainWindow):
         self.base_scale_factor = self.current_scale_factor = 1.0
         self.is_images_aligned = self.roi_mode_active = self._show_aligned_active = False
         self.roi_aligned_raw_count = self.thread_count = 0
-        for attr in ("roi_defect_repair", "roi_alignment_worker", "roi_alignment_key",
-                     "_roi_restore_waiting", "_roi_align_restore", "alignment_roi", "_aligned_preview_worker",
-                     "_aligned_preview_cache", "_aligned_preview_timer", "_batch_manager_instance",
-                     "_update_manager_instance", "_render_queue_dialog", "_account_verify_thread"):
+        for attr in ("roi_defect_repair", "roi_alignment_worker", "roi_alignment_key", "_roi_restore_waiting",
+                     "_roi_align_restore", "alignment_roi", "_aligned_preview_worker", "_aligned_preview_cache",
+                     "_aligned_preview_timer", "_batch_manager_instance", "_update_manager_instance",
+                     "_render_queue_dialog", "_account_verify_thread", "_image_loader", "_gallery_controller"):
             setattr(self, attr, None)
         self.tile_enabled = self.use_gpu = self.exposure_match = self.enable_ui_icc_preview = True
         self.tile_block_size, self.tile_overlap, self.tile_threshold = TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD
-        self.reg_downscale_width, self.resource_preference, self.ai_batch_size = REG_DOWNSCALE_WIDTH, "balanced", AI_BATCH_SIZE
+        self.reg_downscale_width, self.resource_preference, self.ai_batch_size = REG_DOWNSCALE_WIDTH, RESOURCE_PREFERENCE_DEFAULT, AI_BATCH_SIZE
         for attr in ("_gpu_pending_enable", "base_frame_correct", "exposure_match_rgb", "auto_defect_repair",
                      "_alignment_choice_explicit", "_applying_alignment_default", "profile_performance",
                      "strip_exif_on_export", "legacy_features", "_undo_guard",
                      "_update_manager_signals_connected", "_mouse_in_source_preview", "_mouse_in_result_preview"):
             setattr(self, attr, False)
         self.current_folder_path = ""
-
         load_window_settings(self)
+        self._fusion_parameters_by_method = {}
         settings = get_settings()
         if not settings.contains('ui/legacy_features') and fusion_is_legacy(getattr(self, '_preferred_fusion_method', None)):
             self.legacy_features = True
@@ -740,26 +730,24 @@ class OpenFocus(QMainWindow):
         self.recent_projects = getattr(self, 'recent_projects', [])
 
         self.render_manager = _resolve_lazy('RenderManager')(self)
+        self.render_manager.signals.render_finished.connect(
+            lambda produced: self._focus_canvas_for_state(result=True) if produced else None)
         from core.render_queue import RenderQueueManager
         from controllers.render_queue_store import RenderQueueStore
         from utils.app_paths import user_data_dir
         self.render_queue = RenderQueueManager(
-            runner=self.render_manager.start_queued_render,
-            cancel_runner=self.render_manager.cancel_queued_render,
-            is_pipeline_busy=lambda: (not self._desktop_access.workspace_available()
-                                      or self.render_manager.is_pipeline_busy()),
-            parent=self,
-        )
+            runner=self.render_manager.start_queued_render, cancel_runner=self.render_manager.cancel_queued_render,
+            is_pipeline_busy=lambda: (not self._desktop_access.workspace_available() or self.render_manager.is_pipeline_busy()),
+            parent=self)
         self.render_queue.queue_changed.connect(self._refresh_render_queue_badge)
         self.render_queue.all_jobs_finished.connect(self._on_render_queue_all_finished)
         self._render_queue_store = RenderQueueStore(self.render_queue, user_data_dir() / 'render-queue.json')
 
-        self.output_manager, self.source_manager = OutputManager(self), SourceManager(self)
-        self.label_manager, self.export_manager = LabelManager(self), ExportManager(self)
-        self.transform_manager = TransformManager(self)
-        from controllers.gallery_controller import GalleryController
+        self.output_manager, self.source_manager = _resolve_lazy('OutputManager')(self), _resolve_lazy('SourceManager')(self)
+        self.label_manager, self.export_manager = _resolve_lazy('LabelManager')(self), _resolve_lazy('ExportManager')(self)
+        self.transform_manager = _resolve_lazy('TransformManager')(self)
         from utils.usage_analytics import UsageAnalytics
-        self.gallery_controller, self.usage_analytics = GalleryController(self), UsageAnalytics(self)
+        self.usage_analytics = UsageAnalytics(self)
         QTimer.singleShot(0, self.usage_analytics.start)
         self._feature_telemetry_timer = QTimer(self)
         self._feature_telemetry_timer.setInterval(60_000)
@@ -768,14 +756,13 @@ class OpenFocus(QMainWindow):
         self._developer_grant_revalidated.connect(self._on_developer_grant_revalidated, Qt.ConnectionType.QueuedConnection)
         self._gallery_start_timer = QTimer(self)
         self._gallery_start_timer.setSingleShot(True)
-        self._gallery_start_timer.timeout.connect(self.gallery_controller.start)
+        self._gallery_start_timer.timeout.connect(lambda: not getattr(self, "_shutting_down", False) and self.gallery_controller.start())
         from core.developer_options import is_community_enabled, load_developer_grant
         if is_community_enabled():
             self._gallery_start_timer.start(1500)
         if load_developer_grant() is not None:
             QTimer.singleShot(250, self._start_developer_grant_revalidation)
 
-        self.image_loader = _resolve_lazy('ImageStackLoader')()
         self.setAcceptDrops(True)
         with self._restore_scope():
             self.init_ui()
@@ -787,22 +774,20 @@ class OpenFocus(QMainWindow):
         install_activity_logging(self)
         self.storage_fallback_notice.connect(self._show_storage_fallback)
         window_ref = weakref.ref(self)
-        set_storage_fallback_notifier(
-            lambda path, err, fb: (w := window_ref()) and w.storage_fallback_notice.emit(path, err, fb))
+        from core.frame_storage import set_storage_fallback_notifier
+        set_storage_fallback_notifier(lambda path, err, fb: (w := window_ref()) and w.storage_fallback_notice.emit(path, err, fb))
         if storage_warning is not None:
             self._storage_warning_timer = QTimer(self)
             self._storage_warning_timer.setSingleShot(True)
             self._storage_warning_timer.timeout.connect(
-                lambda: not getattr(self, "_shutting_down", False)
-                and QMessageBox.warning(self, trans.t("msg_warning"), storage_warning))
+                lambda: not getattr(self, "_shutting_down", False) and QMessageBox.warning(self, trans.t("msg_warning"), storage_warning))
             self._storage_warning_timer.start(0)
         self._space_pan_canvas = None
         QApplication.instance().installEventFilter(self)
         trans.languageChanged.connect(self.update_ui_text)
         self._right_splitter_restored = restore_window_layout(self)
         if getattr(self, "restore_last_stack", False):
-            QTimer.singleShot(1500, lambda: (
-                not getattr(self, "_shutting_down", False) and self.source_manager.restore_last_stack()))
+            QTimer.singleShot(1500, lambda: not getattr(self, "_shutting_down", False) and self.source_manager.restore_last_stack())
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
@@ -814,17 +799,21 @@ class OpenFocus(QMainWindow):
             self._right_splitter_restored = None
 
     def _mount_context_help_beacon(self):
-        """Dock the help beacon in the menu bar top-right corner when non-native."""
+        """Dock the command-finder and help pills in the menu bar top-right corner when non-native."""
         beacon = getattr(self, "btn_context_help", None)
+        finder = getattr(self, "btn_find_command", None)
         menubar = self.menuBar() if hasattr(self, "menuBar") else None
         if beacon is None or menubar is None or menubar.isNativeMenuBar():
             return
         corner_host = QWidget(menubar)
         corner_host.setObjectName("menuBarHelpCorner")
-        make_hbox(corner_host, margins=(4, 0, 8, 0), spacing=0).addWidget(beacon, 0, Qt.AlignmentFlag.AlignVCenter)
+        corner_layout = make_hbox(corner_host, margins=(4, 0, 8, 0), spacing=6)
+        for pill in (finder, beacon):
+            if pill is not None:
+                corner_layout.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+                pill.show()
         menubar.setCornerWidget(corner_host, Qt.Corner.TopRightCorner)
         corner_host.show()
-        beacon.show()
         self._menubar_help_corner = corner_host
         host = getattr(getattr(self, "right_panel_components", None), "context_help_host", None)
         if host is not None and not sip.isdeleted(host):
@@ -836,6 +825,9 @@ class OpenFocus(QMainWindow):
             self.statusBar().showMessage(msg, 15000)
 
     def init_ui(self):
+        from ui.image_panels import create_result_panel, create_source_panel
+        from ui.menus import setup_menus
+        from ui.right_panel import bind_right_panel, create_right_panel
         setup_menus(self)
         self.rebuild_recent_menu()
         self.ui_objs['menu_recent'].aboutToShow.connect(self._refresh_last_stack_action)
@@ -932,8 +924,6 @@ class OpenFocus(QMainWindow):
             self._context_help_manager.attach_beacon(self.btn_context_help)
             self._mount_context_help_beacon()
         self._refresh_live_preview_availability()
-        if hasattr(self, "gallery_controller"):
-            self.gallery_controller.attach_ui()
         self._sync_brightness_checkboxes()
         _set_checked_quiet(self.chk_reverse_order, getattr(self, "stack_reverse_order", False))
         _set_checked_quiet(self.chk_sharpen_output, getattr(self, "sharpen_output", False))
@@ -1088,16 +1078,14 @@ class OpenFocus(QMainWindow):
         self.lbl_status_memory.setText(
             trans.t('status_ram_fmt').format((total - available) / (1024**3), total / (1024**3))
             if (total > 0 and 0 < available <= total) else trans.t('status_ram').format('N/A'))
-        from core.multi_focus_fusion import (
-            neural_device_kind, openfocus_gpu_available, openfocus_gpu_name, short_render_device_name,
-        )
-        from fusion_methods import neural_runtime
+        from core._startup_probes import cached_status_probes
+        neural_device_kind, openfocus_gpu_available, openfocus_gpu_name, short_render_device_name, neural_runtime = cached_status_probes()
         try:
             capability, opencl = neural_device_kind(), openfocus_gpu_available()
             self._maybe_probe_device_kind()
             opencl_name = openfocus_gpu_name() or 'OpenCL'
             method = self.combo_fusion.currentData()
-            if method == 'stackmffv4':
+            if (spec := get_fusion_or_none(method)) is not None and spec.linear_neural:
                 capability = neural_runtime.prefer_v4_device(capability)
             result = self.render_manager.last_result if self.render_manager.last_state == 'done' else None
             unadmitted, capability = neural_runtime.unadmitted_accelerator(), neural_runtime.admitted_kind(capability)
@@ -1247,11 +1235,9 @@ class OpenFocus(QMainWindow):
     def invalidate_annotation_caches(self) -> None:
         if (cache := getattr(self, "_wipe_pix_cache", None)) is not None:
             cache.clear()
-        if hasattr(self, "get_or_create_source_pixmap"):
-            try:
-                self.get_or_create_source_pixmap.cache_clear()
-            except Exception:
-                _log_suppressed("source pixmap cache_clear")
+        pixmap_cache = getattr(self, "get_or_create_source_pixmap", None)
+        if callable(getattr(pixmap_cache, "cache_clear", None)):
+            pixmap_cache.cache_clear()
 
     def push_undo(self) -> None:
         if not getattr(self, "_undo_guard", False):
@@ -1343,7 +1329,6 @@ class OpenFocus(QMainWindow):
                 [all_names[i] if i < len(all_names) else f"frame_{i + 1}" for i in idx], idx)
 
     def reset_to_default(self):
-        from ui.right_panel import ALIGN_DEFAULT
         with self._restore_scope():
             self.set_fusion_method(FUSION_DEFAULT)
             self.set_alignment_method(ALIGN_DEFAULT)
@@ -1420,8 +1405,9 @@ class OpenFocus(QMainWindow):
     def _probe_device_kind_async(self, *, include_neural=True) -> None:
         if getattr(self, "_shutting_down", False):
             return
-        from core.multi_focus_fusion import is_ai_fusion_available, neural_device_kind, openfocus_gpu_available
-        include_neural = include_neural and is_ai_fusion_available()
+        from core._startup_probes import cached_device_probes, fast_ai_fusion_available
+        neural_device_kind, openfocus_gpu_available = cached_device_probes()
+        include_neural = include_neural and fast_ai_fusion_available()
         if getattr(self, '_device_probe_thread', None) is not None:
             if include_neural:
                 self._device_probe_neural_requested = True
@@ -1448,12 +1434,11 @@ class OpenFocus(QMainWindow):
     def _poll_device_probe(self) -> None:
         if getattr(self, "_shutting_down", False):
             return
-        from core.multi_focus_fusion import neural_device_kind
-        thread = getattr(self, '_device_probe_thread', None)
-        if thread is None or thread.is_alive():
+        if (thread := getattr(self, '_device_probe_thread', None)) is None or thread.is_alive():
             return
         self._device_probe_thread = None
-        kind = neural_device_kind()
+        from core._startup_probes import cached_device_probes
+        kind = cached_device_probes()[0]()
         _stop_poller_timer(self, "_device_probe_timer")
         if self._device_probe_neural_requested and kind is None:
             self._probe_device_kind_async()
@@ -1466,9 +1451,9 @@ class OpenFocus(QMainWindow):
         done = self._stackmff_probe_event = threading.Event()
 
         def worker():
-            from core.multi_focus_fusion import is_ai_fusion_available
+            from core._startup_probes import fast_ai_fusion_available
             try:
-                is_ai_fusion_available()
+                self._stackmff_probe_result = fast_ai_fusion_available()
             except Exception:
                 _log_suppressed("ai fusion availability probe")
             finally:
@@ -1487,8 +1472,8 @@ class OpenFocus(QMainWindow):
         if event is None or not event.is_set():
             return
         try:
-            from core.multi_focus_fusion import is_ai_fusion_available as availability
-            available = bool(availability())
+            mod = sys.modules.get("core.multi_focus_fusion")
+            available = bool(mod.is_ai_fusion_available() if mod is not None else getattr(self, "_stackmff_probe_result", None))
         except Exception:
             available = False
         _stop_poller_timer(self, "_stackmff_probe_timer")
@@ -1498,7 +1483,8 @@ class OpenFocus(QMainWindow):
     def _maybe_probe_device_kind(self) -> None:
         if not getattr(self, 'use_gpu', True) or not self.isVisible():
             return
-        from core.multi_focus_fusion import neural_device_kind, openfocus_gpu_available
+        from core._startup_probes import cached_device_probes
+        neural_device_kind, openfocus_gpu_available = cached_device_probes()
         method = self.combo_fusion.currentData()
         if method not in (None, 'none') and get_fusion(method).opencl and openfocus_gpu_available() is None:
             self._probe_device_kind_async(include_neural=False)
@@ -1525,8 +1511,8 @@ class OpenFocus(QMainWindow):
     def _refresh_gpu_action(self) -> None:
         if (action := getattr(self, 'ui_objs', {}).get('action_gpu_accel')) is None:
             return
-        from fusion_methods import neural_runtime
-        from core.multi_focus_fusion import is_ai_fusion_available, neural_device_kind, openfocus_gpu_available
+        from core._startup_probes import cached_status_probes, fast_ai_fusion_available as is_ai_fusion_available
+        neural_device_kind, openfocus_gpu_available, _, _, neural_runtime = cached_status_probes()
         kind, opencl = neural_device_kind(), openfocus_gpu_available()
         enabled = (neural_runtime.is_accelerator(kind) or opencl is True
                    or opencl is None or (kind is None and is_ai_fusion_available()))
@@ -1547,11 +1533,11 @@ class OpenFocus(QMainWindow):
 
     def apply_experimental_features(self, *, fallback_to_stable: bool = False) -> None:
         """Refresh desktop gates; optionally fall back to Stable defaults when disabled."""
+        from ui.menus import refresh_mosaic_action
         refresh_mosaic_action(self)
         if getattr(self, 'combo_fusion', None) is None or getattr(self, 'combo_align', None) is None:
             return
         if fallback_to_stable and not experimental_enabled(self):
-            from ui.right_panel import ALIGN_DEFAULT
             switched = []
             fusion, align = self.current_fusion_method(), self.current_alignment_method()
             switch_f = fusion != 'none' and get_fusion(fusion).experimental and not get_fusion(fusion).legacy
@@ -1576,7 +1562,6 @@ class OpenFocus(QMainWindow):
     def apply_legacy_features(self, *, fallback_to_modern: bool = False) -> None:
         if getattr(self, 'combo_fusion', None) is None or getattr(self, 'combo_align', None) is None:
             return
-        from ui.right_panel import ALIGN_DEFAULT
 
         if fallback_to_modern and not legacy_enabled(self):
             current_fusion, current_alignment = self.current_fusion_method(), self.combo_align.currentData()
@@ -1602,9 +1587,7 @@ class OpenFocus(QMainWindow):
                 self.persist_settings()
             if switched:
                 self._show_status_message(trans.t('legacy_fallback_notice').format(method=', '.join(switched)), 6000)
-        retranslate_fusion_combo(
-            self.combo_fusion, none_label="radio_no_fusion", none_hint="radio_no_fusion_hint", window=self,
-        )
+        retranslate_fusion_combo(self.combo_fusion, none_label="radio_no_fusion", none_hint="radio_no_fusion_hint", window=self)
         fill_alignment_combo(self.combo_align, self, crop_only=True, recommended=ALIGN_DEFAULT)
         self.refresh_method_availability()
         self.refresh_registration_parameters()
@@ -1646,6 +1629,28 @@ class OpenFocus(QMainWindow):
         self._update_manager_instance = value
         self._update_manager_signals_connected = False
 
+    @property
+    def image_loader(self):
+        if (loader := self.__dict__.get('_image_loader')) is None:
+            loader = self._image_loader = _resolve_lazy('ImageStackLoader')()
+        return loader
+
+    @image_loader.setter
+    def image_loader(self, value) -> None:
+        self._image_loader = value
+
+    @property
+    def gallery_controller(self):
+        if (gallery := self.__dict__.get('_gallery_controller')) is None:
+            from controllers.gallery_controller import GalleryController
+            gallery = self._gallery_controller = GalleryController(self)
+            gallery.attach_ui()
+        return gallery
+
+    @gallery_controller.setter
+    def gallery_controller(self, value) -> None:
+        self._gallery_controller = value
+
     def _update_manager(self) -> 'UpdateManager':
         return update_manager_for(self)
 
@@ -1678,7 +1683,6 @@ class OpenFocus(QMainWindow):
     def _show_update_banner(self, tag: str, ready: bool = False) -> None:
         banner = getattr(self, "update_banner", None)
         if banner is not None and tag and tag != self._banner_dismissed_tag():
-            from constants import app_display_version
             banner.show_for(tag, app_display_version(), ready=ready)
 
     def _on_banner_update_clicked(self) -> None:
@@ -1822,7 +1826,6 @@ class OpenFocus(QMainWindow):
     def _on_update_state(self, state: str, tag: str, percent: int) -> None:
         from controllers.update_manager import STATE_READY
         if state == STATE_READY and tag:
-            self._show_status_message(trans.t('update_status_ready').format(version=tag), 8000)
             self._show_update_banner(tag, ready=True)
         elif not tag and getattr(self, "update_banner", None) is not None:
             self.update_banner.hide_banner()
@@ -2311,6 +2314,8 @@ class OpenFocus(QMainWindow):
             return
         from pathlib import Path
         from core.frame_storage import storage_directory
+        import shutil
+        import tempfile
         from utils import updater
         from utils.self_update import sanitize_tag
 
@@ -2378,7 +2383,7 @@ class OpenFocus(QMainWindow):
                     os.startfile(str(installer))
                 else:
                     import subprocess
-                    subprocess.Popen(['open', str(installer)])
+                    subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(installer)])
             except (OSError, RuntimeError, ValueError) as exc:
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 show_warning_box(self, trans.t('update_check_failed_title'), str(exc))
@@ -3000,11 +3005,11 @@ class OpenFocus(QMainWindow):
                    [i for i in self.included_indices()
                     if not preview_ready(self.raw_images[i])
                     or (self.file_list.item(i) is not None and self.file_list.item(i).icon().isNull())
-                    or (TransformManager._is_heavy_non_source(self.raw_images[i])
+                    or (_resolve_lazy('TransformManager')._is_heavy_non_source(self.raw_images[i])
                         and not self._has_bounded_source_score(self.raw_images[i]))])
         if not indices:
             if not getattr(self, '_skip_redundant_sharpness_sync', False):
-                TransformManager._update_sharpness_curve(self)
+                _resolve_lazy('TransformManager')._update_sharpness_curve(self)
             return
         worker = (SourcePreviewWorker(self.raw_images, request, indices, selected_display=True)
                   if selected_index is not None else SourcePreviewWorker(self.raw_images, request, indices))
@@ -3043,7 +3048,7 @@ class OpenFocus(QMainWindow):
                     for idx, (identity, preview_img, score) in br.items():
                         if 0 <= idx < len(self.raw_images) and id(self.raw_images[idx]) == identity:
                             self._remember_bounded_source_preview(self.raw_images[idx], preview_img, score)
-                TransformManager._update_sharpness_curve(self)
+                _resolve_lazy('TransformManager')._update_sharpness_curve(self)
             if (br := getattr(worker, 'bounded_results', None)):
                 br.clear()
             if hasattr(worker, 'frames'):
@@ -3243,18 +3248,17 @@ class OpenFocus(QMainWindow):
         index = self.combo_align.findData(code)
         previous = self.combo_align.currentData()
         if index < 0 and alignment_is_legacy(code):
-            from ui.right_panel import ALIGN_DEFAULT
             fill_alignment_combo(self.combo_align, self, include_current=code, crop_only=True, recommended=ALIGN_DEFAULT)
             index = self.combo_align.findData(code)
         if index < 0:
             raise ValueError(f"Registration method is not in the selector: {code}")
         if not getattr(self, '_applying_alignment_default', False):
             self._alignment_choice_explicit = True
+            self._preferred_alignment_method = code
         if index != self.combo_align.currentIndex():
             self.combo_align.setCurrentIndex(index)
             self._mark_project_setting_changed()
             if alignment_is_legacy(previous) and not legacy_enabled(self):
-                from ui.right_panel import ALIGN_DEFAULT
                 fill_alignment_combo(self.combo_align, self, crop_only=True, recommended=ALIGN_DEFAULT)
 
     def fusion_parameters_for(self, method: str, depth: bool = False) -> dict:
@@ -3320,7 +3324,7 @@ class OpenFocus(QMainWindow):
         if getattr(self, 'combo_align', None) is not None and not getattr(self, '_alignment_choice_explicit', False):
             self._applying_alignment_default = True
             try:
-                self.set_alignment_method('ecc')
+                self.set_alignment_method(ALIGN_DEFAULT)
             finally:
                 self._applying_alignment_default = False
         spec = None if method == "none" else get_fusion(method)
@@ -3773,7 +3777,7 @@ class OpenFocus(QMainWindow):
 
     def _refresh_account_action(self) -> None:
         client = getattr(self, '_account_client', None)
-        if (gallery := getattr(self, 'gallery_controller', None)) is not None:
+        if (gallery := _peek_lazy_attr(self, 'gallery_controller', '_gallery_controller')) is not None:
             gallery.sync_account_session(client)
         if (action := getattr(self, 'ui_objs', {}).get('action_account')) is None:
             return
@@ -3895,6 +3899,32 @@ class OpenFocus(QMainWindow):
 
     def on_splitter_moved(self, pos, index):
         self._refresh_image_views()
+
+    def _focus_canvas_for_state(self, *, result: bool) -> None:
+        """Bias the source/result splitter toward the canvas holding the work.
+
+        Called only when that state changes—a fusion result was produced,
+        or a stack finished loading without one—so manual splitter drags
+        are never fought between transitions. Wipe compare owns the
+        splitter while active and is left alone.
+        """
+        if getattr(self, "wipe_active", False):
+            return
+        splitter = getattr(self, "view_splitter", None)
+        if splitter is None or sip.isdeleted(splitter) or splitter.count() < 2:
+            return
+        total = sum(splitter.sizes())
+        if total <= 0:
+            return
+
+        def _min_width(widget) -> int:
+            return max(widget.minimumWidth(), widget.minimumSizeHint().width()) if widget else 0
+
+        source_width = round(total * (0.24 if result else 0.78))
+        source_min, result_min = _min_width(splitter.widget(0)), _min_width(splitter.widget(1))
+        if source_min + result_min < total:
+            source_width = max(source_min, min(source_width, total - result_min))
+        splitter.setSizes([source_width, total - source_width])
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -4535,7 +4565,7 @@ class OpenFocus(QMainWindow):
                 pass
         if (tour := getattr(self, "_onboarding_tour", None)) is not None and tour.is_active:
             tour.reapply_theme()
-        if (gallery := getattr(self, "gallery_controller", None)) is not None:
+        if (gallery := _peek_lazy_attr(self, 'gallery_controller', '_gallery_controller')) is not None:
             gallery.apply_theme(theme)
         for attr in ("_watch_folder_dialog", "_live_preview_dialog"):
             if (dlg := getattr(self, attr, None)) is not None:
@@ -4556,16 +4586,9 @@ class OpenFocus(QMainWindow):
                     action.setChecked(action.data() == mode)
 
     def _enable_dark_title_bar(self, dark: bool = True):
-        if sys.platform != "win32" or self.windowHandle() is None:
-            return
-        try:
-            import ctypes
-            hwnd, value = int(self.windowHandle().winId()), ctypes.c_int(1 if dark else 0)
-            for attribute in (20, 19):
-                if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), 4) == 0:
-                    break
-        except Exception:
-            _log_suppressed("DWM title bar theme update")
+        from ui.native_titlebar import apply_native_titlebar_theme, sync_app_native_titlebars
+        sync_app_native_titlebars(dark=dark)
+        apply_native_titlebar_theme(self, dark=dark)
 
     def show_contact_info(self):
         from dialogs.about import ContactInfoDialog
@@ -4832,7 +4855,7 @@ class OpenFocus(QMainWindow):
         om, sm = getattr(self, 'output_manager', None), getattr(self, 'source_manager', None)
         if sm is not None:
             running.extend(w.isRunning() for w in getattr(sm, '_retiring_review_workers', ()))
-        if (gallery := getattr(self, 'gallery_controller', None)) is not None:
+        if (gallery := _peek_lazy_attr(self, 'gallery_controller', '_gallery_controller')) is not None:
             running.append(gallery.publication_in_progress)
         if (accel := getattr(self, 'accelerator_banner', None)) is not None:
             running.append(accel.installing())
@@ -4905,7 +4928,7 @@ class OpenFocus(QMainWindow):
         opened_dialogs = self._opened_dialogs
         account_dialog = sys.modules.get('dialogs.account')
         busy = account_dialog is not None and account_dialog.cancel_account_jobs(self)
-        if (gallery := getattr(self, 'gallery_controller', None)) is not None:
+        if (gallery := _peek_lazy_attr(self, 'gallery_controller', '_gallery_controller')) is not None:
             busy = gallery.publication_in_progress or busy
         if (accel := getattr(self, 'accelerator_banner', None)) is not None:
             busy = accel.shutdown_running() or busy
@@ -5083,8 +5106,8 @@ class OpenFocus(QMainWindow):
                 return
         if queue_store is not None:
             queue_store.closed = True
-
         self.render_manager._closing = True
+        self.hide()  # Vanish from screen at once; teardown below runs hidden.
         for dialog in opened_dialogs('retouch', 'RetouchDialog'):
             dialog._allow_close = True
             dialog.close()
@@ -5112,9 +5135,9 @@ class OpenFocus(QMainWindow):
         for timer_attr in ("_gallery_start_timer", "_feature_telemetry_timer"):
             if (t := getattr(self, timer_attr, None)) is not None:
                 t.stop()
-        if (gallery := getattr(self, 'gallery_controller', None)) is not None:
+        if (gallery := _peek_lazy_attr(self, 'gallery_controller', '_gallery_controller')) is not None:
             gallery.shutdown()
-        self.usage_analytics.shutdown()
+        self.usage_analytics.shutdown(telemetry_timeout=0.0)
 
         try:
             self.persist_settings()
@@ -5122,7 +5145,7 @@ class OpenFocus(QMainWindow):
         except Exception:
             get_logger(__name__).exception("Unable to persist settings during shutdown")
 
-        if getattr(self, 'raw_images', None):
+        if getattr(self, 'raw_images', None) and getattr(self, 'restore_last_stack', False):
             recovery.write_snapshot(self)
         for attr in ('roi_alignment_worker', '_aligned_preview_worker'):
             if getattr(self, attr, None) is not None:
@@ -5136,7 +5159,9 @@ class OpenFocus(QMainWindow):
             self.source_manager._load_worker = None
         if (manager := _peek_lazy_attr(self, 'update_manager', '_update_manager_instance')) is not None:
             manager.shutdown()
-        self.render_manager.worker = None
+        if (rm := getattr(self, 'render_manager', None)) is not None:
+            getattr(rm, 'dismiss_live_preview', lambda: None)()
+            rm.worker = None
         batch_manager = _peek_lazy_attr(self, 'batch_manager', '_batch_manager_instance')
         if batch_manager is not None and batch_manager._thread is not None:
             batch_manager._teardown_worker()
@@ -5280,11 +5305,9 @@ class OpenFocus(QMainWindow):
         if menu is None:
             return
         menu.clear()
-        restore = add_actions(menu, menu, [
-            (trans.t('action_restore_last_stack_now'),
-             lambda: self.source_manager.restore_last_stack(manual=True), {"enabled": False}),
-            None,
-        ])[0]
+        restore = add_actions(menu, menu, [(trans.t('action_restore_last_stack_now'),
+                                            lambda: self.source_manager.restore_last_stack(manual=True), {"enabled": False}),
+                                           None])[0]
         self.ui_objs['action_restore_last_stack_now'] = restore
         recent = list(getattr(self, 'recent_files', []))
         if not recent:
@@ -5354,6 +5377,7 @@ class OpenFocus(QMainWindow):
         retranslate_fusion_combo(c.combo_fusion, none_label="radio_no_fusion", none_hint="radio_no_fusion_hint",
                                  window=self, include_current=include_legacy)
         label_recommended(c.combo_fusion, FUSION_DEFAULT)
+        from ui.right_panel import set_panel_label
         for attr, key, hint_key in (
             ('chk_base_correct', 'chk_base_correct', 'chk_base_correct_hint'),
             ('chk_exposure_match', 'chk_exposure_match', 'chk_exposure_match_hint'),
@@ -5378,10 +5402,14 @@ class OpenFocus(QMainWindow):
                 btn.setText(trans.t(key))
                 btn.setToolTip(f"{trans.t(key)}\n{trans.t(hint_key)}")
 
+        if getattr(c, 'btn_find_command', None) is not None:
+            c.btn_find_command.retranslate()
         if getattr(c, 'btn_context_help', None) is not None:
             c.btn_context_help.retranslate()
             corner = getattr(self, "_menubar_help_corner", None)
             if corner is not None and not sip.isdeleted(corner):
+                if getattr(c, 'btn_find_command', None) is not None:
+                    c.btn_find_command.adjustSize()
                 c.btn_context_help.adjustSize()
                 corner.adjustSize()
                 if hasattr(self, "menuBar") and (menubar := self.menuBar()) is not None:
@@ -5472,7 +5500,7 @@ class OpenFocus(QMainWindow):
         self._refresh_update_indicator()
         self._refresh_status_sponsor()
         for target in (getattr(self, "update_banner", None), getattr(self, 'accelerator_banner', None),
-                       getattr(self, "gallery_controller", None)):
+                       _peek_lazy_attr(self, 'gallery_controller', '_gallery_controller')):
             if target is not None:
                 target.retranslate()
         self.rebuild_recent_menu()
@@ -5486,9 +5514,9 @@ class OpenFocus(QMainWindow):
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("OPENFOCUS_PRECISION", "fast")
     window = OpenFocus()
     _log.info("main window ready")
-
     from ui.report_retry import schedule_report_retries, start_failure_capture
     from utils.app_paths import user_data_dir
     start_failure_capture(window)
@@ -5560,12 +5588,13 @@ if __name__ == "__main__":
     recovered = restore_after_update(window, restore_hint) if restore_hint is not None else False
 
     from utils import self_update as _self_update
+    from utils.frame_pixels import window_unavailable as _window_unavailable
     for tag_res, ok_res, detail_res in _self_update.consume_results():
         if ok_res:
             _log.info("in-place update to %s succeeded", tag_res)
             if detail_res:
                 _log.info("previous installation and local files saved at %s", detail_res)
-            QTimer.singleShot(900, lambda t=tag_res, path=detail_res: window._show_status_message(
+            QTimer.singleShot(900, lambda t=tag_res, path=detail_res: not _window_unavailable(window) and window._show_status_message(
                 trans.t('update_applied').format(version=t) + (f"  {path}" if path else ""), 10000))
         else:
             _log.warning("in-place update to %s failed: %s", tag_res, detail_res)
@@ -5589,8 +5618,7 @@ if __name__ == "__main__":
     window.show()
     window._schedule_depth_warmup()
     QTimer.singleShot(0, window._client_governance.start)
-    QTimer.singleShot(0, window.accelerator_banner.open_settings if _ai_runtime_flag
-                      else window.accelerator_banner.check_at_startup)
+    QTimer.singleShot(0, window.accelerator_banner.open_settings if _ai_runtime_flag else window.accelerator_banner.check_at_startup)
     try:
         from ui.crash_report import offer_previous_crash
         offer_previous_crash(window)
@@ -5598,25 +5626,23 @@ if __name__ == "__main__":
         _log.exception('Could not offer the previous crash report')
     _log.info("entering event loop")
 
-    QTimer.singleShot(4000, window.startup_update_check)
+    QTimer.singleShot(4000, lambda: None if _window_unavailable(window) else window.startup_update_check())
 
     if not _ai_runtime_flag and str(get_settings().value("ui/first_run_done", "") or "") != "1":
         def _show_welcome():
             source = getattr(window, "source_manager", None)
-            if (getattr(window, "_shutting_down", False)
-                    or getattr(window, "_close_confirmation_active", False)
-                    or not window.isVisible()
-                    or QApplication.activeModalWidget() is not None
-                    or QApplication.activePopupWidget() is not None
-                    or getattr(window, "raw_images", None)
-                    or getattr(source, "_load_worker", None) is not None
-                    or getattr(window, "project_path", None)
+            if (_window_unavailable(window) or getattr(window, "_close_confirmation_active", False)
+                    or not window.isVisible() or QApplication.activeModalWidget() is not None
+                    or QApplication.activePopupWidget() is not None or getattr(window, "raw_images", None)
+                    or getattr(source, "_load_worker", None) is not None or getattr(window, "project_path", None)
                     or app._pending or app._import_queue or app._import_processing):
                 return
             window.show_quick_start()
             get_settings().setValue("ui/first_run_done", "1")
         QTimer.singleShot(1500, _show_welcome)
 
+    from ui.shutdown_reports import quit_if_closed_before_loop
+    quit_if_closed_before_loop(app, window)
     exit_code = app.exec()
     if getattr(window, '_shutting_down', False):
         window.deleteLater()

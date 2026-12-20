@@ -15,16 +15,24 @@ import zipfile
 try:
     from .release_archives import (DELTA_PLATFORMS, GITHUB_ASSET_LIMIT, delta_asset_identity,
                                    delta_version, expected_name, linux_required, list_downloads,
-                                   load_manifest, reassemble, sha256_file, verify_stage)
+                                   load_manifest, macos_intel_required, reassemble, sha256_file,
+                                   verify_stage)
     from .release_metadata import resolve_identity
 except ImportError:
     from release_archives import (DELTA_PLATFORMS, GITHUB_ASSET_LIMIT, delta_asset_identity,
                                   delta_version, expected_name, linux_required, list_downloads,
-                                  load_manifest, reassemble, sha256_file, verify_stage)
+                                  load_manifest, macos_intel_required, reassemble, sha256_file,
+                                  verify_stage)
     from release_metadata import resolve_identity
 
 
-REQUIRED_DELTA_BASES = {'v2.1.4': 'v2.1.3', 'v2.1.5': 'v2.1.4', 'v2.1.6': 'v2.1.5'}
+REQUIRED_DELTA_BASES = {'v2.1.4': 'v2.1.3', 'v2.1.5': 'v2.1.4', 'v2.1.6': 'v2.1.5',
+                        'v2.1.7': 'v2.1.6', 'v2.1.8': 'v2.1.7', 'v2.1.9': 'v2.1.8',
+                        'v2.2.0': 'v2.1.9', 'v2.2.1': 'v2.2.0'}
+
+# Incremental update deltas ship for the most recent published stable releases
+# so upgraders jump through at most a handful of incremental steps.
+RECENT_DELTA_BASE_COUNT = 5
 
 
 def command(*args, check=True):
@@ -83,7 +91,10 @@ def _validate_delta_assets(directory, tag, full_sizes):
     required_base = REQUIRED_DELTA_BASES.get(tag)
     if required_base:
         names = {path.name for path in delta_paths}
-        missing = {delta_name(tag, required_base, platform) for platform in DELTA_PLATFORMS} - names
+        platforms = set(DELTA_PLATFORMS)
+        if not macos_intel_required(required_base):
+            platforms.discard('macos-x86_64')
+        missing = {delta_name(tag, required_base, platform) for platform in platforms} - names
         if missing:
             raise ValueError(f'missing required update deltas: {", ".join(sorted(missing))}')
 
@@ -133,8 +144,14 @@ def local_assets(directory, tag):
     linux = expected_name(tag, 'linux-desktop')
     if linux_required(tag) or (directory / linux).exists():
         names.append(linux)
+    intel = [expected_name(tag, key) for key in ('macos-intel-dmg', 'macos-intel-zip')]
+    staged_intel = [name for name in intel if (directory / name).is_file()]
+    if macos_intel_required(tag) or staged_intel:
+        if len(staged_intel) != len(intel):
+            raise ValueError(f'macOS Intel assets must be staged together: {intel}')
+        names.extend(intel)
     full_sizes = {'windows-x64': data['assets']['windows-zip']['size']}
-    for platform in ('macos-arm64', 'linux-x86_64'):
+    for platform in ('macos-arm64', 'macos-x86_64', 'linux-x86_64'):
         path = directory / expected_name(tag, DELTA_PLATFORMS[platform])
         if path.is_file():
             full_sizes[platform] = path.stat().st_size
@@ -181,7 +198,9 @@ def download_identity(repo, tag, directory):
     return json.loads((directory / name).read_text(encoding='utf-8'))
 
 
-def select_delta_bases(releases, label, legacy_base):
+def select_delta_bases(releases, label, legacy_base, *, max_stable=RECENT_DELTA_BASE_COUNT):
+    """Delta bases for a release: the latest ``max_stable`` published stables,
+    newest first, plus the newest same-version beta when one exists."""
     if '-preview.' in label:
         return [legacy_base]
     target = delta_version(label)
@@ -197,7 +216,10 @@ def select_delta_bases(releases, label, legacy_base):
             stable.append((version, tag))
         elif release.get('prerelease') is True and not version[3] and version[:3] == target[:3]:
             beta.append((version, tag))
-    return [max(group)[1] for group in (stable, beta) if group]
+    bases = [tag for _version, tag in sorted(stable, reverse=True)[:max_stable]]
+    if beta:
+        bases.append(max(beta)[1])
+    return bases
 
 
 def _download_verified_base(repo, tag, asset, directory):
@@ -249,6 +271,8 @@ def _base_archive(repo, tag, platform, directory):
     if part_names:
         raise ValueError(f'published split assets have no manifest: {tag}')
     if name not in assets:
+        if platform == 'macos-x86_64' and not macos_intel_required(tag):
+            return None
         if platform != 'linux-x86_64' or linux_required(tag):
             raise ValueError(f'published base release is missing {name}')
         return None
@@ -257,7 +281,7 @@ def _base_archive(repo, tag, platform, directory):
 
 def _smoke_delta(tree, label, platform):
     executable = {'windows-x64': 'OpenFocus.exe', 'macos-arm64': 'Contents/MacOS/OpenFocus',
-                  'linux-x86_64': 'OpenFocus'}[platform]
+                  'macos-x86_64': 'Contents/MacOS/OpenFocus', 'linux-x86_64': 'OpenFocus'}[platform]
     smoke = [sys.executable, 'tools/frozen_cli_smoke.py', '--executable', str(tree / executable)]
     env = dict(os.environ, QT_QPA_PLATFORM='offscreen')
     if platform == 'windows-x64':
@@ -305,12 +329,13 @@ def build_release_deltas(repo, label, platform, output):
             work = Path(temp)
             archive = _base_archive(repo, base, platform, work)
             if archive is None:
-                if base == required_base:
+                if base == required_base and not (platform == 'macos-x86_64'
+                                                  and not macos_intel_required(base)):
                     raise ValueError(f'{platform}: no published portable archive for {required_base}')
                 print(f'{platform}: no published portable archive for {base}', flush=True)
                 continue
             legacy = base == PATCH_REQUIRED_FROM
-            tree_name = 'OpenFocus.app' if platform == 'macos-arm64' else 'OpenFocus'
+            tree_name = 'OpenFocus.app' if platform in ('macos-arm64', 'macos-x86_64') else 'OpenFocus'
             tree = work / tree_name
             patch = output / delta_name(label, base, platform)
             args = [*generator, 'build', '--base', str(archive), '--target', str(target),
@@ -349,7 +374,7 @@ def build_release_deltas(repo, label, platform, output):
             env = dict(os.environ, TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch))
             subprocess.run([str(helper), '--install-dir', str(tree), '--patch', str(patch), '--no-restart'],
                            env=env, check=True)
-            if platform == 'macos-arm64':
+            if platform in ('macos-arm64', 'macos-x86_64'):
                 subprocess.run(['codesign', '--verify', '--deep', '--strict', str(tree)], check=True)
             _smoke_delta(tree, label, platform)
             launched = True

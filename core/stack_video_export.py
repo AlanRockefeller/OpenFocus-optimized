@@ -45,10 +45,10 @@ PLAYBACK_MODES: tuple[str, ...] = ("forward", "ping_pong", "reverse")
 RESOLUTION_PRESETS: dict[str, int] = {"original": 0, "4k": 3840, "1080p": 1920, "720p": 1280}
 RESOLUTION_ORDER: tuple[str, ...] = ("original", "4k", "1080p", "720p")
 
+from constants import JPEG_EXTS as _JPEG_EXTS
+
 _REPLAY_CACHE_HARD_CAP_BYTES = 256 * 1024 * 1024
 _STDERR_RING_LIMIT_BYTES = 8192
-_JPEG_EXTS = frozenset((".jpg", ".jpeg", ".jpe", ".jfif"))
-_SUPPORTED_VIDEO_EXTS = frozenset((".mp4", ".mov", ".mkv", ".avi", ".webm"))
 _DEFAULT_CRF_QUALITY = {"high": 16, "balanced": 20, "compact": 26}
 
 
@@ -902,7 +902,7 @@ def _try_fast_reduced_jpeg(
     ):
         return None
     frame.validate_source()
-    if frame.cached_pixels() is not None:
+    if frame.cached_pixels() is not None or not out_w or not out_h or out_w <= 0 or out_h <= 0:
         return None
 
     src_h, src_w = int(frame.shape[0]), int(frame.shape[1])
@@ -911,7 +911,7 @@ def _try_fast_reduced_jpeg(
         flag, factor = cv2.IMREAD_REDUCED_COLOR_8, 8
     elif ratio >= 5.0:
         flag, factor = cv2.IMREAD_REDUCED_COLOR_4, 4
-    elif ratio >= 2.5:
+    elif ratio >= 2.0:
         flag, factor = cv2.IMREAD_REDUCED_COLOR_2, 2
     else:
         return None

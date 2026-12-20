@@ -32,18 +32,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Camera RAW renders aligned with ECC develop each frame from the sensor data
   that alignment already decoded instead of decoding the file again, while
   memory allows. Fusion first gives back whatever memory its own plan needs.
-  On a 110-frame 20-megapixel ORF stack, method C took 198 s instead of 222 s
-  and method B 268 s instead of 323 s (mean of two runs each), with identical
-  output.
-- Remove the unused `retouch_intro` and `scalebar_enable` strings from every
-  language catalog. No window shows them, and the retouch text described a
-  magnifier the retouch canvas no longer has.
+  On a 110-frame 20-megapixel ORF stack, method C took 182 s instead of 286 s
+  and method B 247 s instead of 278 s, with identical output.
 
 ### Fixed
-- Refuse to download an in-place update package when its SHA-256 is not known.
-  An update started for a tag or address other than the one the release check
-  offered skipped the size and SHA-256 checks; it now stops with the
-  "download the installer instead" message.
+- Cancelling sign-in from a prompt shown while OpenFocus is still starting
+  now quits. The window closed, but the process kept running with no window
+  until it was killed.
+- OpenFocus no longer fails to start when its saved alignment settings hold
+  the single shift limit used before it was split into horizontal and
+  vertical limits. The saved limit now restores both.
 - With automatic threads, the default, methods A and C decode upcoming camera
   RAW frames ahead again instead of one frame at a time.
 - Auto background no longer stops with "partition array is read-only" under
@@ -53,11 +51,277 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same way as the exposure-matched frames. On a 110-frame ORF stack the
   reference proxy read 22 % brighter and twice as noisy, so it won a third of
   the depth map, mostly plain background.
-- Drop the update-restore marker when the snapshot saved before an in-place
-  update cannot be restored, for example because its source files were moved.
-  The marker stayed behind, so a later launch silently reopened the last saved
-  session as "restored after update" and ignored files given on the command
-  line.
+
+## [2.2.1] - 2026-12-20
+
+### Added
+- Added cross-platform native title-bar dark/light synchronization across all
+  windows and dialogs on Windows (DWM) and macOS (`NSWindow` appearance).
+- Added a quick Command Finder (`Ctrl+K` / `⌘K`) pill to the left of a compact
+  circle-question Help pill in the desktop menu bar.
+- Added self-contained native C++17 `ndimage` (`of_median_filter_2d_nearest`,
+  `of_maximum_filter_3x3_reflect`), I/O & decode kernels (`cpp/io_kernels.cpp`:
+  fused TIFF byte-swap + predictor=2 + RGB↔BGR, PackBits RLE decode, and
+  zero-temporary-plane Bayer/X-Trans RAW proxies — 8×–146× faster with up to
+  50× lower peak RAM), built-in 2D DTCWT (`fusion_methods/_dtcwt_transform.py`,
+  native Python 3.13+ support), and self-contained sparse/nonlinear solvers
+  (`utils/sparse_solvers.py`).
+- Unified execution backend routing (`core/execution_backends.py`) and expanded
+  permanent static guardrails (`ruff` `F401`/`F811`/`F841`/`B007`/`B008`,
+  29-module cross-platform `mypy`, zero `prod_prints` / `silent_excepts` /
+  `hardcoded_algorithm_ids` / `hardcoded_ui_hex` / `lock_serialized_decode`).
+
+### Changed
+- Removed `scipy` (~108 MiB unpacked in desktop bundles), `dtcwt==0.14.0`, and
+  `six` from runtime dependencies and installers, and retired all residual
+  Numba / `llvmlite` runtime imports and dead JIT paths (-1,100+ lines) so the
+  entire runtime uses precompiled C++17 kernels plus clean NumPy fallbacks.
+- Deferred eager CLI, GUI panel, and locale catalog imports (`core/cli.py`,
+  `main.py`, `locales/__init__.py`) for ~14% faster `main` cold-start.
+- Centralized `RESOURCE_PREFERENCE_DEFAULT = "maximum"` so desktop, CLI, batch,
+  and watch-folder workflows run at full speed out of the box, and synced all 12
+  user manuals and performance docs.
+- Accelerated default pipeline and I/O across the stack: reused OpenFocus B tile
+  activity, switched OpenFocus A soft blending to single-pass float64 online
+  log-sum-exp (~38% lower 8K peak RAM), avoided full-size copies of cropped
+  Linear DNG previews, streamlined PSD/PSB compressed strips, PackBits TIFF
+  export, Linear DNG RGB16 strip conversion, combined RAW proxy calibration +
+  channel exchange, bounded ORF focus metadata scanning, smarter companion JPEG
+  and Watch Folder directory metadata reuse, faster CLI RAW/JPEG pairing,
+  partial-hit Method Compare ROI caching, bounded Retouch large brush masks,
+  reduced Mosaic blending temporaries, and direct Render Queue progress access.
+- Migrated remaining static inline stylesheets into the central theme
+  stylesheet, decomposed four oversized fusion/UI orchestration functions,
+  unified `JPEG_EXTS`/`FUSION_IMAGE_EXTS` and `repolish()`, and ratcheted
+  architecture line budgets down across the codebase.
+- Incremental in-app updates cover the five most recent published stable
+  releases: eligible OpenFocus 2.1.6–2.2.0 installations on Windows x64,
+  macOS Apple silicon, and Linux x86-64 (and 2.1.7–2.2.0 on macOS Intel) can
+  update to 2.2.1 with a smaller download.
+
+### Fixed
+- Fixed duplicate "update ready" status bar messages after background update
+  downloads completed.
+- Fixed Onboarding Tour step 4 failing to spotlight the Compare toggle button
+  before a rendered output exists.
+- Fixed Live Preview zoom-fit button toolbar jitter by pinning minimum width
+  after stylesheet polish across Windows, macOS, and Linux.
+- Fixed missing Cancel button translation (`cancel` -> `btn_cancel`) in the RAW
+  Develop dialog.
+- Fixed 11 deep-audit stability edge cases including RAW passthrough
+  double-warp/exposure on OpenFocus A/C, OpenFocus B CPU fallback passthrough,
+  borrowed band chunk staging offsets, control-server load callback chaining
+  and invalid `scale` validation, directory-symlink self-updates, worker-pool
+  `ContextVar` propagation, `ImageRegistration` explicit `downscale_width=None`
+  FAST-mode handling, `DevicePyramid.host_levels()` fallback, and 8K
+  GPU/streaming edge cases.
+
+## [2.2.0] - 2026-12-17
+
+### Added
+- Rebuilt the unified, human- and agent-friendly CLI (`openfocus` and
+  `python -m core.cli`) with subcommands (`fuse`, `batch`, `preview`, `inspect`,
+  `video`, `doctor`, `describe`, `ctl`, `gui`, `recipe`, `retouch`), zero login
+  required for headless execution, and full pipeline parity with the desktop UI.
+- Extended single-pass zero-wait streaming alignment + exposure + fusion to all
+  seven fusion algorithms across GUI, Render Queue, Batch Processing, Watch
+  Folder, and CLI with automatic two-pass fallback when required.
+- Added native C++17 kernels for OpenFocus A (reusable workspace, Weber-Burt,
+  in-place IIR, power-16), Guided Filter, DCT, Real-Time Color Live Preview
+  (13.7× faster gather), and StackMFF-V2, plus 11 Apple silicon ARM64 NEON SIMD
+  hot kernels.
+- Added slider + spinbox controls for fusion parameters in the right panel and
+  moved detailed registration parameters to Advanced Settings.
+
+### Changed
+- Dropped `numba`/`llvmlite` from production runtime dependencies in favor of
+  pure C++17 native kernels and pruned ~16+ MB of unused bundle payloads across
+  Windows, macOS, and Linux installers.
+- Accelerated GUI cold startup ~2× by deferring heavy scientific, network, TLS,
+  and logging imports off `import main` and `OpenFocus.__init__()` and caching
+  `ElidingButton.sizeHint()`, and cut application exit latency to ~60 ms
+  (window hides in <5 ms).
+- Upgraded OpenFocus A/B/C fusion quality and OpenFocusAlign coarse-to-fine
+  stability, started smoothing at 1, shortened default output filenames to
+  timestamp + method + parameter tags, and reset fusion parameters per new stack.
+- Accelerated full-pipeline I/O and GPU execution: GPU zero-copy `device_ingest`
+  across GFF/GFG-FGF/DCT/DTCWT, on-device OpenFocus A/C live preview tracking,
+  reduced-DCT grayscale JPEG decoding for alignment and scalar exposure matching,
+  single-open reduced-DCT JPEG thumbnails/previews, Homography SIFT feature cap
+  (4,000), faster PNG export (zero-copy streamed `level=0` + native `libspng`
+  `level=1..9` up to 256 MiB), and bounded 8K Live Preview RAM (in-place proxy
+  warp, bounded IO decode slots, lazy index allocation).
+- Incremental in-app updates cover the five most recent published stable
+  releases: eligible OpenFocus 2.1.5–2.1.9 installations on Windows x64,
+  macOS Apple silicon, and Linux x86-64 (and 2.1.7–2.1.9 on macOS Intel) can
+  update to 2.2.0 with a smaller download. Older versions automatically fall
+  back to the full package.
+
+### Fixed
+- Fixed a frozen-build fallback crash in StackMFF-V2 when optional JIT kernels
+  are absent.
+- Fixed background source preview jobs delaying foreground render starts by
+  preempting previews as soon as rendering begins.
+- Fixed OpenFocus alignment progress forwarding, OpenFocus C coarsest color
+  cast, Apple silicon GPU fallback handling, and doctor JSON stdout hygiene.
+
+## [2.1.9] - 2026-12-15
+
+### Added
+- Find a command from the Tools menu or press Ctrl+K to search by name, menu
+  path or shortcut and run an available command.
+- Native C++17 kernels accelerate Guided Filter, GFG-FGF, DTCWT, and OpenFocus B
+  fusion across Windows, macOS, and Linux.
+- Default output filenames now include compact fusion parameter tags (such as
+  `R`, `S`, `K`, and `N`) so rendered outputs can be distinguished at a glance.
+
+### Changed
+- Bounded peak memory across Guided Filter, GFG-FGF, DTCWT, DCT, and neural
+  alignment so 8K and 300-frame stacks complete reliably without out-of-memory
+  failures, and sped up OpenFocus A CPU fusion and parallel JPEG stack loading.
+- Aligned OpenFocus A/B/C desktop parameter controls: OpenFocus A and B expose
+  Radius and Smoothing while OpenFocus C exposes Smoothing (legacy feather
+  settings remain compatible in recipes and CLI).
+- Normalized the bottom-left render progress denominator to the total frame
+  count (`0/N` to `N/N`) across every fusion algorithm.
+- Advanced Settings finds matching pages and choices as you type. Press Esc in
+  the search field to clear the filter without discarding edits.
+- Labels, watermarks and scale bars keep the preview visible while you switch
+  between content, placement and appearance controls.
+- Method comparison, batch processing, export and diagnostic dialogs group
+  related choices and show their status closer to the actions they affect.
+- Incremental in-app updates now cover the five most recent published stable
+  releases: eligible OpenFocus 2.1.4–2.1.8 installations on Windows x64,
+  macOS Apple silicon, and Linux x86-64 (and 2.1.7–2.1.8 on macOS Intel) can
+  update to 2.1.9 with a smaller download. Older versions automatically fall
+  back to the full package.
+
+### Fixed
+- Eliminated milky dark-background blotches and 8-bit darkening in OpenFocus A,
+  and wired real smoothing across CPU, OpenCL GPU, and Live Preview.
+- Fixed the Live Preview "Large" mode resolution cap on 8K stacks and removed
+  serialized decode locking during preview image preparation.
+- Fixed batch exposure-reference leakage between jobs, made multi-page TIFF and
+  DNG exports cleanly cancellable, fixed HTML animation export progress,
+  reported gallery cache errors clearly, preserved EXIF metadata on padded
+  sequences, fixed depth-map legend updates, and hardened dialog shutdown
+  lifecycle guards.
+
+## [2.1.8] - 2026-12-14
+
+### Added
+- Progressive real-time render previews stream directly to the main canvas while
+  fusion is running.
+- Live Preview now supports Guided Filter, GFG-FGF, DCT, and DTCWT alongside
+  OpenFocus A, B, and C, with adaptive proxy sizing for deep stacks and a
+  sensor denoise toggle.
+- Native ARM64 NEON SIMD kernels accelerate OpenFocus C fusion on Apple
+  Silicon and Linux aarch64.
+- Zero-dependency binary TIFF-RAW (NEF, ARW, CR2, PEF, SRW, DNG) embedded JPEG
+  preview extraction speeds up RAW folder browsing and fallback conversion,
+  alongside Fuji X-Trans and Bayer RGB proxy support and broader `.gpr`/`.ori`
+  format recognition.
+- StackMFF V4 adds two-stage sparse Top-K streaming on PyTorch CUDA and
+  coarse-preview sparse Top-K tiling across ONNX Runtime, DirectML, and CPU,
+  removing the 2048 px forced tiling ceiling on CUDA.
+
+### Changed
+- OpenFocus alignment is the new desktop default. It stays available in
+  projects, recipes and saved preferences that selected it before, and an
+  older project keeps whichever alignment method it saved. ECC, Homography
+  and Homography → ECC remain available; the two Homography combinations
+  keep the legacy opt-in.
+- Sensor Cleanup moved from Advanced Settings into Render Settings; enabling
+  sensor denoise now runs once on the fused result instead of every source
+  frame.
+- OpenFocus A now adjusts focus weights between powers of two as you change
+  the radius. The default radius of 8 keeps its previous weights.
+- OpenFocus alignment refines motion on textured areas, samples large levels
+  away from their blurred rim, and checks each fit on a separate set of image
+  points before applying it.
+- Major speed and peak-RAM reductions across the entire pipeline for 8K and
+  multi-hundred-frame stacks: JPEG DCT registration and OpenFocus B depth
+  proxies, zero-copy GPU Lanczos4 ingest and GPU epilogues, persistently mapped
+  pinned host staging for discrete OpenCL GPUs, single-pass DCT winning-block
+  writes, disk-mapped `frame_region` borrowing across DTCWT/GFF/GFG-FGF/DCT,
+  tighter band-local Guided Filter ROIs, and unified O(1) decode-budget
+  accounting.
+- OpenFocus 2.1.7 installations on Windows x64, macOS (Apple silicon and
+  Intel), and Linux x86-64 can update to this release in the app with a
+  smaller incremental download. The full package is downloaded when the
+  incremental update cannot be used.
+
+### Fixed
+- Prevent large-image export freezes by streaming float32 TIFFs and making
+  exports cleanly cancellable, and bound RAM-resident output history across
+  repeated renders.
+- Cap memory admission reserve at 1.5 GiB so 16 GB+ machines with moderate free
+  RAM are not falsely rejected, and improve structured diagnostics for
+  alignment and batch import failures.
+- Offload heavy DNG develop work from the GUI thread, wait cleanly for
+  background workers on exit, write user profiles atomically, and eliminate a
+  cross-platform set of Windows/macOS/Linux file-handling and VRAM-probing edge
+  cases.
+- Avoid reserving compiler memory for native depth processing, so small
+  renders can still run when memory is tight.
+- Prevent slight exposure corrections from darkening every nonzero 8-bit
+  sample in OpenFocus A, B and C.
+- Keep linear and cubic OpenFocus alignment samples consistent between the
+  full image and cropped regions.
+- Retain valid matches on tall or wide images when aligning large vertical
+  movements or rotated frames.
+- Distinguish matching NVIDIA GPUs by PCI address when available and try
+  another discrete GPU when the preferred card has no usable memory budget.
+- Keep chain registration from fitting spurious scale on tall frames whose
+  previous warp leaves zero-filled borders.
+- RAW files the bundled LibRaw cannot open now convert to JPEG from the
+  camera's embedded preview instead of failing, and folder imports show
+  their previews again. Linear RAW and DNG output still require sensor
+  data LibRaw can read.
+
+## [2.1.7] - 2026-12-10
+
+### Added
+- Ship native macOS Intel (x86-64) desktop builds alongside Apple Silicon
+  for the first time. Full DMG and portable ZIP downloads are available
+  with matching website downloads and `install.sh` support. Intel Macs
+  use the full package to update to this release.
+
+### Changed
+- Rendering and registration are faster, including ECC alignment, TIFF
+  loading, sensor repair and render post-processing. Precision defaults
+  to bit-exact. Pass `--precision fast` or set
+  `OPENFOCUS_PRECISION=fast` to enable approximate computing.
+- Method Compare opens with the preview taking most of the window. Drag
+  the splitter to give the settings more or less height. The settings
+  scroll independently with the common toolbar fixed above them. The
+  original image and A/B/C results sit side by side when they fit.
+- OpenFocus 2.1.6 installations on Windows x64, macOS with Apple silicon
+  and Linux x86-64 can update to this release with a smaller in-app
+  download. The full package is downloaded when the smaller update
+  cannot be used.
+
+### Fixed
+- Zooming out on the main canvas preserves the point under the cursor
+  after panning.
+- Require a valid SHA-256 before downloading an in-place update package.
+- Fix conflicting onnxruntime requirements for `pip install openfocus` on
+  Intel macOS with Python 3.10, 3.11 or 3.13.
+- Prevent an occasional crash at the start of a RAW render. The render
+  process's decode threads could each create the settings store at the same
+  moment the first time they read RAW develop settings, which could corrupt
+  memory on Linux.
+- Preserve the sanitized source EXIF (capture date/time, exposure, lens and
+  GPS) in Linear DNG and CFA DNG exports, matching PNG/TIFF/JPEG exports.
+  The strip-EXIF-on-export setting now applies to DNG output as well.
+- Preserve the sanitized source EXIF in layered TIFF exports, and sanitize
+  WebP export EXIF like PNG/TIFF/JPEG (no MakerNotes or stale source
+  pixel-layout tags from JPEG-sourced stacks).
+- Preserve the sanitized source EXIF in JPEG 2000 exports (JP2 EXIF UUID
+  box) and in layered PSD exports (EXIF and XMP image resources).
+- Consume the update-restore marker when an in-place update starts session
+  recovery. Failed and cancelled restores leave later launches on the normal
+  startup path, including files passed on the command line.
 
 ## [2.1.6] - 2026-12-08
 

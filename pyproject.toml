@@ -25,13 +25,9 @@ classifiers = [
 ]
 dependencies = [
     "numpy",
-    "opencv-python-headless",
-    "scipy",
-    # Upstream 0.14.0 declares numpy<2, which cannot resolve on Python 3.13.
-    # On newer Python versions it can be installed separately with --no-deps;
-    # OpenFocus provides the NumPy 2 compatibility required by its backend.
-    "dtcwt==0.14.0; python_version < '3.13'",
-    "six",
+    # 4.13–5.0 Intel macOS wheels omit FFmpeg videoio; 4.12.x supports macOS 13+ with full codecs.
+    "opencv-python-headless<4.13; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "opencv-python-headless; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "imageio",
     "certifi",
     "Pillow",
@@ -44,10 +40,10 @@ dependencies = [
     # HEIC and camera-RAW stacks from "unsupported" into "works" without a
     # second install step.
     "pillow-heif",
-    # 0.25.1 bundles LibRaw 0.21.4 and still provides Intel macOS wheels.
-    "rawpy>=0.25.1",
+    # 0.25.1 bundles LibRaw 0.21.4 and is the last Intel macOS cp312 wheel.
+    "rawpy==0.25.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "rawpy>=0.25.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "threadpoolctl>=3.5",
-    "numba>=0.61.2",
     "pyopencl>=2025.2.7; sys_platform == 'win32' or sys_platform == 'darwin' or sys_platform == 'linux'",
 ]
 dynamic = ["version"]
@@ -87,32 +83,40 @@ target-version = "py310"
 exclude = ["site", "weights", "packaging", "build", ".tmp"]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82", "E722"]
+select = ["E9", "F63", "F7", "F82", "E722", "F401", "F811", "F841", "B007", "B008", "B904", "PIE", "SIM101", "SIM114", "SIM117"]
 
 [tool.ruff.lint.per-file-ignores]
-# Existing numerical kernels and tests with forward-assigned nested helper closures
-# and legacy undefined references frozen until individual cleanup.
-"core/background_fill.py" = ["F821"]
-"core/live_preview.py" = ["F821"]
-"fusion_methods/_dtcwt_native.py" = ["F821"]
-"fusion_methods/dct.py" = ["F821"]
-"fusion_methods/gff.py" = ["F821"]
-"fusion_methods/gfg_fgf.py" = ["F821"]
-"fusion_methods/openfocus_a.py" = ["F821"]
-"fusion_methods/openfocus_bc.py" = ["F821"]
-"fusion_methods/openfocus_depth.py" = ["F821"]
-"fusion_methods/stackmffv3.py" = ["F821"]
-"tests/test_danmaku_overlay.py" = ["F821"]
-"tests/test_debug_logging.py" = ["F821"]
-"tests/test_frame_transfer.py" = ["F821"]
-"tests/test_retained_frames.py" = ["F821"]
+"tests/*" = ["F401", "F811", "F841", "B007", "B008", "B904", "PIE", "SIM101", "SIM114", "SIM117"]
 
 [tool.mypy]
 python_version = "3.10"
 files = [
     "core/algorithms.py",
+    "core/cli.py",
+    "core/control/client.py",
     "core/control/protocol.py",
+    "core/depth_measurement.py",
+    "core/depth_products.py",
+    "core/developer_options.py",
+    "core/execution_backends.py",
+    "core/filename_template.py",
+    "core/frame_transport.py",
+    "core/fusion_diagnostics.py",
+    "core/fusion_masks.py",
+    "core/precision.py",
+    "core/recipes.py",
+    "core/registration_errors.py",
+    "core/render_device.py",
+    "core/render_queue.py",
     "core/resource_policy.py",
+    "core/stream_align_fuse.py",
+    "core/transparency.py",
+    "fusion_methods/_neural_state.py",
+    "ui/_qt_builders.py",
+    "ui/native_titlebar.py",
+    "ui/utility_pills.py",
+    "utils/_export_guards.py",
+    "utils/_http_client.py",
     "utils/app_paths.py",
     "tools/check_arch.py",
     "tools/verify.py",

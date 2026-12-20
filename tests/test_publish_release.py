@@ -138,29 +138,56 @@ def test_tag_move_and_public_identity_guards(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(('tag', 'required'), [
-    ('v1.76.0', False), ('v1.77.0-beta.7', False), ('v1.77.0', True),
+    ('v1.76.0', False), ('v1.77.0-beta.7', False), ('v1.77.0', True), ('v2.1.7', True),
 ])
 def test_release_inventory_includes_linux_and_preserves_legacy(tmp_path, tag, required):
     from tools.release_archives import stage_windows
 
     zip_file, setup_file, recovery = (tmp_path / n for n in (f'OpenFocus-{tag}-windows-x64.zip', f'OpenFocus-{tag}-setup.exe', 'join-openfocus-parts.ps1'))
     for path in (zip_file, setup_file, recovery):
-        path.write_bytes(b'asset')
+        path.write_bytes(b'asset' * 4096 if tag == 'v2.1.7' else b'asset')
     directory = tmp_path / 'release'
     stage_windows(tag, zip_file, setup_file, directory, recovery)
     for suffix in ('macos.dmg', 'macos-arm64.zip'):
-        (directory / f'OpenFocus-{tag}-{suffix}').write_bytes(b'macos')
-    if required:
+        (directory / f'OpenFocus-{tag}-{suffix}').write_bytes(b'macos' * 4096 if tag == 'v2.1.7' else b'macos')
+    if tag == 'v2.1.7':
+        with pytest.raises(ValueError, match='macOS Intel assets must be staged together'):
+            publisher.local_assets(directory, tag)
+    elif required:
         with pytest.raises(ValueError, match='missing staged assets'):
             publisher.local_assets(directory, tag)
     else:
         assert not any(item['name'].endswith('-linux-x86_64.tar.gz') for item in publisher.local_assets(directory, tag))
     linux = directory / f'OpenFocus-{tag}-linux-x86_64.tar.gz'
-    linux.write_bytes(b'linux desktop')
-    assert publisher.record(linux) in publisher.local_assets(directory, tag)
-    linux.write_bytes(b'')
-    with pytest.raises(ValueError, match='missing or empty asset'):
+    intel_dmg, intel_zip = (directory / f'OpenFocus-{tag}-macos-x86_64.{suffix}' for suffix in ('dmg', 'zip'))
+    intel_dmg.write_bytes(b'intel dmg')
+    with pytest.raises(ValueError, match='macOS Intel assets must be staged together'):
         publisher.local_assets(directory, tag)
+    intel_zip.write_bytes(b'intel zip')
+    linux.write_bytes(b'linux desktop' * 4096 if tag == 'v2.1.7' else b'linux desktop')
+    if tag == 'v2.1.7':
+        from tools.build_update_delta import build_delta
+        from utils.release_delta import EXECUTABLES, delta_name
+
+        base_dir, target_dir = tmp_path / 'delta-base', tmp_path / 'delta-target'
+        for executable in EXECUTABLES.values():
+            for path, content in ((base_dir, b'base'), (target_dir, b'target')):
+                entry = path / executable
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_bytes(content)
+                entry.chmod(0o755)
+        for platform in ('windows-x64', 'macos-arm64', 'linux-x86_64'):
+            build_delta(base_dir, target_dir, directory / delta_name(tag, 'v2.1.6', platform),
+                        base_tag='v2.1.6', target_tag=tag, platform=platform)
+    assert publisher.record(linux) in publisher.local_assets(directory, tag)
+    assert publisher.record(intel_zip) in publisher.local_assets(directory, tag)
+    linux.write_bytes(b'')
+    if tag == 'v2.1.7':
+        with pytest.raises(ValueError, match='delta is not smaller than full asset'):
+            publisher.local_assets(directory, tag)
+    else:
+        with pytest.raises(ValueError, match='missing or empty asset'):
+            publisher.local_assets(directory, tag)
 
 
 def test_direct_bases_exclude_same_newer_draft_and_unrelated_beta():
@@ -170,9 +197,27 @@ def test_direct_bases_exclude_same_newer_draft_and_unrelated_beta():
     releases = [pub('v2.0.2'), pub('v2.0.0'), pub('v1.99.0'), pub('v2.0.1', draft=True),
                 pub('v2.0.1-beta.2', True), pub('v2.0.1-beta.3', True), pub('v2.0.1-beta.10', True),
                 pub('v2.0.0-beta.20', True), pub('v2.0.1-beta.11')]
-    assert publisher.select_delta_bases(releases, 'v2.0.1-beta.3', 'v2.0.0') == ['v2.0.0', 'v2.0.1-beta.2']
-    assert publisher.select_delta_bases(releases, 'v2.0.1', 'v2.0.0') == ['v2.0.0', 'v2.0.1-beta.10']
+    # Stables arrive newest first; the newest same-version beta rides along.
+    assert publisher.select_delta_bases(releases, 'v2.0.1-beta.3', 'v2.0.0') == [
+        'v2.0.0', 'v1.99.0', 'v2.0.1-beta.2']
+    assert publisher.select_delta_bases(releases, 'v2.0.1', 'v2.0.0') == ['v2.0.0', 'v1.99.0', 'v2.0.1-beta.10']
     assert publisher.select_delta_bases(releases, 'v2.0.0-preview.45', 'v2.0.0') == ['v2.0.0']
+
+
+def test_select_delta_bases_covers_five_recent_stables_newest_first():
+    def pub(tag, pre=False, draft=False):
+        return dict(tag_name=tag, prerelease=pre, draft=draft)
+
+    releases = [pub(f'v2.1.{minor}') for minor in (8, 7, 6, 5, 4, 3, 2)]
+    releases += [pub('v2.0.9'), pub('v2.1.9', draft=True), pub('v2.1.9-beta.4', True)]
+    bases = publisher.select_delta_bases(releases, 'v2.1.9', 'v2.0.0')
+    # The five most recent published stables, newest first, drop the older
+    # versions, and the same-version beta is appended last.
+    assert bases == ['v2.1.8', 'v2.1.7', 'v2.1.6', 'v2.1.5', 'v2.1.4', 'v2.1.9-beta.4']
+    assert publisher.RECENT_DELTA_BASE_COUNT == 5
+    assert publisher.REQUIRED_DELTA_BASES['v2.1.9'] == 'v2.1.8'
+    assert publisher.select_delta_bases(releases, 'v2.1.9', 'v2.0.0', max_stable=2) == [
+        'v2.1.8', 'v2.1.7', 'v2.1.9-beta.4']
 
 
 def test_downloaded_split_base_uses_github_digests_and_skips_setup(tmp_path, monkeypatch):

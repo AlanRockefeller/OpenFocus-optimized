@@ -2,19 +2,17 @@
 from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
-from http.client import HTTPException
 import json
 import os
 import re
 import sys
 import threading
 from typing import Callable, Optional, Tuple
-import urllib.error
-import urllib.request
 
-from utils._http_client import read_bounded
 from utils.release_notes import LANGUAGES, RELEASE_NOTES, localized_bodies
-from utils.tls import open_url
+from utils.logging_setup import get_logger
+
+_logger = get_logger(__name__)
 
 RELEASES_API_URL = "https://openfocus.top/api/updates"
 RELEASES_PAGE_URL = "https://openfocus.top/#download"
@@ -22,10 +20,14 @@ RELEASE_DOWNLOAD_URL = "https://openfocus.top/download/releases"
 SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
 _ASSET_SUFFIXES = {
     "windows-setup": "setup.exe", "windows-zip": "windows-x64.zip",
-    "macos-dmg": "macos.dmg", "macos-zip": "macos-arm64.zip", "linux-desktop": "linux-x86_64.tar.gz",
+    "macos-dmg": "macos.dmg", "macos-zip": "macos-arm64.zip",
+    "macos-intel-dmg": "macos-x86_64.dmg", "macos-intel-zip": "macos-x86_64.zip",
+    "linux-desktop": "linux-x86_64.tar.gz",
 }
-_PACKAGE_KINDS = {"windows-x64": "windows-zip", "macos-arm64": "macos-zip", "linux-x86_64": "linux-desktop"}
-_INSTALLER_KINDS = {"windows-x64": "windows-setup", "macos-arm64": "macos-dmg"}
+_PACKAGE_KINDS = {"windows-x64": "windows-zip", "macos-arm64": "macos-zip",
+                  "macos-x86_64": "macos-intel-zip", "linux-x86_64": "linux-desktop"}
+_INSTALLER_KINDS = {"windows-x64": "windows-setup", "macos-arm64": "macos-dmg",
+                    "macos-x86_64": "macos-intel-dmg"}
 _OFFICIAL_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[1-9][0-9]*)?")
 REQUEST_TIMEOUT_S = 10
 _MAX_RELEASE_NOTES = 31
@@ -33,6 +35,19 @@ _MAX_API_BYTES = 4 * 1024 * 1024
 _STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 _CONTENT_RANGE = re.compile(r"bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})", re.IGNORECASE)
 _MAX_PART_METADATA = 16 * 1024
+
+
+def __getattr__(name):
+    """Serve the deferred network seams lazily; importing this module stays network-free."""
+    if name == "open_url":
+        from utils.tls import open_url as value
+        globals()["open_url"] = value
+        return value
+    if name == "urllib":
+        import urllib.request
+        globals()["urllib"] = urllib
+        return urllib
+    raise AttributeError(name)
 
 
 @dataclass(frozen=True)
@@ -217,6 +232,10 @@ def _md_to_plain(md: str) -> str:
 
 
 def _api_get(url: str, timeout: int = REQUEST_TIMEOUT_S) -> Optional[dict]:
+    import urllib.request
+    from utils._http_client import read_bounded
+    from utils.updater import open_url
+
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "OpenFocus"})
     with open_url(urllib.request.urlopen, req, timeout=timeout) as resp:
         raw = read_bounded(resp, _MAX_API_BYTES)
@@ -303,6 +322,7 @@ def fetch_release_notes(current_version: str, latest_tag: str, max_releases: int
         try:
             data = _api_get(RELEASES_API_URL, timeout)
         except Exception:
+            _logger.debug("Release notes fetch failed", exc_info=True)
             return ""
         releases = data.get("releases", []) if isinstance(data, dict) else []
     return format_release_notes(current_version, latest_tag, releases, language, max_releases)
@@ -359,6 +379,8 @@ def _matching_download_range(response, offset, size, etag, response_url):
 
 
 def _write_download_response(response, paths, offset, expected_size, identity, on_progress, check_cancelled):
+    from http.client import HTTPException
+
     part_path, metadata_path = paths
     length = _download_length(response.headers.get("Content-Length"))
     metadata = ""
@@ -386,6 +408,7 @@ def _write_download_response(response, paths, offset, expected_size, identity, o
             try:
                 chunk = response.read(256 * 1024)
             except (OSError, HTTPException) as exc:
+                _logger.debug("Download stream read failed after %d bytes", done, exc_info=True)
                 return done, total, resumable, exc
             if not chunk:
                 return done, total, resumable, None
@@ -401,6 +424,11 @@ def _write_download_response(response, paths, offset, expected_size, identity, o
 def download_to_file(url: str, dest_path: str, on_progress: Callable[[int, int], None] = None,
                      should_cancel: Callable[[], bool] = None, *,
                      expected_size: int = 0, expected_digest: str = "") -> bool:
+    import urllib.error
+    import urllib.request
+    from http.client import HTTPException
+    from utils.updater import open_url
+
     part_path = dest_path + ".part"
     metadata_path = part_path + ".json"
     identity = ({"url": url, "size": expected_size, "digest": expected_digest.lower()}

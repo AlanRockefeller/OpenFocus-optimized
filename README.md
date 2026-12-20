@@ -6,7 +6,7 @@
 
 <h1 align="center">OpenFocus</h1>
 
-<p align="center"><strong>Every pixel, its sharpest frame.</strong></p>
+<p align="center"><strong>A new era for professional focus stacking workstations.</strong></p>
 
 <p align="center">
   Eleven fusion algorithms, five alignment choices, interactive Live Preview, 3D depth surfaces, and a source-locked retouch workspace for macro, microscopy, and industrial stacks — 16-bit end to end, with a headless CLI and a UI in twelve languages.
@@ -21,7 +21,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D7?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white" alt="macOS Apple Silicon">
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000?logo=apple&logoColor=white" alt="macOS (Apple Silicon / Intel)">
   <img src="https://img.shields.io/badge/Linux-x86--64-FCC624?logo=linux&logoColor=black" alt="Linux x86-64 desktop and CLI">
   <a href="https://pypi.org/project/openfocus/"><img src="https://img.shields.io/badge/PyPI-openfocus-3775A9?logo=pypi&logoColor=white" alt="PyPI"></a>
 </p>
@@ -56,7 +56,7 @@
 ## 📢 News
 
 > [!NOTE]
-> **OpenFocus 2.1.6** improves touchpad navigation and the downsampling preview. Eligible OpenFocus 2.1.5 installations can update with a smaller download on Windows x64, macOS with Apple silicon, and Linux x86-64. [Download](https://openfocus.top/#download) · [Changelog](./CHANGELOG.md)
+> **OpenFocus 2.2.1** accelerates the default fusion, alignment, RAW/DNG, TIFF, PSD/PSB, Mosaic, Method Compare, Retouch, and Watch Folder paths (including single-pass float64 online log-sum-exp in OpenFocus A soft mode with ~38% lower 8K peak RAM), switches the default resource mode to Maximum across desktop, CLI, batch, and watch-folder workflows, adds native title-bar dark/light sync on Windows and macOS, places a quick Command Finder (`Ctrl+K` / `⌘K`) pill next to a compact Help button, fixes duplicate update-ready status text, onboarding step 4 compare spotlight, Live Preview zoom-fit jitter, and RAW Develop cancel translation, and ships in-app incremental updates for the five latest stable releases (2.1.6–2.2.0 on Windows x64, macOS Apple silicon, and Linux x86-64; 2.1.7–2.2.0 on macOS Intel). [Download](https://openfocus.top/#download) · [Changelog](./CHANGELOG.md)
 
 📸 If you publish images created with OpenFocus, please consider adding a note such as:
 
@@ -220,9 +220,9 @@ Automate the live desktop app through a token-protected local channel (`openfocu
 <a id="install"></a>
 ## ⬇️ Install
 
-Download desktop builds for Windows x64, macOS Apple Silicon, and Linux x86-64 from the [OpenFocus website](https://openfocus.top/#download) or [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases). Desktop updates use the stable channel by default, with optional beta opt-in in Advanced Settings.
+Download desktop builds for Windows x64, macOS (Apple Silicon and Intel), and Linux x86-64 from the [OpenFocus website](https://openfocus.top/#download) or [GitHub Releases](https://github.com/Xinzhe99/OpenFocus/releases). Desktop updates use the stable channel by default, with optional beta opt-in in Advanced Settings.
 
-On macOS (Apple Silicon) or Linux (headless CLI), install from a terminal:
+On macOS (Apple Silicon or Intel) or Linux (headless CLI), install from a terminal:
 
 ```bash
 curl -fsSL https://openfocus.top/install.sh | sh
@@ -256,16 +256,14 @@ Install the headless CLI on Windows, macOS, or Linux:
 
 ```bash
 pip install openfocus
-openfocus -i ./stack_folder -o ./result/fused.png
+openfocus inspect ./stack_folder                  # check frames, bit depth & RAM estimate
+openfocus preview ./stack_folder -m openfocus_a -r 1 -s 1   # fast proxy preview
+openfocus fuse ./stack_folder -m openfocus_a -r 1 -s 1      # full-res (auto-aligned & named)
+openfocus batch ./stackA ./stackB -d ./results --resume     # batch folders
+openfocus doctor --json                                     # hardware & C++17 kernel check
 ```
 
-Run unattended Auto Background cleanup while keeping the original fusion and missing-data map:
-
-```bash
-openfocus -i ./stack_folder -o ./result/fused.tif --auto-background auto --save-stacked --missing-data-map
-```
-
-Folder inputs use EXIF focus steps when available and fall back to natural filename order (override with `--frame-order name`). See the [CLI manual](./docs/USER_MANUAL_EN.md#14-command-line-interface).
+Legacy flat syntax (`openfocus -i ./stack_folder -o ./result/fused.png`) stays 100% supported. Pass bare `--json` to any subcommand for structured JSON stdout output (human- and agent-ready). See the [CLI Guide](./docs/CLI.md) and [User Manual](./docs/USER_MANUAL_EN.md#14-command-line-interface).
 
 <a id="community"></a>
 ## Community &amp; Support
@@ -333,6 +331,15 @@ Or run the parallel test runner used by CI:
 ```bash
 python tools/parallel_tests.py --timeout=180 --timeout-method=thread
 ```
+
+Unified verification gate (CI and agents):
+
+```bash
+python tools/verify.py arch            # static guardrails, ruff, mypy, manuals, static tests — no GUI
+python tools/verify.py fast --changed  # arch plus targeted tests for changed paths
+```
+
+Profiles: `arch`, `fast`, `headless`, `gui`, `full`; layer boundaries in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 On a headless host, set `QT_QPA_PLATFORM=offscreen`. Keep algorithm descriptors in `core/algorithms.py`, shared processing in `core`/`utils`, and UI orchestration in `controllers`.
 

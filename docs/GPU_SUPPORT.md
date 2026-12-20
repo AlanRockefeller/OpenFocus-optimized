@@ -7,6 +7,10 @@ OpenFocus A, Guided Filter, GFG-FGF, DCT and DTCWT stream one source frame at a 
 Unified-memory GPUs use the host RAM budget. Discrete devices need a readable
 free-memory report for full-image GPU fusion and OpenFocus B full GPU depth.
 OpenFocus checks NVIDIA NVML or the AMD OpenCL free-memory extension first.
+On systems with several discrete GPUs, OpenFocus checks them in hardware
+preference order. It can skip a card whose reported free memory leaves no
+room for the OpenCL workspace after the memory reserve. NVIDIA cards of the
+same model can be distinguished by their PCI address when available.
 Fallbacks include DXGI's process budget for the matching Windows adapter,
 `nvidia-smi` on NVIDIA, and AMD DRM VRAM counters when exposed on Linux.
 If the device budget is unknown, OpenFocus B can still use eligible bounded
@@ -48,6 +52,45 @@ registration ran on different devices.
 Unified-memory devices budget the host output and transfer staging together
 with their resize or warp buffers.
 
+## Stage and backend coverage
+
+| Stage | CPU | Native C++ | OpenCL | Neural accelerator |
+|---|---|---|---|---|
+| OpenFocus A | Burt-pyramid rows; float64 soft response | Hard fusion and background blend | Full-image hard fusion | — |
+| OpenFocus B | Ordered source merge | Half-depth pipeline and merge | Full GPU depth; resident merge | — |
+| OpenFocus C | Detail-pyramid rows (float32) | Pyramid filters and detail weights | Full-image fusion | — |
+| Depth export (B, C) | Row kernels with NumPy fallback | Native half-resolution depth | Full GPU depth when resident planes fit | — |
+| Registration estimate | Features + RANSAC; 4D wide-search tables | Score, grid and gated-refine kernels | — | — |
+| Alignment warp | OpenCV Lanczos4 (float16 cast to float32) | Native Lanczos4; Q8 bilinear alignment warps | Exact Lanczos4, verified on-device | — |
+| ECC | OpenCV solver; INTER_AREA resize | Native pyramid solver | Device stage-1 pyramid and solver; GPU area resize on Windows | — |
+| Base correction, output | Gaussian base correction, sharpen, quantize | Exposure gains and quantize rows | Device epilogue at fast precision | — |
+| Tiling | Tiled loop, 1024 px blocks | Tile accumulate and finalize | — | Largest-tile planner per engine budget |
+| Raw, sensor, retouch | CPU develop and cleanup | Bayer AHD, sensor repair, PNG export | Sensor seed scan; auto-background reduction | — |
+| StackMFF V1–V4 | ONNX Runtime CPU provider | — | — | Installed engine pack, then ONNX Runtime providers; inference and depth planning |
+
+## Fallback rules
+
+Every accelerated stage keeps a CPU path and falls back in a fixed order.
+OpenCL stages raise one device error, log it, and continue on CPU; admission
+checks the device (available with a compiler, and not a weak integrated part),
+free video memory (NVML, the AMD OpenCL extension, DXGI, DRM counters or
+nvidia-smi), and the job's workspace budget, and tiled renders use at most two
+CPU workers when a GPU is admitted. The native C++ extension is optional: a
+missing extension or an ABI other than 2 sends every native stage to its NumPy
+or OpenCV path, and the native Lanczos4 warp runs only on AVX2 hosts after a
+byte-exact self-check against OpenCV. The exact Lanczos4 OpenCL warp proves
+itself on a small sample before its first use and keeps its workspace under
+64 MiB; GPU area resize for ECC and homography runs on Windows with the
+audited OpenCV builds, and other platforms resize on CPU. Neural inference
+tries an installed native engine pack first, then compatible ONNX Runtime
+providers — CUDA, ROCm, DirectML, OpenVINO and CoreML, each proven by a probe
+session — then CPU; StackMFF V4 fuses directly inside the CUDA worker only
+when the checkpoint digest verifies and otherwise uses the chunked logits
+path, while MPS and the V1–V3 CUDA paths stay on that path. Fast precision
+additionally enables relaxed-math OpenCL builds, the device base-correction
+epilogue, the 800-pixel ECC width and hardware division in the OpenFocus C
+kernels; bit-exact mode keeps full-resolution CPU base correction and
+software-rounded division on devices without correctly rounded FP32 divide.
 StackMFF V1, V2, V3 and V4 ship with dynamic ONNX models. **Settings → AI
 acceleration components** checks the hardware and offers a compatible optional pack once
 per pack version. Windows Setup can also open this screen.
@@ -57,6 +100,11 @@ per pack version. Windows Setup can also open this screen.
 | Windows x64 | TensorRT 10.4, PyTorch 2.5.1 CUDA | NVIDIA CUDA 12.4 driver support and compute capability 7.5, 8.0, 8.6, 8.9 or 9.0 | 3.65 GB | 8 GiB |
 | Linux x86-64 | PyTorch 2.6 CUDA | glibc 2.17+, NVIDIA CUDA 12.4 driver support and a supported Maxwell through Hopper GPU | 3.13 GB | 8 GiB |
 | macOS arm64 | PyTorch 2.6 MPS | Apple Silicon, macOS 13 or later | 116 MB | 1 GiB |
+
+Intel Macs (x86-64) have no MPS backend: AI inference runs on the bundled
+ONNX Runtime CPU provider, while OpenFocus B uses OpenCL when the macOS driver
+exposes a usable GPU. The native C++ kernels use AVX2 with a scalar fallback on
+CPUs without it.
 
 OpenFocus tries an installed native engine, a compatible ONNX Runtime
 accelerator and CPU in that order. The Windows pack prefers TensorRT for

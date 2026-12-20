@@ -226,73 +226,73 @@
         "Radius:",
         "Smoothing:",
         "Feather:",
-        "OpenFocus A does not currently use smoothing."
+        "Controls spatial smoothing of the focus response map and blend transitions (0 = sharpest, 8 = smoothest)."
       ],
       "zh": [
         "半径：",
         "平滑度：",
         "羽化：",
-        "OpenFocus A 目前不使用平滑度。"
+        "控制聚焦响应图与混合过渡的空间平滑（0 = 最锐利，8 = 最平滑）。"
       ],
       "ja": [
         "半径：",
         "平滑度：",
         "ぼかし：",
-        "OpenFocus A では現在、平滑度は使用されません。"
+        "応答マップとブレンド遷移の空間的な平滑化を制御します（0 = シャープ、8 = なめらか）。"
       ],
       "es": [
         "Radio:",
         "Suavizado:",
         "Desvanecimiento:",
-        "OpenFocus A aún no utiliza el suavizado."
+        "Controla el suavizado espacial del mapa de respuesta y de las transiciones de mezcla (0 = más nítido, 8 = más suave)."
       ],
       "de": [
         "Radius:",
         "Glättung:",
         "Weiche Kante:",
-        "OpenFocus A verwendet die Glättung derzeit nicht."
+        "Steuert die räumliche Glättung der Fokussierungsantwortkarte und der Blendübergänge (0 = schärfste, 8 = glätteste)."
       ],
       "fr": [
         "Rayon :",
         "Lissage :",
         "Contour progressif :",
-        "OpenFocus A n’utilise pas encore le lissage."
+        "Contrôle le lissage spatial de la carte de réponse et des transitions de fusion (0 = le plus net, 8 = le plus lissé)."
       ],
       "ru": [
         "Радиус:",
         "Сглаживание:",
         "Растушёвка:",
-        "OpenFocus A пока не использует сглаживание."
+        "Управляет пространственным сглаживанием карты отклика и переходов смешивания (0 = самое резкое, 8 = самое мягкое)."
       ],
       "ko": [
         "반경:",
         "평활화:",
         "페더:",
-        "OpenFocus A는 현재 평활화를 사용하지 않습니다."
+        "초점 응답 맵과 혼합 전환의 공간 평활화를 조절합니다(0 = 가장 선명, 8 = 가장 매끄러움)."
       ],
       "pt": [
         "Raio:",
         "Suavização:",
         "Difusão:",
-        "O OpenFocus A ainda não usa a suavização."
+        "Controla a suavização espacial do mapa de resposta e das transições de fusão (0 = mais nítido, 8 = mais suave)."
       ],
       "it": [
         "Raggio:",
         "Smussamento:",
         "Sfumatura:",
-        "OpenFocus A non usa ancora lo smussamento."
+        "Controlla lo smussamento spaziale della mappa di risposta e delle transizioni di fusione (0 = più nitido, 8 = più sfumato)."
       ],
       "nl": [
         "Straal:",
         "Vloeiend maken:",
         "Doezelaar:",
-        "OpenFocus A gebruikt vloeiend maken nog niet."
+        "Regelt de ruimtelijke vloeiendmaking van de responsmap en de mengovergangen (0 = scherpst, 8 = vloeiendst)."
       ],
       "pl": [
         "Promień:",
         "Wygładzanie:",
         "Wtapianie:",
-        "OpenFocus A nie używa jeszcze wygładzania."
+        "Steruje przestrzennym wygładzaniem mapy odpowiedzi i przejść mieszania (0 = najostrzejsze, 8 = najgładsze)."
       ]
     },
     "whole_level_hints": {
@@ -2382,7 +2382,7 @@
       "image_write_jp2_unavailable": "JPEG 2000 export is not available because no JPEG 2000 codec is installed.",
       "advanced_export_color_section": "Export & Color Management",
       "export_strip_exif": "Strip EXIF metadata on export",
-      "export_strip_exif_hint": "Remove camera, GPS, and capture EXIF metadata from exported JPG, PNG, TIFF, WebP, and JPEG 2000 files.",
+      "export_strip_exif_hint": "Remove camera, GPS, and capture EXIF metadata from exported JPG, PNG, TIFF, WebP, JPEG 2000, and DNG files.",
       "ui_icc_preview_setting": "Enable ICC color-managed preview (convert embedded ICC to sRGB)",
       "ui_icc_preview_setting_hint": "Accurately preview wide-gamut ICC profiles on screen while keeping original pixels untouched for rendering and export.",
       "exif_macros_hint": "Dynamic metadata macros (click to insert):",
@@ -2429,7 +2429,7 @@
       "image_write_jp2_unavailable": "当前环境未安装 JPEG 2000 编解码器，无法导出 .jp2 文件。",
       "advanced_export_color_section": "导出与色彩管理",
       "export_strip_exif": "导出时移除 EXIF 元数据",
-      "export_strip_exif_hint": "从导出的 JPG、PNG、TIFF、WebP 和 JPEG 2000 文件中移除相机、GPS 和拍摄 EXIF 信息。",
+      "export_strip_exif_hint": "从导出的 JPG、PNG、TIFF、WebP、JPEG 2000 和 DNG 文件中移除相机、GPS 和拍摄 EXIF 信息。",
       "ui_icc_preview_setting": "启用 ICC 色彩管理预览（将内嵌 ICC 转换为 sRGB 显示）",
       "ui_icc_preview_setting_hint": "在界面中准确预览广色域 ICC 配置文件，同时保持渲染与导出的原始像素不变。",
       "exif_macros_hint": "动态 EXIF / 融合宏（点击插入）：",
@@ -2476,7 +2476,7 @@
       "image_write_jp2_unavailable": "JPEG 2000 コーデックが利用できないため、JPEG 2000 書き出しを実行できません。",
       "advanced_export_color_section": "書き出しとカラーマネジメント",
       "export_strip_exif": "書き出し時に EXIF メタデータを削除",
-      "export_strip_exif_hint": "書き出す JPG・PNG・TIFF・WebP・JPEG 2000 からカメラ・GPS・撮影 EXIF 情報を削除します。",
+      "export_strip_exif_hint": "書き出す JPG・PNG・TIFF・WebP・JPEG 2000・DNG からカメラ・GPS・撮影 EXIF 情報を削除します。",
       "ui_icc_preview_setting": "ICC カラーマネジメントプレビューを有効化（埋め込み ICC を sRGB に変換）",
       "ui_icc_preview_setting_hint": "レンダリングと書き出しの元ピクセルを変更せず、広色域 ICC プロファイルを正確にプレビューします。",
       "exif_macros_hint": "動的メタデータマクロ（クリックして挿入）：",
@@ -2523,7 +2523,7 @@
       "image_write_jp2_unavailable": "La exportación JPEG 2000 no está disponible porque no hay un códec JPEG 2000 instalado.",
       "advanced_export_color_section": "Exportación y gestión de color",
       "export_strip_exif": "Eliminar metadatos EXIF al exportar",
-      "export_strip_exif_hint": "Elimina datos EXIF de cámara, GPS y captura de los archivos JPG, PNG, TIFF, WebP y JPEG 2000 exportados.",
+      "export_strip_exif_hint": "Elimina datos EXIF de cámara, GPS y captura de los archivos JPG, PNG, TIFF, WebP, JPEG 2000 y DNG exportados.",
       "ui_icc_preview_setting": "Activar vista previa ICC con gestión de color (convertir ICC a sRGB)",
       "ui_icc_preview_setting_hint": "Previsualiza con precisión perfiles ICC de amplia gama sin modificar los píxeles de renderizado ni exportación.",
       "exif_macros_hint": "Macros dinámicas de metadatos (clic para insertar):",
@@ -2570,7 +2570,7 @@
       "image_write_jp2_unavailable": "JPEG-2000-Export ist nicht verfügbar, da kein JPEG-2000-Codec installiert ist.",
       "advanced_export_color_section": "Export & Farbmanagement",
       "export_strip_exif": "EXIF-Metadaten beim Export entfernen",
-      "export_strip_exif_hint": "Entfernt Kamera-, GPS- und Aufnahme-EXIF-Daten aus exportierten JPG-, PNG-, TIFF-, WebP- und JPEG-2000-Dateien.",
+      "export_strip_exif_hint": "Entfernt Kamera-, GPS- und Aufnahme-EXIF-Daten aus exportierten JPG-, PNG-, TIFF-, WebP-, JPEG-2000- und DNG-Dateien.",
       "ui_icc_preview_setting": "ICC-Farbmanagement-Vorschau aktivieren (eingebettetes ICC in sRGB)",
       "ui_icc_preview_setting_hint": "Zeigt Weitfarbraum-ICC-Profile präzise am Bildschirm an, während Rendering- und Exportpixel unverändert bleiben.",
       "exif_macros_hint": "Dynamische Metadaten-Makros (zum Einfügen klicken):",
@@ -2617,7 +2617,7 @@
       "image_write_jp2_unavailable": "L'exportation JPEG 2000 est indisponible car aucun codec JPEG 2000 n'est installé.",
       "advanced_export_color_section": "Exportation et gestion des couleurs",
       "export_strip_exif": "Supprimer les métadonnées EXIF à l'exportation",
-      "export_strip_exif_hint": "Supprime les métadonnées EXIF d'appareil, GPS et prise de vue des fichiers JPG, PNG, TIFF, WebP et JPEG 2000 exportés.",
+      "export_strip_exif_hint": "Supprime les métadonnées EXIF d'appareil, GPS et prise de vue des fichiers JPG, PNG, TIFF, WebP, JPEG 2000 et DNG exportés.",
       "ui_icc_preview_setting": "Activer l'aperçu ICC géré (convertir le profil ICC intégré en sRGB)",
       "ui_icc_preview_setting_hint": "Affiche fidèlement les profils ICC grand gamut à l'écran tout en préservant les pixels d'origine pour le rendu et l'export.",
       "exif_macros_hint": "Macros dynamiques de métadonnées (cliquer pour insérer) :",
@@ -2664,7 +2664,7 @@
       "image_write_jp2_unavailable": "L'esportazione JPEG 2000 non è disponibile perché non è installato alcun codec JPEG 2000.",
       "advanced_export_color_section": "Esportazione e gestione colore",
       "export_strip_exif": "Rimuovi metadati EXIF all'esportazione",
-      "export_strip_exif_hint": "Rimuove i metadati EXIF di fotocamera, GPS e scatto dai file JPG, PNG, TIFF, WebP e JPEG 2000 esportati.",
+      "export_strip_exif_hint": "Rimuove i metadati EXIF di fotocamera, GPS e scatto dai file JPG, PNG, TIFF, WebP, JPEG 2000 e DNG esportati.",
       "ui_icc_preview_setting": "Abilita anteprima ICC gestita (converti ICC incorporato in sRGB)",
       "ui_icc_preview_setting_hint": "Visualizza accuratamente i profili ICC wide-gamut sullo schermo mantenendo intatti i pixel per rendering ed esportazione.",
       "exif_macros_hint": "Macro dinamiche dei metadati (fai clic per inserire):",
@@ -2711,7 +2711,7 @@
       "image_write_jp2_unavailable": "JPEG 2000 코덱이 설치되어 있지 않아 .jp2 파일을 내보낼 수 없습니다.",
       "advanced_export_color_section": "내보내기 및 색상 관리",
       "export_strip_exif": "내보낼 때 EXIF 메타데이터 제거",
-      "export_strip_exif_hint": "내보낸 JPG, PNG, TIFF, WebP, JPEG 2000 파일에서 카메라, GPS 및 촬영 EXIF 메타데이터를 제거합니다.",
+      "export_strip_exif_hint": "내보낸 JPG, PNG, TIFF, WebP, JPEG 2000 및 DNG 파일에서 카메라, GPS 및 촬영 EXIF 메타데이터를 제거합니다.",
       "ui_icc_preview_setting": "ICC 색상 관리 미리보기 사용 (내장 ICC를 sRGB로 변환)",
       "ui_icc_preview_setting_hint": "렌더링 및 내보내기 픽셀을 그대로 유지하면서 광색역 ICC 프로필을 화면에 정확하게 표시합니다.",
       "exif_macros_hint": "동적 메타데이터 매크로 (클릭하여 삽입):",
@@ -2758,7 +2758,7 @@
       "image_write_jp2_unavailable": "JPEG 2000-export is niet beschikbaar omdat er geen JPEG 2000-codec is geïnstalleerd.",
       "advanced_export_color_section": "Export & kleurbeheer",
       "export_strip_exif": "EXIF-metagegevens verwijderen bij export",
-      "export_strip_exif_hint": "Verwijdert camera-, GPS- en opname-EXIF-gegevens uit geëxporteerde JPG-, PNG-, TIFF-, WebP- en JPEG 2000-bestanden.",
+      "export_strip_exif_hint": "Verwijdert camera-, GPS- en opname-EXIF-gegevens uit geëxporteerde JPG-, PNG-, TIFF-, WebP-, JPEG 2000- en DNG-bestanden.",
       "ui_icc_preview_setting": "ICC-kleurbeheerde voorvertoning inschakelen (ICC naar sRGB)",
       "ui_icc_preview_setting_hint": "Toont breed-gamut ICC-profielen nauwkeurig op het scherm terwijl originele pixels voor renderen en export intact blijven.",
       "exif_macros_hint": "Dynamische metagegevensmacro's (klik om in te voegen):",
@@ -2805,7 +2805,7 @@
       "image_write_jp2_unavailable": "Eksport JPEG 2000 jest niedostępny, ponieważ brak zainstalowanego kodeka JPEG 2000.",
       "advanced_export_color_section": "Eksport i zarządzanie barwą",
       "export_strip_exif": "Usuń metadane EXIF podczas eksportu",
-      "export_strip_exif_hint": "Usuwa metadane EXIF aparatu, GPS i zdjęcia z eksportowanych plików JPG, PNG, TIFF, WebP i JPEG 2000.",
+      "export_strip_exif_hint": "Usuwa metadane EXIF aparatu, GPS i zdjęcia z eksportowanych plików JPG, PNG, TIFF, WebP, JPEG 2000 i DNG.",
       "ui_icc_preview_setting": "Włącz podgląd ICC z zarządzaniem barwą (ICC do sRGB)",
       "ui_icc_preview_setting_hint": "Dokładnie wyświetla profile ICC o szerokim gamucie bez naruszania oryginalnych pikseli renderowania i eksportu.",
       "exif_macros_hint": "Dynamiczne makra metadanych (kliknij, aby wstawić):",
@@ -2852,7 +2852,7 @@
       "image_write_jp2_unavailable": "A exportação JPEG 2000 não está disponível porque nenhum codec JPEG 2000 está instalado.",
       "advanced_export_color_section": "Exportação e gestão de cores",
       "export_strip_exif": "Remover metadados EXIF ao exportar",
-      "export_strip_exif_hint": "Remove metadados EXIF de câmera, GPS e captura dos arquivos JPG, PNG, TIFF, WebP e JPEG 2000 exportados.",
+      "export_strip_exif_hint": "Remove metadados EXIF de câmera, GPS e captura dos arquivos JPG, PNG, TIFF, WebP, JPEG 2000 e DNG exportados.",
       "ui_icc_preview_setting": "Ativar pré-visualização ICC gerenciada (converter ICC para sRGB)",
       "ui_icc_preview_setting_hint": "Pré-visualiza perfis ICC de ampla gama com precisão mantendo intactos os pixels de renderização e exportação.",
       "exif_macros_hint": "Macros dinâmicas de metadados (clique para inserir):",
@@ -2899,7 +2899,7 @@
       "image_write_jp2_unavailable": "Экспорт JPEG 2000 недоступен, так как не установлен кодек JPEG 2000.",
       "advanced_export_color_section": "Экспорт и управление цветом",
       "export_strip_exif": "Удалять метаданные EXIF при экспорте",
-      "export_strip_exif_hint": "Удаляет EXIF-данные камеры, GPS и съёмки из экспортируемых файлов JPG, PNG, TIFF, WebP и JPEG 2000.",
+      "export_strip_exif_hint": "Удаляет EXIF-данные камеры, GPS и съёмки из экспортируемых файлов JPG, PNG, TIFF, WebP, JPEG 2000 и DNG.",
       "ui_icc_preview_setting": "Включить предпросмотр с ICC-профилем (преобразование в sRGB)",
       "ui_icc_preview_setting_hint": "Точно отображает широкоохватные ICC-профили на экране, не изменяя исходные пиксели для рендеринга и экспорта.",
       "exif_macros_hint": "Динамические макросы метаданных (нажмите, чтобы вставить):",
@@ -2927,7 +2927,7 @@
   "watch_templates": {
     "en": {
       "output_template_label": "Filename template",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Optional dynamic template. Click tokens below to insert; leave empty for the default naming.",
       "output_template_tokens_label": "Insert token",
       "output_template_clear": "Reset",
@@ -3006,7 +3006,7 @@
     },
     "zh": {
       "output_template_label": "文件名模板",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "可选动态命名模板。点击下方标签插入占位符；留空则使用默认命名。",
       "output_template_tokens_label": "插入标签",
       "output_template_clear": "重置",
@@ -3085,7 +3085,7 @@
     },
     "ja": {
       "output_template_label": "ファイル名テンプレート",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "任意の動的テンプレート。下のトークンをクリックして挿入します。空欄時は既定の命名を使用します。",
       "output_template_tokens_label": "トークン挿入",
       "output_template_clear": "リセット",
@@ -3164,7 +3164,7 @@
     },
     "es": {
       "output_template_label": "Plantilla de nombre",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Plantilla dinámica opcional. Haz clic en los tokens para insertarlos; déjalo vacío para el nombre predeterminado.",
       "output_template_tokens_label": "Insertar token",
       "output_template_clear": "Restablecer",
@@ -3243,7 +3243,7 @@
     },
     "de": {
       "output_template_label": "Dateinamensvorlage",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Optionale dynamische Vorlage. Tokens unten anklicken; leer lassen für Standardnamen.",
       "output_template_tokens_label": "Token einfügen",
       "output_template_clear": "Zurücksetzen",
@@ -3322,7 +3322,7 @@
     },
     "fr": {
       "output_template_label": "Modèle de nom",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Modèle dynamique facultatif. Cliquez sur un jeton ci-dessous pour l'insérer ; laissez vide pour le nom par défaut.",
       "output_template_tokens_label": "Insérer un jeton",
       "output_template_clear": "Réinitialiser",
@@ -3401,7 +3401,7 @@
     },
     "ru": {
       "output_template_label": "Шаблон имени файла",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Необязательный динамический шаблон. Нажмите на тег ниже для вставки; пустое поле использует имя по умолчанию.",
       "output_template_tokens_label": "Вставить тег",
       "output_template_clear": "Сбросить",
@@ -3480,7 +3480,7 @@
     },
     "ko": {
       "output_template_label": "파일 이름 템플릿",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "선택적 동적 템플릿입니다. 아래 토큰을 클릭해 삽입하며, 비워 두면 기본 이름을 사용합니다.",
       "output_template_tokens_label": "토큰 삽입",
       "output_template_clear": "초기화",
@@ -3559,7 +3559,7 @@
     },
     "pt": {
       "output_template_label": "Modelo de nome",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Modelo dinâmico opcional. Clique nos tokens abaixo para inserir; deixe vazio para o padrão.",
       "output_template_tokens_label": "Inserir token",
       "output_template_clear": "Redefinir",
@@ -3638,7 +3638,7 @@
     },
     "it": {
       "output_template_label": "Modello nome file",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Modello dinamico opzionale. Fai clic sui token in basso per inserirli; lascia vuoto per il nome predefinito.",
       "output_template_tokens_label": "Inserisci token",
       "output_template_clear": "Ripristina",
@@ -3717,7 +3717,7 @@
     },
     "nl": {
       "output_template_label": "Bestandsnaamsjabloon",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Optioneel dynamisch sjabloon. Klik hieronder op tokens om in te voegen; laat leeg voor de standaardnaam.",
       "output_template_tokens_label": "Token invoegen",
       "output_template_clear": "Herstellen",
@@ -3796,7 +3796,7 @@
     },
     "pl": {
       "output_template_label": "Szablon nazwy pliku",
-      "output_template_placeholder": "OpenFocus_[DATE]_[TIME]_[METHOD]_[ALIGN]",
+      "output_template_placeholder": "[DATE]_[TIME]_[METHOD]_[PARAMS]",
       "output_template_hint": "Opcjonalny szablon dynamiczny. Kliknij znaczniki poniżej, aby wstawić; pozostaw puste dla nazwy domyślnej.",
       "output_template_tokens_label": "Wstaw znacznik",
       "output_template_clear": "Resetuj",
@@ -8771,7 +8771,6 @@
   "advanced_settings": {
     "en": {
       "settings_search": "Filter settings",
-      "settings_search_empty": "No matching settings on this tab.",
       "settings_profile_import": "Import profile…",
       "settings_profile_export": "Export profile…",
       "settings_profile_working": "Processing settings profile…",
@@ -8788,7 +8787,6 @@
     },
     "zh": {
       "settings_search": "筛选设置",
-      "settings_search_empty": "此选项卡没有匹配的设置。",
       "settings_profile_import": "导入配置…",
       "settings_profile_export": "导出配置…",
       "settings_profile_working": "正在处理设置配置…",
@@ -8805,7 +8803,6 @@
     },
     "es": {
       "settings_search": "Filtrar ajustes",
-      "settings_search_empty": "No hay ajustes coincidentes en esta pestaña.",
       "settings_profile_import": "Importar perfil…",
       "settings_profile_export": "Exportar perfil…",
       "settings_profile_working": "Procesando el perfil de ajustes…",
@@ -8822,7 +8819,6 @@
     },
     "de": {
       "settings_search": "Einstellungen filtern",
-      "settings_search_empty": "Keine passenden Einstellungen auf dieser Registerkarte.",
       "settings_profile_import": "Profil importieren…",
       "settings_profile_export": "Profil exportieren…",
       "settings_profile_working": "Einstellungsprofil wird verarbeitet…",
@@ -8839,7 +8835,6 @@
     },
     "fr": {
       "settings_search": "Filtrer les paramètres",
-      "settings_search_empty": "Aucun paramètre correspondant dans cet onglet.",
       "settings_profile_import": "Importer un profil…",
       "settings_profile_export": "Exporter le profil…",
       "settings_profile_working": "Traitement du profil de paramètres…",
@@ -8856,7 +8851,6 @@
     },
     "ru": {
       "settings_search": "Фильтр настроек",
-      "settings_search_empty": "На этой вкладке нет подходящих настроек.",
       "settings_profile_import": "Импорт профиля…",
       "settings_profile_export": "Экспорт профиля…",
       "settings_profile_working": "Обработка профиля настроек…",
@@ -8873,7 +8867,6 @@
     },
     "ko": {
       "settings_search": "설정 필터",
-      "settings_search_empty": "이 탭에 일치하는 설정이 없습니다.",
       "settings_profile_import": "프로필 가져오기…",
       "settings_profile_export": "프로필 내보내기…",
       "settings_profile_working": "설정 프로필 처리 중…",
@@ -8890,7 +8883,6 @@
     },
     "pt": {
       "settings_search": "Filtrar configurações",
-      "settings_search_empty": "Nenhuma configuração correspondente nesta aba.",
       "settings_profile_import": "Importar perfil…",
       "settings_profile_export": "Exportar perfil…",
       "settings_profile_working": "Processando o perfil de configurações…",
@@ -8907,7 +8899,6 @@
     },
     "it": {
       "settings_search": "Filtra impostazioni",
-      "settings_search_empty": "Nessuna impostazione corrispondente in questa scheda.",
       "settings_profile_import": "Importa profilo…",
       "settings_profile_export": "Esporta profilo…",
       "settings_profile_working": "Elaborazione del profilo delle impostazioni…",
@@ -8924,7 +8915,6 @@
     },
     "nl": {
       "settings_search": "Instellingen filteren",
-      "settings_search_empty": "Geen overeenkomende instellingen op dit tabblad.",
       "settings_profile_import": "Profiel importeren…",
       "settings_profile_export": "Profiel exporteren…",
       "settings_profile_working": "Instellingenprofiel verwerken…",
@@ -8941,7 +8931,6 @@
     },
     "pl": {
       "settings_search": "Filtruj ustawienia",
-      "settings_search_empty": "Brak pasujących ustawień na tej karcie.",
       "settings_profile_import": "Importuj profil…",
       "settings_profile_export": "Eksportuj profil…",
       "settings_profile_working": "Przetwarzanie profilu ustawień…",
@@ -8958,7 +8947,6 @@
     },
     "ja": {
       "settings_search": "設定を絞り込む",
-      "settings_search_empty": "このタブに一致する設定はありません。",
       "settings_profile_import": "プロファイルを読み込む…",
       "settings_profile_export": "プロファイルを書き出す…",
       "settings_profile_working": "設定プロファイルを処理中…",

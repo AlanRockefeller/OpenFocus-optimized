@@ -23,7 +23,7 @@ def settings_window(qapp):
         window._fusion_parameters_by_method.get(method, {}))
     window.set_fusion_parameters = lambda method, values: window._fusion_parameters_by_method.__setitem__(
         method, dict(values))
-    window.resource_preference = "balanced"
+    window.resource_preference = "maximum"
     window.restore_last_stack = False
     window.ask_load_scale = True
     window.saved = []
@@ -254,7 +254,7 @@ def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings
         ('advanced_tab_general', [dialog.chk_experimental_features, dialog.chk_auto_error_reports,
                                   dialog.chk_usage, dialog.storage_directory, dialog.output_prefix]),
         ('group_fusion', [dialog.manual_tile_disclosure,
-                          dialog.combo_resources, dialog.sensor_cleanup_disclosure, dialog.tile_status]),
+                          dialog.combo_resources, dialog.tile_status]),
         ('advanced_tab_registration', [dialog.spin_reg_width, dialog.registration_options_disclosure]),
         ('advanced_tab_other', [dialog.chk_restore, dialog.chk_ask_scale,
                                 dialog.chk_auto_update, dialog.chk_include_beta]),
@@ -278,7 +278,7 @@ def test_settings_pages_expose_translated_controls_and_privacy_defaults(settings
             assert all(control.isVisible() for control in controls)
             assert all(tabs.currentWidget().isAncestorOf(control) for control in controls)
         assert dialog.manual_tile_panel.isHidden()
-        assert dialog.sensor_cleanup.isHidden() and dialog.openfocus_registration_panel.isHidden()
+        assert dialog.openfocus_registration_panel.isHidden()
         keys = {key for key, _ in pages} | {'advanced_privacy', 'advanced_working_storage',
                                               'advanced_tile_memory_status', 'advanced_tile_manual',
                                               'advanced_tile_neural_status', 'gallery_settings_tab'}
@@ -373,13 +373,6 @@ def test_collapsing_optional_settings_preserves_edits(settings_window):
     assert dialog.tile_status.text() == status.format(method=method, block=768)
     QTest.keyClick(manual_tiles, Qt.Key.Key_Space)
     assert not manual_tiles.isChecked() and dialog.manual_tile_panel.isHidden()
-    toggle = dialog.sensor_cleanup_disclosure
-    toggle.setFocus()
-    QTest.keyClick(toggle, Qt.Key.Key_Space)
-    assert toggle.isChecked() and dialog.sensor_cleanup.isVisible()
-    dialog.sensor_cleanup.denoise.setChecked(True)
-    QTest.keyClick(toggle, Qt.Key.Key_Space)
-    assert not toggle.isChecked() and dialog.sensor_cleanup.isHidden()
     dialog.tabs.setCurrentIndex(2)
     dialog.registration_options_disclosure.click()
     editor = dialog.openfocus_registration_panel.editors['reference_frame']
@@ -388,7 +381,6 @@ def test_collapsing_optional_settings_preserves_edits(settings_window):
     dialog.registration_options_disclosure.click()
     dialog._apply()
     assert dialog.result() == QDialog.DialogCode.Accepted
-    assert settings_window.sensor_denoise
     assert settings_window.tile_enabled
     assert (settings_window.tile_block_size, settings_window.tile_overlap,
             settings_window.tile_threshold) == (768, 192, 4096)
@@ -396,20 +388,54 @@ def test_collapsing_optional_settings_preserves_edits(settings_window):
     dialog.deleteLater()
 
 
-def test_invalid_collapsed_sensor_control_is_revealed(settings_window, tmp_path):
-    from dialogs.advanced_settings import AdvancedSettingsDialog
+def _render_settings_window():
+    from PyQt6.QtWidgets import QCheckBox
 
-    dialog = AdvancedSettingsDialog(settings_window)
-    dialog.show()
-    dialog.sensor_cleanup.path.setText(str(tmp_path / 'missing-mask.png'))
-    dialog.tabs.setCurrentIndex(3)
-    dialog._apply()
-    assert dialog.isVisible() and dialog.status.text()
-    assert dialog.sensor_cleanup_disclosure.isChecked() and dialog.sensor_cleanup.path.isVisible()
-    assert dialog.focusWidget() is dialog.sensor_cleanup.path
-    assert not settings_window.saved
-    dialog.reject()
-    dialog.deleteLater()
+    window = QWidget()
+    window.sharpen_strength = 100
+    window.defect_mask_path, window.sensor_denoise = '', False
+    for name in ('chk_reverse_order', 'chk_exposure_match', 'chk_exposure_match_rgb',
+                 'chk_auto_defect_repair', 'chk_base_correct', 'chk_sharpen_output'):
+        setattr(window, name, QCheckBox(window))
+    return window
+
+
+def test_render_settings_blocks_accept_on_unverified_sensor_mask(qapp, tmp_path):
+    from dialogs.render_settings import RenderSettingsDialog
+
+    window = _render_settings_window()
+    dialog = RenderSettingsDialog(window)
+    try:
+        dialog.show()
+        dialog.sensor_cleanup.path.setText(str(tmp_path / 'missing-mask.png'))
+        dialog.accept()
+        assert dialog.isVisible() and dialog.sensor_cleanup.extent.text()
+        assert dialog.focusWidget() is dialog.sensor_cleanup.path
+    finally:
+        dialog.close()
+        window.deleteLater()
+
+
+def test_sensor_cleanup_controls_live_in_render_settings_only(qapp, settings_window):
+    from dialogs.advanced_settings import AdvancedSettingsDialog
+    from dialogs.render_settings import RenderSettingsDialog
+    from ui.sensor_cleanup import SensorCleanupControls
+
+    window = _render_settings_window()
+    render_dialog = RenderSettingsDialog(window)
+    advanced = AdvancedSettingsDialog(settings_window)
+    try:
+        assert isinstance(render_dialog.sensor_cleanup, SensorCleanupControls)
+        assert not any(isinstance(widget, SensorCleanupControls)
+                       for widget in advanced.findChildren(QWidget))
+        render_dialog.sensor_cleanup.denoise.setChecked(True)
+        render_dialog.accept()
+        assert window.sensor_denoise
+        assert render_dialog.result() == QDialog.DialogCode.Accepted
+    finally:
+        advanced.deleteLater()
+        render_dialog.close()
+        window.deleteLater()
 
 
 def test_apply_preserves_hidden_and_unedited_preferences(settings_window):
@@ -510,20 +536,22 @@ def test_beta_preference_rolls_back_if_settings_save_fails(settings_window):
 
 
 def test_resource_mode_is_a_visible_draft(settings_window):
-    """Resource mode commits like every other field and defaults to balanced."""
+    """Resource mode commits like every other field and defaults to maximum."""
+    from constants import RESOURCE_PREFERENCE_DEFAULT
     from dialogs.advanced_settings import AdvancedSettingsDialog
     dialog = AdvancedSettingsDialog(settings_window)
-    assert dialog.combo_resources.currentData() == "balanced"
+    assert dialog.combo_resources.itemData(0) == RESOURCE_PREFERENCE_DEFAULT
+    assert dialog.combo_resources.currentData() == RESOURCE_PREFERENCE_DEFAULT
     dialog.combo_resources.setCurrentIndex(
         dialog.combo_resources.findData("responsive"))
     dialog.reject()
-    assert settings_window.resource_preference == "balanced"
+    assert settings_window.resource_preference == RESOURCE_PREFERENCE_DEFAULT
 
     dialog = AdvancedSettingsDialog(settings_window)
     dialog.combo_resources.setCurrentIndex(
-        dialog.combo_resources.findData("maximum"))
+        dialog.combo_resources.findData("balanced"))
     dialog._apply()
-    assert settings_window.resource_preference == "maximum"
+    assert settings_window.resource_preference == "balanced"
     dialog.deleteLater()
 
 
@@ -654,7 +682,9 @@ def test_ecc_advanced_settings_persist_and_reach_opencv(settings_window, qapp, t
     qapp.processEvents()
     panel = dialog.ecc_registration_panel
     assert panel.isVisible()
-    assert panel.values() == {'iterations': 50, 'epsilon': 1e-4}
+    assert panel.values()['iterations'] == 50
+    assert panel.values()['epsilon'] == 1e-4
+    assert {'max_shift_x_ratio', 'auto_crop', 'interpolation', 'failure_policy'} <= set(panel.editors)
     panel.editors['iterations'].setValue(1)
     panel.editors['epsilon'].setValue(0.002)
     dialog._apply()
@@ -814,19 +844,20 @@ def test_output_prefix_preview_validation_and_cancel(settings_window):
 
 
 def test_output_prefix_default_and_safe_suggested_name(settings_window):
+    import re
     from controllers.export_manager import ExportManager
     from utils.export_paths import valid_output_prefix
     manager = ExportManager(settings_window)
     settings_window.current_fusion_method = lambda: 'openfocus_a'
     settings_window.current_alignment_method = lambda: 'none'
     original = manager.generate_default_filename()
-    assert original.startswith("OpenFocus_")
+    assert re.fullmatch(r"\d{8}_\d{6}_OpenFocusA(?:_R\d+_S\d+)?", original)
     settings_window.output_name_prefix = "sample"
     name = manager.generate_default_filename()
-    assert name.startswith("sample_OpenFocus_")
+    assert re.fullmatch(r"sample_\d{8}_\d{6}_OpenFocusA(?:_R\d+_S\d+)?", name)
     assert manager.filename_from_label(name) == name
     settings_window.output_name_prefix = "../bad"
-    assert manager.generate_default_filename().startswith("OpenFocus_")
+    assert re.fullmatch(r"\d{8}_\d{6}_OpenFocusA(?:_R\d+_S\d+)?", manager.generate_default_filename())
     assert not valid_output_prefix("a" * 41)
     assert not valid_output_prefix("a/b")
     assert not valid_output_prefix("a b")
@@ -950,10 +981,11 @@ def test_feedback_copy_matches_visible_log_and_export_failure_is_inline(qapp, mo
     assert "disk full" in dialog.diagnostic_status.text()
     assert "report.zip" in dialog.diagnostic_status.text()
     assert not dialog._export_path
-    from PyQt6.QtWidgets import QLabel
+    from PyQt6.QtWidgets import QLabel, QPushButton
     from locales import trans
     label_texts = {lbl.text() for lbl in dialog.findChildren(QLabel)}
     assert trans.t('feedback_local_export_scope') not in label_texts
+    assert any(button.toolTip() == trans.t('feedback_package_scope') for button in dialog.findChildren(QPushButton))
     assert trans.t('feedback_channels_hint') not in label_texts
     assert trans.t('feedback_error_hint') not in label_texts
     dialog.deleteLater()

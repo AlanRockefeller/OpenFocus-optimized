@@ -9,9 +9,12 @@ from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QApplication
 
 from utils import self_update
+from utils.logging_setup import get_logger
 from utils.updater import (
     SHA256_DIGEST_RE, DownloadCancelled, DownloadIntegrityError, InstallerOffer, UpdateOffer, is_beta,
 )
+
+_logger = get_logger(__name__)
 
 _ORPHAN_THREADS: list = []
 
@@ -104,9 +107,9 @@ class _StageThread(_UpdateWorker):
                 raise DownloadIntegrityError("digest mismatch")
             os.mkdir(self._root)
             if self._delta:
-                from utils.release_delta import stage_delta
+                from utils.release_delta import is_macos_platform, stage_delta
                 platform = self._delta.platform
-                candidate = os.path.join(self._root, "OpenFocus.app" if platform == "macos-arm64" else "OpenFocus")
+                candidate = os.path.join(self._root, "OpenFocus.app" if is_macos_platform(platform) else "OpenFocus")
                 stage_delta(
                     self._zip, self._installed_root, candidate,
                     base_tag=self._delta.base_tag, target_tag=self._target_tag,
@@ -193,6 +196,7 @@ class UpdateManager(QObject):
         try:
             return is_newer(tag, app_display_version())
         except Exception:
+            _logger.debug("version comparison failed for %s", tag, exc_info=True)
             return False
 
     def _is_staged_ready(self, tag: str) -> bool:
@@ -270,7 +274,7 @@ class UpdateManager(QObject):
                     and type(setup_size) is int and setup_size > 0):
                 self._installer = InstallerOffer(tag, setup_url, setup_digest, setup_size)
         except Exception:
-            pass
+            _logger.debug("cached update metadata parse failed", exc_info=True)
 
     def is_busy(self) -> bool:
         if self.state in (STATE_DOWNLOADING, STATE_STAGING, STATE_CANCELLING):
@@ -401,6 +405,7 @@ class UpdateManager(QObject):
             from utils.settings_store import get_settings
             tag = str(get_settings().value(LATEST_TAG_KEY, "") or "")
         except Exception:
+            _logger.debug("staged update state restore failed", exc_info=True)
             return False
         if self._is_staged_ready(tag):
             self._set_state(STATE_READY, tag, 100)
@@ -557,13 +562,6 @@ class UpdateManager(QObject):
             self._set_state(STATE_FAILED, tag, 0)
             return False
         safe_tag = self_update.sanitize_tag(tag)
-        try:
-            os.makedirs(self_update.staging_root_for(safe_tag), exist_ok=True)
-        except OSError:
-            if manual:
-                self._fail("msg_update_stage_failed")
-            self._set_state(STATE_FAILED, tag, 0)
-            return False
         if self_update.staged_ready(safe_tag):
             if self.tag != tag:
                 self._staged_zip = ""
@@ -575,11 +573,17 @@ class UpdateManager(QObject):
         if offer is None or (offer.tag, offer.url) != (tag, zip_url):
             digest = self.zip_digest if (tag, zip_url) == (self.tag, self.zip_url) else ""
             offer = UpdateOffer(tag, zip_url, digest)
-        if not SHA256_DIGEST_RE.fullmatch(offer.digest or ""):
-            # Never fetch a package that cannot be integrity-checked.
-            self._set_state(STATE_FAILED, tag, 0)
+        if not isinstance(offer.digest, str) or not SHA256_DIGEST_RE.fullmatch(offer.digest):
+            self._set_state(STATE_FAILED)
             if manual:
                 self._fail("msg_update_stage_failed")
+            return False
+        try:
+            os.makedirs(self_update.staging_root_for(safe_tag), exist_ok=True)
+        except OSError:
+            if manual:
+                self._fail("msg_update_stage_failed")
+            self._set_state(STATE_FAILED, tag, 0)
             return False
         self.tag = tag
         self._manual_download = manual
@@ -608,10 +612,16 @@ class UpdateManager(QObject):
     def _start_package(self, safe_tag: str, *, use_delta: bool, reuse: bool = True) -> None:
         offer = self._task_offer
         task_id = self._task_id
-        asset = (offer.delta if use_delta else None) or offer
+        delta = offer.delta if use_delta else None
+        if delta is not None and (
+            not isinstance(delta.digest, str) or not SHA256_DIGEST_RE.fullmatch(delta.digest)
+        ):
+            delta = None
+        use_delta = delta is not None
+        asset = delta if use_delta else offer
         dest = (self_update.full_package_path(safe_tag) if asset is offer
                 else self_update.delta_package_path(asset.name))
-        if reuse and (asset.digest or self._staged_zip == dest) and os.path.isfile(dest):
+        if reuse and os.path.isfile(dest):
             self._stage_zip(dest, self_update.staging_root_for(safe_tag), safe_tag, use_delta)
             return
         thread = _DownloadThread(asset.url, dest, size=asset.size, digest=asset.digest)

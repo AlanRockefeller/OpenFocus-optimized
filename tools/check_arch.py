@@ -14,6 +14,7 @@ import errno as _errno_mod
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Any
@@ -40,6 +41,9 @@ _LOGGER_FACTORY_NAMES = frozenset({"get_logger", "getLogger"})
 _CONTEXT_HELP_DIRS = frozenset({"ui", "dialogs", "widgets", "controllers"})
 _CONTEXT_HELP_ROOT_FILES = frozenset({"main.py"})
 _BUILTIN_HELP_TOPICS = frozenset({"widget_tip"})
+UNICODE_IO_DIRS = frozenset({"core", "fusion_methods", "controllers", "dialogs", "ui", "utils"})
+UNICODE_IO_WRAPPERS = frozenset({"utils/image_utils.py", "core/image_loader.py"})
+LOCK_SERIALIZE_CALLS = frozenset({"imdecode", "resolve_frame", "ensure_display_preview"})
 DEFAULT_FUSION_IDS = frozenset({
     "openfocus_a", "openfocus_b", "openfocus_c", "stackmff", "stackmffv2",
     "stackmffv3", "stackmffv4", "guided_filter", "gfgfgf", "dct", "dtcwt",
@@ -47,6 +51,7 @@ DEFAULT_FUSION_IDS = frozenset({
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}\b")
 _INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
 _FEATURE_MAP_FILE_EXTS = (".py", ".md", ".json", ".yml", ".yaml", ".toml", ".ini")
+_AGENT_DOC_MAPS = ("docs/FEATURE_MAP.md", "docs/ARCHITECTURE_MAP.md", "docs/EXECUTION_BACKENDS.md")
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CLI_PREFIXES = frozenset({"python", "python3", "pytest", "ruff", "git", "gh", "pip", "uv", "openfocus"})
@@ -87,8 +92,10 @@ _RULE_META: dict[str, tuple[str, str, str]] = {
                        "Use QueuedConnection signals or keep QEventLoop wait helpers strictly inside tests/."),
     "cycle": ("OF-ARCH-001", "Top-level import cycles make module import order fragile and break standalone submodule imports.",
               "Break the cycle with direct leaf submodule imports (e.g. 'import ui.styles as styles') or extract shared primitives."),
-    "ratchet": ("OF-BASELINE-RATCHET", "tools/arch_baseline.json is ratchet-only: legacy counts may only shrink toward zero, never grow.",
+    "ratchet": ("OF-BASELINE-RATCHET", "tools/arch_baseline.json is ratchet-only: legacy counts may only shrink toward zero, never grow; line budgets only seed at or below the default ceiling and shrink.",
                 "Remove the new violation in code and keep arch_baseline.json <= base commit counts."),
+    "new_module_size": ("OF-ARCH-007", "Brand-new modules past 700 lines restart the god-file problem that the line budgets ratchet down.",
+                        "Split the new module along a cohesive seam before committing it; only pre-existing files may grow into budgets."),
 }
 
 
@@ -238,39 +245,42 @@ def _walk_imports(node: ast.AST, pkg_parts: list[str], depth: int = 0) -> Iterat
 
 
 def _check_feature_map_paths(root: Path) -> list[Violation]:
-    if not (fmap := root / "docs" / "FEATURE_MAP.md").is_file():
-        return []
+    """OF-DOCS-001: every backticked repo path in the agent doc maps must exist."""
     root_resolved = root.resolve()
     violations: list[Violation] = []
-    fence: tuple[str, int] | None = None
-    for lineno, line in enumerate(fmap.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        if fence is None:
-            if (m := _FENCE_OPEN_RE.match(line)) and (m.group(1)[0] != "`" or "`" not in m.group(2)):
-                fence = (m.group(1)[0], len(m.group(1)))
-                continue
-        else:
-            if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{fence[1]},}}[ \t]*$", line):
-                fence = None
+    for doc_rel in _AGENT_DOC_MAPS:
+        doc = root / doc_rel
+        if not doc.is_file():
             continue
-        for match in _INLINE_CODE_RE.finditer(line):
-            tok = match.group(1).strip()
-            if (not tok or "://" in tok or "*" in tok or "?" in tok or tok.startswith("-")
-                    or (any(c.isspace() for c in tok) and (tok.split()[0] in _CLI_PREFIXES or " --" in tok))
-                    or not ("/" in tok or "\\" in tok or tok.endswith(_FEATURE_MAP_FILE_EXTS))):
+        fence: tuple[str, int] | None = None
+        for lineno, line in enumerate(doc.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if fence is None:
+                if (m := _FENCE_OPEN_RE.match(line)) and (m.group(1)[0] != "`" or "`" not in m.group(2)):
+                    fence = (m.group(1)[0], len(m.group(1)))
+                    continue
+            else:
+                if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{fence[1]},}}[ \t]*$", line):
+                    fence = None
                 continue
-            missing = tok.startswith(("/", "\\")) or bool(_WINDOWS_DRIVE_RE.match(tok)) or Path(tok).is_absolute()
-            if not missing:
-                rel_path = Path(tok.rstrip("/\\"))
-                if ".." in rel_path.parts or not rel_path.parts:
-                    missing = True
-                else:
-                    try:
-                        cand = (root_resolved / rel_path).resolve()
-                        missing = (not cand.is_relative_to(root_resolved)) or (not cand.exists())
-                    except OSError:
+            for match in _INLINE_CODE_RE.finditer(line):
+                tok = match.group(1).strip()
+                if (not tok or "://" in tok or "*" in tok or "?" in tok or tok.startswith("-")
+                        or (any(c.isspace() for c in tok) and (tok.split()[0] in _CLI_PREFIXES or " --" in tok))
+                        or not ("/" in tok or "\\" in tok or tok.endswith(_FEATURE_MAP_FILE_EXTS))):
+                    continue
+                missing = tok.startswith(("/", "\\")) or bool(_WINDOWS_DRIVE_RE.match(tok)) or Path(tok).is_absolute()
+                if not missing:
+                    rel_path = Path(tok.rstrip("/\\"))
+                    if ".." in rel_path.parts or not rel_path.parts:
                         missing = True
-            if missing:
-                violations.append(_err("docs", "docs/FEATURE_MAP.md", lineno, f"references missing repository path '{tok}'."))
+                    else:
+                        try:
+                            cand = (root_resolved / rel_path).resolve()
+                            missing = (not cand.is_relative_to(root_resolved)) or (not cand.exists())
+                        except OSError:
+                            missing = True
+                if missing:
+                    violations.append(_err("docs", doc_rel, lineno, f"references missing repository path '{tok}'."))
     return violations
 
 
@@ -867,6 +877,106 @@ def _check_context_help_topics(root: Path, parsed_trees: dict[str, tuple[str, as
     return violations
 
 
+_FILE_LINE_BUDGET = 1500  # default per-file ceiling; baselined files ratchet down only
+_NEW_MODULE_LINE_CAP = 700  # hard ceiling for brand-new Python modules outside tests/ and locales/
+_NEW_MODULE_EXEMPT_DIRS = frozenset({"tests", "locales"})
+_BASE_REF_CANDIDATES = ("origin/main", "origin/master", "main", "master", "HEAD")
+
+
+def _is_lock_context_expr(expr: ast.AST) -> bool:
+    """True when a with-item context expression names or constructs a lock."""
+    if isinstance(expr, ast.Call):
+        expr = expr.func
+    if isinstance(expr, ast.Attribute):
+        return "lock" in expr.attr.lower()
+    return isinstance(expr, ast.Name) and "lock" in expr.id.lower()
+
+
+def _is_serialized_decode_call(node: ast.AST, cv2_mods: set[str]) -> bool:
+    fn = node.func if isinstance(node, ast.Call) else None
+    if fn is None:
+        return False
+    if isinstance(fn, ast.Attribute):
+        if fn.attr == "imdecode":
+            return isinstance(fn.value, ast.Name) and fn.value.id in cv2_mods
+        return fn.attr in LOCK_SERIALIZE_CALLS
+    return isinstance(fn, ast.Name) and fn.id in LOCK_SERIALIZE_CALLS
+
+
+def _lock_body_call_lines(stmts: list[ast.stmt], cv2_mods: set[str]) -> set[int]:
+    """Lines of hot decode/resolve calls executed directly inside a with-lock body.
+
+    Nested function, class, and lambda bodies are skipped: the lock only
+    serializes whatever runs under it directly, not code merely defined there.
+    """
+    lines: set[int] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Call) and _is_serialized_decode_call(node, cv2_mods):
+            lines.add(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit(child)
+
+    for stmt in stmts:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            visit(stmt)
+    return lines
+
+
+def _lock_serialized_decode_lines(tree: ast.Module, cv2_mods: set[str]) -> set[int]:
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(_is_lock_context_expr(item.context_expr) for item in node.items):
+            lines.update(_lock_body_call_lines(node.body, cv2_mods))
+    return lines
+
+
+def _git_nul_names(root: Path, *args: str) -> list[str] | None:
+    """Run git in *root*, returning NUL-separated output names, or None when git fails."""
+    try:
+        proc = subprocess.run(("git", *args), cwd=root, capture_output=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return [name for name in proc.stdout.decode("utf-8", errors="surrogateescape").split("\x00") if name]
+
+
+def _added_python_files(root: Path) -> set[str] | None:
+    """Repo-relative .py paths added versus the base ref, plus untracked files.
+
+    Returns None when *root* is not inside a Git work tree, letting callers skip
+    the new-module size rule instead of guessing which files are new.
+    """
+    if _git_nul_names(root, "rev-parse", "--is-inside-work-tree") is None:
+        return None
+    added: set[str] = set()
+    for ref in _BASE_REF_CANDIDATES:
+        if _git_nul_names(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}") is not None:
+            added.update(_git_nul_names(root, "diff", "--name-only", "-z", "--diff-filter=A", ref, "--") or ())
+            break
+    added.update(_git_nul_names(root, "ls-files", "--others", "--exclude-standard", "-z") or ())
+    return {name for name in added if name.endswith(".py")}
+
+
+def _new_module_size_violations(root: Path, new_files: set[str] | None) -> list[Violation]:
+    """OF-ARCH-007: brand-new Python modules outside tests/ and locales/ stay small."""
+    added = _added_python_files(root) if new_files is None else new_files
+    violations: list[Violation] = []
+    for rel in sorted(added or ()):
+        if any(part in _NEW_MODULE_EXEMPT_DIRS for part in Path(rel).parts[:-1]):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        lines = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        if lines > _NEW_MODULE_LINE_CAP:
+            violations.append(_err("new_module_size", rel, 1,
+                                   f"brand-new module is {lines} lines, above the {_NEW_MODULE_LINE_CAP}-line cap for new files."))
+    return violations
+
+
 def _scan_repo(root: Path):
     prod_files = [(name, root / name) for name in ROOT_PROD_FILES if (root / name).is_file()]
     for pkg in PROD_DIRS:
@@ -880,9 +990,11 @@ def _scan_repo(root: Path):
         k: collections.Counter() for k in (
             "headless_qt_desktop_imports", "hardcoded_algorithm_ids",
             "inline_stylesheets", "hardcoded_ui_hex", "prod_prints", "silent_excepts",
+            "unicode_safe_io", "lock_serialized_decode",
         )
     }
     first_lines: dict[tuple[str, str], int] = {}
+    line_counts: dict[str, int] = {}
 
     def record(bucket: str, key: str, line: int) -> None:
         counts[bucket][key] += 1
@@ -890,6 +1002,7 @@ def _scan_repo(root: Path):
 
     for rel, path in prod_files:
         src = path.read_text(encoding="utf-8", errors="replace")
+        line_counts[rel] = len(src.splitlines())
         try:
             tree = ast.parse(src, filename=rel)
         except SyntaxError as exc:
@@ -946,6 +1059,7 @@ def _scan_repo(root: Path):
 
         check_algo = top_pkg in ALGO_CONSUMER_DIRS or rel in ALGO_CONSUMER_FILES
         in_desktop = top_pkg in DESKTOP_DIRS or rel == "main.py"
+        in_unicode_io = (top_pkg in UNICODE_IO_DIRS or rel == "main.py") and rel not in UNICODE_IO_WRAPPERS
         for node in ast.walk(tree):
             if check_algo and isinstance(node, ast.Compare):
                 if any(s in fusion_ids for c in (node.left, *node.comparators) for s in _extract_string_constants(c)):
@@ -953,13 +1067,19 @@ def _scan_repo(root: Path):
             elif isinstance(node, ast.Call):
                 fn = node.func
                 if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
-                    if rel != "utils/image_utils.py" and fn.value.id in cv2_mods and fn.attr in ("imread", "imwrite"):
-                        violations.append(_err("cv2_io", rel, node.lineno, f"calls {fn.value.id}.{fn.attr}() directly outside utils/image_utils.py."))
+                    if fn.value.id in cv2_mods and fn.attr in ("imread", "imwrite"):
+                        if rel != "utils/image_utils.py":
+                            violations.append(_err("cv2_io", rel, node.lineno, f"calls {fn.value.id}.{fn.attr}() directly outside utils/image_utils.py."))
+                        if in_unicode_io:
+                            record("unicode_safe_io", rel, node.lineno)
                     if in_desktop and fn.value.id in time_mods and fn.attr == "sleep":
                         violations.append(_err("ui_sleep", rel, node.lineno, "calls time.sleep() inside desktop UI/controller code."))
                 elif isinstance(fn, ast.Name):
-                    if rel != "utils/image_utils.py" and fn.id in cv2_io_funcs:
-                        violations.append(_err("cv2_io", rel, node.lineno, f"calls direct cv2.{fn.id}() alias outside utils/image_utils.py."))
+                    if fn.id in cv2_io_funcs:
+                        if rel != "utils/image_utils.py":
+                            violations.append(_err("cv2_io", rel, node.lineno, f"calls direct cv2.{fn.id}() alias outside utils/image_utils.py."))
+                        if in_unicode_io:
+                            record("unicode_safe_io", rel, node.lineno)
                     if in_desktop and fn.id in sleep_funcs:
                         violations.append(_err("ui_sleep", rel, node.lineno, "calls sleep() inside desktop UI/controller code."))
                     if fn.id == "print" and rel != "core/cli.py":
@@ -977,13 +1097,18 @@ def _scan_repo(root: Path):
                     and len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Return))):
                 record("silent_excepts", rel, node.lineno)
 
+        if "lock" in src.lower():
+            for lineno in sorted(_lock_serialized_decode_lines(tree, cv2_mods)):
+                record("lock_serialized_decode", rel, lineno)
+
     for scc in _find_top_level_sccs(module_graph):
         violations.append(_err("cycle", scc[0].replace(".", "/") + ".py", 1,
                                f"top-level circular import cycle detected: {' -> '.join(scc)}"))
     violations.extend(_check_feature_map_paths(root))
     violations.extend(_check_control_protocol(root, parsed_trees))
     violations.extend(_check_context_help_topics(root, parsed_trees))
-    return prod_files, {b: dict(sorted(c.items())) for b, c in sorted(counts.items())}, first_lines, violations
+    return (prod_files, {b: dict(sorted(c.items())) for b, c in sorted(counts.items())},
+            first_lines, line_counts, violations)
 
 
 _BUCKET_GUIDANCE = {
@@ -1005,32 +1130,79 @@ _BUCKET_GUIDANCE = {
     "silent_excepts": ("OF-CONC-001", "adds new silent 'except Exception: pass/return' block",
                        "Silently swallowing broad exceptions hides real I/O, image corruption, and worker failures.",
                        "Catch specific exception types or log explicitly via logger.debug(..., exc_info=True)."),
+    "unicode_safe_io": ("OF-ARCH-005", "adds new direct cv2.imread()/cv2.imwrite() call in product code",
+                        "OpenCV imread/imwrite fail silently on non-ASCII (CJK) Windows paths, dropping frames without an error.",
+                        "Read and write through the Unicode-safe wrappers: utils.image_utils.imread_unicode()/imwrite_auto() or np.fromfile + cv2.imdecode/cv2.imencode."),
+    "lock_serialized_decode": ("OF-ARCH-006", "adds new lock-wrapped cv2.imdecode/resolve_frame/ensure_display_preview block",
+                               "A lock held across decode/resize serializes every parallel worker onto a single thread.",
+                               "Shrink the critical section to cache/metadata bookkeeping and run decode/resize outside the lock."),
+    "file_line_budgets": ("OF-ARCH-004", "grows a file past its line budget",
+                          "Oversized single files hide cohesive seams from agents and reviewers; each budget ratchets down as monoliths split.",
+                          "Split the file along a cohesive seam, then ratchet the budget down to the new size."),
 }
 
 
-def run_check(root: Path, baseline_path: Path | None = None) -> tuple[int, list[Violation]]:
-    prod_files, current, first_lines, violations = _scan_repo(root)
+def run_check(root: Path, baseline_path: Path | None = None, *, new_files: set[str] | None = None) -> tuple[int, list[Violation]]:
+    prod_files, current, first_lines, line_counts, violations = _scan_repo(root)
+    working = _load_json_dict(root / "tools" / "arch_baseline.json")
     baseline = _load_json_dict(baseline_path if baseline_path is not None else (root / "tools" / "arch_baseline.json"))
     for bucket, cur_map in current.items():
-        base_map = baseline.get(bucket, {})
+        # A bucket the comparison baseline predates entirely (first introduction of a rule)
+        # seeds from the working tree baseline; the ratchet check then locks it going forward.
+        base_map = baseline[bucket] if bucket in baseline else working.get(bucket, {})
         rule_id, summary_prefix, why, fix = _BUCKET_GUIDANCE[bucket]
         for rel, cur_count in cur_map.items():
-            if cur_count > (allowed := int(base_map.get(rel, 0))):
+            if (base_count := base_map.get(rel)) is not None and cur_count > int(base_count):
                 violations.append(Violation(rule_id, rel, first_lines.get((bucket, rel), 1),
-                                            f"{summary_prefix} ({cur_count} found > baseline {allowed}).", why, fix))
+                                            f"{summary_prefix} ({cur_count} found > baseline {base_count}).", why, fix))
+        # Files new to the baseline are migration-neutral: they may appear as long as
+        # the bucket total does not grow (counts moving between files during a split).
+        fresh = sorted(rel for rel in cur_map if rel not in base_map)
+        if fresh and sum(cur_map.values()) > sum(int(c) for c in base_map.values()):
+            violations.append(Violation(rule_id, fresh[0], first_lines.get((bucket, fresh[0]), 1),
+                                        f"{summary_prefix} ({len(fresh)} new file entries grow the bucket beyond the baseline total).",
+                                        why, fix))
+    # Line budgets live in the working tree's own baseline (they seed once and ratchet
+    # down); the comparison baseline may predate the bucket entirely.
+    budget_map = working.get("file_line_budgets", {})
+    budget_rule, budget_prefix, budget_why, budget_fix = _BUCKET_GUIDANCE["file_line_budgets"]
+    for rel, lines in line_counts.items():
+        if lines > (allowed := int(budget_map.get(rel, _FILE_LINE_BUDGET))):
+            violations.append(Violation(budget_rule, rel, 1,
+                                        f"{budget_prefix} ({lines} lines > budget {allowed}).", budget_why, budget_fix))
+    violations.extend(_new_module_size_violations(root, new_files))
     violations.sort(key=lambda v: (v.rule_id, v.path, v.line))
     return len(prod_files), violations
 
 
 def check_baseline_ratchet(old_baseline_path: Path, new_baseline_path: Path) -> list[Violation]:
-    """Ensure tools/arch_baseline.json never increases counts or adds new exempt files."""
+    """Ensure tools/arch_baseline.json never increases counts or adds new exempt files.
+
+    A file absent from the old baseline may appear when the bucket total stays
+    put, so counts can migrate between files during a split. A bucket absent
+    from the old baseline seeds once (first introduction of a rule) and is
+    ratcheted from then on. The line-budget bucket seeds per file instead:
+    existing budgets only ratchet down, and a fresh anchor may only sit at or
+    below the default ceiling (tightening only).
+    """
     old_data, new_data = _load_json_dict(old_baseline_path), _load_json_dict(new_baseline_path)
     violations: list[Violation] = []
     for bucket, new_map in new_data.items():
         old_map = old_data.get(bucket, {})
+        if bucket not in old_data:
+            continue  # a brand-new bucket seeds once (rule introduction), then ratchets
         for rel, new_count in new_map.items():
-            if int(new_count) > (old_count := int(old_map.get(rel, 0))):
+            if (old_count := old_map.get(rel)) is not None and int(new_count) > int(old_count):
                 violations.append(_err("ratchet", rel, 0, f"baseline '{bucket}' inflated from {old_count} to {new_count}."))
+        fresh = sorted(rel for rel in new_map if rel not in old_map)
+        if bucket == "file_line_budgets":
+            loose = [rel for rel in fresh if int(new_map[rel]) > _FILE_LINE_BUDGET]
+            if loose:
+                violations.append(_err("ratchet", loose[0], 0,
+                                       f"baseline 'file_line_budgets' anchored {len(loose)} new files above the {_FILE_LINE_BUDGET}-line default ceiling."))
+        elif fresh and sum(int(c) for c in new_map.values()) > sum(int(c) for c in old_map.values()):
+            violations.append(_err("ratchet", fresh[0], 0,
+                                   f"baseline '{bucket}' grew through {len(fresh)} new file entries beyond the old total."))
     violations.sort(key=lambda v: (v.rule_id, v.path, v.summary))
     return violations
 
@@ -1058,7 +1230,12 @@ def main(argv: list[str] | None = None) -> int:
     t0, root = time.perf_counter(), args.root.resolve()
     bpath = args.baseline.resolve() if args.baseline else (root / "tools" / "arch_baseline.json")
     if args.write_baseline:
-        prod_files, current, _, violations = _scan_repo(root)
+        prod_files, current, _, line_counts, violations = _scan_repo(root)
+        existing = _load_json_dict(bpath).get("file_line_budgets", {})
+        budgets = {rel: lines for rel, lines in sorted(line_counts.items())
+                   if lines > _FILE_LINE_BUDGET or rel in existing}
+        if budgets:
+            current = {**current, "file_line_budgets": budgets}
         bpath.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Wrote baseline to {bpath} ({len(prod_files)} prod files scanned; {len(violations)} zero-tolerance violations).")
         return 1 if violations else 0

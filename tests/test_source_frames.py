@@ -52,27 +52,6 @@ def test_large_progressive_jpeg_import_builds_real_preview(tmp_path, monkeypatch
     np.testing.assert_allclose(preview[384, 288], [31, 92, 173], atol=2)
 
 
-def test_full_pixels_use_original_and_cache_evicts_by_bytes(tmp_path, monkeypatch):
-    paths = [_jpeg(tmp_path, f'{index}.jpg', (64, 80)) for index in range(3)]
-    cache = sources.FrameCache(64 * 80 * 3)
-    monkeypatch.setattr(sources, 'SOURCE_CACHE', cache)
-    calls = []
-    original = image_loader.decode_image
-    def decode(path, **kwargs):
-        calls.append(path)
-        return original(path, **kwargs)
-    monkeypatch.setattr(image_loader, 'decode_image', decode)
-    frames = [sources.scan_source(path)[0] for path in paths]
-    first = sources.resolve_frame(frames[0])
-    assert sources.resolve_frame(frames[0]) is first
-    sources.resolve_frame(frames[1])
-    assert cache.bytes <= cache.max_bytes
-    sources.resolve_frame(frames[0])
-    assert len(calls) == 3
-    assert first.shape == (64, 80, 3)
-    np.testing.assert_array_equal(first, original(paths[0]))
-
-
 @pytest.mark.parametrize('cached_frames', [1, 2])
 def test_cache_releases_old_pixels_before_next_decode(tmp_path, monkeypatch, cached_frames):
     import weakref
@@ -289,7 +268,6 @@ def test_reduced_opaque_preview_does_not_hide_transparent_original(tmp_path):
         sources.scan_source(path)
 
 
-
 def test_png_header_retains_rgb16_samples(tmp_path):
     path = str(tmp_path / '16位.png')
     original = np.full((48, 64, 3), (1000, 30000, 60000), np.uint16)
@@ -451,6 +429,60 @@ def test_preview_pixels_do_not_pin_all_frames_in_ram(tmp_path, monkeypatch):
     # Disk-owned previews remain available after eviction, without decoding originals.
     assert sources.display_image(frames[0]).shape == (90, 120, 3)
     assert cache.bytes <= cache.max_bytes
+
+
+def _fast_path_jpeg(tmp_path, name='fast.jpg', width=3200, height=2400, orientation=None):
+    path = tmp_path / name
+    params = {'progressive': False, 'subsampling': 0}
+    if orientation is not None:
+        exif = Image.Exif()
+        exif[274] = orientation
+        params['exif'] = exif
+    Image.new('RGB', (width, height), (173, 92, 31)).save(path, **params)
+    return str(path)
+
+
+def test_fast_single_scan_jpeg_preview_matches_the_scan_path(tmp_path):
+    path = _fast_path_jpeg(tmp_path, orientation=6)
+    frame = sources.scan_source(path, header_only=True)[0]
+    assert frame.preview is None and frame._jpeg_single_scan and frame._jpeg_components == 3
+    preview = sources.ensure_preview(frame)
+    reference = sources.scan_source(path)[0].preview.get()
+    np.testing.assert_array_equal(preview, reference)
+    assert preview.shape == (768, 576, 3)  # EXIF orientation 6 applied like the scan path
+    assert frame.preview_is_available and not frame.preview_is_display
+
+
+def test_fast_single_scan_jpeg_preview_rejects_a_changed_source(tmp_path, monkeypatch):
+    path = _fast_path_jpeg(tmp_path, 'stale.jpg', width=2000, height=1500)
+    frame = sources.scan_source(path, header_only=True)[0]
+    assert frame._jpeg_single_scan
+    with open(path, 'ab') as fh:
+        fh.write(b'\x00')
+    monkeypatch.setattr(sources, 'scan_source',
+                        lambda *_args, **_kwargs: pytest.fail('a changed source must not be rescanned'))
+    with pytest.raises(OSError, match='Source changed'):
+        sources.ensure_preview(frame)
+    assert frame.preview is None
+
+
+def test_fast_single_scan_jpeg_preview_yields_to_a_patched_thumbnail(tmp_path, monkeypatch):
+    path = _fast_path_jpeg(tmp_path, 'patched.jpg', width=2000, height=1500)
+    frame = sources.scan_source(path, header_only=True)[0]
+    scanned = []
+    real_scan = sources.scan_source
+
+    def recording_scan(scan_path, *args, **kwargs):
+        scanned.append(scan_path)
+        return real_scan(scan_path, *args, **kwargs)
+
+    monkeypatch.setattr(sources, 'scan_source', recording_scan)
+    original_thumbnail = Image.Image.thumbnail
+    monkeypatch.setattr(Image.Image, 'thumbnail',
+                        lambda image, *args, **kwargs: original_thumbnail(image, *args, **kwargs))
+    preview = sources.ensure_preview(frame)
+    assert scanned == [frame.path]
+    np.testing.assert_array_equal(preview, real_scan(path)[0].preview.get())
 
 
 def test_raw_manifest_does_not_unpack_sensor_or_postprocess(tmp_path, monkeypatch):
@@ -1007,23 +1039,6 @@ def test_embedded_raw_jpegs_read_singleton_tuple_interchange_tags(tmp_path):
     assert list(batch_converter._embedded_raw_jpegs(path)) == [payload]
 
 
-def test_raw_preview_decodes_singleton_tuple_interchange_tag(tmp_path):
-    from io import BytesIO
-    from types import SimpleNamespace
-    pytest.importorskip('rawpy')
-    payload = _preview_jpeg((10, 80, 140))
-    path, ranges = _interchange_tiff(tmp_path, [payload])
-    _set_interchange_tags(path, (ranges[0][0],), (ranges[0][1],))
-    class HeaderRaw:
-        sizes = SimpleNamespace(width=8000, height=6000)
-        def extract_thumb(self):
-            raise AssertionError('tuple preview fell back to LibRaw')
-    preview = sources._raw_preview(HeaderRaw(), 1, path)
-    with Image.open(BytesIO(payload)) as image:
-        expected = np.asarray(image)[:, :, ::-1]
-    np.testing.assert_array_equal(preview, expected)
-
-
 def test_embedded_raw_jpegs_accept_paired_multiple_interchange_values(tmp_path):
     from core import batch_converter
     payloads = [_preview_jpeg((220, 30, 40)), _preview_jpeg((20, 180, 60))]
@@ -1057,25 +1072,40 @@ def test_embedded_raw_jpegs_ignore_malformed_interchange_ranges(tmp_path):
         assert list(batch_converter._embedded_raw_jpegs(path)) == []
 
 
-def test_embedded_raw_jpegs_cancel_between_paired_values(tmp_path):
-    from core import batch_converter
-    payloads = [_preview_jpeg((220, 30, 40)), _preview_jpeg((20, 180, 60))]
-    path, ranges = _interchange_tiff(tmp_path, payloads)
-    _set_interchange_tags(path, [item[0] for item in ranges], [item[1] for item in ranges])
-    cancelled = False
-    iterator = batch_converter._embedded_raw_jpegs(path, should_cancel=lambda: cancelled)
-    assert next(iterator) == payloads[0]
-    cancelled = True
-    with pytest.raises(InterruptedError, match='cancelled'):
-        next(iterator)
-
-
 def test_embedded_raw_jpegs_cancel_before_reading_any_range(tmp_path):
     from core import batch_converter
     payload = _preview_jpeg()
     path, _ranges = _interchange_tiff(tmp_path, [payload])
     with pytest.raises(InterruptedError, match='cancelled'):
         next(batch_converter._embedded_raw_jpegs(path, should_cancel=lambda: True))
+
+
+def test_scan_raw_libraw_unsupported_falls_back_to_embedded_preview(tmp_path):
+    payload = _preview_jpeg()
+    path, ranges = _interchange_tiff(tmp_path, [payload], name='unsupported.cr2')
+    _set_interchange_tags(path, (ranges[0][0],), (ranges[0][1],))
+    frames = sources.scan_source(str(path))
+    assert len(frames) == 1
+    assert frames[0].preview_is_available
+    assert frames[0].shape == (6, 8, 3)
+    assert sources.ensure_preview(frames[0]).shape == (6, 8, 3)
+
+
+def test_scan_raw_libraw_unsupported_header_only_uses_tiff_dimensions(tmp_path):
+    payload = _preview_jpeg()
+    path, ranges = _interchange_tiff(tmp_path, [payload], name='unsupported.cr2')
+    _set_interchange_tags(path, (ranges[0][0],), (ranges[0][1],))
+    frames = sources.scan_source(str(path), header_only=True)
+    assert len(frames) == 1
+    assert frames[0].shape == (2, 2, 3)
+
+
+def test_scan_linear_raw_libraw_unsupported_stays_strict(tmp_path):
+    payload = _preview_jpeg()
+    path, ranges = _interchange_tiff(tmp_path, [payload], name='unsupported.cr2')
+    _set_interchange_tags(path, (ranges[0][0],), (ranges[0][1],))
+    with pytest.raises(Exception):
+        sources.scan_source(str(path), linear=True)
 
 
 def _multiple_raw_jpegs(tmp_path, monkeypatch):

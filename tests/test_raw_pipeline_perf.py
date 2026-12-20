@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import rawpy
 
-from core import frame_resolution_cache, raw_proxy, raw_sessions, source_frames
+from core import frame_resolution_cache, raw_native_demosaic, raw_proxy, raw_sessions, source_frames
 from core.multi_focus_fusion import MultiFocusFusion
 from core.openfocus_alignment import AlignmentTransform, estimate_alignment_plan, gpu_params, map_coords
 from core.registration import ImageRegistration, PerspectiveWarp, RegistrationCancelled
@@ -250,11 +250,7 @@ def test_raw_proxy_xtrans_uses_half_size_linear_and_linear_raw_skips_rawpy(tmp_p
     with mock.patch.object(rawpy, "RawPy", _spy_rawpy_factory(seen_kwargs)):
         x_luma = raw_proxy.decode_raw_luma_proxy(x_frame, 120, dtype=np.uint8)
     assert x_luma is not None and x_luma.shape == (96, 120) and x_luma.dtype == np.uint8
-    assert len(seen_kwargs) == 1
-    assert seen_kwargs[0].get("half_size") is True
-    linear_alg = getattr(getattr(rawpy, "DemosaicAlgorithm", None), "LINEAR", None)
-    if linear_alg is not None and getattr(linear_alg, "isSupported", True):
-        assert seen_kwargs[0].get("demosaic_algorithm") == linear_alg
+    assert seen_kwargs == []
 
     lin_path = tmp_path / "linear_raw.dng"
     lin_rgb = _make_textured_rgb_u16(160, 200, seed=17) * 4
@@ -583,7 +579,9 @@ def test_parallel_proxy_exposure_gains_and_reuse_only_fusion(tmp_path: Path, mon
     monkeypatch.setattr(raw_proxy, "decode_raw_rgb_proxy", lambda *a, **k: None)
     ref_gains = fusion._exposure_gains_for_source(frames, thread_count=4)
     assert resolve_calls == len(frames)
-    np.testing.assert_allclose(proxy_gains, ref_gains, rtol=0.05)
+    # Site-sampled RGB proxies trade demosaic interpolation for speed; clip-plateau
+    # means drift a few percent from full-resolve means (measured worst ~6.3%).
+    np.testing.assert_allclose(proxy_gains, ref_gains, rtol=0.08)
 
     monkeypatch.undo()
     with frame_resolution_cache.render_scope(frames) as scope:
@@ -952,13 +950,14 @@ def test_depth_proxy_frames_and_raw_prefetch_respect_process_budget(tmp_path: Pa
 def test_raw_prefetch_depth_is_capped_only_by_a_positive_thread_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from core import multi_focus_fusion
+    from core import multi_focus_fusion, resource_policy as policy
     from core.multi_focus_fusion import _prepare_raw_prefetch_sources
 
     paths, _ = _write_bayer_dng_stack(tmp_path, count=4, height=128, width=160)
     frames = [source_frames.scan_source(str(p), linear=True)[0] for p in paths]
     monkeypatch.setattr(multi_focus_fusion, "memory_budget_bytes", lambda: 8 << 30)
-    monkeypatch.setattr("core.resource_policy.require_memory", lambda *a, **k: 8 << 30)
+    monkeypatch.setattr(policy, "require_memory", lambda *a, **k: 8 << 30)
+    monkeypatch.setattr(policy, "available_decode_budget", lambda snapshot: 8 << 30)
 
     def depth(thread_count):
         _, prefetcher = _prepare_raw_prefetch_sources(
@@ -1615,6 +1614,64 @@ def test_openfocus_exposure_match_on_ndarray_and_homography_in_render_scope(tmp_
             assert fused_homog is not None and fused_homog.shape == aligned[0].shape
 
 
+def test_raw_preview_cache_ceiling_adapts_to_frame_budget(monkeypatch) -> None:
+    from core import resource_policy, raw_develop
+
+    entry = SimpleNamespace(nbytes=100 * 1024 * 1024)
+    key = ('path', 'cfg', 720)
+    monkeypatch.setattr(resource_policy, 'probe_memory',
+                        lambda: SimpleNamespace(available_ram=4 * 1024 ** 3, total_ram=8 * 1024 ** 3))
+    monkeypatch.setattr(resource_policy, 'frame_ram_budget', lambda _s: 6 * 1024 ** 3)
+    raw_develop.clear_raw_develop_preview_cache()
+    raw_develop._store_raw_preview_entry(key, entry)
+    assert raw_develop._raw_preview_cache_ceiling() == 512 * 1024 * 1024
+    assert key in raw_develop._RAW_PREVIEW_CACHE
+    raw_develop.clear_raw_develop_preview_cache()
+
+    monkeypatch.setattr(resource_policy, 'frame_ram_budget', lambda _s: 64 * 1024 * 1024)
+    assert raw_develop._raw_preview_cache_ceiling() == 32 * 1024 * 1024
+    raw_develop._store_raw_preview_entry(key, entry)
+    assert key in raw_develop._RAW_PREVIEW_CACHE
+    raw_develop.clear_raw_develop_preview_cache()
+
+
+def test_sliding_raw_prefetcher_ledgers_decode_budget(tmp_path: Path) -> None:
+    from core import resource_policy as policy
+    from core.multi_focus_fusion import _SlidingRawPrefetcher
+
+    _, frames = _write_bayer_dng_stack(tmp_path, count=3, height=128, width=160)
+    samples: list[int] = []
+    real_resolve = source_frames.resolve_frame
+
+    def spy_resolve(frame, *, should_cancel=None):
+        samples.append(policy._inflight_decode_bytes())
+        return real_resolve(frame, should_cancel=should_cancel)
+
+    with mock.patch.object(source_frames, "resolve_frame", spy_resolve):
+        prefetcher = _SlidingRawPrefetcher(list(enumerate(frames)), 3, None, omp_workers=1)
+        prefetcher.start()
+        try:
+            outputs = [prefetcher.take(idx, frame) for idx, frame in enumerate(frames)]
+        finally:
+            prefetcher.close()
+    assert len(samples) == 3 and all(value > 0 for value in samples)
+    assert all(out is not None for out in outputs)
+    assert policy._inflight_decode_bytes() == 0
+
+
+def test_prepare_raw_prefetch_sources_converges_under_decode_pressure(tmp_path: Path, monkeypatch) -> None:
+    from core import multi_focus_fusion as mff, resource_policy as policy
+
+    _, frames = _write_bayer_dng_stack(tmp_path, count=2, height=128, width=160)
+    kwargs = dict(image_shape=(128, 160), use_gpu=False, allow_pool=True, requested_thread_count=4)
+    _, prefetcher = mff._prepare_raw_prefetch_sources(frames, None, **kwargs)
+    assert prefetcher is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(policy, "available_decode_budget", lambda snapshot: 1)
+        _, pressured = mff._prepare_raw_prefetch_sources(frames, None, **kwargs)
+    assert pressured is None
+
+
 def _counting_rawpy(calls: list[str]):
     """RawPy that records explicit unpack and postprocess calls."""
     base = rawpy.RawPy
@@ -1656,6 +1713,8 @@ def test_render_develops_alignment_proxy_sessions_without_unpacking_again(
     def render(in_scope: bool):
         calls: list[str] = []
         monkeypatch.setattr(rawpy, "RawPy", _counting_rawpy(calls))
+        # The native AHD kernel checks its first develop per camera against LibRaw; repeat that check each time.
+        monkeypatch.setattr(raw_native_demosaic, "_verdicts", {})
         source_frames.SOURCE_CACHE.clear()
         scope = frame_resolution_cache.render_scope(frames) if in_scope else contextlib.nullcontext()
         with scope:
@@ -1673,7 +1732,9 @@ def test_render_develops_alignment_proxy_sessions_without_unpacking_again(
     assert "postprocess" not in proxy_alone and "postprocess" not in proxy_reused
     assert alone.count("unpack") == 2 * len(frames)
     assert reused.count("unpack") == len(frames)
-    assert alone.count("postprocess") == reused.count("postprocess") == len(frames)
+    assert alone.count("postprocess") == reused.count("postprocess")
+    # Camera-linear frames develop natively after that check; the others all develop in LibRaw.
+    assert linear or reused.count("postprocess") == len(frames)
     assert reused.count("exit") == len(frames)
     for before, after in zip(matrices_alone, matrices_reused):
         np.testing.assert_array_equal(before, after)
@@ -1800,7 +1861,7 @@ def test_memory_admission_releases_kept_sessions_before_it_fails(
     session_bytes = 128 * 160 * 2
     state = {"sessions": None}
 
-    def admit(required, snapshot, user_limit):
+    def admit(required, snapshot, user_limit, context=None):
         if state["sessions"] is not None and state["sessions"].kept_bytes > session_bytes:
             raise resource_policy.ResourceLimitError("full")
         return required
@@ -1828,14 +1889,14 @@ def test_fusion_methods_other_than_openfocus_release_kept_sessions(
     monkeypatch.setenv("OPENFOCUS_RAW_SESSION_BYTES", str(1 << 30))
     with frame_resolution_cache.render_scope(frames):
         sessions = _keep_proxy_sessions(frames)
-        multi_focus_fusion._yield_kept_raw_sessions(False)
+        raw_sessions.yield_for_fusion(False)
         assert (sessions.kept_bytes, sessions.released) == (0, 2)
         assert raw_proxy.decode_raw_luma_proxy(frames[0], 64, dtype=np.uint16) is not None
         assert sessions.kept_bytes == 0
     with frame_resolution_cache.render_scope(frames):
         sessions = _keep_proxy_sessions(frames)
         # Plenty of memory: OpenFocus fusion keeps them for its full develop.
-        multi_focus_fusion._yield_kept_raw_sessions(True)
+        raw_sessions.yield_for_fusion(True)
         assert sessions.released == 0 and sessions.kept_bytes == 2 * 128 * 160 * 2
 
 
@@ -1851,6 +1912,8 @@ def test_ecc_then_openfocus_c_develops_kept_sessions_with_identical_output(
     def render(in_scope: bool):
         calls: list[str] = []
         monkeypatch.setattr(rawpy, "RawPy", _counting_rawpy(calls))
+        # The native AHD kernel checks its first develop per camera against LibRaw; repeat that check each time.
+        monkeypatch.setattr(raw_native_demosaic, "_verdicts", {})
         source_frames.SOURCE_CACHE.clear()
         scope = frame_resolution_cache.render_scope(frames) if in_scope else contextlib.nullcontext()
         with scope:

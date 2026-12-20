@@ -1,3 +1,4 @@
+from constants import RESOURCE_PREFERENCE_DEFAULT
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import partial
@@ -9,8 +10,7 @@ from typing import Any
 from PyQt6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QObject, QPoint, QThread, QTimer, Qt
 from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
-    QAbstractSpinBox,
-    QApplication,
+    QAbstractSpinBox, QApplication,
     QDialog,
     QLabel,
     QLineEdit,
@@ -23,12 +23,10 @@ from PyQt6.QtWidgets import (
     QTextEdit,
 )
 
-from core.algorithms import get_fusion
+from core.algorithms import get_fusion, get_fusion_or_none
 from locales import trans
-from ui import styles as ui_styles
 from utils import show_message_box, show_warning_box
 from utils.file_dialogs import FileDialog
-from utils.frame_pixels import block_signals, window_unavailable
 from utils.logging_setup import get_logger
 
 _logger = get_logger(__name__)
@@ -70,6 +68,8 @@ def open_frames_filters(label: str, formats) -> list:
 _LAZY_IMPORTS = {
     'StackLoadWorker': ('core.workers', 'StackLoadWorker'),
     'DownsampleDialog': ('dialogs', 'DownsampleDialog'),
+    'block_signals': ('utils.frame_pixels', 'block_signals'), 'window_unavailable': ('utils.frame_pixels', 'window_unavailable'),
+    'MESSAGE_BOX_STYLE': ('ui.styles', 'MESSAGE_BOX_STYLE'),
 }
 
 
@@ -190,7 +190,7 @@ def _show_status(window, text: str, timeout: int = 5000) -> None:
 
 def _pad_seq(values, count: int, fill=b"") -> list:
     seq = list(values or ())
-    return seq if len(seq) == count else [fill] * count
+    return (seq + [fill] * count)[:count]
 
 
 def _confirm_dialog(
@@ -215,7 +215,7 @@ def _confirm_dialog(
         box.setDefaultButton(no_button)
     style_message_box(box)
     if apply_style:
-        box.setStyleSheet(ui_styles.MESSAGE_BOX_STYLE)
+        box.setStyleSheet(_resolve_lazy("MESSAGE_BOX_STYLE"))
     return box.exec() == QMessageBox.StandardButton.Yes
 
 
@@ -230,10 +230,10 @@ def _stack_identity_matches(window, revision: int, raw, frames: tuple) -> bool:
 
 def _reset_stack_metadata(window, *, excluded=None, reset_scale_bar: bool = False, reset_wipe: bool = False) -> None:
     window.excluded_frames = set() if excluded is None else excluded
-    window.fusion_masks = {}
-    window.exposure_reference_index = None
-    window.source_transforms = []
-    window.unrecoverable_source_changes = []
+    window.fusion_masks, window.exposure_reference_index, window.source_transforms, window.unrecoverable_source_changes = {}, None, [], []
+    if hasattr(window, "_fusion_parameters_by_method"):
+        window._fusion_parameters_by_method = {}
+        _call_if(window, "refresh_algorithm_parameters")
     if reset_scale_bar and getattr(window, "scale_bar_enabled", False):
         window.scale_bar_enabled = False
     from utils import watermark
@@ -257,7 +257,7 @@ def _snapshot_window_load_state(window) -> dict[str, Any]:
         "current_folder_path", "source_px_um", "linear_dng_metadata",
         "base_images", "raw_images", "image_filenames", "image_source_paths",
         "image_source_exifs", "image_icc_profiles", "current_scale_factor", "base_scale_factor",
-        "excluded_frames", "source_transforms", "unrecoverable_source_changes", "exposure_reference_index",
+        "excluded_frames", "_fusion_parameters_by_method", "source_transforms", "unrecoverable_source_changes", "exposure_reference_index",
         *(attr for attr, _ in watermark.ATTRS.values()),
         *(attr for attr, _ in watermark.SCOPE_ATTRS.values()),
         *watermark.TARGET_CONFIG_ATTRS.values(), watermark.STACK_LINEAGE_ATTR,
@@ -396,7 +396,7 @@ class SourceManager(QObject):
             worker.deleteLater()
             return
         self._review_worker = None
-        if window_unavailable(self.window):
+        if _resolve_lazy("window_unavailable")(self.window):
             self._review_frames, self._review_results, self._review_status_key = (), [], None
             worker.deleteLater()
             return
@@ -416,7 +416,7 @@ class SourceManager(QObject):
         self.decorate_source_items()
 
     def _expire_review_notice(self):
-        if not window_unavailable(self.window) and self._review_status_key == "stack_review_cancelled":
+        if not _resolve_lazy("window_unavailable")(self.window) and self._review_status_key == "stack_review_cancelled":
             self._review_status_key = None
             self.refresh_review_text()
 
@@ -501,7 +501,7 @@ class SourceManager(QObject):
             self.__dict__.setdefault("_retiring_review_workers", set()).add(worker)
             self._review_worker = None
         self._review_frames, self._review_results, self._review_status_key, self._review_error = (), [], None, ""
-        if not window_unavailable(self.window):
+        if not _resolve_lazy("window_unavailable")(self.window):
             self.refresh_review_text()
 
     def update_source_images_count(self) -> None:
@@ -784,7 +784,7 @@ class SourceManager(QObject):
             thread_count=getattr(window, "thread_count", 0),
             exclude_paths=([window.defect_mask_path] if not demo and prepare_options is None
                            and getattr(window, "defect_mask_path", "") else []),
-            resource_preference=getattr(window, "resource_preference", "balanced"),
+            resource_preference=getattr(window, "resource_preference", RESOURCE_PREFERENCE_DEFAULT),
             linear_raw=linear_raw,
             expected_metadata=current_metadata if append and window.raw_images else None,
             **worker_options,
@@ -798,7 +798,7 @@ class SourceManager(QObject):
 
         def load_is_current():
             return (
-                not window_unavailable(window) and not getattr(worker, "is_cancelled", False)
+                not _resolve_lazy("window_unavailable")(window) and not getattr(worker, "is_cancelled", False)
                 and generation == getattr(self, "_load_generation", -1)
             )
 
@@ -890,12 +890,17 @@ class SourceManager(QObject):
                             try:
                                 fn()
                             except Exception:
-                                pass
+                                _logger.debug("post-load refresh hook failed: %s", attr, exc_info=True)
                 accepted = True
                 worker._load_stack = window.raw_images
                 worker._load_revision = getattr(window, "source_revision", 0)
                 if on_success is not None:
                     on_success()
+                if load_is_current() and getattr(window, "fusion_result", None) is None \
+                        and not getattr(window, "fusion_results", None):
+                    _call_if(window, "_focus_canvas_for_state", result=False)
+                    _call_if(getattr(window, "right_panel_components", None),
+                             "schedule_fit_configuration", output_changed=True)
                 self._remember_last_stack(folder, video, appended=append_target is not None)
                 from utils.image_utils import set_source_exif
                 set_source_exif(getattr(window.image_loader, "source_exif", b""))
@@ -915,7 +920,7 @@ class SourceManager(QObject):
                         try:
                             persist()
                         except Exception:
-                            pass
+                            _logger.debug("settings persist after load error failed", exc_info=True)
                 if on_error is not None:
                     on_error(str(exc))
                     return
@@ -954,11 +959,11 @@ class SourceManager(QObject):
 
     def _wants_v4_cuda(self):
         combo = getattr(self.window, "combo_fusion", None)
-        return getattr(self.window, "use_gpu", False) and combo is not None and combo.currentData() == "stackmffv4"
+        return bool(getattr(self.window, "use_gpu", False) and combo is not None and (spec := get_fusion_or_none(combo.currentData())) is not None and spec.linear_neural)
 
     def schedule_v4_prewarm(self) -> None:
         window = self.window
-        if not window_unavailable(window) and self._wants_v4_cuda() and len(window.raw_images) >= 2:
+        if not _resolve_lazy("window_unavailable")(window) and self._wants_v4_cuda() and len(window.raw_images) >= 2:
             self._schedule_render_prewarm(window.raw_images, window.source_revision)
 
     def _schedule_render_prewarm(self, stack, revision):
@@ -970,7 +975,7 @@ class SourceManager(QObject):
     def _start_render_prewarm(self) -> None:
         window = self.window
         stack, self._render_prewarm_stack = self._render_prewarm_stack, None
-        if (window_unavailable(window) or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        if (_resolve_lazy("window_unavailable")(window) or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
                 or os.environ.get("OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER")):
             return
         render = getattr(window, "render_manager", None)
@@ -1025,7 +1030,7 @@ class SourceManager(QObject):
                 return
             render._render_after_load = None
             try:
-                if window_unavailable(self.window):
+                if _resolve_lazy("window_unavailable")(self.window):
                     return
                 render._hide_progress_bar()
                 render.refresh_action_labels()
@@ -1142,7 +1147,7 @@ class SourceManager(QObject):
                 or getattr(render, "_render_pending", False) or (queue is not None and queue.is_running())
             )
 
-        if (window_unavailable(window) or getattr(window, "_close_confirmation_active", False)
+        if (_resolve_lazy("window_unavailable")(window) or getattr(window, "_close_confirmation_active", False)
                 or (not manual and (getattr(window, "raw_images", None)
                                     or getattr(window, "_project_dirty", False)
                                     or QApplication.activeModalWidget() is not None))):
@@ -1167,7 +1172,7 @@ class SourceManager(QObject):
                 show_warning_box(window, trans.t("msg_recent_missing_title"), trans.t(msg), missing)
             return
         if manual and (not window._confirm_discard_project_changes("msg_discard_unsaved_project_restore")
-                       or window_unavailable(window) or busy()):
+                       or _resolve_lazy("window_unavailable")(window) or busy()):
             return
         fallback_scale = getattr(window, "load_scale_default", 1.0)
         scale = snapshot.get("scale", fallback_scale)
@@ -1552,7 +1557,6 @@ class SourceManager(QObject):
         reset_scale = getattr(options, "reset_scale_factor", None) or options.scale_factor
         source_px_um = getattr(window, "source_px_um", None)
         reset_px_um = source_px_um * options.scale_factor / reset_scale if source_px_um is not None else None
-
         if append and window.raw_images:
             if getattr(window, "source_transforms", None):
                 window.unrecoverable_source_changes = list(dict.fromkeys([
@@ -1610,6 +1614,7 @@ class SourceManager(QObject):
             if len(new_shapes) == 1 and existing_shape in new_shapes:
                 return True
         except Exception:
+            _logger.debug("dimension pre-check failed; assuming match", exc_info=True)
             return True
         return self._confirm_size_mismatch(trans.t("msg_size_mismatch_text"), trans.t("msg_size_mismatch_info"))
 
@@ -1700,7 +1705,7 @@ class SourceManager(QObject):
     def update_slider_range(self) -> None:
         window = self.window
         self._preview_rows = window.included_indices() if window.stack_images else []
-        with block_signals(window.stack_slider):
+        with _resolve_lazy("block_signals")(window.stack_slider):
             window.stack_slider.setRange(0, max(0, len(self._preview_rows) - 1))
             window.stack_slider.setEnabled(bool(self._preview_rows))
 
@@ -1727,7 +1732,7 @@ class SourceManager(QObject):
             return
         window = self.window
         if window.file_list.currentRow() != row:
-            with block_signals(window.file_list):
+            with _resolve_lazy("block_signals")(window.file_list):
                 window.file_list.setCurrentRow(row)
         window.update_source_view(row)
 
@@ -1736,7 +1741,7 @@ class SourceManager(QObject):
         rows = window.included_indices() if self._preview_rows is None else self._preview_rows
         pos = bisect_left(rows, row)
         if pos < len(rows) and rows[pos] == row:
-            with block_signals(window.stack_slider):
+            with _resolve_lazy("block_signals")(window.stack_slider):
                 window.stack_slider.setValue(pos)
             window.lbl_stack_info.setText(f"{pos + 1} / {len(rows)}")
 

@@ -1,5 +1,5 @@
-# -*- coding: utf-8 -*-
 """StackMFF V3 back-end: pixel-wise source classification (soft/hard) over the stack."""
+from constants import RESOURCE_PREFERENCE_DEFAULT
 import numpy as np
 
 from fusion_methods import neural_common as common
@@ -165,7 +165,7 @@ def _blend_tile(probs, frames, mode, should_cancel=None, focus_callback=None, *,
         blend, src_view = _select_v3_blend_kernel(kernels, image, channels, is_hard, allow_strided=True)
         remaining = ((0, height),)
         if blend is not None and result.flags.c_contiguous:
-            def _run_frame_band(rng):
+            def _run_frame_band(rng, blend=blend, src_view=src_view):
                 y0, y1 = rng
                 for row in range(y0, y1, band_rows):
                     _cancel(should_cancel)
@@ -181,6 +181,7 @@ def _blend_tile(probs, frames, mode, should_cancel=None, focus_callback=None, *,
                 workers, height, _run_frame_band,
                 parallel=workers > 1 and height * width >= 262144 and height >= 2,
             )
+            del _run_frame_band
             if all(first == stop for first, stop in remaining):
                 del blend, image, src_view
                 continue
@@ -236,7 +237,7 @@ def _stage_gray(frames, should_cancel, *, threads=1):
 
 
 def _prepare_inference(frames, model_path, use_gpu, thread_count=None,
-                       resource_preference='balanced', execution_plan=None,
+                       resource_preference=RESOURCE_PREFERENCE_DEFAULT, execution_plan=None,
                        result_count=1, fixed_bytes=0):
     device = _resolve_device(use_gpu)
     return common.plan_attention_inference(
@@ -247,7 +248,7 @@ def _prepare_inference(frames, model_path, use_gpu, thread_count=None,
 
 def _stackmffv3_batch_impl(tiles_list, model_path, use_gpu, mode='soft',
                           should_cancel=None, thread_count=None,
-                          resource_preference='balanced', execution_plan=None,
+                          resource_preference=RESOURCE_PREFERENCE_DEFAULT, execution_plan=None,
                           focus_callback=None, *, tile_plan=None, inference_scale='single'):
     return common.attention_batch_fuse(
         tiles_list, model_path, use_gpu, mode, should_cancel, thread_count,
@@ -263,7 +264,7 @@ def _read_stack(input_source, img_resize, should_cancel=None, execution_plan=Non
 
 def _stackmffv3_impl(input_source, img_resize, model_path, use_gpu, mode='soft',
                      progress_callback=None, should_cancel=None, thread_count=None,
-                     resource_preference='balanced', execution_plan=None,
+                     resource_preference=RESOURCE_PREFERENCE_DEFAULT, execution_plan=None,
                      focus_callback=None, *, tile_plan=None, inference_scale='single'):
     return common.run_whole_stack_fusion(
         input_source, img_resize, progress_callback, should_cancel, execution_plan, tile_plan,
@@ -277,7 +278,7 @@ def _stackmffv3_impl(input_source, img_resize, model_path, use_gpu, mode='soft',
 
 
 def model_probabilities(frames, model_path, use_gpu, sigma=0.0, should_cancel=None, thread_count=None,
-                        resource_preference='balanced', execution_plan=None, *, inference_scale='single'):
+                        resource_preference=RESOURCE_PREFERENCE_DEFAULT, execution_plan=None, *, inference_scale='single'):
     """Per-pixel [N,H,W] probabilities with the selected fusion inference scale."""
     return common.model_probabilities_common(
         frames, model_path, use_gpu, sigma, should_cancel, thread_count,

@@ -53,15 +53,12 @@ def test_native_parallel_result_matches_serial_with_odd_edges(resources, monkeyp
                   'b': openfocus_bc.openfocus_b_impl}[method]
         return runner(frames, thread_count=threads, use_gpu=False)
     serial = fuse(1)
-    from fusion_methods import _openfocus_kernels, _openfocus_depth_rows
-    module, name = ((_openfocus_depth_rows, 'select_activity_rows') if method == 'depth'
-                    else (_openfocus_kernels, 'select_rows' if method == 'a' else 'merge_rows'))
-    original = getattr(module, name)
+    from fusion_methods import _openfocus_depth_rows, _openfocus_kernels
     lock = threading.Lock()
     barrier = threading.Barrier(4)
     arrivals = 0
     identities = set()
-    def native(*args):
+    def note():
         nonlocal arrivals
         with lock:
             slot = arrivals
@@ -69,8 +66,24 @@ def test_native_parallel_result_matches_serial_with_odd_edges(resources, monkeyp
             identities.add(threading.get_ident())
         if slot < 4:
             barrier.wait(timeout=5)
-        return original(*args)
-    monkeypatch.setattr(module, name, native)
+    if method == 'a':
+        # The fixed A hard path selects on the consumer thread and dispatches
+        # only its finalize bands through run_bands across the row pool.
+        original_run_bands = openfocus_a.run_bands
+        def run_bands(length, band, function, **kwargs):
+            def band_fn(start, stop):
+                note()
+                return function(start, stop)
+            return original_run_bands(length, band, band_fn, **kwargs)
+        monkeypatch.setattr(openfocus_a, 'run_bands', run_bands)
+    else:
+        module, name = ((_openfocus_depth_rows, 'select_activity_rows') if method == 'depth'
+                        else (_openfocus_kernels, 'merge_rows'))
+        original = getattr(module, name)
+        def native(*args):
+            note()
+            return original(*args)
+        monkeypatch.setattr(module, name, native)
     parallel = fuse(4)
     np.testing.assert_array_equal(parallel, serial)
     assert len(identities) == 4
@@ -121,6 +134,35 @@ def test_c_parallel_matches_serial_on_odd_dimensions(resources, dtype):
     np.testing.assert_array_equal(parallel, serial)
     for actual, expected in zip(frames, originals):
         np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize('method', [openfocus_a.openfocus_a_impl, openfocus_bc.openfocus_b_impl,
+                                    openfocus_bc.openfocus_c_impl])
+def test_deferred_alignment_keeps_one_row_budget_through_exposure(resources, monkeypatch, method):
+    from functools import partial
+    from core import openfocus_alignment as alignment, registration
+
+    frames = []
+    for i, image in enumerate(_stack(np.uint8, 525, 531)):
+        fp = alignment._build_source_fingerprint(image, image, None)
+        fields = (0., 0., .7 * i, -1.3 * i, 0., 1., 1., 1.)
+        transform = alignment.AlignmentTransform(i, fields, fields, fp, 0)
+        warp = partial(alignment.apply_alignment, transform=transform, interpolation='lanczos')
+        frames.append(source_frames.crop_frame(source_frames.process_frame(image, warp), 3, 4, 521, 517))
+    matched = source_frames.match_exposure_frames(frames)
+    expected = method([source_frames.resolve_frame(f) for f in matched], thread_count=1, use_gpu=False)
+    budgets = []
+    original = alignment._warp_alignment_cv_region
+
+    def observe(*args, **kwargs):
+        budgets.append((threading.get_ident(), registration._warp_thread_budget()))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(alignment, '_warp_alignment_cv_region', observe)
+    monkeypatch.setattr(registration, '_active_backend_bounds_threads', lambda: True)
+    actual = method(matched, thread_count=4, use_gpu=False)
+    np.testing.assert_array_equal(actual, expected)
+    assert set(budgets) == {(threading.get_ident(), 4)}
 
 
 @pytest.mark.parametrize('thread_count,expected', [(0, 2), (1, 1), (2, 2), (9, 2)])
@@ -248,31 +290,31 @@ def test_native_workers_join_before_cancel_or_error_escapes(resources, monkeypat
 
 
 def test_small_fusion_uses_calling_thread(resources, monkeypatch):
-    from fusion_methods import _openfocus_kernels
     frames = _stack(np.uint8, 65, 67)
-    original = _openfocus_kernels.select_rows
+    original_run_bands = openfocus_a.run_bands
     identities = set()
-    def select(*args):
-        identities.add(threading.get_ident())
-        return original(*args)
-    monkeypatch.setattr(_openfocus_kernels, 'select_rows', select)
+    def run_bands(length, band, function, **kwargs):
+        def band_fn(start, stop):
+            identities.add(threading.get_ident())
+            return function(start, stop)
+        return original_run_bands(length, band, band_fn, **kwargs)
+    monkeypatch.setattr(openfocus_a, 'run_bands', run_bands)
     result = openfocus_a.openfocus_a_impl(frames, thread_count=4, use_gpu=False)
     assert result.shape == frames[0].shape
     assert identities == {threading.get_ident()}
 
 
 def test_medium_images_use_bounded_frame_parallelism_without_row_pool(resources, monkeypatch):
-    from fusion_methods import _openfocus_kernels
     frames = _stack(np.uint16, 257, 259)
     expected = openfocus_a.openfocus_a_impl(frames, thread_count=1, use_gpu=False)
-    original_reduce = _openfocus_kernels.down2_rows
-    original_select = _openfocus_kernels.select_rows
+    original_response = openfocus_a._weber_burt_response
+    original_run_bands = openfocus_a.run_bands
     barrier = threading.Barrier(2)
     lock = threading.Lock()
     arrivals = 0
     producers = set()
     consumers = set()
-    def reduce_rows(*args):
+    def response(*args):
         nonlocal arrivals
         with lock:
             slot = arrivals
@@ -280,12 +322,14 @@ def test_medium_images_use_bounded_frame_parallelism_without_row_pool(resources,
             producers.add(threading.get_ident())
         if slot < 2:
             barrier.wait(timeout=5)
-        return original_reduce(*args)
-    def select_rows(*args):
-        consumers.add(threading.get_ident())
-        return original_select(*args)
-    monkeypatch.setattr(_openfocus_kernels, 'down2_rows', reduce_rows)
-    monkeypatch.setattr(_openfocus_kernels, 'select_rows', select_rows)
+        return original_response(*args)
+    def run_bands(length, band, function, **kwargs):
+        def band_fn(start, stop):
+            consumers.add(threading.get_ident())
+            return function(start, stop)
+        return original_run_bands(length, band, band_fn, **kwargs)
+    monkeypatch.setattr(openfocus_a, '_weber_burt_response', response)
+    monkeypatch.setattr(openfocus_a, 'run_bands', run_bands)
     actual = openfocus_a.openfocus_a_impl(frames, thread_count=4, use_gpu=False)
     np.testing.assert_array_equal(actual, expected)
     assert len(producers) == 2
@@ -301,12 +345,15 @@ def test_parallel_flat_activity_ties_keep_first_source_pixels(resources, method)
               'c': openfocus_bc.openfocus_c_impl}[method]
     forward = runner(frames, thread_count=4)
     reverse = runner(frames[::-1], thread_count=4)
-    expected_forward, expected_reverse = frames[0], frames[-1]
-    if method == 'a':
-        expected_forward = np.maximum(expected_forward.astype(np.int16) - 1, 0).astype(np.uint8)
-        expected_reverse = np.maximum(expected_reverse.astype(np.int16) - 1, 0).astype(np.uint8)
-    np.testing.assert_array_equal(forward, expected_forward)
-    np.testing.assert_array_equal(reverse, expected_reverse)
+    if method in ('a', 'c'):
+        # Tied flat responses carry equal weights in A and in C's
+        # detail-weighted coarsest accumulation, yielding the mean.
+        expected = np.rint(np.asarray(frames, np.float32).mean(axis=0)).astype(np.uint8)
+        np.testing.assert_array_equal(forward, expected)
+        np.testing.assert_array_equal(reverse, expected)
+    else:
+        np.testing.assert_array_equal(forward, frames[0])
+        np.testing.assert_array_equal(reverse, frames[-1])
 
 
 def _run_isolated_native(code, *args):
@@ -346,13 +393,12 @@ def test_real_explicit_tiles_finish_with_serial_and_parallel_workers(method):
             return fusion.fuse(frames, thread_count=threads)
         serial = render(1)
         from fusion_methods import _openfocus_kernels as kernels
-        name = 'select_rows' if method == 'openfocus_a' else 'merge_rows'
-        original = getattr(kernels, name)
+        import fusion_methods.openfocus_a as openfocus_a
         barrier = threading.Barrier(2)
         lock = threading.Lock()
         entered = 0
         identities = set()
-        def native(*args):
+        def note():
             global entered
             with lock:
                 slot = entered
@@ -360,8 +406,22 @@ def test_real_explicit_tiles_finish_with_serial_and_parallel_workers(method):
                 identities.add(threading.get_ident())
             if slot < 2:
                 barrier.wait(timeout=10)
-            return original(*args)
-        setattr(kernels, name, native)
+        if method == 'openfocus_a':
+            # The fixed A hard path selects on the consumer thread and
+            # dispatches only its finalize bands through run_bands.
+            original_run_bands = openfocus_a.run_bands
+            def run_bands(length, band, function, **kwargs):
+                def band_fn(start, stop):
+                    note()
+                    return function(start, stop)
+                return original_run_bands(length, band, band_fn, **kwargs)
+            openfocus_a.run_bands = run_bands
+        else:
+            original = getattr(kernels, 'merge_rows')
+            def native(*args):
+                note()
+                return original(*args)
+            setattr(kernels, 'merge_rows', native)
         parallel = render(2)
         np.testing.assert_array_equal(parallel, serial)
         assert parallel.shape == frame.shape and parallel.dtype == np.uint8
@@ -402,7 +462,9 @@ def test_direct_cold_import_restores_existing_and_new_native_pools(cancel):
             active = {pool['filepath']: pool['num_threads'] for pool in threadpool_info()}
             assert all(active[path] == 1 for path in snapshots[0])
             assert cv2.getNumThreads() <= 1
-            import scipy.linalg
+            import importlib.util
+            if importlib.util.find_spec('scipy') is not None:
+                import scipy.linalg
             if done and sys.argv[1] == 'cancel':
                 stopped[0] = True
         caught = False
@@ -413,8 +475,10 @@ def test_direct_cold_import_restores_existing_and_new_native_pools(cancel):
             from core.registration import RegistrationCancelled
             assert isinstance(error, RegistrationCancelled), repr(error)
             caught = True
+        import importlib.util
         assert caught == (sys.argv[1] == 'cancel')
-        assert 'scipy.linalg' in sys.modules
+        if importlib.util.find_spec('scipy') is not None:
+            assert 'scipy.linalg' in sys.modules
         assert len(snapshots) == 1
         after = {pool['filepath']: pool['num_threads'] for pool in threadpool_info()}
         assert all(after[path] == count for path, count in before.items())

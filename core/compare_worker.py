@@ -1,4 +1,5 @@
 """Cooperative alignment and comparison renders, independent of dialog state."""
+from constants import RESOURCE_PREFERENCE_DEFAULT
 from collections import OrderedDict
 from contextlib import nullcontext
 from copy import deepcopy
@@ -10,6 +11,7 @@ import weakref
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from core import frame_resolution_cache
 from core.algorithms import get_fusion, resolve_fusion_parameters, resolve_runner
 from core.frame_storage import scratch_directory, store_frame
 from core.registration import RegistrationCancelled
@@ -49,7 +51,9 @@ def align_frames(images, alignment, shared, should_cancel, reverse_registration=
             frames = repair_persistent_defects(frames, should_cancel)
     if reverse_registration:
         frames.reverse()
-    defer_warps = all(step in ('openfocus', 'homography', 'ecc') for step in alignment_steps(alignment))
+    from core.storage_preflight import defers_warps
+    steps = alignment_steps(alignment)
+    defer_warps = defers_warps(steps, False, False, alignment)
     if alignment != 'none' and not defer_warps:
         from core.workers import _processing_space
         frames = materialize_frames(frames, should_cancel,
@@ -59,8 +63,9 @@ def align_frames(images, alignment, shared, should_cancel, reverse_registration=
         settings = {
             "method": alignment,
             "brightness_reference": shared.get("brightness_reference",
-                                               "last" if shared.get("exposure_match", False) else "first"),
+                                               "last" if shared.get("exposure_match", True) else "first"),
             "accelerate_ecc": bool(shared.get('use_gpu', True)),
+            "recover_ecc": 'ecc' in steps,
             "parameters": desktop_registration_parameters(alignment, shared.get('registration_parameters')),
             "defer_warps": defer_warps,
         }
@@ -69,7 +74,7 @@ def align_frames(images, alignment, shared, should_cancel, reverse_registration=
         frames = _registration_process(
             ImageRegistration(**settings), frames, reverse_registration, output_path=None,
             thread_count=max(0, int(shared.get("thread_count", 0))),
-            resource_preference=shared.get("resource_preference", "balanced"), should_cancel=should_cancel)
+            resource_preference=shared.get("resource_preference", RESOURCE_PREFERENCE_DEFAULT), should_cancel=should_cancel)
     if reverse_registration:
         frames = list(reversed(frames))
     if should_cancel():
@@ -295,7 +300,7 @@ class PreviewWorker(_CancellableWorker):
         constructor = {
             'algorithm': method, 'fusion_parameters': resolve_fusion_parameters(method, own),
             'use_gpu': bool(shared.get('use_gpu', True)),
-            'resource_preference': shared.get('resource_preference', 'balanced'),
+            'resource_preference': shared.get('resource_preference', RESOURCE_PREFERENCE_DEFAULT),
             'tile_enabled': False if method in ('openfocus_a', 'openfocus_b', 'openfocus_c') else bool(shared.get('tile_enabled', True)),
             'ai_batch_size': int(shared.get('ai_batch_size', 2)), 'base_frame': options.get('base_frame', 'none'),
             'sort_mode': shared.get('sort_mode', 'asc'), 'exposure_match': bool(options.get('exposure_match', False)),
@@ -344,7 +349,8 @@ class PreviewWorker(_CancellableWorker):
             cropped = crop_all(x0, y0, cw, ch)
             return (cropped if streaming else materialize_frames(cropped, self._should_cancel)), cropped
         cached_crops = [_roi_cache_get(f, context) for f in self.images]
-        if all(c is not None for c in cached_crops):
+        missing = [index for index, crop in enumerate(cached_crops) if crop is None]
+        if not missing:
             return cached_crops, (crop_all(x0, y0, cw, ch) if need_masks else None)
         channels, itemsize = (self.images[0].shape[2] if self.images[0].ndim == 3 else 1), np.dtype(self.images[0].dtype).itemsize
         if streaming and not self._can_cache_box(cw, ch, channels, itemsize):
@@ -362,14 +368,19 @@ class PreviewWorker(_CancellableWorker):
             if self._can_cache_box(uw, uh, channels, itemsize):
                 union_box = (ux0, uy0, uw, uh)
         ux0, uy0, uw, uh = union_box
-        union_crops = materialize_frames(crop_all(ux0, uy0, uw, uh), self._should_cancel)
+        # Partial cache miss: reuse valid hits, materialize only missing frames, keep masks on the full list.
+        missing_crops = materialize_frames(
+            [crop_frame(self.images[index], ux0, uy0, uw, uh, should_cancel=self._should_cancel) for index in missing],
+            self._should_cancel)
         if self._can_cache_box(uw, uh, channels, itemsize):
-            for frame, crop_arr in zip(self.images, union_crops):
-                if isinstance(frame, (SourceFrame, ProcessedFrame)):
+            for index, crop_arr in zip(missing, missing_crops):
+                if isinstance(frame := self.images[index], (SourceFrame, ProcessedFrame)):
                     _roi_cache_put(frame, union_box, crop_arr)
-        inputs = (list(union_crops) if union_box == context
-                  else [np.ascontiguousarray(c[y0 - uy0:y0 - uy0 + ch, x0 - ux0:x0 - ux0 + cw]) for c in union_crops])
-        return inputs, (crop_all(x0, y0, cw, ch) if need_masks else None)
+        for position, index in enumerate(missing):
+            crop_arr = missing_crops[position]
+            cached_crops[index] = (crop_arr if union_box == context
+                                   else np.ascontiguousarray(crop_arr[y0 - uy0:y0 - uy0 + ch, x0 - ux0:x0 - ux0 + cw]))
+        return cached_crops, (crop_all(x0, y0, cw, ch) if need_masks else None)
 
     def _fuse(self, method):
         from core.fusion_diagnostics import log_effective_fusion
@@ -463,7 +474,8 @@ class PreviewWorker(_CancellableWorker):
                            shared_parameters=self.shared, region=self.region, roi_only=self.roi_only,
                            **frame_details(self.images)) as operation:
             try:
-                with heavy_job(self._should_cancel), scratch_directory():
+                with (heavy_job(self._should_cancel),
+                      frame_resolution_cache.render_scope(self.images, should_cancel=self._should_cancel)):
                     failed = self._run_admitted()
                 if failed:
                     operation.fail()

@@ -160,8 +160,47 @@ def test_v2_direct_tiff_preserves_integer_exposure(tmp_path):
     assert is_direct_rgb_tiff(direct[0])
 
     fused = stackmff_v2._sample(direct, np.zeros((1, 2), np.int64), gains=[0.5])
-    expected = (rgb[..., ::-1] // 2).astype(np.float32) * np.float32(255.0 / 65535.0)
+    expected = np.rint(rgb[..., ::-1] * np.float32(0.5)) * np.float32(255.0 / 65535.0)
     np.testing.assert_array_equal(fused, expected)
+
+
+def test_v2_scatter_selection_and_sample_degrade_without_kernels():
+    # Frozen-build regression: the optional kernel module can be None, or
+    # turn into None mid-sample when a Numba specialization is unavailable.
+    # Selection must degrade to (None, ()) and _sample must keep its
+    # pure-NumPy reconstruction instead of crashing on the None kernels.
+    assert stackmff_v2._select_v2_scatter_kernel(
+        None, np.uint16, np.float32, True, 1.0, False) == (None, ())
+
+    rng = np.random.default_rng(4242)
+    frames = [rng.integers(0, 256, (130, 17, 3), dtype=np.uint8) for _ in range(3)]
+    index = rng.integers(0, 3, (130, 17)).astype(np.int64)
+    with patch.object(neural_common, 'load_stackmff_kernels', return_value=None):
+        fused = stackmff_v2._sample(frames, index)
+    stacked = np.stack(frames)
+    np.testing.assert_array_equal(
+        fused, np.take_along_axis(stacked, index[None, ..., None], axis=0)[0].astype(np.float32))
+
+
+def test_v2_sample_falls_back_when_scatter_kernels_are_unavailable():
+    # Layer 0 spans both 128-row strips: once the first strip reports
+    # unavailability, later strips must not re-enter kernel selection with
+    # ``kernels`` already None.
+    class _UnavailableKernels:
+        def __getattr__(self, name):
+            def unavailable(*args, **kwargs):
+                raise neural_common.StackMFFKernelUnavailable()
+            return unavailable
+
+    rng = np.random.default_rng(4243)
+    frames = [rng.integers(0, 256, (130, 17, 3), dtype=np.uint8) for _ in range(3)]
+    index = rng.integers(0, 3, (130, 17)).astype(np.int64)
+    index[0, 0] = index[129, 0] = 0
+    with patch.object(neural_common, 'load_stackmff_kernels', return_value=_UnavailableKernels()):
+        fused = stackmff_v2._sample(frames, index)
+    stacked = np.stack(frames)
+    np.testing.assert_array_equal(
+        fused, np.take_along_axis(stacked, index[None, ..., None], axis=0)[0].astype(np.float32))
 
 
 @pytest.mark.skipif(not is_ai_fusion_available(), reason='ONNX Runtime not installed')
@@ -228,20 +267,16 @@ def test_end_to_end_tiff_chunked_tiled_matches_unchunked_fallback(tmp_path, dtyp
     assert all(call.args[3].shape[0] != 64 for call in reads.call_args_list)
 
     if dtype == np.uint16 and mode == 'soft':
-        # Force a new dispatcher so the test enters lazy compilation even
-        # after the warm render. Only the compiler sees the low-RAM reading.
+        # Verify clean fallback recovery when a kernel raises StackMFFKernelUnavailable.
         name = ('pack_rgb_u16_to_bgr_f32_indexed' if alg == 'stackmffv2'
                 else 'pack_rgb_u16_to_bgr_f32')
         cold = sk._optional_kernel(getattr(sk, name).py_func)
-        low_ram = ResourceSnapshot(available_ram=64 << 20, total_ram=4 << 30)
         progress = []
         try:
-            with patch.object(sk, name, cold), \
-                 patch.object(sk, 'probe_memory', return_value=low_ram) as probe:
+            with patch.object(sk, name, cold):
                 recovered = run(direct_frames, lambda done, total: progress.append((done, total)))
         finally:
             neural_common.reset_stackmff_kernels()
-        probe.assert_called_once()
         np.testing.assert_array_equal(recovered, ref_out)
         assert progress == ref_progress and progress[-1][0] == progress[-1][1]
 

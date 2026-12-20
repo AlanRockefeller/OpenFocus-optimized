@@ -6,8 +6,7 @@
 2. ECC (ECC对齐)
 3. Both (组合配准: Homography + ECC)
 """
-
-import argparse
+from constants import RESOURCE_PREFERENCE_DEFAULT
 import concurrent.futures
 from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
@@ -18,7 +17,6 @@ import hashlib
 import json
 import math
 import os
-import sys
 import threading
 import time
 from typing import List, Optional, Union
@@ -28,6 +26,7 @@ import numpy as np
 
 from core.frame_storage import capture_scratch, run_with_scratch, store_frame
 from core.registration_errors import RejectedAlignmentFrame
+from core.render_device import RenderDevice
 from utils.logging_setup import get_logger, log_action, log_operation
 from utils.performance_profile import current as _profile
 from utils.sorting import natural_sort_key as _image_sort_key
@@ -35,6 +34,7 @@ from utils.sorting import natural_sort_key as _image_sort_key
 logger = get_logger(__name__)
 
 _ORIGINAL_FIND_TRANSFORM_ECC = cv2.findTransformECC
+_ORIGINAL_SIFT_CREATE = getattr(cv2, 'SIFT_create', None)
 _ecc_native_lock = threading.Lock()
 _ecc_native_solver = None
 _ecc_native_loaded = False
@@ -333,6 +333,7 @@ def _warp_thread_budget():
         threads = max(1, int(threads))
         return 1 if (threads == 1 or not _active_backend_bounds_threads()) else threads
     except Exception:
+        logger.debug("Warp thread budget lookup failed; lending no threads", exc_info=True)
         return 1
 
 
@@ -558,19 +559,31 @@ def _crop_proxy_roi(proxy, roi, w_orig, h_orig):
 
 
 def _resolve_with_identity(source, should_cancel, *, large_stack, area_gpu=None,
-                           clamp_threads=False, need_pixels=True):
+                           clamp_threads=False, need_pixels=True, want_identity=True,
+                           compute_digest=True):
+    from core._alignment_fingerprint import _build_descriptor_source_fingerprint
     from core.openfocus_alignment import _can_use_file_digest
-    from core.source_frames import resolve_frame, source_area_resizer, without_source_cache_growth
+    from core.source_frames import (
+        resolve_frame, source_area_resizer, without_source_cache_growth,
+        without_storing_resolved_frames,
+    )
 
-    identity = _perspective_source_file(source, should_cancel) if _can_use_file_digest(source) else None
-    if identity is not None and not need_pixels:
-        return None, identity
+    identity = None
+    if want_identity:
+        if _can_use_file_digest(source):
+            identity = (
+                _perspective_source_file(source, should_cancel)
+                if compute_digest else _build_descriptor_source_fingerprint(source)
+            )
+        if identity is not None and not need_pixels:
+            return None, identity
     cache_scope = without_source_cache_growth() if large_stack else nullcontext()
+    store_scope = without_storing_resolved_frames() if large_stack else nullcontext()
     resize_scope = source_area_resizer(area_gpu) if area_gpu is not None else nullcontext()
     thread_scope = deferred_warp_threads(1) if clamp_threads else nullcontext()
-    with cache_scope, resize_scope, thread_scope:
+    with cache_scope, store_scope, resize_scope, thread_scope:
         pixels = resolve_frame(source, should_cancel=should_cancel)
-    if identity is None:
+    if want_identity and identity is None:
         identity = _perspective_source(source, pixels, should_cancel)
     return (pixels if need_pixels else None), identity
 
@@ -596,8 +609,8 @@ def _resolve_crop_geometry(H_matrices, img_shape, auto_crop):
 
 def _warp_device_label(warp):
     if warp is not None and warp.gpu_warps:
-        return ('CPU / ' if warp.cpu_warps else '') + warp.device_name
-    return 'CPU'
+        return RenderDevice.from_opencl(warp.device_name, cpu_shared=bool(warp.cpu_warps)).display_name
+    return RenderDevice().display_name
 
 
 def _warp_and_save_perspective(
@@ -616,6 +629,10 @@ def _warp_and_save_perspective(
     return aligned_images, warp, _warp_device_label(warp)
 
 
+def _create_sift():
+    return cv2.SIFT_create(nfeatures=4000) if cv2.SIFT_create is _ORIGINAL_SIFT_CREATE else cv2.SIFT_create()
+
+
 def _align_homography_impl(
     input_source, output_path=None, img_filenames=None, downscale_width=1600,
     thread_count: int = 4, should_cancel=None, failure_policy='continue', *,
@@ -623,7 +640,6 @@ def _align_homography_impl(
     alignment_roi=None, max_shift_x_ratio=None, max_shift_y_ratio=None,
     max_rotation_deg=None, max_scale_change=None, auto_crop=True, interpolation='lanczos',
 ):
-    """商业级图像对齐算法优化版"""
     interpolation_flag(interpolation)
     images = input_source
     num_images = len(images)
@@ -635,8 +651,7 @@ def _align_homography_impl(
     h_orig, w_orig = images[0].shape[:2]
     roi = normalize_alignment_roi(alignment_roi, (h_orig, w_orig))
     roi_center = (roi[0] + roi[2] / 2.0, roi[1] + roi[3] / 2.0) if roi is not None else None
-    H_global = np.eye(3, dtype=np.float32)
-    H_matrices = [np.eye(3, dtype=np.float32)]
+    H_global, H_matrices = np.eye(3, dtype=np.float32), [np.eye(3, dtype=np.float32)]
 
     logger.info("Aligning %d images using Sequential Homography (Parallel Optimized)...", num_images)
     from core.frame_resolution_cache import within_retention_limit
@@ -644,31 +659,29 @@ def _align_homography_impl(
 
     def get_features_task(source):
         from core.raw_proxy import decode_raw_rgb_proxy
-        proxy_gray = None
+        proxy_gray = jpeg_identity = None
         if roi is None or roi[2] > downscale_width:
-            proxy_target_w = (downscale_width if roi is None
-                              else max(1, int(round(w_orig * downscale_width / float(roi[2])))))
+            proxy_target_w = downscale_width if roi is None else max(1, int(round(w_orig * downscale_width / float(roi[2]))))
             if w_orig > proxy_target_w:
                 proxy_rgb = decode_raw_rgb_proxy(source, proxy_target_w, dtype=np.uint8, should_cancel=should_cancel)
                 if proxy_rgb is not None:
                     proxy_gray = _registration_gray(proxy_rgb)
                     del proxy_rgb
+                elif (jpeg := _plan_jpeg_ecc(source, proxy_target_w)) is not None:
+                    proxy_gray, jpeg_identity = _decode_jpeg_ecc(source, jpeg, should_cancel)
         if proxy_gray is not None:
-            _, identity = _resolve_with_identity(
-                source, should_cancel, large_stack=large_stack, clamp_threads=True, need_pixels=False,
-            )
+            if jpeg_identity is None:
+                _, jpeg_identity = _resolve_with_identity(source, should_cancel, large_stack=large_stack, clamp_threads=True, need_pixels=False)
             if roi is not None:
                 gray = _crop_proxy_roi(proxy_gray, roi, w_orig, h_orig)
                 scale = gray.shape[1] / float(roi[2])
             else:
                 gray = proxy_gray
                 scale = proxy_gray.shape[1] / float(w_orig)
-            kps, des = cv2.SIFT_create().detectAndCompute(gray, None)
-            return kps, des, scale, identity
+            kps, des = _create_sift().detectAndCompute(gray, None)
+            return kps, des, scale, jpeg_identity
 
-        img, identity = _resolve_with_identity(
-            source, should_cancel, large_stack=large_stack, clamp_threads=True,
-        )
+        img, identity = _resolve_with_identity(source, should_cancel, large_stack=large_stack, clamp_threads=True)
         if roi is not None:
             rx, ry, rw, rh = roi
             img = img[ry:ry + rh, rx:rx + rw]
@@ -687,11 +700,10 @@ def _align_homography_impl(
         if gray.dtype != np.uint8:
             divisor = 65535.0 if gray.dtype == np.uint16 else (float_divisor if float_divisor is not None else 1.0)
             gray = (gray.astype(np.float32) / divisor * 255.0).round().clip(0, 255).astype(np.uint8)
-        kps, des = cv2.SIFT_create().detectAndCompute(gray, None)
+        kps, des = _create_sift().detectAndCompute(gray, None)
         return kps, des, scale, identity
 
-    max_workers = _worker_count(thread_count)
-    knn_chunk_rows = 1536
+    max_workers, knn_chunk_rows = _worker_count(thread_count), 1536
     aborted = threading.Event()
     match_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) if max_workers > 1 else None
 
@@ -809,17 +821,16 @@ def _align_homography_impl(
                 pts_last = np.float32([last_kps[m.trainIdx].pt for m in good_matches]).reshape(-1, 1, 2) / last_scale
                 H_local, mask = cv2.findHomography(pts_curr, pts_last, cv2.RANSAC, 5.0)
                 _check_cancel(should_cancel)
-                if H_local is not None and roi is not None:
-                    H_local = conjugate_roi_matrix(H_local, roi[0], roi[1])
-                bound_reason = (
-                    validate_transform_bounds(
-                        H_local, (h_orig, w_orig),
-                        max_shift_x_ratio=max_shift_x_ratio, max_shift_y_ratio=max_shift_y_ratio,
-                        max_rotation_deg=max_rotation_deg, max_scale_change=max_scale_change,
-                        center=roi_center,
+                from core._alignment_grid import validate_homography_inliers
+                bound_reason = validate_homography_inliers(H_local, mask, pts_curr, pts_last, len(good_matches))
+                if bound_reason is None:
+                    if roi is not None:
+                        H_local = conjugate_roi_matrix(H_local, roi[0], roi[1])
+                    bound_reason = validate_transform_bounds(
+                        H_local, (h_orig, w_orig), max_shift_x_ratio=max_shift_x_ratio,
+                        max_shift_y_ratio=max_shift_y_ratio, max_rotation_deg=max_rotation_deg,
+                        max_scale_change=max_scale_change, center=roi_center,
                     )
-                    if H_local is not None else 'homography estimation failed'
-                )
                 if bound_reason is not None:
                     logger.warning("Frame %d alignment rejected (%s).", idx, bound_reason)
                     if failure_policy == 'fail':
@@ -884,80 +895,9 @@ def _perspective_source_file(frame, should_cancel, *, sha256=None):
     return source
 
 
-@dataclass(frozen=True)
-class _JpegEccPreparation:
-    size: tuple[int, int]
-    scale: float
-    flags: int
-    encoded_bytes: int
-    workspace_bytes: int
-
-
-def _plan_jpeg_ecc(source, downscale_width, *, metadata_only=False):
-    """Plan direct grayscale decoding for a full-size JPEG source."""
-    from core.source_frames import SourceFrame, _jpeg_full_buffer_bytes
-
-    if (type(source) is not SourceFrame or source.transforms or source.linear_metadata is not None
-            or source.scale != 1.0 or not source.path or source.dtype != np.uint8
-            or os.path.splitext(source.path)[1].lower() not in ('.jpg', '.jpeg', '.jpe', '.jfif')):
-        return None
-    height, width, scale = _ecc_resize_geometry(source.shape, downscale_width)
-    if scale >= 1.0 or min(height, width) < 1:
-        return None
-    rotated = source.orientation in (5, 6, 7, 8)
-    geometry = source.shape[:2][::-1] if rotated else source.shape[:2]
-    if metadata_only:
-        bands = source._jpeg_components
-        if bands not in (1, 3):
-            return None
-        raw_height, raw_width = geometry
-    else:
-        from PIL import Image
-        try:
-            with Image.open(source.path) as header:
-                if header.format != 'JPEG' or header.mode not in ('L', 'RGB'):
-                    return None
-                raw_width, raw_height = header.size
-                bands = len(header.getbands())
-        except (OSError, Image.DecompressionBombError):
-            return None
-        if (raw_height, raw_width) != geometry:
-            return None
-    req_w, req_h = (height, width) if rotated else (width, height)
-    for divisor, flag in ((8, cv2.IMREAD_REDUCED_GRAYSCALE_8), (4, cv2.IMREAD_REDUCED_GRAYSCALE_4),
-                          (2, cv2.IMREAD_REDUCED_GRAYSCALE_2), (1, cv2.IMREAD_GRAYSCALE)):
-        dec_w, dec_h = (raw_width + divisor - 1) // divisor, (raw_height + divisor - 1) // divisor
-        if dec_w >= req_w and dec_h >= req_h:
-            break
-    coefficients = 0 if source._jpeg_single_scan else _jpeg_full_buffer_bytes(raw_width, raw_height, bands)
-    encoded = source.fingerprint[0]
-    workspace = encoded + coefficients + 2 * dec_w * dec_h + 2 * width * height + 128 * raw_width + 128 * 1024
-    return _JpegEccPreparation((width, height), scale, flag, encoded, workspace)
-
-
-def _decode_jpeg_ecc(source, plan, should_cancel):
-    from core.source_frames import _admit_source_decode, _orient
-
-    source.validate_source()
-    with _admit_source_decode(plan.workspace_bytes, should_cancel):
-        with open(source.path, 'rb') as stream:
-            encoded = stream.read(plan.encoded_bytes + 1)
-        if len(encoded) != plan.encoded_bytes:
-            raise OSError(f'Source changed since it was opened; reopen the stack: {source.path}')
-        _check_cancel(should_cancel)
-        identity = _perspective_source_file(source, should_cancel, sha256=hashlib.sha256(encoded).hexdigest())
-        _check_cancel(should_cancel)
-        gray = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8),
-                            plan.flags | cv2.IMREAD_IGNORE_ORIENTATION | cv2.IMREAD_ANYDEPTH)
-        del encoded
-        if gray is None:
-            raise ValueError(f'Could not decode source: {source.path}')
-        if source.orientation != 1:
-            gray = _orient(gray, source.orientation)
-        if gray.shape[::-1] != plan.size:
-            gray = cv2.resize(gray, plan.size, interpolation=cv2.INTER_AREA)
-        _check_cancel(should_cancel)
-    return gray, identity
+from core._alignment_fingerprint import (  # noqa: E402,F401
+    _JpegEccPreparation, _decode_jpeg_ecc, _plan_jpeg_ecc,
+)
 
 
 def _perspective_source(frame, image, should_cancel):
@@ -1483,11 +1423,43 @@ class PerspectiveAlignmentPlan:
         return cls(stages, data['parameters'], data['downscale_width'])
 
 
+class _DescriptorSource:
+    """Source identity backed only by descriptor metadata.
+
+    Used when no consumer needs a content digest: the warps are applied from
+    frames already resolved by this call, so no new pixel or file hash is owed.
+    """
+    __slots__ = ('shape', 'dtype', 'sha256', 'path', 'page', 'file_stamp', 'context', 'digest_kind')
+
+    def __init__(self, frame):
+        from core.openfocus_alignment import _source_context, _source_file_identity
+        self.shape = tuple(frame.shape)
+        self.dtype = np.dtype(frame.dtype).str
+        self.sha256 = '0' * 64
+        self.path, self.page, self.file_stamp = _source_file_identity(frame)
+        self.context = _source_context(frame)
+        self.digest_kind = 'descriptor'
+
+    def validate_file(self):
+        pass
+
+    def validate_direct_source(self, source_frame, should_cancel=None):
+        return False
+
+    def validate_pixels(self, image, should_cancel=None, *, source=None):
+        _check_cancel(should_cancel)
+        if tuple(image.shape) != self.shape or np.dtype(image.dtype).str != self.dtype:
+            raise ValueError('Alignment source shape or dtype changed')
+
+
 def _apply_perspective_warps(images, matrices, crop, dsize, workers,
                              should_cancel, defer_warps, *, method, sources,
                              bounds, plan_callback=None, interpolation='lanczos'):
     """Keep every stage's resampling, matrix precision and crop."""
     final = tuple(crop @ matrix if crop is not None else matrix.copy() for matrix in matrices)
+    if any(source is None for source in sources):
+        sources = tuple(_DescriptorSource(frame) if source is None else source
+                        for frame, source in zip(images, sources))
     stage = PerspectiveStage(
         method, tuple(sources),
         tuple(tuple(float(v) for v in matrix.flat) for matrix in final),
@@ -1617,10 +1589,12 @@ def _prepare_and_estimate_pairs(values, prepare, estimate, workers, should_cance
 
     with ThreadpoolController().select(user_api='openmp').limit(limits=1):
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, initializer=init_worker)
-        prepared, ready, estimates = {}, {}, {}
+        prepared, ready, estimates, owned = {}, {}, {}, {}
+        refs = [1 if idx in (0, count - 1) else 2 for idx in range(count)]
         identities, results = [None] * count, [None] * (count - 1)
         completed_estimates = next_prepare = 0
         next_estimate = 1
+        from core._alignment_fingerprint import _close_device_item
         try:
             while next_estimate < count or estimates:
                 _check_cancel(should_cancel)
@@ -1629,6 +1603,10 @@ def _prepare_and_estimate_pairs(values, prepare, estimate, workers, should_cance
                         future.result()
                 for index in [idx for idx, fut in estimates.items() if fut.done()]:
                     results[index - 1] = estimates.pop(index).result()
+                    for fid in (index - 1, index):
+                        refs[fid] -= 1
+                        if refs[fid] <= 0:
+                            _close_device_item(owned.pop(fid, None))
                     completed_estimates += 1
                     if progress_callback is not None:
                         progress_callback(completed_estimates, count - 1)
@@ -1646,6 +1624,8 @@ def _prepare_and_estimate_pairs(values, prepare, estimate, workers, should_cance
                     prepared[next_estimate].result()
                     prepared.pop(next_estimate - 1)
                     previous, current = ready.pop(next_estimate - 1), ready[next_estimate]
+                    owned[next_estimate - 1] = previous
+                    owned[next_estimate] = current
                     estimates[next_estimate] = pool.submit(
                         run_with_scratch, scratch,
                         staged('registration.estimate', estimate, next_estimate, previous, current),
@@ -1683,8 +1663,13 @@ def _prepare_and_estimate_pairs(values, prepare, estimate, workers, should_cance
             for future in list(prepared.values()) + list(estimates.values()):
                 future.cancel()
             pool.shutdown(wait=True, cancel_futures=True)
+            for item in owned.values():
+                _close_device_item(item)
+            for item in ready.values():
+                _close_device_item(item)
             prepared.clear()
             ready.clear()
+            owned.clear()
             estimates.clear()
     _check_cancel(should_cancel)
     return results, identities
@@ -1796,7 +1781,7 @@ def _align_openfocus_impl(input_source, output_path=None, img_filenames=None, *,
                         max_shift_y_ratio=None, failure_policy='continue',
                         reference_frame=1, rotation=0., magnification=3.,
                         alignment_roi=None, auto_crop=True, interpolation=None,
-                        defer_warps=False, plan_callback=None, dispatch_callback=None):
+                        defer_warps=False, plan_callback=None, dispatch_callback=None, progress_callback=None):
     """Wide detector using the verified search and sampling behavior."""
     from dataclasses import replace
     from core.frame_resolution_cache import ScopedCache, current, within_retention_limit
@@ -1828,7 +1813,7 @@ def _align_openfocus_impl(input_source, output_path=None, img_filenames=None, *,
                     max_shift_y_ratio=max_shift_y_ratio, reference_frame=reference_frame,
                     rotation=rotation, magnification=magnification, alignment_roi=alignment_roi,
                     auto_crop=auto_crop, interpolation=interpolation, should_cancel=should_cancel,
-                    failure_policy=failure_policy,
+                    failure_policy=failure_policy, progress_callback=progress_callback,
                 )
         except RejectedAlignmentFrame as error:
             for transform in error.completed_transforms:
@@ -1965,7 +1950,7 @@ def _align_ecc_impl(
     max_shift_x_ratio=None, max_shift_y_ratio=None,
     max_rotation_deg=None, max_scale_change=None,
     auto_crop=True, interpolation='lanczos', recovery_report=None,
-    iterations=50, epsilon=1e-4,
+    iterations=50, epsilon=1e-4, compute_digest=True,
 ):
     """基于 ECC (增强相关系数) 的高精度图像栈对齐算法"""
     interpolation_flag(interpolation)
@@ -2006,8 +1991,31 @@ def _align_ecc_impl(
     recent_pairs_lock = threading.Lock()
     from core.frame_resolution_cache import within_retention_limit
     large_stack = not within_retention_limit(images)
+    need_identity = defer_warps or plan_callback is not None
+
+    def _gpu_stage1(pixels, target_h, target_w, *, is_rgb=False):
+        """Device-resident ECC pyramid for ``pixels``, or None when it cannot run."""
+        if not (use_gpu and fast_mode and use_pyr_reuse):
+            return None
+        if pixels.dtype not in (np.uint8, np.uint16):
+            return None
+        from core import _ecc_gpu
+        if not _ecc_gpu.gpu_available():
+            return None
+        from core.openfocus_alignment import _is_bgr_rev
+        coeffs = (0.299, 0.587, 0.114) if (is_rgb and pixels.ndim == 3 and pixels.shape[2] >= 3) else None
+        if coeffs is None and pixels.ndim == 3 and pixels.shape[2] >= 3 and _is_bgr_rev(pixels):
+            pixels = pixels[..., ::-1]
+            coeffs = (0.299, 0.587, 0.114)
+        try:
+            return _ecc_gpu.stage1_pyramid(
+                pixels, out_w=int(target_w), out_h=int(target_h), coeffs=coeffs)
+        except Exception:
+            logger.debug('ECC GPU stage1 failed; using the CPU preprocess', exc_info=True)
+            return None
 
     def preprocess(source):
+        from core._alignment_fingerprint import _ecc_prepare_direct_tiff
         from core.openfocus_alignment import _is_bgr_rev
         from core.raw_proxy import decode_raw_luma_proxy
 
@@ -2015,8 +2023,17 @@ def _align_ecc_impl(
             stage_budget.jpeg_inputs.get(id(source)) if stage_budget is not None
             else _plan_jpeg_ecc(source, downscale_width))
         if jpeg is not None:
-            pixels, identity = _decode_jpeg_ecc(source, jpeg, should_cancel)
+            pixels, identity = _decode_jpeg_ecc(
+                source, jpeg, should_cancel, want_identity=need_identity, compute_digest=compute_digest)
             scale = jpeg.scale
+        elif (direct_prep := _ecc_prepare_direct_tiff(
+                source, roi, downscale_width, _gpu_stage1, _ecc_resize_geometry,
+                _registration_gray, should_cancel,
+                need_identity=need_identity, compute_digest=compute_digest)) is not None:
+            kind, payload, scale, identity = direct_prep
+            if kind == 'device':
+                return payload, scale, None, identity
+            pixels = payload
         else:
             raw_proxy = None
             raw_target_w = (downscale_width if roi is None
@@ -2024,7 +2041,9 @@ def _align_ecc_impl(
             if (roi is None or roi[2] > downscale_width) and w_orig > raw_target_w:
                 raw_proxy = decode_raw_luma_proxy(source, raw_target_w, dtype=np.uint16, should_cancel=should_cancel)
             if raw_proxy is not None:
-                _, identity = _resolve_with_identity(source, should_cancel, large_stack=large_stack, need_pixels=False)
+                _, identity = _resolve_with_identity(
+                    source, should_cancel, large_stack=large_stack,
+                    need_pixels=False, want_identity=need_identity, compute_digest=compute_digest)
                 if roi is not None:
                     pixels = _crop_proxy_roi(raw_proxy, roi, w_orig, h_orig)
                     target_h, target_w, scale = _ecc_resize_geometry(roi[2:][::-1], downscale_width)
@@ -2032,10 +2051,14 @@ def _align_ecc_impl(
                     pixels = raw_proxy
                     target_h, target_w, scale = _ecc_resize_geometry(source.shape, downscale_width)
                 if pixels.shape[:2] != (target_h, target_w):
+                    device = _gpu_stage1(pixels, target_h, target_w)
+                    if device is not None:
+                        return device, scale, None, identity
                     pixels = cv2.resize(pixels, (target_w, target_h), interpolation=cv2.INTER_AREA)
             else:
                 pixels, identity = _resolve_with_identity(
                     source, should_cancel, large_stack=large_stack, area_gpu=area_gpu,
+                    want_identity=need_identity, compute_digest=compute_digest,
                 )
                 is_rgb = False
                 if roi is not None:
@@ -2043,6 +2066,9 @@ def _align_ecc_impl(
                     pixels = pixels[ry:ry + rh, rx:rx + rw]
                 target_height, _, scale = _ecc_resize_geometry(pixels.shape, downscale_width)
                 if scale < 1.0:
+                    device = _gpu_stage1(pixels, target_height, downscale_width)
+                    if device is not None:
+                        return device, scale, None, identity
                     resized = (
                         area_gpu.resize(pixels, (downscale_width, target_height))
                         if (area_gpu is not None and target_height > 0
@@ -2061,12 +2087,21 @@ def _align_ecc_impl(
                         pixels = cv2.resize(pixels, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                     del resized
                 pixels = _registration_gray(pixels, is_rgb=is_rgb)
+        device = _gpu_stage1(pixels, pixels.shape[0], pixels.shape[1])
+        if device is not None:
+            return device, scale, None, identity
         pixels = cv2.GaussianBlur(pixels, (5, 5), 0)
         gray = np.divide(pixels, 65535.0 if pixels.dtype == np.uint16 else 255.0, dtype=np.float32)
         del pixels
-        key = (gray.shape, hashlib.blake2b(memoryview(gray), digest_size=16).digest()) if recent_pairs is not None else None
+        if recent_pairs is None:
+            key = None
+        else:
+            key = (gray.shape, hashlib.blake2b(memoryview(gray), digest_size=16).digest())
         return (pyr_builder(gray) if use_pyr_reuse else gray), scale, key, identity
 
+    from core.precision import is_fast as _is_fast
+    fast_mode = _is_fast()
+    warm_warp = [None]
     logger.info("Aligning %d images using ECC (Parallel Optimized)...", len(images))
     max_workers = _worker_count(thread_count)
     source_identities = []
@@ -2074,7 +2109,8 @@ def _align_ecc_impl(
     def _compute_pair_transform(pair):
         idx, prev_gray, curr_gray, scale_factor, previous_key, current_key = pair
         key = previous_key, current_key
-        if recent_pairs is not None:
+        cacheable = recent_pairs is not None and previous_key is not None and current_key is not None
+        if cacheable:
             with recent_pairs_lock:
                 cached = recent_pairs.get(key)
                 if cached is not None:
@@ -2083,8 +2119,37 @@ def _align_ecc_impl(
         cc = warp_matrix = None
         try:
             if use_pyr_reuse:
-                cc, warp_matrix = pyr_solver(prev_gray, curr_gray, max_iter=iterations, eps=epsilon,
-                                             num_threads=max_workers if len(images) == 2 else 1)
+                from fusion_methods._openfocus_gpu_base import GpuError
+                from core._ecc_gpu import DevicePyramid
+                if isinstance(prev_gray, DevicePyramid) and isinstance(curr_gray, DevicePyramid):
+                    from core._ecc_native import _scale_homography
+                    from core._ecc_gpu import find_transform_ecc_homography_device_gpu
+                    warm = warm_warp[0] if (max_workers == 1 and fast_mode) else None
+                    device_init = None
+                    if warm is not None and np.all(np.isfinite(warm)) and abs(warm[2, 2]) > 1e-9:
+                        ch, cw = prev_gray.level_shape(len(prev_gray) - 1)
+                        h0, w0 = prev_gray.shape
+                        device_init = _scale_homography(warm / warm[2, 2], cw / float(w0), ch / float(h0))
+                    try:
+                        cc, warp_matrix = find_transform_ecc_homography_device_gpu(
+                            prev_gray, curr_gray, max_iter=iterations, eps=epsilon,
+                            W_coarsest_init=device_init)
+                    except GpuError:
+                        cc = warp_matrix = None
+                    if cc is None or warp_matrix is None:
+                        cc, warp_matrix = pyr_solver(
+                            prev_gray.host_levels(),
+                            curr_gray.host_levels(),
+                            max_iter=iterations, eps=epsilon,
+                            num_threads=max_workers if len(images) == 2 else 1,
+                            fast=fast_mode, use_gpu=use_gpu, w_init=warm)
+                else:
+                    cc, warp_matrix = pyr_solver(
+                        prev_gray.host_levels() if isinstance(prev_gray, DevicePyramid) else prev_gray,
+                        curr_gray.host_levels() if isinstance(curr_gray, DevicePyramid) else curr_gray,
+                        max_iter=iterations, eps=epsilon, num_threads=max_workers if len(images) == 2 else 1,
+                        fast=fast_mode, use_gpu=use_gpu,
+                        w_init=warm_warp[0] if (max_workers == 1 and use_gpu and fast_mode) else None)
             elif ecc_native is not None:
                 cc, warp_matrix = ecc_native(prev_gray, curr_gray, max_iter=iterations, eps=epsilon)
             if cc is None or warp_matrix is None:
@@ -2099,6 +2164,8 @@ def _align_ecc_impl(
                 if failure_policy == 'fail':
                     raise RejectedAlignmentFrame('ECC', idx, 'ECC failed to converge')
                 return None, None
+            if max_workers == 1 and use_gpu and fast_mode and warp_matrix is not None:
+                warm_warp[0] = np.array(warp_matrix, dtype=np.float64, copy=True)
             warp_matrix[0, 2] /= scale_factor
             warp_matrix[1, 2] /= scale_factor
             warp_matrix[2, 0] *= scale_factor
@@ -2113,7 +2180,7 @@ def _align_ecc_impl(
                 raise RejectedAlignmentFrame('ECC', idx, 'ECC failed to converge') from exc
             return None, None
         result = warp_matrix, cc
-        if recent_pairs is not None and cc is not None and np.isfinite(cc):
+        if cacheable and cc is not None and np.isfinite(cc):
             with recent_pairs_lock:
                 recent_pairs[key] = result
                 recent_pairs.move_to_end(key)
@@ -2140,25 +2207,32 @@ def _align_ecc_impl(
                 _check_cancel(should_cancel)
                 return res
 
+            from core._alignment_fingerprint import _close_device_item
             pair_transforms = []
             prev_data, scale_factor, prev_key, identity = _prepare_seq(images[0])
             source_identities.append(identity)
-            for idx, image in enumerate(images[1:], 1):
-                curr_data, _, curr_key, identity = _prepare_seq(image)
-                source_identities.append(identity)
-                pair = (idx, prev_data, curr_data, scale_factor, prev_key, curr_key)
-                _check_cancel(should_cancel)
-                if profile.enabled:
-                    with profile.stage('registration.estimate'):
-                        transform = _compute_pair_transform(pair)
-                else:
-                    transform = _compute_pair_transform(pair)
-                _check_cancel(should_cancel)
-                pair_transforms.append(transform)
-                if progress_callback is not None:
-                    progress_callback(len(pair_transforms), len(images) - 1)
+            curr_data = None
+            try:
+                for idx, image in enumerate(images[1:], 1):
+                    curr_data, _, curr_key, identity = _prepare_seq(image)
+                    source_identities.append(identity)
+                    pair = (idx, prev_data, curr_data, scale_factor, prev_key, curr_key)
                     _check_cancel(should_cancel)
-                prev_data, prev_key = curr_data, curr_key
+                    if profile.enabled:
+                        with profile.stage('registration.estimate'):
+                            transform = _compute_pair_transform(pair)
+                    else:
+                        transform = _compute_pair_transform(pair)
+                    _check_cancel(should_cancel)
+                    pair_transforms.append(transform)
+                    if progress_callback is not None:
+                        progress_callback(len(pair_transforms), len(images) - 1)
+                        _check_cancel(should_cancel)
+                    _close_device_item(prev_data)
+                    prev_data, prev_key, curr_data = curr_data, curr_key, None
+            finally:
+                _close_device_item(prev_data)
+                _close_device_item(curr_data)
         else:
             scale_of = []
             ecc_workers = _cap_raw_workers(images, max_workers, downscale_width, roi, is_luma=True)
@@ -2367,12 +2441,12 @@ class ImageRegistration:
 
     _UNSET_STAGE_ROI = object()
 
-    def __init__(self, method='homography', downscale_width=1024,
+    def __init__(self, method='homography', downscale_width=None,
                  max_shift_ratio=None, brightness_reference='first',
                  use_gpu=False, parameters=None, *, defer_warps=False, accelerate_ecc=True,
                  alignment_roi=None, max_shift_x_ratio=None, max_shift_y_ratio=None,
                  max_rotation_deg=None, max_scale_change=None, auto_crop=None,
-                 interpolation=None, recover_ecc=False):
+                 interpolation=None, recover_ecc=False, compute_digest=True):
         from core.algorithms import alignment_steps, registration_parameter_specs, resolve_registration_parameters
 
         self.method = method
@@ -2425,11 +2499,13 @@ class ImageRegistration:
             self.auto_crop = bool(self.parameters['auto_crop'])
         if self.openfocus_interpolation is not None:
             interpolation_flag(self.openfocus_interpolation)
+        self._downscale_width_explicit = downscale_width is not None
         self.downscale_width = int(downscale_width) if downscale_width is not None else 1024
         self.brightness_reference = brightness_reference if brightness_reference in ('first', 'last') else 'first'
         self.use_gpu = bool(use_gpu)
         self.accelerate_ecc = bool(accelerate_ecc)
         self.defer_warps = bool(defer_warps)
+        self.compute_digest = bool(compute_digest)
         self.ecc_recovery_report = [] if recover_ecc else None
         self.alignment_plan = None
         self._perspective_stages = []
@@ -2446,7 +2522,7 @@ class ImageRegistration:
 
     def process(self, input_source: Union[str, List[np.ndarray]],
                 output_path: Optional[str] = None, thread_count: int = 4,
-                should_cancel=None, resource_preference="balanced",
+                should_cancel=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT,
                 progress_callback=None) -> List[np.ndarray]:
         """执行图像配准"""
         from core.algorithms import get_registration, resolve_runner
@@ -2472,7 +2548,7 @@ class ImageRegistration:
                     sources = tuple(sources)
                 return resolve_runner(get_registration('openfocus').runner)(
                     self, sources, thread_count=thread_count, should_cancel=should_cancel,
-                    output_path=output_path, **self.parameters,
+                    output_path=output_path, progress_callback=progress_callback, **self.parameters,
                 )
 
             filenames = None
@@ -2640,10 +2716,15 @@ class ImageRegistration:
                      auto_crop=True, interpolation='lanczos', iterations=50,
                      epsilon=1e-4) -> List[np.ndarray]:
         roi = self.alignment_roi if self._active_stage_roi is self._UNSET_STAGE_ROI else self._active_stage_roi
+        from core.precision import FAST, precision_mode
+        # fast mode narrows only the DEFAULT working width; an explicit request
+        # from the caller is always honored, and bit-exact keeps legacy widths.
+        ecc_width = (800 if (precision_mode() == FAST and not self._downscale_width_explicit
+                             and self.downscale_width > 800) else self.downscale_width)
         try:
             with _serial_ecc_native_threads() if stage_budget is not None else nullcontext():
                 return _align_ecc_impl(
-                    input_source, output_path, downscale_width=self.downscale_width,
+                    input_source, output_path, downscale_width=ecc_width,
                     thread_count=thread_count, should_cancel=should_cancel, use_gpu=self.use_gpu,
                     failure_policy=failure_policy, defer_warps=self.defer_warps,
                     plan_callback=self._perspective_stages.append, accelerate_ecc=self.accelerate_ecc,
@@ -2653,6 +2734,7 @@ class ImageRegistration:
                     max_rotation_deg=max_rotation_deg, max_scale_change=max_scale_change,
                     auto_crop=auto_crop, interpolation=interpolation,
                     recovery_report=self.ecc_recovery_report, iterations=iterations, epsilon=epsilon,
+                    compute_digest=self.compute_digest,
                 )
         except RejectedAlignmentFrame as error:
             _report_alignment(error.frame_index, 'ecc', 'failed', reason=error.reason,
@@ -2679,31 +2761,3 @@ def register_images(input_source: Union[str, List[np.ndarray]],
                     output_path: Optional[str] = None) -> List[np.ndarray]:
     """便捷函数:一次性完成图像配准"""
     return ImageRegistration(method=method).process(input_source, output_path=output_path)
-
-
-def main():
-    """Command line interface"""
-    from core.algorithms import registration_algorithms
-    parser = argparse.ArgumentParser(description='Image Stack Registration Tool')
-    parser.add_argument('--input_path', default='./coral_best_zoom', help='Input image directory path')
-    parser.add_argument('--output', default=r'E:\FinishedProjects\XuChuang\regi_test', help='Output directory path')
-    parser.add_argument('--mode', default='homography',
-                        choices=[spec.id for spec in registration_algorithms()],
-                        help='Registered alignment method')
-    args = parser.parse_args()
-    start_time = time.time()
-    try:
-        print(f"\n=== {args.mode.upper()} Alignment ===")
-        output_dir = os.path.join(args.output, f'{args.mode}_result')
-        processed_images = ImageRegistration(method=args.mode).process(args.input_path, output_dir)
-        print(f"Alignment completed. Results saved to: {output_dir}")
-        print(f"Processed {len(processed_images)} images")
-        print(f"\nTotal processing time: {time.time() - start_time:.2f} seconds")
-    except Exception as e:
-        print(f"Error: {e}")
-        return 1
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(main())

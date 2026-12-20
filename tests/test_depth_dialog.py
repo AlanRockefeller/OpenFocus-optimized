@@ -266,7 +266,7 @@ def test_depth_open_and_switch_require_explicit_compute(depth_dialog, qapp, monk
             _select(dialog.method_combo, selected)
             from core.algorithms import get_fusion
             assert set(dialog.fusion_parameter_panel.editors) == {
-                spec.key for spec in get_fusion(selected).depth.parameters}
+                spec.key for spec in get_fusion(selected).depth.parameters if spec.key != "feather"}
             item = dialog.method_combo.model().item(dialog.method_combo.currentIndex())
             if item.isEnabled():
                 _idle_actions(dialog)
@@ -380,10 +380,10 @@ def test_openfocus_depth_smoothing_edit_changes_measurement(
     frames = _openfocus_transition_frames()
     # Compile both the guided filter and the estimator's row kernels before
     # the first click starts the bounded wait for the Qt worker to publish.
-    compute_focus_index(frames, method, {control: 0}, thread_count=1)
+    compute_focus_index(frames, method, {control: 1}, thread_count=1)
     dialog, _ = depth_dialog(method, frames)
     editor = dialog.fusion_parameter_panel.editors[control]
-    editor.setValue(0)
+    editor.setValue(1)
     _click_and_finish(qapp, dialog)
     unsmoothed = dialog._index01.copy()
     editor.setValue(8)
@@ -1902,11 +1902,17 @@ def test_depth_calibration_migrates_matching_legacy_stack(depth_dialog, tmp_path
 def test_unavailable_depth_methods_are_disabled_with_a_reason(
         depth_dialog, monkeypatch):
     """Unavailable backends are disabled and the default stays runnable."""
+    from dataclasses import replace
+    import core.algorithms as algorithms
     import core.multi_focus_fusion as mff
     import ui.algorithm_combo as algorithm_combo
     from PyQt6.QtCore import Qt
     from locales import trans
 
+    monkeypatch.setitem(
+        algorithms._FUSION, 'dtcwt',
+        replace(algorithms.get_fusion('dtcwt'), optional_packages=('dtcwt',)),
+    )
     monkeypatch.setattr(mff, "is_ai_fusion_available", lambda: False)
     monkeypatch.setattr(algorithm_combo, '_package_available', lambda _name: False)
     dialog, _ = depth_dialog(method="guided_filter")

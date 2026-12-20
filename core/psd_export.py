@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
 import os
+import re
 import struct
 import tempfile
 from typing import Callable, Iterable, Optional, Sequence, Tuple
@@ -13,7 +14,7 @@ import cv2
 import numpy as np
 
 from utils.file_modes import apply_destination_mode
-from utils.image_utils import to_display_uint8
+from utils.image_utils import _serialize_export_exif, export_exif, to_display_uint8
 from utils.layered_tiff import protect_sources, source_paths
 
 try:
@@ -28,6 +29,8 @@ PSD_MAX_DIMENSION, PSB_MAX_DIMENSION = 30000, 300000
 PSD_COLOR_MODE_RGB = 3
 PSD_COMPRESSION_RAW, PSD_COMPRESSION_RLE = 0, 1
 PSD_RESOURCE_ICC_PROFILE = 0x040F
+PSD_RESOURCE_EXIF = 1058
+PSD_RESOURCE_XMP = 1060
 _PSD_V1_MAX_U32, _DEFAULT_MASK_MAX_EDGE, _RLE_STRIP_ROWS = 0xFFFFFFFF, 1600, 256
 CHANNEL_USER_MASK, CHANNEL_ALPHA, CHANNEL_RED, CHANNEL_GREEN, CHANNEL_BLUE = -2, -1, 0, 1, 2
 LAYER_FLAG_VISIBLE, LAYER_FLAG_HIDDEN = 0x00, 0x02
@@ -106,7 +109,13 @@ def packbits_encode(data: bytes | bytearray | memoryview | np.ndarray) -> bytes:
     return _IMAGECODECS_PACKBITS_ENCODE(mv) if _IMAGECODECS_PACKBITS_ENCODE is not None else _packbits_encode_numpy(mv)
 
 def packbits_decode(data: bytes | bytearray | memoryview, expected_length: Optional[int] = None) -> bytes:
-    """Decode a PackBits RLE scanline (independent pure-Python decoder for verification)."""
+    """Decode a PackBits RLE scanline (native C++17 when available, pure Python fallback)."""
+    if expected_length is not None and expected_length >= 0:
+        from core._native import load_native
+        if (native_pb := getattr(load_native(), "of_io_packbits_decode", None)) is not None:
+            dst = np.empty(int(expected_length), dtype=np.uint8)
+            got = int(native_pb(np.frombuffer(data, dtype=np.uint8), dst))
+            return dst[:got].tobytes()
     buf, n, out, i = memoryview(data), len(data), bytearray(), 0
     while i < n:
         header = buf[i]
@@ -133,19 +142,21 @@ def _encode_rle_strip(strip: np.ndarray, cancelled=None, *, count_dtype: str = "
     return counts.tobytes(), b"".join(chunks)
 
 def _encode_rle_plane(plane: np.ndarray, *, executor: Optional[ThreadPoolExecutor] = None,
-                      cancelled=None, count_dtype: str = ">u2") -> Tuple[bytes, bytes]:
+                      cancelled=None, count_dtype: str = ">u2") -> Tuple[bytes, Tuple[bytes, ...]]:
+    """Encode one plane as RLE counts plus the ordered packed strips (never joined into one blob)."""
     arr = np.ascontiguousarray(plane, dtype=np.uint8)
     if (height := arr.shape[0]) == 0:
-        return b"", b""
+        return b"", ()
     if executor is None or height < _RLE_STRIP_ROWS * 2:
-        return _encode_rle_strip(arr, cancelled=cancelled, count_dtype=count_dtype)
+        counts, packed = _encode_rle_strip(arr, cancelled=cancelled, count_dtype=count_dtype)
+        return counts, (packed,)
     futures = [executor.submit(_encode_rle_strip, arr[y:y + _RLE_STRIP_ROWS], cancelled, count_dtype=count_dtype)
                for y in range(0, height, _RLE_STRIP_ROWS)]
     parts = []
     for fut in futures:
         _check_cancelled(cancelled)
         parts.append(fut.result())
-    return b"".join(c for c, _ in parts), b"".join(p for _, p in parts)
+    return b"".join(c for c, _ in parts), tuple(p for _, p in parts)
 
 def _to_color_uint8(image: np.ndarray, *, rgb: bool) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     disp = to_display_uint8(np.asarray(image))
@@ -335,24 +346,144 @@ def _unicode_layer_name_block(name: str) -> bytes:
     payload = struct.pack(">I", len(utf16) // 2) + utf16
     return b"8BIMluni" + struct.pack(">I", len(payload) + ((-len(payload)) % 4)) + payload + b"\x00" * ((-len(payload)) % 4)
 
-def _build_image_resources(icc_profile: bytes) -> bytes:
-    if not icc_profile:
+def _image_resource_block(resource_id: int, data: bytes) -> bytes:
+    return (b"8BIM" + struct.pack(">H2sI", resource_id, b"\x00\x00", len(data))
+            + data + (b"\x00" if len(data) % 2 else b""))
+
+
+def _xmp_datetime(value) -> str:
+    if not value:
+        return ""
+    from datetime import datetime
+
+    try:
+        return datetime.strptime(str(value).strip(), "%Y:%m:%d %H:%M:%S").isoformat()
+    except ValueError:
+        return ""
+
+
+def _xmp_rational(value) -> str:
+    if value is None:
+        return ""
+    from fractions import Fraction
+
+    try:
+        if isinstance(value, tuple) and len(value) == 2:
+            fraction = Fraction(int(value[0]), int(value[1]))
+        else:
+            fraction = Fraction(value)
+    except (OverflowError, TypeError, ValueError, ZeroDivisionError):
+        return ""
+    return f"{fraction.numerator}/{fraction.denominator}"
+
+
+def _xmp_gps(values, ref) -> str:
+    try:
+        degrees, minutes, seconds = (float(v) for v in values)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if ref not in ("N", "S", "E", "W") or not (0 <= degrees <= 180 and 0 <= minutes < 60 and 0 <= seconds < 60):
+        return ""
+    decimal_minutes = f"{minutes + seconds / 60:.10f}".rstrip("0").rstrip(".")
+    return f"{int(degrees)},{decimal_minutes}{ref}"
+
+
+def _build_xmp_packet(meta) -> bytes:
+    """XMP packet mirroring the sanitized EXIF subset carried by PSD exports."""
+    from xml.etree.ElementTree import Element, SubElement, tostring
+
+    exif_ifd = meta.get(0x8769, {})
+    gps_ifd = meta.get(0x8825, {})
+    description = Element("rdf:Description")
+
+    def text(value):
+        if value is None:
+            return ""
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", str(value))
+
+    def add(name, value):
+        if clean := text(value):
+            description.set(name, clean)
+
+    def add_array(name, container, values):
+        items = [clean for value in values if (clean := text(value))]
+        if items:
+            array = SubElement(SubElement(description, name), f"rdf:{container}")
+            attributes = {"xml:lang": "x-default"} if container == "Alt" else {}
+            for item in items:
+                SubElement(array, "rdf:li", attributes).text = item
+
+    add("tiff:Make", meta.get(271))
+    add("tiff:Model", meta.get(272))
+    add("xmp:ModifyDate", _xmp_datetime(meta.get(306)))
+    add_array("dc:creator", "Seq", (meta.get(315),))
+    add_array("dc:description", "Alt", (meta.get(270),))
+    add_array("dc:rights", "Alt", (meta.get(33432),))
+    add("exif:ExposureProgram", exif_ifd.get(34850))
+    add("exif:ExposureTime", _xmp_rational(exif_ifd.get(33434)))
+    add("exif:FNumber", _xmp_rational(exif_ifd.get(33437)))
+    iso = exif_ifd.get(34855)
+    add_array("exif:ISOSpeedRatings", "Seq", iso if isinstance(iso, tuple) else (iso,))
+    add("exif:DateTimeOriginal", _xmp_datetime(exif_ifd.get(36867)))
+    digitized = _xmp_datetime(exif_ifd.get(36868))
+    add("exif:DateTimeDigitized", digitized)
+    add("xmp:CreateDate", digitized)
+    add("exif:FocalLength", _xmp_rational(exif_ifd.get(37386)))
+    add("exifEX:LensModel", exif_ifd.get(42036))
+    add("exif:FocalLengthIn35mmFilm", exif_ifd.get(41989))
+    if 2 in gps_ifd and 1 in gps_ifd:
+        add("exif:GPSLatitude", _xmp_gps(gps_ifd[2], gps_ifd[1]))
+    if 4 in gps_ifd and 3 in gps_ifd:
+        add("exif:GPSLongitude", _xmp_gps(gps_ifd[4], gps_ifd[3]))
+    if altitude := _xmp_rational(gps_ifd.get(6)):
+        add("exif:GPSAltitude", altitude)
+        reference = gps_ifd.get(5)
+        if isinstance(reference, bytes) and len(reference) == 1:
+            reference = reference[0]
+        if reference in (0, 1):
+            add("exif:GPSAltitudeRef", reference)
+    if not (description.attrib or len(description)):
         return b""
-    return (b"8BIM" + struct.pack(">H2sI", PSD_RESOURCE_ICC_PROFILE, b"\x00\x00", len(icc_profile))
-            + icc_profile + (b"\x00" if len(icc_profile) % 2 else b""))
+    description.set("rdf:about", "")
+    root = Element("x:xmpmeta", {"xmlns:x": "adobe:ns:meta/"})
+    rdf = SubElement(root, "rdf:RDF", {
+        "xmlns:rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+        "xmlns:tiff": "http://ns.adobe.com/tiff/1.0/",
+        "xmlns:exif": "http://ns.adobe.com/exif/1.0/",
+        "xmlns:exifEX": "http://cipa.jp/exif/1.0/",
+        "xmlns:dc": "http://purl.org/dc/elements/1.1/",
+        "xmlns:xmp": "http://ns.adobe.com/xap/1.0/",
+    })
+    rdf.append(description)
+    return (b'<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            + tostring(root, encoding="utf-8") + b'<?xpacket end="w"?>')
+
+
+def _build_image_resources(icc_profile: bytes, exif: bytes = b"") -> bytes:
+    blocks = []
+    if icc_profile:
+        blocks.append(_image_resource_block(PSD_RESOURCE_ICC_PROFILE, icc_profile))
+    meta = export_exif(exif) if exif else None
+    if encoded_exif := _serialize_export_exif(meta):
+        blocks.append(_image_resource_block(PSD_RESOURCE_EXIF, encoded_exif[6:]))
+        packet = _build_xmp_packet(meta)
+        if packet:
+            blocks.append(_image_resource_block(PSD_RESOURCE_XMP, packet))
+    return b"".join(blocks)
 
 def _finish_section(stream, start_pos: int, large_format: bool) -> Tuple[int, int]:
     end_pos = stream.tell()
     if (end_pos - start_pos) % 2:
         stream.write(b"\x00")
         end_pos += 1
-    if not large_format and (length := end_pos - start_pos) > _PSD_V1_MAX_U32:
+    length = end_pos - start_pos
+    if not large_format and length > _PSD_V1_MAX_U32:
         raise ValueError("Layered PSD v1 exceeds 4 GiB limit; please save with the .psb extension")
-    return end_pos - start_pos, end_pos
+    return length, end_pos
 
 def _write_psd_stream(
     stream, comp_rgb: np.ndarray, comp_alpha: Optional[np.ndarray],
-    layer_metas: Sequence[_StreamingLayerMeta], *, icc_profile: bytes = b"",
+    layer_metas: Sequence[_StreamingLayerMeta], *, icc_profile: bytes = b"", exif: bytes = b"",
     cancelled=None, progress: Optional[ProgressCallback] = None,
     progress_offset: int = 0, progress_total: Optional[int] = None, large_format: bool = False,
 ) -> None:
@@ -369,7 +500,7 @@ def _write_psd_stream(
         ((">Q", 8) if large_format else (">I", 4)), ((">u4", 4) if large_format else (">u2", 2)))
     n_layers = len(layer_metas)
     total_steps = progress_total if progress_total is not None else (progress_offset + n_layers + 1)
-    resources = _build_image_resources(icc_profile or b"")
+    resources = _build_image_resources(icc_profile or b"", exif or b"")
     stream.write(struct.pack(">4sH6sHIIHHII", PSD_SIGNATURE, version, b"\x00" * 6,
                              4 if comp_alpha is not None else 3, height, width, 8, PSD_COLOR_MODE_RGB,
                              0, len(resources)) + resources)
@@ -409,13 +540,16 @@ def _write_psd_stream(
             layer_ch_lens: list[int] = []
             for plane in planes:
                 _check_cancelled(cancelled)
-                counts, packed = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
-                ch_len = 2 + len(counts) + len(packed)
+                counts, strips = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
+                ch_len = 2 + len(counts) + sum(map(len, strips))
                 if not large_format and ch_len > _PSD_V1_MAX_U32:
                     raise ValueError("Layered PSD v1 exceeds 4 GiB limit; please save with the .psb extension")
-                stream.write(rle_header + counts + packed)
+                stream.write(rle_header)
+                stream.write(counts)
+                for strip in strips:
+                    stream.write(strip)
                 layer_ch_lens.append(ch_len)
-                del counts, packed
+                del counts, strips
             encoded_lengths.append(layer_ch_lens)
             del planes
         layer_info_len, _ = _finish_section(stream, layer_info_start, large_format)
@@ -438,16 +572,17 @@ def _write_psd_stream(
         all_comp_counts = bytearray()
         for plane in comp_planes:
             _check_cancelled(cancelled)
-            counts, packed = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
+            counts, strips = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
             all_comp_counts.extend(counts)
-            stream.write(packed)
-            del counts, packed
+            for strip in strips:
+                stream.write(strip)
+            del counts, strips
         comp_end = stream.tell()
         stream.seek(comp_counts_pos)
         stream.write(all_comp_counts)
         stream.seek(comp_end)
 
-def write_psd_bytes(composite: np.ndarray, layers: Sequence[PsdLayerSpec], *, icc_profile: bytes = b"",
+def write_psd_bytes(composite: np.ndarray, layers: Sequence[PsdLayerSpec], *, icc_profile: bytes = b"", exif: bytes = b"",
                     cancelled=None, progress: Optional[ProgressCallback] = None) -> bytes:
     """Serialize an Adobe PSD v1 document into bytes."""
     _check_cancelled(cancelled)
@@ -463,7 +598,7 @@ def write_psd_bytes(composite: np.ndarray, layers: Sequence[PsdLayerSpec], *, ic
         provide_planes=lambda s=spec: _rgb_planes(s.rgb, s.alpha, s.user_mask),
     ) for spec in layers]
     buf = io.BytesIO()
-    _write_psd_stream(buf, comp_rgb, comp_alpha, metas, icc_profile=icc_profile or b"",
+    _write_psd_stream(buf, comp_rgb, comp_alpha, metas, icc_profile=icc_profile or b"", exif=exif or b"",
                       cancelled=cancelled, progress=progress)
     return buf.getvalue()
 
@@ -513,6 +648,7 @@ def export_layered_psd(
     source_indices: Optional[np.ndarray] = None, icc_profile: bytes = b"", feather_sigma: float = 2.0,
     mask_mode: str = "layer_mask", cancelled=None, progress: Optional[ProgressCallback] = None,
     protected_sources: Iterable[str] = (), prepare_result: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    exif: bytes = b"",
 ) -> str:
     """Write a layered Adobe PSD v1 / PSB v2 file atomically via low-RAM disk streaming."""
     destination = os.path.abspath(os.fspath(path))
@@ -593,6 +729,7 @@ def export_layered_psd(
                                          dir=parent_dir, delete=False, buffering=1024 * 1024) as stream:
             temporary = stream.name
             _write_psd_stream(stream, res_rgb, res_alpha, streaming_metas, icc_profile=icc_profile or b"",
+                              exif=exif or b"",
                               cancelled=cancelled, progress=progress, progress_offset=mask_steps,
                               progress_total=total_steps, large_format=large_format)
             stream.flush()
