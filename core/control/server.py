@@ -322,19 +322,21 @@ class ControlServer(QObject):
                 if not stat.S_ISSOCK(info.st_mode):
                     raise RuntimeError(f"Socket path changed during bind: {path}")
                 self._unix_endpoint = (path, info.st_dev, info.st_ino)
-                os.chmod(path, 0o700, follow_symlinks=False)
+                os.chmod(path, 0o700, **({"follow_symlinks": False} if os.chmod in getattr(os, "supports_follow_symlinks", (os.chmod,)) else {}))
                 listener.listen(50)
             if not self._server.listen(listener.fileno()):
                 raise RuntimeError(self._server.errorString())
             listener.detach()
-        except (OSError, ValueError, RuntimeError) as error:
+        except BaseException as error:
             self._cleanup_unix_endpoint()
             if listener is not None:
                 listener.close()
             if self._unix_stage is not None:
                 self._unix_stage.cleanup()
                 self._unix_stage = None
-            raise RuntimeError(f"Could not listen on {self.socket_name}: {error}") from error
+            if isinstance(error, (OSError, ValueError, RuntimeError)):
+                raise RuntimeError(f"Could not listen on {self.socket_name}: {error}") from error
+            raise
 
     def _cleanup_unix_endpoint(self):
         if self._unix_endpoint is None:
@@ -684,9 +686,6 @@ class ControlServer(QObject):
                                    f"Known commands: {', '.join(_COMMANDS)}")
             if getattr(self.window, '_shutting_down', False) and command not in self._READONLY_ON_QUIT:
                 raise ControlError('busy', trans.t('msg_quit_stopping'))
-            access = getattr(self.window, '_desktop_access', None)
-            if command != 'ping' and access is not None and not access.workspace_available():
-                raise ControlError('account_required', access.sign_in_message())
             from utils.file_dialogs import control_picker_context
             record_telemetry = command in _TELEMETRY_ACTIONS
             with control_picker_context():

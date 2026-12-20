@@ -29,32 +29,31 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame already finds it ground-level, instead of switching to the far frame.
   On a 6-frame grass stack the far frame had put the subject just under the
   90 % limit and darkened the gaps between the blades.
-- Camera RAW renders aligned with ECC develop each frame from the sensor data
-  that alignment already decoded instead of decoding the file again, while
-  memory allows. Fusion first gives back whatever memory its own plan needs.
-  On a 110-frame 20-megapixel ORF stack, method C took 182 s instead of 286 s
-  and method B 247 s instead of 278 s, with identical output.
 
 ### Fixed
-- Cancelling sign-in from a prompt shown while OpenFocus is still starting
-  now quits. The window closed, but the process kept running with no window
-  until it was killed.
 - OpenFocus no longer fails to start when its saved alignment settings hold
   the single shift limit used before it was split into horizontal and
   vertical limits. The saved limit now restores both.
-- With automatic threads, the default, methods A and C decode upcoming camera
-  RAW frames ahead again instead of one frame at a time.
 - Auto background no longer stops with "partition array is read-only" under
   NumPy 1.x when only a small background area is left for brightness matching
   and the aligned frames are read-only memory maps.
-- OpenFocus B depth from RAW proxies decodes the exposure reference frame the
-  same way as the exposure-matched frames. On a 110-frame ORF stack the
-  reference proxy read 22 % brighter and twice as noisy, so it won a third of
-  the depth map, mostly plain background.
 
 ## [2.2.1] - 2026-12-20
 
 ### Added
+- Anonymous-first launch: the full desktop workspace opens without requiring an
+  account; sign-in is optional and only unlocks account and community features,
+  paired with a privacy-preserving anonymous `install_seed` startup heartbeat.
+- Holding Space over the Wipe view, Retouch Global Tones wipe, and Live Preview
+  split compare shows the side the pointer is not over across the whole view,
+  so A and B flip in place at the same zoom and pan; releasing returns to the
+  split.
+- Zero-GIL C++17 disk-streaming TIFF ring for uncompressed, multi-strip, and
+  PackBits RGB TIFFs with mid-stack cancellation, live per-frame progress,
+  memory admission, AVX2 Weber kernels for OpenFocus A, and native
+  `of_b_active_row_spans` for OpenFocus B (56 × 6.8K 16-bit RGB TIFF stacks
+  finish in ~12.8 s / 2.07 GiB for OpenFocus C and ~14.0 s / 2.25 GiB for
+  OpenFocus A).
 - Added cross-platform native title-bar dark/light synchronization across all
   windows and dialogs on Windows (DWM) and macOS (`NSWindow` appearance).
 - Added a quick Command Finder (`Ctrl+K` / `⌘K`) pill to the left of a compact
@@ -72,15 +71,35 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `hardcoded_algorithm_ids` / `hardcoded_ui_hex` / `lock_serialized_decode`).
 
 ### Changed
+- Camera RAW renders aligned with ECC reuse unpacked sensor data across
+  alignment and fusion (including Bayer RGB proxies) while memory allows,
+  handing memory back whenever the fusion plan needs it. On a 110-frame
+  20-megapixel ORF stack, method C took 182 s instead of 286 s and method B
+  247 s instead of 278 s, with identical output.
+- Leaner installers and faster startup/exit: reduced the raw Windows bundle by
+  ~30 MB by dropping unused `onnxruntime.dll`, unused `imagecodecs` extensions,
+  and `imageio` and stripping native binaries; cut idle exit latency 7.8×
+  (`425 ms → 54 ms`) and CLI `--help` 3.2× (`956 ms → 300 ms`).
 - Removed `scipy` (~108 MiB unpacked in desktop bundles), `dtcwt==0.14.0`, and
-  `six` from runtime dependencies and installers, and retired all residual
-  Numba / `llvmlite` runtime imports and dead JIT paths (-1,100+ lines) so the
+  `six` from runtime dependencies and installers, retired all residual Numba /
+  `llvmlite` runtime imports and dead JIT paths (-1,100+ lines), and excluded
+  additional unused dev/stdlib/NumPy/Qt6 modules from desktop bundles so the
   entire runtime uses precompiled C++17 kernels plus clean NumPy fallbacks.
+- Unified default execution precision (`fast`) across GUI, CLI, batch,
+  watch-folder, and Python API workflows and removed the user-facing
+  `--precision` split so full-speed streaming alignment and GPU acceleration
+  run automatically without extra flags.
+- Preserved deferred warps and reused solved alignment plans when single-pass
+  streaming falls back on GPU exhaustion, and pipelined half-resolution
+  OpenFocus B depth estimation (`3.4×–24×` faster with `12×–16×` lower peak
+  RAM on 8K × 100-frame stacks).
 - Deferred eager CLI, GUI panel, and locale catalog imports (`core/cli.py`,
   `main.py`, `locales/__init__.py`) for ~14% faster `main` cold-start.
 - Centralized `RESOURCE_PREFERENCE_DEFAULT = "maximum"` so desktop, CLI, batch,
   and watch-folder workflows run at full speed out of the box, and synced all 12
-  user manuals and performance docs.
+  locale catalogs (account copy, missing timing/depth measurement keys, obsolete
+  glass keys removed), context help, and all 12 user manuals (built-in 2D DTCWT
+  note and Space-hold Wipe peek).
 - Accelerated default pipeline and I/O across the stack: reused OpenFocus B tile
   activity, switched OpenFocus A soft blending to single-pass float64 online
   log-sum-exp (~38% lower 8K peak RAM), avoided full-size copies of cropped
@@ -100,6 +119,35 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   update to 2.2.1 with a smaller download.
 
 ### Fixed
+- Cross-platform reliability and UX fixes: AVX2 ECC tail `maskload`, GFG/GFF GPU
+  macro-strip buffer sizing and readback/zero-weight fallback, OpenCL ECC
+  power-of-two reduction and `cl_khr_fp64` guard, MinGW TLS heap-corruption
+  elimination (including `cpp/fused_saliency_simd.cpp`), MSVC/Clang-CL
+  floating-point contraction parity across scalar and NEON kernels, Retouch
+  depth-map and source worker shutdown draining, Linux control socket `chmod`,
+  export cancellation UX, Watch Folder reference index isolation, Live Preview
+  Space-hold peek focus, Command Finder enabled-first selection, and consistent
+  theme tokens.
+- Closing the window from a dialog shown while OpenFocus is still starting now
+  quits cleanly instead of leaving a windowless process running.
+- With automatic threads, the default, methods A and C decode upcoming camera
+  RAW frames ahead again instead of one frame at a time.
+- OpenFocus B depth from RAW proxies decodes the exposure reference frame the
+  same way as the exposure-matched frames. On a 110-frame ORF stack the
+  reference proxy read 22 % brighter and twice as noisy, so it won a third of
+  the depth map, mostly plain background.
+- Fixed OpenFocus C (`openfocus_c`) bright halos along high-contrast dark edges
+  and shadow/bokeh color shifts by guiding coarse pyramid levels (`1..L-1`) and
+  the coarsest level from Level 0's IIR-smoothed focus weights via 2×2 max
+  pooling, restoring frame-order invariance, bit-exact CPU/GPU parity, and
+  faster CPU/OpenCL pyramid fusion.
+- Fixed seven reliability and diagnostic issues across startup, low-memory
+  systems, macOS exports, batch/alignment, and linear RAW stacks: startup probe
+  initialization races, desktop RAM reserve capping on 8 GB machines, sparse AI
+  preview `ResourceLimitError` fallback, macOS exFAT/SMB `rename_noreplace`
+  export fallback, mismatched-size alignment frame identity reporting, empty
+  batch folder auto-report suppression, and actionable non-PII mismatch
+  diagnostics for linear RAW stacks.
 - Fixed duplicate "update ready" status bar messages after background update
   downloads completed.
 - Fixed Onboarding Tour step 4 failing to spotlight the Compare toggle button

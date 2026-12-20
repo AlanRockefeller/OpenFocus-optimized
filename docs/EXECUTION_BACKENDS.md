@@ -7,11 +7,19 @@ decision tree, and invariants for contributors and AI agents.
 
 | Family ID | Target Algorithms | Core Modules | Device / Fallback Rule |
 |---|---|---|---|
-| `classical_cpu` | OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT | `core/_native.py`, `fusion_methods/_openfocus_execution.py`, `fusion_methods/openfocus_a.py`, `fusion_methods/openfocus_bc.py`, `fusion_methods/openfocus_depth.py`, `fusion_methods/gff.py`, `fusion_methods/gfg_fgf.py`, `fusion_methods/dct.py`, `fusion_methods/dtcwt.py` | Always available; bounded row/band pools and spill-backed scratch. |
-| `classical_opencl` | Same 7 classical algorithms when `use_gpu=True` | `core/execution_backends.py`, `fusion_methods/_openfocus_gpu_base.py`, `fusion_methods/_openfocus_gpu_post.py`, `fusion_methods/_openfocus_gpu_lanczos.py`, `fusion_methods/_gpu_ingest_helper.py`, `fusion_methods/_openfocus_gpu.py`, `fusion_methods/_openfocus_gpu_a.py`, `fusion_methods/_openfocus_gpu_c.py`, `fusion_methods/_openfocus_gpu_gff.py`, `fusion_methods/_openfocus_gpu_gfg.py`, `fusion_methods/_openfocus_gpu_dct.py`, `fusion_methods/_openfocus_gpu_dtcwt.py` | Falls back to `classical_cpu` on `GpuError` except streaming ingest, which fails closed (`require_streaming_device_path`) so unaligned raw frames are never silently fused. |
-| `neural` | StackMFF V1–V4 | `fusion_methods/_neural_state.py`, `fusion_methods/neural_runtime.py`, `fusion_methods/_neural_sessions.py`, `fusion_methods/inference_client.py`, `core/inference_pack.py`, `core/inference_process.py`, `core/inference_worker.py`, `core/inference_tensorrt.py`, `core/torch_backend.py` | In-process ONNX Runtime plus optional isolated PyTorch/TensorRT worker; VRAM-gated with automatic CPU fallback. |
+| `classical_cpu` | OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT | `core/_native.py`, `fusion_methods/_cpu_common.py`, `fusion_methods/_cpp_tiff_ring.py`, `fusion_methods/_openfocus_execution.py`, `fusion_methods/_openfocus_kernels.py`, `fusion_methods/_openfocus_depth_rows.py`, `fusion_methods/_openfocus_axes.py`, `fusion_methods/_openfocus_pixels.py`, `fusion_methods/_openfocus_pyramid.py`, `fusion_methods/_openfocus_resample.py`, `fusion_methods/openfocus_a.py`, `fusion_methods/openfocus_ab.py`, `fusion_methods/openfocus_bc.py`, `fusion_methods/openfocus_depth.py`, `fusion_methods/gff.py`, `fusion_methods/gfg_fgf.py`, `fusion_methods/dct.py`, `fusion_methods/dtcwt.py`, `fusion_methods/_dct_kernels.py`, `fusion_methods/_depth_kernel.py`, `fusion_methods/_dtcwt_kernels.py`, `fusion_methods/_dtcwt_native.py`, `fusion_methods/_dtcwt_transform.py`, `fusion_methods/_gff_kernels.py`, `fusion_methods/_gfg_kernels.py` | Always available; bounded row/band pools and spill-backed scratch. |
+| `classical_opencl` | Same 7 classical algorithms when `use_gpu=True` | `core/execution_backends.py`, `fusion_methods/_openfocus_gpu_base.py`, `fusion_methods/_openfocus_gpu_post.py`, `fusion_methods/_openfocus_gpu_lanczos.py`, `fusion_methods/_openfocus_gpu_dispatch.py`, `fusion_methods/_openfocus_gpu_preview.py`, `fusion_methods/_gpu_ingest_helper.py`, `fusion_methods/_pinned_host.py`, `fusion_methods/_openfocus_gpu.py`, `fusion_methods/_openfocus_gpu_a.py`, `fusion_methods/_openfocus_gpu_c.py`, `fusion_methods/_openfocus_gpu_gff.py`, `fusion_methods/_openfocus_gpu_gfg.py`, `fusion_methods/_openfocus_gpu_dct.py`, `fusion_methods/_openfocus_gpu_dtcwt.py` | Falls back to `classical_cpu` on `GpuError` except streaming ingest, which fails closed (`require_streaming_device_path`) so unaligned raw frames are never silently fused. |
+| `neural` | StackMFF V1–V4 | `fusion_methods/neural_common.py`, `fusion_methods/_neural_state.py`, `fusion_methods/neural_runtime.py`, `fusion_methods/_neural_sessions.py`, `fusion_methods/inference_client.py`, `fusion_methods/stackmff_v1.py`, `fusion_methods/stackmff_v2.py`, `fusion_methods/stackmff_v2_tiled.py`, `fusion_methods/stackmffv3.py`, `fusion_methods/stackmffv4.py`, `fusion_methods/_stackmff_kernels.py`, `fusion_methods/_stackmff_v4_sparse.py`, `core/inference_pack.py`, `core/inference_process.py`, `core/inference_worker.py`, `core/inference_tensorrt.py`, `core/torch_backend.py` | In-process ONNX Runtime plus optional isolated PyTorch/TensorRT worker; VRAM-gated with automatic CPU fallback. |
+
+## Native C++17 Layer (`openfocus_core` vs `_openfocus_native`)
+
+- **`openfocus_core` (pure C++17 static library, zero Python/nanobind headers)** — built standalone with `-DOPENFOCUS_BUILD_PYTHON=OFF`: `cpp/openfocus_ab.cpp`, `cpp/openfocus_a_weber.cpp`, `cpp/openfocus_c.cpp`, `cpp/openfocus_pipeline.cpp`, `cpp/pipeline_ring.cpp`, `cpp/io_kernels.cpp`, `cpp/lanczos_warp.cpp`, `cpp/alignment_kernels.cpp`, `cpp/ecc_solver.cpp`, `cpp/background_area.cpp`, `cpp/bayer_ahd.cpp`, `cpp/bayer_ahd_avx2.cpp`, `cpp/raw_kernels.cpp`, `cpp/sensor_cleanup.cpp`, `cpp/misc_kernels.cpp`, `cpp/weber_avx2.cpp`, `cpp/simd_avx2.cpp`, `cpp/simd_avx512.cpp`, `cpp/simd_neon.cpp`, plus headers `cpp/thread_pool.hpp`, `cpp/thread_scratch.hpp`, `cpp/async_pipeline.hpp`, and `cpp/simd_dispatch.hpp`.
+  - Per-thread scratch buffers in `openfocus_core` MUST use `openfocus::thread_scratch<T>()` (`cpp/thread_scratch.hpp`), which uses Windows FLS destructors on MinGW to avoid emulated-TLS teardown corruption when short-lived worker threads exit.
+- **`_openfocus_native` (Python nanobind extension linking `openfocus_core`)** — thin binding & Python-interop layer: `cpp/module.cpp`, `cpp/io_kernels_py.cpp`, `cpp/openfocus_a_weber_py.cpp`, `cpp/dtcwt_kernels.cpp`, `cpp/gff_kernels.cpp`, `cpp/gfg_kernels.cpp`, `cpp/live_preview_kernels.cpp`, `cpp/fused_saliency_simd.cpp`.
 
 ## Single Sources of Truth & Observability
+
+- **Algorithm capabilities** — `core/algorithms.py` (`FusionAlgorithm` flags `opencl`, `device_epilogue`, `native_u16`, `family`) is the single source of truth; `CLASSICAL_OPENCL_ALGORITHMS` & `OPENFOCUS_EPILOGUE_ALGORITHMS` (`core/execution_backends.py`), `_STREAM_ALGORITHMS` (`core/stream_align_fuse.py`), and `_OPENFOCUS_FAMILY` & `_NATIVE_U16_ALGOS` (`core/multi_focus_fusion.py`) are all derived from `core/algorithms.py`.
 
 - **Backend inspection & route planning** — `core/execution_backends.py` exposes
   `backend_family_for`, `inspect_backends`, `plan_classical_device_route`, and
@@ -42,16 +50,13 @@ MultiFocusFusion.fuse(algorithm, use_gpu, ...)
      ├─ use_gpu and the algorithm has OpenCL kernels ─→ family = classical_opencl
      │    plan_classical_device_route() decides resident ingest/epilogue fast path;
      │    decline recorded as device_fallback_reason: tiling | mask_regions |
-     │    img_resize | small_frame | precision_not_fast | gpu_unavailable |
+     │    img_resize | small_frame | gpu_unavailable |
      │    opencl_init_error (declining falls back to host_baked ingest / host
      │    epilogue, while runtime GpuError falls back to classical_cpu)
      │    Exception: device_ingest.is_streaming → FAIL CLOSED via
      │    require_streaming_device_path (never silently host-fuse raw
      │    unaligned frames)
      └─ otherwise ──────────────────────→ classical_cpu (core/_native.py)
-
-Precision gate: is_fast() → FAST | BIT_EXACT
-  (BIT_EXACT disables the resident ingest/epilogue fast path: precision_not_fast)
 
 After device planning (classical_opencl), the ExecutionRoute records:
   ingest_mode   : streaming chain reused?        → streaming_passthrough
@@ -83,7 +88,7 @@ demotion.
   fall back silently to host fusion on raw unaligned frames; call
   `require_streaming_device_path`.
 - **Background thread context** — worker threads spawned during alignment/fusion
-  must inherit both `contextvars` (e.g. `precision_scope(FAST)`) and scratch
+  must inherit both `contextvars` (e.g. retention flags) and scratch
   directory context (`capture_scratch` / `run_with_scratch`).
 - **Non-probing introspection** — `inspect_backends()` must not eagerly import
   `torch` or create OpenCL contexts unless `probe_opencl=True` /

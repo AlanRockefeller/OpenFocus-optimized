@@ -71,11 +71,15 @@ if __name__ == "__main__":
     if sys.argv[1:] in (['--version'], ['-V']):
         sys.stdout.write(app_display_version() + "\n")
         sys.exit(0)
+    if sys.argv[1:] in (['--help'], ['-h']):
+        from core.cli import _ensure_utf8_stdio
+        from core.cli_i18n import selected_language
+        from core._cli.spec import build_parser
+        _ensure_utf8_stdio()
+        build_parser(selected_language(sys.argv[1:])).print_help()
+        sys.exit(0)
     import multiprocessing
     multiprocessing.freeze_support()
-    if sys.argv[1:] == ['--prepare-depth-cache']:
-        from fusion_methods._depth_warmup import warm_depth_cache
-        sys.exit(0 if warm_depth_cache() else 1)
     if sys.platform == "win32" and "--shell-server" in sys.argv[1:]:
         from core.windows_shell import run_drop_target
         try:
@@ -338,6 +342,8 @@ _SHUTDOWN_DIALOG_SPECS = (
 _ORPHAN_POOL_SPECS = (
     ('dialogs.depthmap', '_ORPHAN_WORKERS', 'cancel', True),
     ('dialogs.retouch', '_SHARPNESS_WORKERS', 'requestInterruption', True),
+    ('dialogs.retouch', '_DEPTH_MAP_WORKERS', 'requestInterruption', True),
+    ('dialogs.retouch', '_SOURCE_WORKERS', 'requestInterruption', True),
     ('dialogs.roi', '_ROI_PREVIEW_WORKERS', 'request_cancel', False),
 )
 _WORKER_DICT_ATTRS = ('_source_decode_workers', '_source_preview_workers', '_roi_preview_workers')
@@ -611,8 +617,12 @@ def _apply_application_appearance(theme, points):
     set_current_theme(theme, font_size=points)
     if (app := QApplication.instance()) is not None:
         app.setPalette(app.style().standardPalette())
-        font = QFont()
-        font.setFamilies(list(get_ui_font_families()))
+        if sys.platform == 'win32' and get_ui_font_families() == ('Segoe UI', 'Microsoft YaHei', 'Arial'):
+            # QSS sets the fallback stack; setFamilies() triggers a DirectWrite DB stall on Windows Qt6.
+            font = QFont(app.font())
+        else:
+            font = QFont()
+            font.setFamilies(list(get_ui_font_families()))
         font.setPointSize(points)
         app.setFont(font)
         app.setStyleSheet(_apply_font_family(
@@ -737,7 +747,7 @@ class OpenFocus(QMainWindow):
         from utils.app_paths import user_data_dir
         self.render_queue = RenderQueueManager(
             runner=self.render_manager.start_queued_render, cancel_runner=self.render_manager.cancel_queued_render,
-            is_pipeline_busy=lambda: (not self._desktop_access.workspace_available() or self.render_manager.is_pipeline_busy()),
+            is_pipeline_busy=self.render_manager.is_pipeline_busy,
             parent=self)
         self.render_queue.queue_changed.connect(self._refresh_render_queue_badge)
         self.render_queue.all_jobs_finished.connect(self._on_render_queue_all_finished)
@@ -748,7 +758,9 @@ class OpenFocus(QMainWindow):
         self.transform_manager = _resolve_lazy('TransformManager')(self)
         from utils.usage_analytics import UsageAnalytics
         self.usage_analytics = UsageAnalytics(self)
-        QTimer.singleShot(0, self.usage_analytics.start)
+        analytics_ref = weakref.ref(self.usage_analytics)
+        QTimer.singleShot(1500, lambda: (a := analytics_ref()) is not None and not sip.isdeleted(a) and a.start())
+        QTimer.singleShot(2000, lambda: (a := analytics_ref()) is not None and not sip.isdeleted(a) and a.start_heartbeat())
         self._feature_telemetry_timer = QTimer(self)
         self._feature_telemetry_timer.setInterval(60_000)
         self._feature_telemetry_timer.timeout.connect(self._flush_pending_feature_telemetry)
@@ -1005,14 +1017,15 @@ class OpenFocus(QMainWindow):
 
     def eventFilter(self, obj, event):
         etype = event.type()
-        if etype == QEvent.Type.WindowDeactivate and obj is self:
-            self._release_space_pan()
+        if (etype == QEvent.Type.WindowDeactivate and obj is self) or etype == QEvent.Type.ApplicationDeactivate:
+            self._release_space_pan(); (wipe := getattr(self, "wipe_widget", None)) and wipe.end_peek()
         if etype not in (self._KEY_PRESS, self._KEY_RELEASE):
             return False
-        key = event.key()
-        if key == Qt.Key.Key_Space and self._space_pan_canvas is not None:
+        key, wipe = event.key(), getattr(self, "wipe_widget", None)
+        # A held Space belongs to the canvas pan or the Wipe peek it started, wherever the pointer goes.
+        if key == Qt.Key.Key_Space and (self._space_pan_canvas is not None or (wipe is not None and wipe.peek_side())):
             if etype == self._KEY_RELEASE and not event.isAutoRepeat():
-                self._release_space_pan()
+                self._release_space_pan() if self._space_pan_canvas is not None else wipe.end_peek()
             return True
         if etype == self._KEY_RELEASE:
             return False
@@ -1037,7 +1050,7 @@ class OpenFocus(QMainWindow):
                     self._space_pan_canvas = lbl
                     lbl.set_space_pressed(True)
                     return True
-        return False
+        return bool(key == Qt.Key.Key_Space and not event.isAutoRepeat() and wipe is not None and wipe.peek_from_pointer())
 
     def update_loaded_status(self):
         count = len(self.stack_images)
@@ -1330,6 +1343,7 @@ class OpenFocus(QMainWindow):
 
     def reset_to_default(self):
         with self._restore_scope():
+            self.exposure_reference_index = None
             self.set_fusion_method(FUSION_DEFAULT)
             self.set_alignment_method(ALIGN_DEFAULT)
             self._preferred_fusion_method, self._preferred_alignment_method = FUSION_DEFAULT, ALIGN_DEFAULT
@@ -1340,6 +1354,7 @@ class OpenFocus(QMainWindow):
             self.sharpen_strength, self.defect_mask_path, self.sensor_denoise = DEFAULT_SHARPEN_STRENGTH, "", False
             self.reset_parameter_memories()
             self.base_frame_correct = False
+            self.source_manager.refresh_exposure_reference_badge()
             self.refresh_algorithm_parameters()
             self.refresh_registration_parameters()
         self._mark_project_dirty()
@@ -1350,57 +1365,9 @@ class OpenFocus(QMainWindow):
             self.lbl_source_img.setText(trans.t('drag_hint'))
             self.lbl_source_img.setFont(QFont(get_default_font(), 16))
 
-    
-
-
     def _configure_fusion_method_availability(self) -> None:
         self._stackmff_available = bool(_resolve_lazy('is_ai_fusion_available')())
         self.refresh_method_availability()
-
-    def _schedule_depth_warmup(self) -> None:
-        from PyQt6.QtCore import QProcess
-        from fusion_methods._depth_warmup import depth_cache_revision
-
-        revision, key = depth_cache_revision(), 'runtime/depth_cache_revision'
-        if revision is None or get_settings().value(key) == revision:
-            return
-        process = self._depth_warmup = QProcess(self)
-        process.setStandardOutputFile(QProcess.nullDevice())
-        process.setStandardErrorFile(QProcess.nullDevice())
-        timer = self._depth_warmup_timer = QTimer(self)
-        timer.setInterval(500)
-        idle_ticks = 0
-
-        def tick():
-            nonlocal idle_ticks
-            busy = (getattr(self, '_shutting_down', False) or self._has_work_in_flight()
-                    or self._close_confirmation_active or QApplication.activeModalWidget() is not None)
-            if process.state() != QProcess.ProcessState.NotRunning:
-                if busy:
-                    self._cancel_depth_warmup()
-            elif busy:
-                idle_ticks = 0
-            else:
-                idle_ticks += 1
-                if idle_ticks == 5:
-                    args = [] if getattr(sys, 'frozen', False) else [os.path.abspath(__file__)]
-                    process.start(sys.executable, [*args, '--prepare-depth-cache'])
-
-        def finished(code, status):
-            timer.stop()
-            if status == QProcess.ExitStatus.NormalExit and code == 0:
-                get_settings().setValue(key, revision)
-
-        process.finished.connect(finished)
-        process.errorOccurred.connect(lambda _: timer.stop())
-        timer.timeout.connect(tick)
-        timer.start()
-
-    def _cancel_depth_warmup(self) -> None:
-        if (process := getattr(self, '_depth_warmup', None)) is not None:
-            self._depth_warmup_timer.stop()
-            if process.state() != process.ProcessState.NotRunning:
-                process.kill()
 
     def _probe_device_kind_async(self, *, include_neural=True) -> None:
         if getattr(self, "_shutting_down", False):
@@ -3676,7 +3643,6 @@ class OpenFocus(QMainWindow):
         self.lbl_wipe_left_index.setText(left_title)
         self.lbl_wipe_right_index.setText(right_title)
 
-    
     def open_folder_dialog(self):
         self.source_manager.prompt_and_load_stack()
 
@@ -3701,7 +3667,6 @@ class OpenFocus(QMainWindow):
         if error is None and getattr(self, '_account_client', None) is None:
             self._account_client = client
             if client.is_signed_in() and not getattr(self, '_shutting_down', False):
-                self._desktop_access.remember_account()
                 should_verify = True
                 from dialogs.account import enable_disclosed_reports
                 from utils.report_client import ReportError
@@ -3773,7 +3738,6 @@ class OpenFocus(QMainWindow):
             return
         self._refresh_account_action()
         self.account_session_changed.emit(client)
-        self._desktop_access.check_soon()
 
     def _refresh_account_action(self) -> None:
         client = getattr(self, '_account_client', None)
@@ -3784,7 +3748,6 @@ class OpenFocus(QMainWindow):
         if client is not None and getattr(client, 'logout_cleanup_pending', False):
             text = trans.t('account_cleanup_pending')
         elif client is not None and client.is_signed_in():
-            self._desktop_access.remember_account()
             user = client.current_user() or {}
             text = trans.t('account_signed_in').format(email=user.get('email') or user.get('name') or trans.t('account_title'))
         elif getattr(self, '_account_load_job', None) is not None:
@@ -3795,6 +3758,7 @@ class OpenFocus(QMainWindow):
         action.setText(QFontMetrics(action.font()).elidedText(text, Qt.TextElideMode.ElideRight, 360).replace('&', '&&'))
 
     def _require_account(self) -> bool:
+        """Resolve a restored session briefly, then admit the anonymous workspace."""
         from PyQt6.QtCore import QEventLoop
         if getattr(self, '_account_load_job', None) is not None:
             loop = QEventLoop()
@@ -4540,15 +4504,16 @@ class OpenFocus(QMainWindow):
         from ui.image_panels import apply_panel_theme
         from ui.styles import help_button_style
         from widgets.stepper import StepperSpinBox
-        from dialogs._community_layout import apply_community_theme
         for panel in getattr(self, "_panel_widgets", []):
             try:
                 apply_panel_theme(panel, theme)
             except RuntimeError:
                 pass
         self._refresh_status_sponsor()
-        for dialog in self.findChildren(QDialog, 'communityDialog'):
-            apply_community_theme(dialog)
+        if community_dialogs := self.findChildren(QDialog, 'communityDialog'):
+            from dialogs._community_layout import apply_community_theme
+            for dialog in community_dialogs:
+                apply_community_theme(dialog)
         for dialog in self.findChildren(QDialog, 'renderSubstacksDialog'):
             if hasattr(dialog, 'apply_theme'):
                 dialog.apply_theme(theme)
@@ -4962,9 +4927,10 @@ class OpenFocus(QMainWindow):
                 if (op := getattr(dialog, name, None)) is not None:
                     op.reject()
                     dialog_busy = True
-            if (sw := getattr(dialog, "_sharpness_worker", None)) is not None and sw.isRunning():
-                sw.requestInterruption()
-                dialog_busy = True
+            for name in ("_sharpness_worker", "_depth_map_worker", "_source_worker"):
+                if (w := getattr(dialog, name, None)) is not None and w.isRunning():
+                    w.requestInterruption()
+                    dialog_busy = True
             busy = busy or dialog_busy
         for mod_name, field, method, only_running in _ORPHAN_POOL_SPECS:
             for worker in tuple(getattr(sys.modules.get(mod_name), field, ())):
@@ -5052,7 +5018,6 @@ class OpenFocus(QMainWindow):
                 render_queue.pause()
             if queue_store is not None:
                 queue_store.retry_save()
-            self._cancel_depth_warmup()
             self.render_manager.cancel_pending_start()
 
         timer = getattr(self, '_shutdown_timer', None)
@@ -5140,8 +5105,8 @@ class OpenFocus(QMainWindow):
         self.usage_analytics.shutdown(telemetry_timeout=0.0)
 
         try:
-            self.persist_settings()
             save_window_layout(self)
+            self.persist_settings()
         except Exception:
             get_logger(__name__).exception("Unable to persist settings during shutdown")
 
@@ -5174,11 +5139,13 @@ class OpenFocus(QMainWindow):
         app = QApplication.instance()
         had_tray = isinstance(app, OpenFocusApplication) and app.close_tray_icon()
         log_action("shutdown.completed", elapsed_ms=round((perf_counter() - shutdown_started) * 1000, 3))
-        try:
-            from ui.shutdown_reports import start_shutdown_reports
-            start_shutdown_reports(self)
-        except Exception:
-            get_logger(__name__).exception('Could not start error reporting')
+        from utils.app_paths import user_data_dir
+        if (user_data_dir() / 'reports' / 'reports.json').exists():
+            try:
+                from ui.shutdown_reports import start_shutdown_reports
+                start_shutdown_reports(self)
+            except Exception:
+                get_logger(__name__).exception('Could not start error reporting')
         for dialog in opened_dialogs('account', 'AccountDialog'):
             dialog.reject()
         if getattr(self, '_context_help_manager', None) is not None:
@@ -5443,7 +5410,7 @@ class OpenFocus(QMainWindow):
             (self, 'btn_preview_roi', 'btn_roi', 'btn_roi_hint'),
             (self, 'btn_align_area', 'btn_align_area', 'btn_align_area_hint'),
             (self, 'btn_clear_align_area', None, 'btn_clear_align_area_hint'),
-            (self, 'btn_wipe', 'btn_wipe', 'wipe_hint'),
+            (self, 'btn_wipe', 'btn_wipe', None),
             (self, 'chk_wipe_follow_left', 'wipe_follow_source', None),
             (self, 'chk_wipe_follow_right', 'wipe_follow_latest', None),
             (c, 'lbl_reg_align_area', 'label_align_area', 'btn_align_area_hint'),
@@ -5514,7 +5481,6 @@ class OpenFocus(QMainWindow):
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("OPENFOCUS_PRECISION", "fast")
     window = OpenFocus()
     _log.info("main window ready")
     from ui.report_retry import schedule_report_retries, start_failure_capture
@@ -5564,11 +5530,6 @@ if __name__ == "__main__":
             return False
         if paths:
             app.queue_import(paths, explorer=explorer, request_path=request_path)
-        if not window._desktop_access.workspace_available():
-            if (modal := app.activeModalWidget()) is not None:
-                modal.raise_()
-                modal.activateWindow()
-            return True
         _raise_and_focus(window)
         if isinstance(request, dict) and request.get('ai_runtime') is True:
             window.accelerator_banner.open_settings()
@@ -5584,7 +5545,7 @@ if __name__ == "__main__":
     restore_hint = recovery.pending_restore()
     if restore_hint is None and _restore_flag:
         restore_hint = ""
-    from ui.session_recovery import restore_after_update
+    from ui.session_recovery import restore_after_update, restore_crash_session
     recovered = restore_after_update(window, restore_hint) if restore_hint is not None else False
 
     from utils import self_update as _self_update
@@ -5601,7 +5562,6 @@ if __name__ == "__main__":
             show_warning_box(window, trans.t('update_check_failed_title'), trans.t('update_failed_after_restart'))
 
     if not recovered:
-        from ui.session_recovery import restore_crash_session
         recovered = restore_crash_session(window)
     if getattr(window, '_shutting_down', False):
         app.aboutToQuit.emit()
@@ -5616,9 +5576,11 @@ if __name__ == "__main__":
         app.queue_import(_shell_paths, explorer=True, request_path=_shell_request)
 
     window.show()
-    window._schedule_depth_warmup()
-    QTimer.singleShot(0, window._client_governance.start)
-    QTimer.singleShot(0, window.accelerator_banner.open_settings if _ai_runtime_flag else window.accelerator_banner.check_at_startup)
+    QTimer.singleShot(2200, lambda: not _window_unavailable(window) and window._client_governance.start())
+    if _ai_runtime_flag:
+        QTimer.singleShot(0, window.accelerator_banner.open_settings)
+    else:
+        QTimer.singleShot(2000, lambda: not _window_unavailable(window) and window.accelerator_banner.check_at_startup())
     try:
         from ui.crash_report import offer_previous_crash
         offer_previous_crash(window)

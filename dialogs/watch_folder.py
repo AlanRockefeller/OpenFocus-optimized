@@ -62,8 +62,7 @@ class WatchFolderDialog(QDialog):
         self.resize(860, 740)
         self.setMinimumSize(680, 540)
 
-        access = getattr(parent, "_desktop_access", None)
-        self.engine = engine if engine is not None else FolderMonitorEngine(self, can_start_job=access.workspace_available if access is not None else None)
+        self.engine = engine if engine is not None else FolderMonitorEngine(self)
         self._theme = theme or ui_styles.widget_theme(parent) or ui_styles.CURRENT_THEME
         self._status_code, self._log_rows_meta, self._capture_findings, self._methods_pair = "idle", [], (), ""
 
@@ -85,12 +84,7 @@ class WatchFolderDialog(QDialog):
         title_font.setBold(True)
         self.lbl_title.setFont(title_font)
         self.lbl_title.setObjectName("watchTitleLabel")
-        self.lbl_subtitle = QLabel()
-        self.lbl_subtitle.setObjectName("mutedLabel")
-        self.lbl_subtitle.setWordWrap(True)
-        self.lbl_subtitle.hide()
         title_col.addWidget(self.lbl_title)
-        title_col.addWidget(self.lbl_subtitle)
         header.addLayout(title_col, 1)
 
         badges = make_hbox(spacing=8)
@@ -397,7 +391,7 @@ class WatchFolderDialog(QDialog):
             reg_downscale_width=getattr(w, "reg_downscale_width", REG_DOWNSCALE_WIDTH),
             base_frame=_base_frame(fusion_method, base_correct),
             sort_mode="desc" if getattr(w, "stack_reverse_order", False) else "asc",
-            exposure_match=bool(exposure_match), exposure_reference_index=getattr(w, "exposure_reference_index", None),
+            exposure_match=bool(exposure_match), exposure_reference_index=None,
             exposure_match_rgb=bool(getattr(w, "exposure_match_rgb", False)),
             tile_enabled=((fusion_spec is None or fusion_spec.manual_tiling_supported) and bool(getattr(w, "tile_enabled", True))),
             tile_block_size=getattr(w, "tile_block_size", TILE_BLOCK_SIZE),
@@ -671,7 +665,7 @@ class WatchFolderDialog(QDialog):
     def _apply_static_texts(self) -> None:
         self.setWindowTitle(trans.t("watch_folder_title"))
         for widget, key in (
-            (self.lbl_title, "watch_folder_title"), (self.lbl_subtitle, "watch_folder_subtitle"),
+            (self.lbl_title, "watch_folder_title"),
             (self.lbl_watch_dir, "watch_folder_input_label"), (self.lbl_output_dir, "watch_folder_output_label"),
             (self.btn_browse_watch, "batch_btn_browse"), (self.btn_browse_output, "batch_btn_browse"),
             (self.lbl_fusion, "group_fusion"), (self.lbl_align, "group_registration"),

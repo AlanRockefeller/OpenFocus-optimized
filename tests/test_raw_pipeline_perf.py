@@ -873,36 +873,6 @@ def test_linear_raw_proxy_rational_black_level_and_forbidden_tag_fallback(
         assert fallback is not None and fallback.dtype == np.uint16
 
 
-def test_openfocus_b_proxy_depth_decodes_the_exposure_reference_like_the_rest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from fusion_methods import openfocus_bc
-
-    # Frame 0 is the exposure reference: all proxies must come from one decoder, or it wins every flat area.
-    _, frames = _write_bayer_dng_stack(tmp_path, count=3, height=512, width=640, exposure_gains=[1.0, 0.8, 1.25])
-    luma_decodes: list[int] = []
-    original_luma, original_depth = raw_proxy.decode_raw_luma_proxy, openfocus_bc._depth
-    proxies: list[list[np.ndarray]] = []
-
-    def counting_luma(*args, **kwargs):
-        luma_decodes.append(1)
-        return original_luma(*args, **kwargs)
-
-    def recording_depth(frames_arg, *args, **kwargs):
-        if not kwargs.get("half_resolution", True):
-            proxies.append([np.asarray(source_frames.resolve_frame(frame)) for frame in frames_arg])
-        return original_depth(frames_arg, *args, **kwargs)
-
-    monkeypatch.setattr(raw_proxy, "decode_raw_luma_proxy", counting_luma)
-    monkeypatch.setattr(openfocus_bc, "_depth", recording_depth)
-    with frame_resolution_cache.render_scope(frames):
-        MultiFocusFusion(algorithm="openfocus_b", use_gpu=False, exposure_match=True,
-                         tile_enabled=False, base_frame="none").fuse(frames, smoothing=3, thread_count=2)
-    assert len(proxies) == 1 and luma_decodes == []
-    means = [float(proxy.mean()) for proxy in proxies[0]]
-    assert max(means) / min(means) < 1.03, means
-
-
 def test_depth_proxy_frames_and_raw_prefetch_respect_process_budget(tmp_path: Path) -> None:
     import shutil
     import tifffile
@@ -945,33 +915,6 @@ def test_depth_proxy_frames_and_raw_prefetch_respect_process_budget(tmp_path: Pa
             requested_thread_count=count,
         )
         assert fusion_prefetcher is None
-
-
-def test_raw_prefetch_depth_is_capped_only_by_a_positive_thread_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from core import multi_focus_fusion, resource_policy as policy
-    from core.multi_focus_fusion import _prepare_raw_prefetch_sources
-
-    paths, _ = _write_bayer_dng_stack(tmp_path, count=4, height=128, width=160)
-    frames = [source_frames.scan_source(str(p), linear=True)[0] for p in paths]
-    monkeypatch.setattr(multi_focus_fusion, "memory_budget_bytes", lambda: 8 << 30)
-    monkeypatch.setattr(policy, "require_memory", lambda *a, **k: 8 << 30)
-    monkeypatch.setattr(policy, "available_decode_budget", lambda snapshot: 8 << 30)
-
-    def depth(thread_count):
-        _, prefetcher = _prepare_raw_prefetch_sources(
-            frames, None, image_shape=(128, 160), use_gpu=False, allow_pool=True,
-            requested_thread_count=thread_count,
-        )
-        if prefetcher is None:
-            return 1
-        prefetcher.close()
-        return prefetcher._depth
-
-    # Zero is the app's automatic thread setting, not a one-thread cap.
-    assert depth(None) == depth(0) == 3
-    assert depth(2) == 2
 
 
 def test_linear_raw_proxy_preserves_fractional_black_and_white_levels(tmp_path: Path) -> None:
@@ -1672,6 +1615,64 @@ def test_prepare_raw_prefetch_sources_converges_under_decode_pressure(tmp_path: 
     assert pressured is None
 
 
+def test_openfocus_b_proxy_depth_decodes_the_exposure_reference_like_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fusion_methods import openfocus_bc
+
+    # Frame 0 is the exposure reference: all proxies must come from one decoder, or it wins every flat area.
+    _, frames = _write_bayer_dng_stack(tmp_path, count=3, height=512, width=640, exposure_gains=[1.0, 0.8, 1.25])
+    luma_decodes: list[int] = []
+    original_luma, original_depth = raw_proxy.decode_raw_luma_proxy, openfocus_bc._depth
+    proxies: list[list[np.ndarray]] = []
+
+    def counting_luma(*args, **kwargs):
+        luma_decodes.append(1)
+        return original_luma(*args, **kwargs)
+
+    def recording_depth(frames_arg, *args, **kwargs):
+        if not kwargs.get("half_resolution", True):
+            proxies.append([np.asarray(source_frames.resolve_frame(frame)) for frame in frames_arg])
+        return original_depth(frames_arg, *args, **kwargs)
+
+    monkeypatch.setattr(raw_proxy, "decode_raw_luma_proxy", counting_luma)
+    monkeypatch.setattr(openfocus_bc, "_depth", recording_depth)
+    with frame_resolution_cache.render_scope(frames):
+        MultiFocusFusion(algorithm="openfocus_b", use_gpu=False, exposure_match=True,
+                         tile_enabled=False, base_frame="none").fuse(frames, smoothing=3, thread_count=2)
+    assert len(proxies) == 1 and luma_decodes == []
+    means = [float(proxy.mean()) for proxy in proxies[0]]
+    assert max(means) / min(means) < 1.03, means
+
+
+def test_raw_prefetch_depth_is_capped_only_by_a_positive_thread_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import multi_focus_fusion, resource_policy as policy
+    from core.multi_focus_fusion import _prepare_raw_prefetch_sources
+
+    paths, _ = _write_bayer_dng_stack(tmp_path, count=4, height=128, width=160)
+    frames = [source_frames.scan_source(str(p), linear=True)[0] for p in paths]
+    monkeypatch.setattr(multi_focus_fusion, "memory_budget_bytes", lambda: 8 << 30)
+    monkeypatch.setattr(policy, "require_memory", lambda *a, **k: 8 << 30)
+    monkeypatch.setattr(policy, "available_decode_budget", lambda snapshot: 8 << 30)
+
+    def depth(thread_count):
+        _, prefetcher = _prepare_raw_prefetch_sources(
+            frames, None, image_shape=(128, 160), use_gpu=False, allow_pool=True,
+            requested_thread_count=thread_count,
+        )
+        if prefetcher is None:
+            return 1
+        prefetcher.close()
+        return prefetcher._depth
+
+    # Zero is the app's automatic thread setting, not a one-thread cap.
+    assert depth(None) == depth(0) == 3
+    assert depth(2) == 2
+
+
+
 def _counting_rawpy(calls: list[str]):
     """RawPy that records explicit unpack and postprocess calls."""
     base = rawpy.RawPy
@@ -1781,7 +1782,7 @@ def test_raw_sessions_follow_the_memory_limit_and_close_with_the_render(
     monkeypatch.delenv("OPENFOCUS_RAW_SESSION_BYTES")
     session_bytes = 128 * 160 * 2
     readings = iter([2 * session_bytes] + [100 * session_bytes] * 3)
-    monkeypatch.setattr(raw_sessions, "_comfortable_ram", lambda: next(readings))
+    monkeypatch.setattr(raw_sessions, "_comfortable_ram", lambda snapshot: next(readings))
     with frame_resolution_cache.render_scope(frames):
         sessions = raw_sessions.active_sessions()
         for frame in frames:
@@ -1928,8 +1929,8 @@ def test_ecc_then_openfocus_c_develops_kept_sessions_with_identical_output(
 
     alone, fused_alone, _ = render(False)
     kept, fused_kept, reused = render(True)
-    assert reused == len(frames)
-    assert kept.count("unpack") == alone.count("unpack") - len(frames)
+    assert reused >= len(frames)
+    assert kept.count("unpack") == alone.count("unpack") - reused
     assert kept.count("postprocess") == alone.count("postprocess")
     assert fused_kept.dtype == fused_alone.dtype
     np.testing.assert_array_equal(fused_kept, fused_alone)

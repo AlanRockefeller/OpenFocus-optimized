@@ -8,7 +8,6 @@ import pytest
 
 from core.multi_focus_fusion import MultiFocusFusion
 from core.openfocus_alignment import AlignmentTransform, SourceFingerprint
-from core.precision import FAST, precision_scope
 from core.registration import ImageRegistration, RegistrationCancelled
 from core.stream_align_fuse import (
     StreamingDeviceIngest,
@@ -74,29 +73,28 @@ def test_stream_align_and_fuse_matches_two_pass(algorithm, monkeypatch):
         else {}
     )
 
-    with precision_scope(FAST):
-        assert can_stream_align_and_fuse(
-            steps=('openfocus',), algorithm=algorithm, use_gpu=True,
-            tiling=False, mask_regions=None, img_resize=None,
-            reg_params=reg_params, sort_mode='asc', base_frame='none',
-            save_aligned=False, frames=frames, exposure_match=False,
-        )
-        fusion_stream = MultiFocusFusion(
-            algorithm=algorithm, fusion_parameters=params,
-            use_gpu=True, exposure_match=False, tile_enabled=False, base_frame='none', sort_mode='asc',
-        )
-        stream_out, plan = stream_align_and_fuse(
-            frames, fusion=fusion_stream, reg_params=reg_params,
-            exposure_match=False, thread_count=1,
-        )
+    assert can_stream_align_and_fuse(
+        steps=('openfocus',), algorithm=algorithm, use_gpu=True,
+        tiling=False, mask_regions=None, img_resize=None,
+        reg_params=reg_params, sort_mode='asc', base_frame='none',
+        save_aligned=False, frames=frames, exposure_match=False,
+    )
+    fusion_stream = MultiFocusFusion(
+        algorithm=algorithm, fusion_parameters=params,
+        use_gpu=True, exposure_match=False, tile_enabled=False, base_frame='none', sort_mode='asc',
+    )
+    stream_out, plan = stream_align_and_fuse(
+        frames, fusion=fusion_stream, reg_params=reg_params,
+        exposure_match=False, thread_count=1,
+    )
 
-        reg = ImageRegistration(method='openfocus', parameters=reg_params, defer_warps=True)
-        aligned = reg.process(frames, thread_count=1)
-        fusion_two = MultiFocusFusion(
-            algorithm=algorithm, fusion_parameters=params,
-            use_gpu=True, exposure_match=False, tile_enabled=False, base_frame='none', sort_mode='asc',
-        )
-        two_out = fusion_two.fuse(aligned, thread_count=1)
+    reg = ImageRegistration(method='openfocus', parameters=reg_params, defer_warps=True)
+    aligned = reg.process(frames, thread_count=1)
+    fusion_two = MultiFocusFusion(
+        algorithm=algorithm, fusion_parameters=params,
+        use_gpu=True, exposure_match=False, tile_enabled=False, base_frame='none', sort_mode='asc',
+    )
+    two_out = fusion_two.fuse(aligned, thread_count=1)
 
     assert plan is not None and len(plan.transforms) == len(frames)
     assert stream_out.shape == two_out.shape
@@ -124,19 +122,48 @@ def test_stream_align_and_fuse_falls_back_to_two_pass_on_gpu_error(monkeypatch):
         pass
 
     class _FakeFusion:
+        algorithm = 'openfocus_b'
         exposure_match = False
 
         def fuse(self, imgs, img_resize=None, **kwargs):
-            calls.append(kwargs.get('_streaming_device_ingest') is not None)
+            calls.append((kwargs.get('_streaming_device_ingest') is not None, type(imgs[0]).__name__))
             if kwargs.get('_streaming_device_ingest') is not None:
                 raise GpuError('simulated VRAM pressure')
             return np.asarray(imgs[0]).copy()
 
+    estimate_calls = []
+    from core import openfocus_alignment as _ofa
+    orig_estimate = _ofa.estimate_alignment_plan
+
+    def _counting_estimate(*args, **kwargs):
+        estimate_calls.append(1)
+        return orig_estimate(*args, **kwargs)
+
+    monkeypatch.setattr(_ofa, 'estimate_alignment_plan', _counting_estimate)
     monkeypatch.setattr('fusion_methods._openfocus_gpu_post.GpuPostChain', _FakeChain)
     out, plan = stream_align_and_fuse(
         frames, fusion=_FakeFusion(), reg_params=reg_params,
         exposure_match=False, thread_count=1,
     )
-    assert calls == [True, False]
+    assert [c[0] for c in calls] == [True, False]
+    # Fallback reuses the in-flight solved plan instead of re-estimating from frame 0,
+    # and defers warps for streaming fusion algorithms instead of materializing all frames.
+    assert len(estimate_calls) == 1
+    assert calls[1][1] == 'ProcessedFrame'
     assert plan is not None and len(plan.transforms) == len(frames)
     assert out.ndim == 3 and out.shape[2] == 3
+
+
+def test_fast_depth_map_half_native_pipelined_matches_serial():
+    from core._native import load_native
+    from fusion_methods import openfocus_depth as depth_mod
+    if load_native() is None:
+        pytest.skip('Native extension not loaded')
+
+    rng = np.random.default_rng(7)
+    frames = [rng.integers(0, 255, (192, 256, 3), dtype=np.uint8) for _ in range(6)]
+    serial = depth_mod.depth_map(
+        frames, img_resize=None, kernel_size=17, smoothing=0.96, should_cancel=None, thread_count=1)
+    pipelined = depth_mod.depth_map(
+        frames, img_resize=None, kernel_size=17, smoothing=0.96, should_cancel=None, thread_count=4)
+    np.testing.assert_array_equal(pipelined, serial)

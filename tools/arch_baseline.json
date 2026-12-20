@@ -17,7 +17,7 @@
     "core/image_loader.py": 1758,
     "core/live_preview.py": 1579,
     "core/multi_focus_fusion.py": 1766,
-    "core/openfocus_alignment.py": 2289,
+    "core/openfocus_alignment.py": 2286,
     "core/registration.py": 2763,
     "core/source_frames.py": 3040,
     "core/stack_video_export.py": 1317,
@@ -27,7 +27,6 @@
     "dialogs/compare.py": 1943,
     "dialogs/depthmap.py": 3036,
     "dialogs/gallery_hub.py": 3488,
-    "dialogs/live_preview.py": 1733,
     "dialogs/mosaic.py": 1326,
     "dialogs/retouch.py": 2484,
     "fusion_methods/_openfocus_gpu.py": 1414,
@@ -76,12 +75,7 @@
     "utils/ui_utils.py": 8,
     "utils/usage_analytics.py": 1
   },
-  "inline_stylesheets": {
-    "controllers/label_manager.py": 1,
-    "dialogs/about.py": 1,
-    "dialogs/depthmap.py": 1,
-    "dialogs/font_size.py": 3
-  },
+  "inline_stylesheets": {},
   "lock_serialized_decode": {},
   "prod_prints": {},
   "silent_excepts": {},

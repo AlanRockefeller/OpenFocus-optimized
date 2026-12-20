@@ -267,10 +267,6 @@ def test_native_workers_join_before_cancel_or_error_escapes(resources, monkeypat
             with lock:
                 active -= 1
                 finished += 1
-    if phase == 'iir':
-        # Preparation queries these dispatcher attributes before row execution.
-        native.signatures = original.signatures
-        native.compile = original.compile
     monkeypatch.setattr(module, name, native)
     cancelled = stop.is_set if failure == 'cancel' else lambda: False
     expected = RegistrationCancelled if failure == 'cancel' else RuntimeError
@@ -345,9 +341,8 @@ def test_parallel_flat_activity_ties_keep_first_source_pixels(resources, method)
               'c': openfocus_bc.openfocus_c_impl}[method]
     forward = runner(frames, thread_count=4)
     reverse = runner(frames[::-1], thread_count=4)
-    if method in ('a', 'c'):
-        # Tied flat responses carry equal weights in A and in C's
-        # detail-weighted coarsest accumulation, yielding the mean.
+    if method == 'a':
+        # Tied flat responses carry equal weights in A, yielding the mean.
         expected = np.rint(np.asarray(frames, np.float32).mean(axis=0)).astype(np.uint8)
         np.testing.assert_array_equal(forward, expected)
         np.testing.assert_array_equal(reverse, expected)

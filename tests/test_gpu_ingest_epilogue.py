@@ -154,16 +154,15 @@ def test_one_upload_per_frame_and_one_readback_of_fused_output():
     assert chain.readbacks == 1, "the fused output must be read back exactly once"
 
 
-def test_bit_exact_and_unsupported_paths_keep_the_cpu_path():
-    from core.precision import BIT_EXACT, precision_scope
+def test_unsupported_paths_keep_the_cpu_path():
     from core.multi_focus_fusion import MultiFocusFusion
     rng = np.random.default_rng(11)
     frame = (rng.random((_HEIGHT, _WIDTH, 3)) * 255).astype(np.uint8)
-    fusion = MultiFocusFusion(algorithm='openfocus_a', sort_mode='off', tile_enabled=False, base_frame='first')
-    with precision_scope(BIT_EXACT):
-        assert fusion._gpu_base_correction(frame.astype(np.float32), frame.astype(np.float32),
-                                          out_dtype=np.float32,
-                                          should_cancel=None) is None
+    fusion = MultiFocusFusion(algorithm='openfocus_a', sort_mode='off', tile_enabled=False,
+                              base_frame='first', use_gpu=False)
+    assert fusion._gpu_base_correction(frame.astype(np.float32), frame.astype(np.float32),
+                                       out_dtype=np.float32,
+                                       should_cancel=None) is None
 
 
 @pytest.mark.parametrize("algorithm", ["openfocus_a", "openfocus_b", "openfocus_c"])
@@ -178,10 +177,8 @@ def test_fast_render_ingests_each_frame_once_and_reads_back_once(algorithm):
               for i in range(3)]
     fusion = MultiFocusFusion(algorithm=algorithm, base_frame="first", exposure_match=True,
                               sort_mode="off", tile_enabled=False, use_gpu=True)
-    from core.precision import FAST, precision_scope
     try:
-        with precision_scope(FAST):
-            output = fusion.fuse(frames, thread_count=1, sharpen_output=True)
+        output = fusion.fuse(frames, thread_count=1, sharpen_output=True)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the zero-roundtrip render: {exc}")
     assert output.shape == (height, width, 3)
@@ -197,7 +194,6 @@ def test_base_frame_none_device_epilogue_matches_cpu(algorithm):
     """L3: base_frame='none' keeps the chain on, so the device epilogue (sharpen
     + quantize, no base delta) must reproduce the CPU quantize+sharpen path."""
     from core.multi_focus_fusion import MultiFocusFusion
-    from core.precision import FAST, precision_scope
     from core.resource_policy import ResourceLimitError
 
     rng = np.random.default_rng(31)
@@ -208,9 +204,8 @@ def test_base_frame_none_device_epilogue_matches_cpu(algorithm):
     cpu = MultiFocusFusion(use_gpu=False, **options)
     gpu = MultiFocusFusion(use_gpu=True, **options)
     try:
-        with precision_scope(FAST):
-            expected = cpu.fuse([frame.copy() for frame in frames], thread_count=1, sharpen_output=True)
-            actual = gpu.fuse([frame.copy() for frame in frames], thread_count=1, sharpen_output=True)
+        expected = cpu.fuse([frame.copy() for frame in frames], thread_count=1, sharpen_output=True)
+        actual = gpu.fuse([frame.copy() for frame in frames], thread_count=1, sharpen_output=True)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the zero-roundtrip render: {exc}")
     counts = gpu.device_transfer_counts
@@ -378,7 +373,6 @@ def _count_lanczos_ingest(monkeypatch):
 def test_gpu_lanczos_zero_copy_passthrough_classical(algorithm, monkeypatch):
     """Classical GPU methods run zero-copy Lanczos4 device ingest and match baked output."""
     from core.multi_focus_fusion import MultiFocusFusion
-    from core.precision import FAST, precision_scope
     from core.resource_policy import ResourceLimitError
 
     _roomy_probe(monkeypatch)
@@ -390,9 +384,8 @@ def test_gpu_lanczos_zero_copy_passthrough_classical(algorithm, monkeypatch):
     baked = MultiFocusFusion(algorithm=algorithm, base_frame="none", sort_mode="off",
                              tile_enabled=False, exposure_match=False, use_gpu=False)
     try:
-        with precision_scope(FAST):
-            actual = gpu.fuse(frames, thread_count=1)
-            expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
+        actual = gpu.fuse(frames, thread_count=1)
+        expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the zero-copy render: {exc}")
     _assert_device_lanczos(lanczos, len(frames), at_least=True, label=f"{algorithm}: ")
@@ -405,7 +398,6 @@ def test_gpu_lanczos_zero_copy_passthrough_a_and_c(algorithm, monkeypatch):
     """L5a: the raw aligned frame is uploaded once and warped on the device;
     the output matches the classic baked path within 1 code."""
     from core.multi_focus_fusion import MultiFocusFusion
-    from core.precision import FAST, precision_scope
     from core.resource_policy import ResourceLimitError
 
     _roomy_probe(monkeypatch)
@@ -417,9 +409,8 @@ def test_gpu_lanczos_zero_copy_passthrough_a_and_c(algorithm, monkeypatch):
     baked = MultiFocusFusion(algorithm=algorithm, base_frame="none", sort_mode="off",
                              tile_enabled=False, exposure_match=False, use_gpu=False)
     try:
-        with precision_scope(FAST):
-            actual = gpu.fuse(frames, thread_count=1)
-            expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
+        actual = gpu.fuse(frames, thread_count=1)
+        expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the zero-copy render: {exc}")
     counts = gpu.device_transfer_counts
@@ -436,7 +427,6 @@ def test_gpu_lanczos_zero_copy_passthrough_a_and_c(algorithm, monkeypatch):
 def test_gpu_lanczos_zero_copy_passthrough_b(algorithm, monkeypatch):
     """L5a: OpenFocus B uploads each raw frame once with one whole-stack readback."""
     from core.multi_focus_fusion import MultiFocusFusion
-    from core.precision import FAST, precision_scope
     from core.resource_policy import ResourceLimitError
 
     _roomy_probe(monkeypatch)
@@ -446,8 +436,7 @@ def test_gpu_lanczos_zero_copy_passthrough_b(algorithm, monkeypatch):
                    exposure_match=False, use_gpu=True)
     gpu = MultiFocusFusion(**options)
     try:
-        with precision_scope(FAST):
-            actual = gpu.fuse(frames, thread_count=1)
+        actual = gpu.fuse(frames, thread_count=1)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the zero-copy render: {exc}")
     counts = gpu.device_transfer_counts
@@ -464,7 +453,6 @@ def test_gpu_lanczos_zero_copy_auto_crop_a_and_c(algorithm, monkeypatch):
     frame uploads once, is warped on the device into the crop, and the output
     matches the classic baked path within 1 code."""
     from core.multi_focus_fusion import MultiFocusFusion
-    from core.precision import FAST, precision_scope
     from core.resource_policy import ResourceLimitError
 
     _roomy_probe(monkeypatch)
@@ -476,9 +464,8 @@ def test_gpu_lanczos_zero_copy_auto_crop_a_and_c(algorithm, monkeypatch):
     baked = MultiFocusFusion(algorithm=algorithm, base_frame="none", sort_mode="off",
                              tile_enabled=False, exposure_match=False, use_gpu=False)
     try:
-        with precision_scope(FAST):
-            actual = gpu.fuse(frames, thread_count=1)
-            expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
+        actual = gpu.fuse(frames, thread_count=1)
+        expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the auto-crop zero-copy render: {exc}")
     counts = gpu.device_transfer_counts
@@ -498,7 +485,6 @@ def test_gpu_lanczos_zero_copy_auto_crop_b(algorithm, monkeypatch):
     """L5b: OpenFocus B uploads each raw frame once and reads the cropped
     output back once, matching the baked path within 1 code."""
     from core.multi_focus_fusion import MultiFocusFusion
-    from core.precision import FAST, precision_scope
     from core.resource_policy import ResourceLimitError
 
     _roomy_probe(monkeypatch)
@@ -510,9 +496,8 @@ def test_gpu_lanczos_zero_copy_auto_crop_b(algorithm, monkeypatch):
     baked = MultiFocusFusion(algorithm=algorithm, base_frame="none", sort_mode="off",
                              tile_enabled=False, exposure_match=False, use_gpu=False)
     try:
-        with precision_scope(FAST):
-            actual = gpu.fuse(frames, thread_count=1)
-            expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
+        actual = gpu.fuse(frames, thread_count=1)
+        expected = baked.fuse([resolve_frame(f) for f in frames], thread_count=1)
     except (ResourceLimitError, MemoryError) as exc:
         pytest.skip(f"not enough memory for the auto-crop zero-copy render: {exc}")
     counts = gpu.device_transfer_counts
@@ -576,7 +561,6 @@ def _patch_workspace_env(monkeypatch, free_mib):
 
     monkeypatch.setattr(resource_policy, 'probe_memory', snapshot)
     monkeypatch.setattr(resource_policy, 'probe_resources', snapshot)
-    monkeypatch.setattr('core.precision.is_fast', lambda: True)
     monkeypatch.setattr(_openfocus_gpu, '_free_vram',
                         lambda _: (free_mib * 1024 ** 2, 8188 * 1024 ** 2))
 
@@ -645,3 +629,118 @@ def test_gpu_c_workspace_sum_is_not_a_single_allocation(monkeypatch, max_allocat
                        match=error):
         gpu._fuse_locked(frames, shape, None, 4.0, None, None,
                          device_ingest=ingest, device_epilogue=epilogue)
+
+def test_is_identity_ingest_edge_cases():
+    from fusion_methods._openfocus_gpu_post import is_identity_ingest
+
+    eye3 = np.eye(3, dtype=np.float32)
+    eye2x3 = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], np.float32)
+    assert is_identity_ingest((16, 20, 3), (16, 20), None, None)
+    assert is_identity_ingest((16, 20), (16, 20, 4), eye3, 1.0)
+    assert is_identity_ingest((16, 20, 3), (16, 20, 3), eye2x3, (1.0, 1.0, 1.0))
+    assert is_identity_ingest((16, 20, 3), (16, 20), 2.0 * eye3, (1.0 + 5e-8) * np.ones(3))
+    assert is_identity_ingest((16, 20, 3), (16, 20), eye3, ())
+
+    assert not is_identity_ingest((16, 20, 3), (16, 21), None, None)
+    assert not is_identity_ingest((16, 20, 3), (15, 20), eye3, 1.0)
+    assert not is_identity_ingest((16, 20, 3), (16, 20), eye3, 1.0 + 2e-7)
+    assert not is_identity_ingest((16, 20, 3), (16, 20), eye3, (1.0, 1.0, 0.999))
+    assert not is_identity_ingest((16, 20, 3), (16, 20), eye3, np.nan)
+    assert not is_identity_ingest((16, 20, 3), (16, 20), eye3, (1.0, 1.0, 1.0, 1.0, 1.0))
+    tiny = eye3.copy()
+    tiny[0, 2] = 5e-8
+    assert is_identity_ingest((16, 20, 3), (16, 20), tiny, None)
+    tiny[0, 2] = 2e-7
+    assert not is_identity_ingest((16, 20, 3), (16, 20), tiny, None)
+    perspective = eye3.copy()
+    perspective[2, 0] = 1e-4
+    assert not is_identity_ingest((16, 20, 3), (16, 20), perspective, None)
+    assert not is_identity_ingest((16, 20, 3), (16, 20), np.eye(4), None)
+    assert not is_identity_ingest((16, 20, 3), (16, 20), np.array([1.0, 0.0, 1.0]), None)
+
+
+def _run_ac_gpu(algorithm, frames, *, force_full_ingest=False, matrices=None,
+                gains=None, base_index=None, out_dtype=None, monkeypatch=None):
+    chain = _openfocus_gpu_post.GpuPostChain()
+    counts = {'ingest': 0, 'upload': 0}
+    original_ingest = chain.ingest_and_capture_base
+    original_upload = chain.note_frame_upload
+
+    def ingest_and_capture_base(*args, **kwargs):
+        counts['ingest'] += 1
+        return original_ingest(*args, **kwargs)
+
+    def note_frame_upload(*args, **kwargs):
+        counts['upload'] += 1
+        return original_upload(*args, **kwargs)
+
+    chain.ingest_and_capture_base = ingest_and_capture_base
+    chain.note_frame_upload = note_frame_upload
+    plan = _openfocus_gpu_post.DeviceIngestPlan(
+        chain=chain,
+        matrices=list(matrices or ()),
+        exposure_gains=list(gains or ()),
+    )
+    epilogue = None
+    if base_index is not None:
+        epilogue = _openfocus_gpu_post.DeviceEpiloguePlan(
+            base_frame_index=base_index, chain=chain,
+            out_dtype=np.dtype(out_dtype or (np.uint8 if frames[0].dtype == np.uint8 else np.float32)))
+    context = monkeypatch.context() if (force_full_ingest and monkeypatch is not None) else None
+    if context is not None:
+        context.__enter__()
+        monkeypatch.setattr(_openfocus_gpu_post, 'is_identity_ingest', lambda *_: False)
+    try:
+        if algorithm == 'openfocus_a':
+            from fusion_methods._openfocus_gpu_a import GpuA
+            output = GpuA().fuse(frames, None, 8, device_ingest=plan, device_epilogue=epilogue)
+        else:
+            from fusion_methods._openfocus_gpu_c import GpuC
+            output = GpuC().fuse(frames, frames[0].shape, None, 4.0,
+                                 device_ingest=plan, device_epilogue=epilogue)
+    finally:
+        if context is not None:
+            context.__exit__(None, None, None)
+    return output, counts, chain
+
+
+@pytest.mark.parametrize("algorithm", ["openfocus_a", "openfocus_c"])
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16], ids=["8bit", "16bit"])
+@pytest.mark.parametrize("base_index", [None, 0], ids=["no_base", "base_first"])
+def test_identity_ingest_fastpath_skips_and_matches_full_ingest(
+        algorithm, dtype, base_index, monkeypatch):
+    frames = _stack(dtype)
+    actual, counts, chain = _run_ac_gpu(
+        algorithm, frames, base_index=base_index, monkeypatch=monkeypatch)
+    expected, full_counts, full_chain = _run_ac_gpu(
+        algorithm, frames, force_full_ingest=True, base_index=base_index, monkeypatch=monkeypatch)
+    expected_ingests = 1 if base_index is not None else 0
+    assert counts == {'ingest': expected_ingests, 'upload': len(frames)}, counts
+    assert full_counts['ingest'] == len(frames), full_counts
+    assert full_counts['upload'] == len(frames), full_counts
+    assert chain.frame_uploads == len(frames)
+    assert chain.frames_seen == len(frames)
+    assert full_chain.frame_uploads == len(frames)
+    assert full_chain.frames_seen == len(frames)
+    delta = np.max(np.abs(actual.astype(np.float64) - expected.astype(np.float64)))
+    assert delta == 0.0, f"identity fastpath differs by {delta}"
+
+
+@pytest.mark.parametrize("algorithm", ["openfocus_a", "openfocus_c"])
+@pytest.mark.parametrize("variant", ["warped", "gained", "base_capture"])
+def test_non_identity_or_base_frames_keep_full_ingest(algorithm, variant):
+    frames = _stack(np.uint8)
+    kwargs = {}
+    if variant == 'warped':
+        matrix = np.array([[1.0, 0.0, 1.5], [0.0, 1.0, -0.5], [0.0, 0.0, 1.0]], np.float32)
+        kwargs['matrices'] = [matrix] * len(frames)
+        expected_ingests = len(frames)
+    elif variant == 'gained':
+        kwargs['gains'] = [1.05] * len(frames)
+        expected_ingests = len(frames)
+    else:
+        kwargs['base_index'] = 0
+        expected_ingests = 1
+    _output, counts, chain = _run_ac_gpu(algorithm, frames, **kwargs)
+    assert counts == {'ingest': expected_ingests, 'upload': len(frames)}, counts
+    assert chain.frames_seen == len(frames)
