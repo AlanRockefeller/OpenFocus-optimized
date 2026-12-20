@@ -23,6 +23,7 @@ import numpy as np
 
 from constants import RETOUCH_UNDO_DEFAULT_MIB, RETOUCH_UNDO_DEFAULT_STROKES, RESOURCE_PREFERENCE_DEFAULT
 from core.render_context import RenderContext, SourceFrame
+from core.frame_resolution_cache import borrow_retained_frame, borrowed_region
 from core.source_frames import ProcessedFrame, SourceFrame as LazySourceFrame, resolve_frame
 from utils.image_utils import _as_bgr
 from utils.logging_setup import get_logger
@@ -141,12 +142,11 @@ class _LazyRegionSource:
 
     def __init__(self, lazy_frame, document: "RetouchDocument", index: int):
         self._frame, self._doc, self._index, self._resolved = lazy_frame, document, index, None
-        self.shape, self.dtype = tuple(lazy_frame.shape), np.dtype(lazy_frame.dtype)
-        self.ndim = len(self.shape)
+        self.shape, self.dtype, self.ndim = tuple(lazy_frame.shape), np.dtype(lazy_frame.dtype), len(lazy_frame.shape)
 
     def __getitem__(self, key):
-        if self._resolved is not None:
-            return self._resolved[key]
+        if (region := self._resolved[key] if self._resolved is not None else borrowed_region(self._frame, key)) is not None:
+            return region
         from core.frame_storage import frame_region
         from core.source_frames import PreparedFrame, ProcessedFrame, RetainedFrame, _try_resolve_region_direct
 
@@ -972,7 +972,7 @@ class RetouchDocument:
         from core.registration import RegistrationCancelled
         image = frame.image
         if isinstance(image, (LazySourceFrame, ProcessedFrame)):
-            image = resolve_frame(image, should_cancel=cancelled)
+            image = resolve_frame(borrow_retained_frame(image), should_cancel=cancelled)
             if cancelled is not None and cancelled():
                 raise RegistrationCancelled()
             if _has_transparency(image):

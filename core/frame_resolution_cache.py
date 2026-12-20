@@ -115,6 +115,20 @@ def borrow_retained_frame(frame):
         return frame
     return retained
 
+
+def borrowed_region(frame, key):
+    """A copy of ``frame[key]`` from the aligned pixels the window retains for it, else None.
+
+    Looked up on every read: the window drops retained frames when the stack
+    changes. full_resolution() raises if the source file changed since the render.
+    """
+    from core.frame_storage import frame_region
+    from core.source_frames import RetainedFrame
+    if not isinstance(retained := borrow_retained_frame(frame), RetainedFrame):
+        return None
+    with frame_region(retained.full_resolution(), key) as region:
+        return np.array(region, copy=True)
+
 @contextlib.contextmanager
 def capture_background_frames(frames, should_cancel=None):
     """Yield a list populated at exit with the pre-exposure samples fusion visited."""
