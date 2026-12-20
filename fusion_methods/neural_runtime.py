@@ -2,45 +2,34 @@
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from functools import lru_cache
-import hashlib
-import json
+from contextvars import copy_context
 import os
 import sys
-import tempfile
-import time
 import traceback
 import types
-import uuid
 
 import cv2
 import numpy as np
 
-from core.models.attention_workspace import (
-    V4_ONNX_SHA256, V4_ONNX_SIZE, released_attention_workspace_bytes, v4_torch_workspace_bytes,
-)
 from fusion_methods._neural_state import (
-    _IN_NEURAL_WORKER, _LOCK, _LOG, _NATIVE_ORDER, _NATIVE_TORCH, _NEURAL_POOL_LOCK,
-    _NVIDIA_NATIVE, _ORT_ORDER, _PROVIDER, _RuntimeResetError, _STATE,
-    OPERATOR_PROFILE_DIR_ENV, OPERATOR_PROFILE_ENV, RuntimeState,
-    UNIFIED_MEMORY_KINDS, VRAM_GATED_KINDS,
+    _IN_NEURAL_WORKER, _LOCK, _LOG, _NATIVE_ORDER, _NEURAL_POOL_LOCK,
+    _ORT_ORDER, _PROVIDER, _RuntimeResetError, _STATE,
+    OPERATOR_PROFILE_DIR_ENV as OPERATOR_PROFILE_DIR_ENV,
+    OPERATOR_PROFILE_ENV as OPERATOR_PROFILE_ENV,
+    RuntimeState,
+    UNIFIED_MEMORY_KINDS as UNIFIED_MEMORY_KINDS,
+    VRAM_GATED_KINDS, collect_neural_futures,
 )
-from utils.logging_setup import log_action
+from utils.logging_setup import log_action as log_action
 from utils.performance_profile import current as _profile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from fusion_methods._neural_sessions import (
-    _CpuSession, _ProfiledSession, _acquire_native_worker, _admit_native_pack,
-    _clear_sessions, _create_ort_session, _describe_session, _driver_adapter_name,
-    _finish_evicted, _finish_traced_session, _handle_worker_lost, _is_v4_checkpoint,
-    _log_session_failure, _lookup_session, _mark_cpu_fallback, _matches_v4_digest,
-    _memory_refusal, _pop_excess_sessions_locked, _provider, _record_fallback,
-    _run_native, _run_ort, _session, _session_key,
-    _worker_covers_cuda_tile, apply_inference_budget, candidate_devices, estimate_inference_bytes,
-    estimate_linear_device_bytes, estimate_linear_inference_bytes, finish_operator_traces, operator_trace_directory,
-    prefer_v4_device, refresh_accelerator_pack, resolve_device, resolve_job_device,
-    resolve_ort_device,
+    _acquire_native_worker, _clear_sessions, _finish_traced_session, _handle_worker_lost, _is_v4_checkpoint,
+    _mark_cpu_fallback, _memory_refusal, _record_fallback,
+    _run_native, _run_ort, _worker_covers_cuda_tile, candidate_devices, estimate_inference_bytes,
+    estimate_linear_device_bytes, refresh_accelerator_pack,
 )
 
 
@@ -519,30 +508,14 @@ def run_neural_tasks(workers, items, fn):
     for item in items[1:]:
         while True:
             try:
-                futures.append(pool.submit(_run, item))
+                futures.append(pool.submit(copy_context().run, _run, item))
                 break
             except RuntimeError:
                 with _NEURAL_POOL_LOCK:
-                    still_current = _STATE.neural_pool is pool
-                if still_current:
-                    raise
+                    if _STATE.neural_pool is pool:
+                        raise
                 pool = _get_neural_pool(min(workers, len(items)))
-    results = [None] * len(items)
-    first_exc = None
-    try:
-        results[0] = fn(items[0])
-    except BaseException as exc:
-        first_exc = exc
-    finally:
-        for i, fut in enumerate(futures, 1):
-            try:
-                results[i] = fut.result()
-            except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
-        if first_exc is not None:
-            raise first_exc
-    return results
+    return collect_neural_futures(items[0], fn, futures)
 
 
 def softmax(x):

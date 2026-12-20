@@ -214,7 +214,7 @@ def _median_blur_index(idx: np.ndarray, size: int, *, cancelled=None) -> np.ndar
         return np.array(idx, copy=True)
     if idx.dtype == np.uint8 or size <= 5:
         return cv2.medianBlur(idx, size)
-    from scipy.ndimage import median_filter
+    from utils.ndimage import median_filter_nearest
     height, width = idx.shape[:2]
     pad = size // 2
     rows = max(1, min(height, INDEX_MEDIAN_BAND_BYTES // max(width * max(int(idx.dtype.itemsize), 1), 1) - 2 * pad))
@@ -223,7 +223,7 @@ def _median_blur_index(idx: np.ndarray, size: int, *, cancelled=None) -> np.ndar
         _check_cancel(cancelled)
         stop = min(height, start + rows)
         low, high = max(0, start - pad), min(height, stop + pad)
-        out[start:stop] = median_filter(idx[low:high], size=(size, size), mode="nearest")[start - low:start - low + stop - start]
+        out[start:stop] = median_filter_nearest(idx[low:high], size)[start - low:start - low + stop - start]
     return out
 
 
@@ -794,7 +794,7 @@ def _range_area(image, mask, size, gains=None, threads=1):
     return cv2.resize(image, size, interpolation=cv2.INTER_AREA), coverage
 
 
-def _background_threads(thread_count, resource_preference="balanced") -> int:
+def _background_threads(thread_count, resource_preference=_rp.PREFERENCE_DEFAULT) -> int:
     """Resolve the thread allowance for work on one frame at a time."""
     if thread_count is None or (requested := max(0, int(thread_count))) == 1:
         return 1
@@ -1273,7 +1273,7 @@ def _replace_background(frames: Sequence[np.ndarray], fused: np.ndarray, *, pres
                         keep_soft_parts: bool = False, near_end: Optional[int] = None,
                         valid_masks: Optional[Sequence[Optional[np.ndarray]]] = None,
                         aligned: bool | Sequence[bool] = False, composite_onto: Optional[np.ndarray] = None,
-                        use_gpu: bool = True, thread_count: int = 1, resource_preference: str = "balanced",
+                        use_gpu: bool = True, thread_count: int = 1, resource_preference: str = _rp.PREFERENCE_DEFAULT,
                         progress: Optional[Callable[[float, str], None]] = None,
                         resource_notice: Optional[Callable[[str], None]] = None,
                         cancelled: Optional[Callable[[], bool]] = None) -> BackgroundFillResult:

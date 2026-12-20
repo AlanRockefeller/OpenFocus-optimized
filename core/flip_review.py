@@ -520,7 +520,7 @@ class ReviewRecord:
         ids: List[Optional[str]] = []
         problems = []
         reported = set()
-        for candidate, identity in zip(review_set.candidates, identities):
+        for _candidate, identity in zip(review_set.candidates, identities):
             options = [c for c in unmatched
                        if CandidateIdentity.from_dict(c["file"]).same_pixels(identity)]
             options.sort(key=lambda c: c["file"]["name"] != identity.name)

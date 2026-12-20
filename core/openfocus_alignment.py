@@ -17,30 +17,23 @@ import threading
 
 import numpy as np
 
-from constants import OPENFOCUS_WIDE_ALIGNMENT_BACKEND
+from constants import OPENFOCUS_WIDE_ALIGNMENT_BACKEND as OPENFOCUS_WIDE_ALIGNMENT_BACKEND
 from core import resource_policy
 from core import _alignment_kernels as _native_kernels
-from core.source_frames import resolve_frame, source_cache_growth_bytes, without_source_cache_growth
+from core.source_frames import resolve_frame, without_source_cache_growth
 from core.registration_errors import AlignmentEstimationError, RejectedAlignmentFrame
 from utils.logging_setup import get_logger
 from core._alignment_refine import (
-    _REFINE_CHANGE_MAX, _REFINE_CHANGE_MIN, _REFINE_COND_LIMIT, _REFINE_CORR_GATE,
-    _REFINE_GRID_X, _REFINE_GRID_Y, _REFINE_LEVEL_CAP, _REFINE_MAX_STEPS,
-    _REFINE_MIN_LEVEL, _REFINE_MIN_SAMPLES, _REFINE_RIM, _REFINE_RIM_LONG_SIDE,
-    _REFINE_STEP_CORR_FLOOR, _REFINE_SUPPORT_GATE, _REFINE_TEXTURE_SHARE,
-    _REFINE_TOP_MIN_SIDE, _blur5, _refine_gated, _refine_params, _sample5,
-    _sample_val,
+    _REFINE_CORR_GATE, _REFINE_LEVEL_CAP, _REFINE_MIN_LEVEL, _REFINE_TOP_MIN_SIDE, _blur5, _refine_gated, _sample5 as _sample5,
 )
-
 from core._alignment_fingerprint import (
-    SourceFingerprint, _alignment_memory, _alignment_pyramid_bytes, _alignment_spill_bytes,
-    _build_descriptor_source_fingerprint, _build_file_source_fingerprint,
+    SourceFingerprint, _alignment_memory, _alignment_pyramid_bytes as _alignment_pyramid_bytes,
+    _alignment_spill_bytes as _alignment_spill_bytes, _build_descriptor_source_fingerprint, _build_file_source_fingerprint,
     _build_source_fingerprint, _direct_tiff_alignment_den, _plan_alignment_workers,
-    _prepare_direct_tiff_proxy_source, _try_prepare_direct_tiff_gray, estimate_alignment_bytes,
+    _prepare_direct_tiff_proxy_source, _try_prepare_direct_tiff_gray, estimate_alignment_bytes as estimate_alignment_bytes,
 )
 from core._alignment_grid import (
-    _centered_coord, _decide, _div_f32_safe, _grid_4d_tables, _rot_trig_f32,
-    _score_chunk, enumerate_candidates, gpu_params, map_coords,
+    _decide, _grid_4d_tables, _score_chunk, enumerate_candidates, gpu_params, map_coords,
 )
 
 logger = get_logger(__name__)
@@ -63,7 +56,6 @@ _PARALLEL_BATCH_LOCK = threading.Lock()
 _ALIGNMENT_POOL = None
 _IDENTITY_F8 = (0., 0., 0., 0., 0., 1., 1., 1.)
 ALIGNMENT_PLAN_VERSION = 2
-_OPENFOCUS_WIDE_ALIGNMENT_BACKEND = OPENFOCUS_WIDE_ALIGNMENT_BACKEND
 
 
 def _measure_deferred_alignment():
@@ -177,16 +169,15 @@ def _run_row_bands(rows, band, should_cancel, fn, *args, parallel_pixels=0, work
 
 def _with_direct_tiff_view(source, src_shape, src_dtype, fn, *, y0=None, y1=None):
     """Map a direct-RGB TIFF temporarily, pass full array or row band to ``fn``, and release views."""
-    with source._open_direct_tiff() as stream:
-        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            rgb_full = np.ndarray(
-                src_shape, dtype=src_dtype, buffer=mm, offset=source._rgb_tiff_offset,
-            )
-            view = rgb_full[y0:y1] if y0 is not None else rgb_full
-            try:
-                return fn(view)
-            finally:
-                del view, rgb_full
+    with source._open_direct_tiff() as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        rgb_full = np.ndarray(
+            src_shape, dtype=src_dtype, buffer=mm, offset=source._rgb_tiff_offset,
+        )
+        view = rgb_full[y0:y1] if y0 is not None else rgb_full
+        try:
+            return fn(view)
+        finally:
+            del view, rgb_full
 
 
 def _copy_bgr_rev_crop(crop, is_bgr_rev_src, should_cancel, *, workers=None):
@@ -445,15 +436,15 @@ def _band_is_uniform(band):
 def _alignment_gray16(image, should_cancel, *, spillable: bool = False):
     if image.dtype.kind != 'f':
         return _gray16(image, should_cancel, spillable=spillable)
-    _validate_internal_float(image, should_cancel)
     gray = _alloc_alignment_plane(image.shape[:2], np.uint16, spillable=spillable)
     take = min(image.shape[2], 3) if image.ndim == 3 else 1
     rows = max(1, min(128, _HASH_CHUNK_BYTES // (image.shape[1] * take * 10)))
     for start in range(0, len(image), rows):
         _check_cancel(should_cancel)
         band = image[start:start + rows]
-        color = band[:, :, :take] if image.ndim == 3 else band
-        scaled = color.astype(np.float64)
+        if not np.isfinite(band).all() or band.min() < 0 or band.max() > 255:
+            raise ValueError('Internal floating alignment pixels must be finite and in [0, 255]')
+        scaled = (band[:, :, :take] if image.ndim == 3 else band).astype(np.float64)
         scaled *= 257.
         np.rint(scaled, out=scaled)
         codes = scaled.astype(np.uint16)

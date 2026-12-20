@@ -208,9 +208,6 @@ def _lazy_frame_stats(frames):
             stack.append(source)
     return total, biggest
 
-def _frame_need(frames):
-    return _lazy_frame_stats(frames)[0]
-
 def mandatory_staging_bytes(frames, *, alignment_steps=0, exposure_match=False, deferred=False):
     """Conservative disk reserve the pipeline itself may need while caching."""
     from core.frame_storage import estimate_fusion_space, estimate_registration_space
@@ -554,12 +551,11 @@ def render_scope(frames, *, mandatory_bytes=0, should_cancel=None, reuse_only=Fa
 
     scope = ScopedCache(() if reuse_only else frames, mandatory_bytes=mandatory_bytes, should_cancel=should_cancel)
     scope.read_only = reuse_only
-    with scratch_directory():
-        with active(scope):
-            try:
-                yield scope
-            finally:
-                scope.close()
+    with scratch_directory(), active(scope):
+        try:
+            yield scope
+        finally:
+            scope.close()
 
 
 def skip_store_if_unretained(frames, *, force: bool = False):

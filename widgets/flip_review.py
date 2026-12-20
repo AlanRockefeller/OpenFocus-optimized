@@ -943,7 +943,7 @@ class ReviewPanel(QScrollArea):
             self.blind_box.setEnabled(enabled)
             self.reveal_button.setEnabled(enabled and record.blind_active)
             self.candidate_list.clear()
-            for position, cid in enumerate(viewer.order):
+            for cid in viewer.order:
                 item = QListWidgetItem(viewer.candidate_line(cid))
                 colour = viewer.candidate_color(cid)
                 if colour:

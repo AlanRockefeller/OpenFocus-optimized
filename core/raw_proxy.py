@@ -246,10 +246,10 @@ def unwrap_jpeg_proxy_source(frame: Any):
         if isinstance(current, (PreparedFrame, RetainedFrame)):
             return None
         proc = current.processor
-        if (isinstance(proc, _ExposureGain) or isinstance(proc, PerspectiveWarp)
-                or (isinstance(proc, partial) and proc.func is _crop_pixels)
-                or (isinstance(proc, partial) and proc.func in (_oa._ORIGINAL_APPLY_ALIGNMENT, _oa.apply_alignment))
-                or (isinstance(proc, partial) and proc.func in (_oa._ORIGINAL_APPLY_TRANSLATION, _oa.apply_translation))):
+        if (isinstance(proc, (_ExposureGain, PerspectiveWarp))
+                or (isinstance(proc, partial) and proc.func in (
+                    _crop_pixels, _oa._ORIGINAL_APPLY_ALIGNMENT, _oa.apply_alignment,
+                    _oa._ORIGINAL_APPLY_TRANSLATION, _oa.apply_translation))):
             current = current.source
             continue
         return None
@@ -353,13 +353,15 @@ def apply_proxy_geometry_ops(
                                  borderMode=cv2.BORDER_CONSTANT)
             cur_full_h, cur_full_w = int(out_shape[0]), int(out_shape[1])
         elif kind == "exposure":
-            if payload.gain is None:
+            if payload.gain is None or (isinstance(payload.gain, tuple) and cur.ndim != 3):
                 return None
             if payload.normalize and cur.dtype != np.float32:
                 scale = np.float32(255.0 / 65535.0) if cur.dtype == np.uint16 else np.float32(1.0)
                 cur = cur.astype(np.float32) * scale
             if payload.gain != 1.0:
                 cur = payload.preview(cur, is_display=False, linear_metadata=None)
+                if cur is None:
+                    return None
             cur_full_h, cur_full_w = int(out_shape[0]), int(out_shape[1])
         else:
             return None
@@ -405,7 +407,7 @@ def _handle_proxy_exc(exc: Exception, should_cancel) -> None:
     from core.registration import RegistrationCancelled
     from core.resource_policy import ResourceLimitError
     if isinstance(exc, (RegistrationCancelled, ResourceLimitError)):
-        raise
+        raise exc
     if should_cancel is not None and should_cancel():
         raise RegistrationCancelled() from exc
 
@@ -604,12 +606,22 @@ def _bayer_luma_proxy(
     """Compute Rec.601 weighted RGBG Bayer luma proxy at half or full resolution."""
     h, w = vis.shape
     wb_r, _, wb_b = wb_rgb
+    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if not full_res and vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        from core._native import load_native
+        if (fn := getattr(load_native(), "of_io_bayer_luma_half", None)) is not None:
+            gh, gw = vis[layout[0][0]::2, layout[0][1]::2].shape
+            out = np.empty((gh, gw), dtype=out_dtype)
+            (rr, rc), (g0r, g0c), (g1r, g1c), (br, bc) = layout
+            fn(vis, rr, rc, g0r, g0c, g1r, g1c, br, bc,
+               float(blacks[0]), float(blacks[1]), float(blacks[2]), float(blacks[3]),
+               float(white_val), float(wb_r), float(wb_b), float(exp_shift), srgb_lut, out, 0)
+            return out
     r_lin, g0_lin, g1_lin, b_lin = (
         np.clip((vis[r::2, c::2].astype(np.float32) - np.float32(blk))
                 * np.float32(wb * exp_shift / max(1.0, white_val - blk)), 0.0, 1.0)
         for (r, c), blk, wb in zip(layout, blacks, (wb_r, 1.0, 1.0, wb_b))
     )
-    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
     if not full_res:
         luma = np.float32(0.299) * r_lin + np.float32(0.587 * 0.5) * (g0_lin + g1_lin) + np.float32(0.114) * b_lin
         del r_lin, g0_lin, g1_lin, b_lin
@@ -676,6 +688,17 @@ def _xtrans_luma_proxy(
     """Half-resolution Rec.601 luma from 2x2-block channel means of an X-Trans mosaic."""
     h, w = vis.shape
     gh, gw = h // 2, w // 2
+    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        from core._native import load_native
+        if (fn := getattr(load_native(), "of_io_xtrans_luma_half", None)) is not None:
+            require_memory_fn(gh * gw * out_dtype.itemsize)
+            out = np.empty((gh, gw), dtype=out_dtype)
+            fn(vis, np.ascontiguousarray(colors, dtype=np.uint8),
+               float(blacks[0]), float(blacks[1]), float(blacks[2]),
+               float(white_val), float(wb_rgb[0]), float(wb_rgb[1]), float(wb_rgb[2]),
+               float(exp_shift), srgb_lut, out, 0)
+            return out
     require_memory_fn(h * w * 8)
     blocks = vis[:gh * 2, :gw * 2].reshape(gh, 2, gw, 2).astype(np.float32)
     chan = np.tile(colors, (gh // 3 + 1, gw // 3 + 1))[:h, :w][:gh * 2, :gw * 2].reshape(gh, 2, gw, 2)
@@ -703,8 +726,19 @@ def _bayer_rgb_proxy(
 ) -> np.ndarray:
     """Half-resolution BGR site proxy of a 2x2 Bayer mosaic, matching postprocess channel order."""
     from core.image_loader import _exchange_red_blue
-    require_memory_fn(vis.size * 12)
     srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        from core._native import load_native
+        if (fn := getattr(load_native(), "of_io_bayer_bgr_half", None)) is not None:
+            gh, gw = vis[layout[0][0]::2, layout[0][1]::2].shape
+            require_memory_fn(gh * gw * 3 * out_dtype.itemsize)
+            out = np.empty((gh, gw, 3), dtype=out_dtype)
+            (rr, rc), (g0r, g0c), (g1r, g1c), (br, bc) = layout
+            fn(vis, rr, rc, g0r, g0c, g1r, g1c, br, bc,
+               float(blacks[0]), float(blacks[1]), float(blacks[2]), float(blacks[3]),
+               float(white_val), float(wb_rgb[0]), float(wb_rgb[2]), float(exp_shift), srgb_lut, out, 0)
+            return out
+    require_memory_fn(vis.size * 12)
 
     def _plane(site, blk, wb):
         return np.clip((vis[site[0]::2, site[1]::2].astype(np.float32) - np.float32(blk))

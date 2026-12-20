@@ -1,4 +1,4 @@
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 OPENFOCUS_WIDE_ALIGNMENT_BACKEND = 'openfocus-wide4d-v7'
 PERSPECTIVE_PLAN_BACKEND = 'opencv-perspective-v1'
 ALIGN_DEFAULT = "openfocus"
@@ -38,6 +38,10 @@ FRAME_RAM_BUDGET_BYTES = 384 * 1024 ** 2
 OPENFOCUS_MAX_IN_FLIGHT_FRAMES = 2
 
 DEFAULT_THREAD_COUNT = 0
+RESOURCE_PREFERENCE_DEFAULT = "maximum"
 NATIVE_WORKER_STACK_BYTES = 8 * 1024 ** 2
 
 AI_BATCH_SIZE = 2
+
+JPEG_EXTS = frozenset((".jpg", ".jpeg", ".jpe", ".jfif"))
+FUSION_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".tif", ".tiff", ".bmp")
