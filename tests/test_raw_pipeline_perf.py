@@ -1889,14 +1889,14 @@ def test_fusion_methods_other_than_openfocus_release_kept_sessions(
     monkeypatch.setenv("OPENFOCUS_RAW_SESSION_BYTES", str(1 << 30))
     with frame_resolution_cache.render_scope(frames):
         sessions = _keep_proxy_sessions(frames)
-        multi_focus_fusion._yield_kept_raw_sessions(False)
+        raw_sessions.yield_for_fusion(False)
         assert (sessions.kept_bytes, sessions.released) == (0, 2)
         assert raw_proxy.decode_raw_luma_proxy(frames[0], 64, dtype=np.uint16) is not None
         assert sessions.kept_bytes == 0
     with frame_resolution_cache.render_scope(frames):
         sessions = _keep_proxy_sessions(frames)
         # Plenty of memory: OpenFocus fusion keeps them for its full develop.
-        multi_focus_fusion._yield_kept_raw_sessions(True)
+        raw_sessions.yield_for_fusion(True)
         assert sessions.released == 0 and sessions.kept_bytes == 2 * 128 * 160 * 2
 
 

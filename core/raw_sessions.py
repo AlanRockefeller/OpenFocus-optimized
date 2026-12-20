@@ -268,6 +268,39 @@ def release_all() -> None:
         pass
 
 
+def yield_for_fusion(native_codes: bool) -> None:
+    """Size fusion as if alignment had kept no unpacked RAW sessions.
+
+    OpenFocus A/B/C develop each kept session instead of unpacking its file
+    again, so they keep the sessions their frame RAM budget does not need;
+    their main plan and RAW prefetch depth release more if they would differ.
+    Other methods size themselves from memory in more places, so they release
+    every kept session before planning.
+    """
+    from core import resource_policy as policy
+
+    if not native_codes:
+        release_all()
+        return
+    match_plan(lambda extra: policy.frame_ram_budget(with_kept_memory(policy.probe_memory(), extra)))
+
+
+def matched_execution_plan(workload, *, preference, user_threads, default_budget: Callable[[], int]):
+    """Fusion's execution plan, the same as if no RAW sessions were kept."""
+    from core import resource_policy as policy
+
+    def plan_for(extra):
+        if not extra:
+            return policy.plan_execution(workload, preference=preference, user_threads=user_threads,
+                                         ram_budget_override=default_budget())
+        return policy.plan_execution(
+            workload, snapshot=with_kept_memory(policy.probe_resources(), extra),
+            preference=preference, user_threads=user_threads,
+            ram_budget_override=policy.ram_ceiling(with_kept_memory(policy.probe_memory(), extra)))
+
+    return match_plan(plan_for, key=lambda plan: (plan.workers, plan.native_threads, plan.max_in_flight))
+
+
 def admit_releasing_kept(admit: Callable[[], _T]) -> _T:
     """Run a memory admission, releasing kept sessions before it fails."""
     from core.resource_policy import ResourceLimitError
