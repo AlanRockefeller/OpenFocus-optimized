@@ -1,3 +1,4 @@
+from __future__ import annotations
 import math
 import mmap
 import numbers
@@ -8,15 +9,20 @@ import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
-
-import cv2
-import numpy as np
 from typing import TYPE_CHECKING, Iterable, Optional
 
 from utils.file_modes import atomic_temp_write
+from utils.logging_setup import get_logger
 
-if TYPE_CHECKING:
-    from PyQt6.QtGui import QPixmap
+if TYPE_CHECKING: from PyQt6.QtGui import QPixmap
+
+class _Deferred:  # module stand-in importing its module on first attribute use
+    def __init__(self, name): self._name, self._module = name, None
+    def __getattr__(self, item):
+        self._module = self._module or __import__(self._name, fromlist=[item])
+        return getattr(self._module, item)
+
+np, cv2, _export_guards = _Deferred("numpy"), _Deferred("cv2"), _Deferred("utils._export_guards")
 
 
 def _as_bgr(img: np.ndarray) -> np.ndarray:
@@ -48,6 +54,8 @@ def _2d_view(arr: np.ndarray) -> np.ndarray:
 
 def _to_pil_image(image: np.ndarray):
     from PIL import Image
+    if image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8 and image.flags.c_contiguous:
+        return Image.frombuffer('RGB', (image.shape[1], image.shape[0]), cv2.cvtColor(image, cv2.COLOR_BGR2RGB), 'raw', 'RGB', 0, 1)
     return Image.fromarray(cv2.cvtColor(image, _rgb_code(image.shape[2])) if image.ndim == 3 else image)
 
 
@@ -56,6 +64,7 @@ def _pil_feature(name: str) -> bool:
         from PIL import features
         return bool(features.check(name))
     except Exception:
+        get_logger(__name__).debug(f"PIL feature check failed: {name}", exc_info=True)
         return False
 
 
@@ -66,7 +75,7 @@ def srgb_icc_profile() -> bytes:
     return ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
 
 
-def imread_unicode(path, flags: int = cv2.IMREAD_UNCHANGED):
+def imread_unicode(path, flags: int = -1):  # -1 is cv2.IMREAD_UNCHANGED; keeps the cv2 import lazy
     """Read an image file safely across non-ASCII Windows paths."""
     path_str = os.fspath(path)
     if os.name != "nt" or path_str.isascii():
@@ -87,6 +96,7 @@ def pixmap_to_cv2(pixmap) -> Optional[np.ndarray]:
         ptr.setsize(qimage.bytesPerLine() * h)
         return cv2.cvtColor(np.frombuffer(ptr, np.uint8).reshape((h, w, 4)), cv2.COLOR_RGBA2BGR)
     except Exception:
+        get_logger(__name__).debug("QPixmap to NumPy conversion failed", exc_info=True)
         return None
 
 
@@ -151,6 +161,7 @@ def cv2_to_pixmap(
             qimage = QImage(gray.data, w, h, w, QImage.Format.Format_Grayscale8)
         return QPixmap.fromImage(qimage)
     except Exception:
+        get_logger(__name__).debug("Pixmap rasterization failed", exc_info=True)
         return QPixmap()
 
 
@@ -276,9 +287,9 @@ def to_normalized_float32(image: np.ndarray) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.floating):
         return arr.astype(np.float32)
     if arr.dtype in (np.uint8, np.uint16):
-        return arr.astype(np.float32) * np.float32(1.0 / (255.0 if arr.dtype == np.uint8 else 65535.0))
+        return np.multiply(arr, np.float32(1.0 / (255.0 if arr.dtype == np.uint8 else 65535.0)), dtype=np.float32)
     info = np.iinfo(arr.dtype)
-    return arr.astype(np.float32) * np.float32(1.0 / float(info.max) if info.max > 0 else 1.0)
+    return np.multiply(arr, np.float32(1.0 / float(info.max) if info.max > 0 else 1.0), dtype=np.float32)
 
 
 def imwrite_float32_tiff(
@@ -303,6 +314,7 @@ def jp2_codec_available() -> bool:
         ok, buf = cv2.imencode(".jp2", np.zeros((32, 32, 3), dtype=np.uint8))
         return bool(ok and buf is not None and len(buf) > 0)
     except Exception:
+        get_logger(__name__).debug("JPEG 2000 codec probe failed", exc_info=True)
         return False
 
 
@@ -310,6 +322,7 @@ def _try_cv2_jp2(handle, work: np.ndarray, params: Optional[list], should_cancel
     try:
         ok, encoded = cv2.imencode(".jp2", work, params or [])
     except Exception:
+        get_logger(__name__).debug("JPEG 2000 strip encoding failed", exc_info=True)
         return False
     if ok and encoded is not None and len(encoded) > 0:
         _check_write_cancelled(should_cancel)
@@ -575,6 +588,7 @@ def export_exif(exif_bytes: bytes):
         src.load(exif_bytes)
         return _sanitize_exif(src)
     except Exception:
+        get_logger(__name__).debug("Source EXIF parse failed", exc_info=True)
         return None
 
 
@@ -584,8 +598,6 @@ def _serialize_export_exif(meta) -> bytes:
     try:
         return meta.tobytes()
     except (AttributeError, IndexError, KeyError, OverflowError, OSError, struct.error, TypeError, ValueError):
-        from utils.logging_setup import get_logger
-
         get_logger(__name__).debug("Export skipped unserializable source EXIF", exc_info=True)
         return b""
 
@@ -793,7 +805,6 @@ def _tiff_exif_parts(exif, *, exclude_ifd0=()):
                 flat.append(tag)
     except (ImportError, EOFError, IndexError, KeyError, OverflowError, OSError,
             struct.error, SyntaxError, TypeError, ValueError):
-        from utils.logging_setup import get_logger
         get_logger(__name__).debug("TIFF export skipped unparsable source EXIF", exc_info=True)
         return [], {}
     return flat, nested
@@ -915,7 +926,7 @@ def _compressed_tiff_strip(strip, params):
         if len(page.dataoffsets) != 1 or page.photometric not in (1, 2):
             raise ValueError('TIFF compression does not support independent RGB strips')
         start, length = page.dataoffsets[0], page.databytecounts[0]
-        return bytes(memoryview(encoded)[start:start + length]), int(page.compression), int(page.predictor)
+        return memoryview(encoded).cast('B')[start:start + length], int(page.compression), int(page.predictor)
 
 
 def _write_tiff_page(handle, image, exif, profile, params, should_cancel, bigtiff, *, float32_output: bool = False):
@@ -937,9 +948,8 @@ def _write_tiff_page(handle, image, exif, profile, params, should_cancel, bigtif
             first, actual, predictor = _compressed_tiff_strip(norm_f32(first_strip), params)
         if actual != compression:
             raise ValueError('TIFF codec changed the requested compression')
-    header, next_pointer = _tiff_header(
-        image.shape, out_dtype, exif, profile, rows, bigtiff=bigtiff, offset=offset,
-        compression=compression, predictor=predictor, options=options)
+    header, next_pointer = _tiff_header(image.shape, out_dtype, exif, profile, rows, bigtiff=bigtiff, offset=offset,
+                                        compression=compression, predictor=predictor, options=options)
     handle.write(header)
     del header
     offsets, counts, samples = [], [], (image.shape[2] if image.ndim == 3 else 1)
@@ -965,7 +975,7 @@ def _write_tiff_page(handle, image, exif, profile, params, should_cancel, bigtif
             budget = ram_budget(probe_memory()) - fixed_bytes
             physical, logical, cpu_limit, _ = cpu_limits()
             cpu_cap = min(physical, logical, int(cpu_limit)) if cpu_limit > 0 else min(physical, logical)
-            workers = max(1, min(8, cpu_cap, len(remaining_starts), budget // per_worker_bytes))
+            workers = max(1, min(6, cpu_cap, len(remaining_starts), budget // per_worker_bytes))
 
         def encode_strip(start):
             with frame_region(image, np.s_[start:start + rows]) as strip:
@@ -983,7 +993,7 @@ def _write_tiff_page(handle, image, exif, profile, params, should_cancel, bigtif
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 window = deque()
                 try:
-                    for _ in range(workers):
+                    for _ in range(min(2 * workers, len(remaining_starts))):
                         _check_write_cancelled(should_cancel)
                         window.append(pool.submit(encode_strip, next(starts)))
                     while window:
@@ -1009,9 +1019,8 @@ def _write_tiff_page(handle, image, exif, profile, params, should_cancel, bigtif
                     write_strip(pixels)
     _check_write_cancelled(should_cancel)
     end = handle.tell()
-    header, _ = _tiff_header(
-        image.shape, out_dtype, exif, profile, rows, bigtiff=bigtiff, offset=offset,
-        strip_offsets=offsets, strip_counts=counts, compression=compression, predictor=predictor, options=options)
+    header, _ = _tiff_header(image.shape, out_dtype, exif, profile, rows, bigtiff=bigtiff, offset=offset,
+                             strip_offsets=offsets, strip_counts=counts, compression=compression, predictor=predictor, options=options)
     handle.seek(offset)
     handle.write(header)
     handle.seek(end)
@@ -1046,9 +1055,8 @@ def _tiff_uses_bigtiff(page_specs, exif, profile, params, should_cancel, page_me
         if page_metadata is not None:
             raw, profile = page_metadata[index]
             exif = export_exif(raw)
-        header, _ = _tiff_header(
-            shape, eff_dtype, exif, profile if len(shape) == 3 else b'', rows,
-            compression=compression, predictor=2 if compression != 1 else 1, options=options)
+        header, _ = _tiff_header(shape, eff_dtype, exif, profile if len(shape) == 3 else b'', rows,
+                                 compression=compression, predictor=2 if compression != 1 else 1, options=options)
         position = (position + 1) // 2 * 2 + (len(header) if index == 0 else len(header) - 4)
         raw_bytes = prod(shape) * eff_dtype.itemsize
         position += raw_bytes if compression == 1 else raw_bytes * 2 + strips * 1024
@@ -1210,8 +1218,7 @@ def _write_streamed_jpeg(handle, image, params, exif, profile, should_cancel):
     rows, gray = _image_write_rows(image), image.ndim == 2
     size = image.shape[0] * image.shape[1] * (1 if gray else 4)
     exif_bytes = exif.tobytes() if exif else b''
-    scratch = (max(128 * 1024, image.shape[1] * 256) + rows * image.shape[1] * 12
-               + len(exif_bytes) * 2 + len(profile) * 4
+    scratch = (max(128 * 1024, image.shape[1] * 256) + rows * image.shape[1] * 12 + len(exif_bytes) * 2 + len(profile) * 4
                + (image.shape[0] * image.shape[1] * 8 if progressive or optimize else 0))
     require_memory(scratch)
     with scratch_directory():
@@ -1234,7 +1241,6 @@ def _write_streamed_jpeg(handle, image, params, exif, profile, should_cancel):
                     def write(self, data):
                         _check_write_cancelled(should_cancel)
                         return handle.write(data)
-
                     def flush(self):
                         return handle.flush()
 
@@ -1259,15 +1265,18 @@ def _write_encoded_png(handle, encoded, exif, profile, should_cancel):
         handle.write(pixels[offset:offset + chunk_bytes])
 
 
+_FAST_PNG_MAX_IMAGE_BYTES = 256 * 1024 * 1024  # 8K-10K uint8 BGR/BGRA; ram_budget guard below is the real admission control
+
+
 def _try_fast_png_encode(handle, image, params, meta, profile, should_cancel) -> bool:
-    if (image.dtype != np.uint8 or image.nbytes > 48 * 1024 * 1024 or not image.flags.c_contiguous
+    if (image.dtype != np.uint8 or image.nbytes > _FAST_PNG_MAX_IMAGE_BYTES or not image.flags.c_contiguous
             or not (image.ndim == 2 or (image.ndim == 3 and image.shape[2] in (3, 4)))):
         return False
     level = 3
     if params:
         if (len(params) != 2 or params[0] != cv2.IMWRITE_PNG_COMPRESSION
                 or not all(isinstance(v, numbers.Integral) and not isinstance(v, bool) for v in params)
-                or not 0 <= params[1] <= 9):
+                or not 1 <= params[1] <= 9):  # level=0 is faster and zero-copy via _write_streamed_png
             return False
         level = int(params[1])
     try:
@@ -1283,11 +1292,8 @@ def _try_fast_png_encode(handle, image, params, meta, profile, should_cancel) ->
     row_bytes = width * samples
     scanline_bytes = (row_bytes + 1) * height
     encoded_bound = scanline_bytes + scanline_bytes // 64 + 64 * 1024
-    scratch = 3 * encoded_bound + 3 * row_bytes + 16 * 1024 ** 2
-    if samples > 1:
-        scratch += image.nbytes
-    if is_mapped_frame(image):
-        scratch += image.nbytes
+    scratch = (3 * encoded_bound + 3 * row_bytes + 16 * 1024 ** 2
+               + image.nbytes * (int(samples > 1) + int(is_mapped_frame(image))))
     if ram_budget(probe_memory()) < scratch:
         return False
     _check_write_cancelled(should_cancel)
@@ -1323,6 +1329,7 @@ def _try_fast_jpeg_encode(handle, image, params, meta, profile, should_cancel) -
     try:
         encoded = imagecodecs.jpeg8_encode(image, level=quality, colorspace=bgr_cs if image.ndim == 3 else 'GRAY')
     except Exception:
+        get_logger(__name__).debug("imagecodecs JPEG 8 encoding failed", exc_info=True)
         return False
     _write_encoded_jpeg(handle, encoded, meta, profile, should_cancel)
     return True
@@ -1369,6 +1376,7 @@ def imwrite_auto(
     path = os.fspath(path)
     ext = os.path.splitext(path)[1].lower()
     _check_write_cancelled(should_cancel)
+    _export_guards.validate_export_dimensions(path, image.shape if image is not None else None)
     if stream_tiff and ext not in ('.tif', '.tiff'):
         raise ValueError('Streaming export requires TIFF')
     embed = b"" if strip_exif else (SOURCE_EXIF if exif is None else exif)
@@ -1451,15 +1459,7 @@ def imwrite_auto(
                 else:
                     handle.write(encoded)
         if not webp_written and image.dtype == np.uint8 and ext == '.webp' and (encoded_exif or profile):
-            from PIL import Image
-            with Image.open(part) as source:
-                source.load()
-                metadata = {'lossless': True}
-                if encoded_exif:
-                    metadata['exif'] = encoded_exif
-                if profile:
-                    metadata['icc_profile'] = profile
-                source.save(part, **metadata)
+            _export_guards.resave_webp_metadata(part, image, encoded_exif, profile)
         return True
 
     try:
@@ -1502,7 +1502,7 @@ def fuse_output_dtype(images) -> type:
 
 def quantize_fuse_output(result, is_16bit: bool):
     """Quantize 0-255 pixels using bounded chunks, including strided views."""
-    if result is None or (not is_16bit and result.dtype == np.uint8):
+    if result is None or result.dtype == (np.uint16 if is_16bit else np.uint8):
         return result
     from core.frame_storage import create_transient_frame
     from core._native import load_native
@@ -1645,15 +1645,38 @@ def exposure_gains(frames, *, reference_index=0, match_rgb=False):
     return [_exposure_gain_for_means(mean, target) for mean in means]
 
 
-def apply_exposure_gain(frame, gain, *, copy=True):
-    """Apply one scalar gain or B/G/R gains, preserving dtype and alpha."""
-    if gain == 1.0 or frame is None:
+def _exposure_lut(gain_f, dtype, limit):
+    """Precompute the integer transfer table used by repeated scalar gains."""
+    codes = np.arange(65536 if dtype == np.uint16 else 256, dtype=np.float32)
+    codes *= gain_f
+    np.clip(codes, 0.0, limit, out=codes)
+    return np.rint(codes).astype(dtype)
+
+
+def apply_exposure_gain(frame, gain, *, copy=True, out=None, lut=None):
+    """Apply one scalar gain or B/G/R gains, preserving dtype and alpha.
+
+    ``out`` receives the result (same shape and dtype as ``frame``); ``lut`` may
+    supply a precomputed ``_exposure_lut`` table for repeated scalar gains.
+    """
+    if frame is None:
         return frame
+    if gain == 1.0:
+        if out is None:
+            return frame
+        np.copyto(out, frame, casting='unsafe')
+        return out
+    if out is not None and (out.shape != frame.shape or out.dtype != frame.dtype):
+        raise ValueError('out must match the frame shape and dtype')
     dtype = frame.dtype
     limit = 65535.0 if dtype == np.uint16 else 255.0
     if isinstance(gain, tuple):
-        out = frame.astype(np.float32, copy=copy)
-        color = out[:, :, :3]
+        if out is not None and out.dtype == np.float32:
+            dest = out
+            np.copyto(dest, frame, casting='unsafe')
+        else:
+            dest = frame.astype(np.float32, copy=copy)
+        color = dest[:, :, :3]
         gains = np.asarray(gain, dtype=np.float32)
         if (color.size >= 4096 and color.flags.c_contiguous and color.flags.writeable
                 and gains.shape == (3,) and np.isfinite(gains).all()):
@@ -1661,47 +1684,60 @@ def apply_exposure_gain(frame, gain, *, copy=True):
         else:
             color *= gains
         np.clip(color, 0.0, limit, out=color)
-        return out.astype(dtype) if dtype in (np.uint8, np.uint16) else out
+        if dtype not in (np.uint8, np.uint16):
+            return dest
+        if out is None:
+            return dest.astype(dtype)
+        np.copyto(out, dest, casting='unsafe')
+        return out
     gain_f = float(gain)
     if (frame.ndim in (2, 3) and frame.size > 0 and dtype in (np.uint8, np.uint16, np.float32)
             and math.isfinite(gain_f) and dtype.isnative):
         from core._native import load_native
         native = load_native()
         if native is not None and hasattr(native, 'of_apply_exposure_gain'):
-            out = frame if (not copy and dtype == np.float32) else np.empty(frame.shape, dtype=dtype)
-            native.of_apply_exposure_gain(_ndarray_view(frame), _ndarray_view(out), gain_f, 0, int(frame.shape[0]))
-            return out
+            dest = out if out is not None else (
+                frame if (not copy and dtype == np.float32) else np.empty(frame.shape, dtype=dtype))
+            native.of_apply_exposure_gain(_ndarray_view(frame), _ndarray_view(dest), gain_f, 0, int(frame.shape[0]))
+            return dest
         threshold = 4096 if dtype == np.uint8 else (131072 if dtype == np.uint16 else 262144)
         if frame.size >= threshold and (kernels := _load_image_kernels()) is not None:
             height = frame.shape[0]
             workers = kernels.worker_count(frame.size, height, 128, 4)
             if dtype in (np.uint8, np.uint16):
-                codes = np.arange(65536 if dtype == np.uint16 else 256, dtype=np.float32)
-                codes *= gain_f
-                np.clip(codes, 0.0, limit, out=codes)
-                lut, out = codes.astype(dtype), np.empty(frame.shape, dtype=dtype)
+                lut = lut if lut is not None else _exposure_lut(gain_f, dtype, limit)
+                dest = out if out is not None else np.empty(frame.shape, dtype=dtype)
                 if frame.ndim == 3 and frame.shape[2] == 4:
-                    fn, src, dst = kernels.apply_lut_bgra_rows, frame, out
+                    fn, src, dst = kernels.apply_lut_bgra_rows, frame, dest
                 elif frame.ndim == 2 or frame.flags.c_contiguous:
-                    fn, src, dst = kernels.apply_lut_2d_rows, _2d_view(frame), _2d_view(out)
+                    fn, src, dst = kernels.apply_lut_2d_rows, _2d_view(frame), _2d_view(dest)
                 elif _is_bgr_rev(frame):
-                    fn, src, dst = kernels.apply_lut_bgr_rev_rows, frame[..., ::-1], out
+                    fn, src, dst = kernels.apply_lut_bgr_rev_rows, frame[..., ::-1], dest
                 else:
-                    fn, src, dst = kernels.apply_lut_3d_rows, frame, out
+                    fn, src, dst = kernels.apply_lut_3d_rows, frame, dest
                 if kernels.run_image_bands(height, 128, fn, src, lut, dst, workers=workers) is not None:
-                    return out
-                del dst, out, lut, codes
+                    return dest
+                del dst, dest
             elif frame.ndim == 2 or frame.flags.c_contiguous or frame.shape[2] == 4:
-                out = np.empty(frame.shape, dtype=np.float32)
+                dest = out if out is not None else np.empty(frame.shape, dtype=np.float32)
                 if frame.ndim == 3 and frame.shape[2] == 4:
-                    fn, src, dst = kernels.scale_clip_f32_bgra_rows, frame, out
+                    fn, src, dst = kernels.scale_clip_f32_bgra_rows, frame, dest
                 else:
-                    fn, src, dst = kernels.scale_clip_f32_2d_rows, _2d_view(frame), _2d_view(out)
+                    fn, src, dst = kernels.scale_clip_f32_2d_rows, _2d_view(frame), _2d_view(dest)
                 if kernels.run_image_bands(height, 128, fn, src, gain_f, limit, dst, workers=workers) is not None:
-                    return out
-                del dst, out
-    out = frame.astype(np.float32, copy=copy)
-    target = out[:, :, :3] if (out.ndim == 3 and out.shape[2] == 4) else out
+                    return dest
+                del dst, dest
+    if out is not None and out.dtype == np.float32:
+        work = out
+        np.copyto(work, frame, casting='unsafe')
+    else:
+        work = frame.astype(np.float32, copy=copy if out is None else True)
+    target = work[:, :, :3] if (work.ndim == 3 and work.shape[2] == 4) else work
     target *= gain_f
     np.clip(target, 0.0, limit, out=target)
-    return out.astype(dtype) if dtype in (np.uint8, np.uint16) else out
+    if dtype not in (np.uint8, np.uint16):
+        return work
+    if out is None:
+        return np.rint(work).astype(dtype)  # matches the _exposure_lut rounding
+    np.copyto(out, np.rint(work).astype(dtype))
+    return out

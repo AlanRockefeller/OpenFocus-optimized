@@ -5,6 +5,7 @@ measure (core.depth_map), previews it colorized, and exports visualizations,
 frame indices, or an image assembled from the selected source frames. Custom
 color schemes are interpolated from user color stops and persisted in QSettings.
 """
+from constants import RESOURCE_PREFERENCE_DEFAULT
 import hashlib
 import json
 import os
@@ -15,16 +16,15 @@ import numpy as np
 from PyQt6.QtCore import QLocale, QPointF, QRectF, QSignalBlocker, QSize, QThread, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFormLayout,
-    QFrame, QGridLayout, QGroupBox, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
-    QSlider, QTabWidget, QToolButton, QWidget,
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
+    QGroupBox, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
+    QSizePolicy, QSlider, QTabWidget, QToolButton, QWidget,
 )
 
 from controllers.output_manager import workspace_fusions
 from core.algorithms import (
     FUSION_DEFAULT, alignment_steps, depth_algorithms, desktop_registration_parameters,
-    get_fusion, registration_parameter_specs, resolve_fusion_parameters,
+    get_fusion, get_fusion_or_none, registration_parameter_specs, resolve_fusion_parameters,
 )
 from core.depth_measurement import DepthCalibration, DepthProfile, measure_step, sample_profile
 from dialogs.depth_measurement import (
@@ -38,7 +38,7 @@ from ui.algorithm_combo import apply_method_availability, desktop_alignment_lock
 from ui.algorithm_parameters import AlgorithmParameterPanel
 from ui.context_help import register_help_target
 from utils import colormap as cmap
-from utils.design_tokens import palette
+from utils.design_tokens import FIXED, palette
 from utils.file_dialogs import FileDialog
 from utils.file_modes import apply_destination_mode
 from utils.image_utils import imwrite_auto
@@ -393,7 +393,7 @@ class DepthWorker(QThread):
             progress_callback=lambda i, n: self.progress.emit(i, n),
             should_cancel=lambda: self._cancelled,
             thread_count=self.registration_settings.get("thread_count", 0),
-            resource_preference=self.registration_settings.get("resource_preference", "balanced"),
+            resource_preference=self.registration_settings.get("resource_preference", RESOURCE_PREFERENCE_DEFAULT),
         )
 
     def _run_admitted(self):
@@ -451,7 +451,7 @@ class DepthWorker(QThread):
             snapshots = materialize_frames(
                 frames, should_cancel=lambda: self._cancelled,
                 thread_count=self.registration_settings.get("thread_count", 0),
-                resource_preference=self.registration_settings.get("resource_preference", "balanced"),
+                resource_preference=self.registration_settings.get("resource_preference", RESOURCE_PREFERENCE_DEFAULT),
             )
             if len(snapshots) != len(frames) or not snapshots:
                 raise ValueError("Depth input frames are incomplete")
@@ -674,17 +674,17 @@ def _depth_color_pixels(index, mask, options, values=None):
     base = options.get("overlay")
     if base is None or base.shape[:2] != colored.shape[:2]:
         return colored
-    metadata = options.get("overlay_metadata")
-    if metadata is not None and base.dtype == np.uint16 and base.ndim == 3 and base.shape[2] == 3:
+    if (metadata := options.get("overlay_metadata")) is not None and base.dtype == np.uint16 and base.ndim == 3 and base.shape[2] == 3:
         from utils.linear_dng import develop_linear
         base = develop_linear(base, metadata)
-    base_f = to_display_uint8(base[:, :, :3] if base.ndim == 3 and base.shape[2] == 4 else base).astype(np.float32)
-    if base_f.ndim == 2:
-        base_f = cv2.cvtColor(base_f, cv2.COLOR_GRAY2BGR)
-    out = base_f * (1.0 - options["opacity"]) + colored.astype(np.float32) * options["opacity"]
-    if mask is not None:
-        out[~mask] = base_f[~mask]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    base_u8 = to_display_uint8(base[:, :, :3] if base.ndim == 3 and base.shape[2] == 4 else base)
+    base_u8 = cv2.cvtColor(base_u8, cv2.COLOR_GRAY2BGR) if base_u8.ndim == 2 else base_u8
+    op, out = float(options["opacity"]), np.empty_like(base_u8)
+    for y0 in range(0, base_u8.shape[0], 256):
+        s = slice(y0, y0 + 256)
+        blended = np.clip(base_u8[s].astype(np.float32) * (1.0 - op) + colored[s].astype(np.float32) * op, 0, 255).astype(np.uint8)
+        out[s] = np.where(mask[s, :, None], blended, base_u8[s]) if mask is not None else blended
+    return out
 
 
 def _stereo_color_texture(index, mask, options, size=None):
@@ -943,8 +943,8 @@ class _GradientBar(QLabel):
 def _contrasting_text_color(color: QColor) -> str:
     """Return dark or light foreground hex color with readable contrast."""
     if not color.isValid():
-        return "#FFFFFF"
-    return "#111111" if (0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()) >= 140 else "#FFFFFF"
+        return FIXED["contrastLight"]
+    return FIXED["contrastDark"] if (0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()) >= 140 else FIXED["contrastLight"]
 
 
 class _CustomSchemeDialog(QDialog):
@@ -978,7 +978,7 @@ class _CustomSchemeDialog(QDialog):
 
     def _add_stop(self):
         pos = 1.0 if not self.stops else round(min(1.0, self.stops[-1][0] + 0.25), 3)
-        self.stops.append([pos, "#FFFFFF"])
+        self.stops.append([pos, FIXED["contrastLight"]])
         self._refresh()
 
     def _del_stop(self):
@@ -1042,7 +1042,6 @@ class DepthMapDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(trans.t("depth_dialog_title"))
-        self.setStyleSheet("")
         self.window_main = parent
         self._index01 = self._map_method = self._worker = self._worker_outcome = self._export_worker = None
         self._export_outcome = self._visual_worker = self._visual_outcome = self._measurement_worker = None
@@ -1424,13 +1423,13 @@ class DepthMapDialog(QDialog):
             ("btn_save_3d", "depth_export_3d", "depth_export_3d_hint", self._export_3d, "mesh3d"),
             ("btn_save_html_3d", "depth_3d_export_html", "depth_3d_export_html_hint", self._export_html_3d, "html3d"),
         ):
-            btn = make_button(trans.t(title_key), slot, object_name="secondaryButton",
+            btn = make_button(trans.t(title_key), slot, object_name="secondaryButton", auto_default=False,
                               tooltip=trans.t(tip_key) if tip_key else None)
             btn.setIcon(_make_depth_export_icon(icon_kind, theme_name))
             btn.setIconSize(QSize(16, 16))
             _cfg_widget(btn, min_h=34, policy=(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed))
+            btn.setAccessibleName(btn.text())
             setattr(self, attr, btn)
-        self.btn_save_physical.setAccessibleName(trans.t("depth_save_physical"))
 
         def _make_export_card(title_key, buttons, extra_row=None):
             card, lay = make_card("card", margins=(12, 10, 12, 12), spacing=6)
@@ -1461,11 +1460,10 @@ class DepthMapDialog(QDialog):
         bind_fullscreen_button(self, self.btn_fullscreen, on_state_changed=self._on_window_state_changed)
         close_btn = make_button(trans.t("btn_close"), self.reject, object_name="secondaryButton", auto_default=False)
         footer_bar = make_hbox(margins=0, spacing=6)
-        for w in (self.compute_btn, self.cancel_btn):
-            footer_bar.addWidget(w)
+        footer_bar.addWidget(self.btn_fullscreen)
         footer_bar.addStretch(1)
-        for w in (self.btn_fullscreen, close_btn):
-            footer_bar.addWidget(w)
+        for button in (close_btn, self.cancel_btn, self.compute_btn):
+            footer_bar.addWidget(button)
         return footer_bar
 
     def _register_context_help(self):
@@ -1522,7 +1520,7 @@ class DepthMapDialog(QDialog):
         self._use_gpu = bool(getattr(win, "use_gpu", False))
         self._registration_settings = {
             "thread_count": int(getattr(win, "thread_count", 4)),
-            "resource_preference": getattr(win, "resource_preference", "balanced"),
+            "resource_preference": getattr(win, "resource_preference", RESOURCE_PREFERENCE_DEFAULT),
             "use_gpu": self._use_gpu,
             "reg_downscale_width": int(getattr(win, "reg_downscale_width", 1024)),
             "exposure_match": bool(getattr(win, "exposure_match", False)),
@@ -2442,19 +2440,20 @@ class DepthMapDialog(QDialog):
                                 invert=self.invert_chk.isChecked(), gamma=self.gamma_spin.value(), custom_stops=stops)[0]
         except Exception:
             lut = cmap.get_lut(_DEFAULT_METHOD_COLORMAP)
-        frames = self._map_frames if self._index01 is not None else (self._images() or [])
-        labels = ["1", f"{(len(frames) + 1) / 2:g}", str(len(frames))]
-        if (self.physical_chk.isChecked() and self.z_mapping.isChecked()
+        frames = self._map_frames if self._index01 is not None else ()
+        labels = ["1", f"{(len(frames) + 1) / 2:g}", str(len(frames))] if len(frames) >= 2 else None
+        if labels is not None and (self.physical_chk.isChecked() and self.z_mapping.isChecked()
                 and self.z_step.value() > 0 and len(self._map_indices) >= 2):
             z0, step, direction = self._z_axis_params()
             positions = z0 + np.asarray(self._map_indices) * step * direction
             labels = [f"{v:g} µm" for v in np.interp([0, (len(positions) - 1) / 2, len(positions) - 1],
                                                      np.arange(len(positions)), positions)]
-        self.legend.set_lut(lut, labels[2], labels[0], labels[1])
+        if labels is None:
+            self.legend.set_lut(lut)  # no depth map yet: gradient only, no fabricated scale
+        else:
+            self.legend.set_lut(lut, labels[2], labels[0], labels[1])
         self._surface_lut = lut
         self.surface.set_colormap_lut(lut)
-        if self._index01 is None:
-            self.legend.update()
 
     def _map_only_view(self):
         return self._map_rendered and self.tabs.currentIndex() == 0
@@ -2546,7 +2545,7 @@ class DepthMapDialog(QDialog):
         result = outcome[0]
         self._visual_cache = result["cache"]
         if self._map_rendered and self._export_worker is None:
-            self.status_lbl.setText(trans.t("depth_rendered_c_ready" if self._map_method == "openfocus_c" else "depth_rendered_ready"))
+            self.status_lbl.setText(trans.t(spec.depth_ready_label_key if (spec := get_fusion_or_none(self._map_method)) is not None else "depth_rendered_ready"))
         self._mesh_height, self._mesh_texture, self._visual_ready_revision = result.get("mesh"), result.get("texture"), worker.revision
         rgb = cv2.cvtColor(result["preview"], cv2.COLOR_BGR2RGB)
         self.preview_lbl.setPixmap(QPixmap.fromImage(QImage(rgb.data, rgb.shape[1], rgb.shape[0], 3 * rgb.shape[1], QImage.Format.Format_RGB888)))

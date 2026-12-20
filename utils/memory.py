@@ -1,11 +1,13 @@
 """Process and system memory via stdlib and platform APIs (no third-party deps)."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+import logging
 import os
 import sys
 from typing import Any
 
 _ACTIVE_EXECUTION: ContextVar[Any] = ContextVar("openfocus_execution", default=None)
+_logger = logging.getLogger(f"openfocus.{__name__}")
 
 
 class InsufficientMemoryError(MemoryError):
@@ -100,11 +102,11 @@ def _macos_memory():
     task = ctypes.c_uint.in_dll(libc, "mach_task_self_").value
     host = libc.mach_host_self()
     if not host:
-        return 0, total_bytes
+        return 0, 0
     try:
         page_size = ctypes.c_size_t()
         if libc.host_page_size(host, ctypes.byref(page_size)) != 0 or not page_size.value:
-            return 0, total_bytes
+            return 0, 0
         argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint))
         for fn, flavor, n_ints in ((getattr(libc, "host_statistics64", None), 4, 40), (libc.host_statistics, 2, 15)):
             if fn is None:
@@ -114,7 +116,7 @@ def _macos_memory():
             count = ctypes.c_uint(n_ints)
             if fn(host, flavor, stats, ctypes.byref(count)) == 0 and 3 <= count.value <= n_ints:
                 return min(total_bytes, (stats[0] + stats[2]) * page_size.value), total_bytes
-        return 0, total_bytes
+        return 0, 0
     finally:
         libc.mach_port_deallocate(task, host)
 
@@ -170,6 +172,7 @@ def system_memory_bytes():
             return int(stat.ullAvailPhys), int(stat.ullTotalPhys)
         return _posix_memory()
     except Exception:
+        _logger.debug("system memory reading failed", exc_info=True)
         return 0, 0
 
 
@@ -186,6 +189,7 @@ def admission_memory_bytes():
             return int(stat.ullAvailPhys), int(stat.ullTotalPhys), int(stat.ullAvailPageFile), job_headroom
         return *system_memory_bytes(), None, None
     except Exception:
+        _logger.debug("admission memory reading failed", exc_info=True)
         return 0, 0, None, None
 
 
@@ -232,13 +236,13 @@ def failure_memory_snapshot():
                 available_ram_bytes=int(info.PhysicalAvailable * info.PageSize),
             )
     except Exception:
-        pass
+        _logger.debug("Windows performance counters probe failed", exc_info=True)
     try:
         if (counters := _process_counters(extended=True)) is not None:
             result.update(private_commit_bytes=int(counters.PrivateUsage),
                           working_set_bytes=int(counters.WorkingSetSize))
     except Exception:
-        pass
+        _logger.debug("process memory counters probe failed", exc_info=True)
     return {key: value for key, value in result.items() if 0 <= value <= sys.maxsize}
 
 
@@ -260,6 +264,7 @@ def process_rss_bytes() -> int:
         except (OSError, ValueError, IndexError, AttributeError):
             return _unix_max_rss_bytes()
     except Exception:
+        _logger.debug("process RSS reading failed", exc_info=True)
         return 0
 
 
@@ -271,6 +276,7 @@ def peak_rss_bytes() -> int:
             return int(counters.PeakWorkingSetSize) if counters is not None else 0
         return _unix_max_rss_bytes()
     except Exception:
+        _logger.debug("peak RSS reading failed", exc_info=True)
         return 0
 
 
@@ -283,15 +289,16 @@ def configure_opencv_memory() -> None:
     try:
         import cv2
     except Exception:
+        _logger.debug("OpenCV import for memory setup failed", exc_info=True)
         return
     try:
         cv2.ocl.setUseOpenCL(False)
     except Exception:
-        pass
+        _logger.debug("OpenCV OpenCL disable failed", exc_info=True)
     try:
         cv2.setNumThreads(0)
     except Exception:
-        pass
+        _logger.debug("OpenCV thread limit failed", exc_info=True)
 
 
 @contextmanager

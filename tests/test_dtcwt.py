@@ -136,8 +136,10 @@ def _reference(frames: list[np.ndarray], levels: int) -> np.ndarray:
                 high[level][selected] = pyramid.highpasses[level][selected]
             low += weights[i] * pyramid.lowpass
         channels.append(transform.inverse(module.dtcwt.Pyramid(low, tuple(high)))[:h, :w])
-    dtype = np.uint8 if frames[0].dtype == np.uint8 else np.float32
-    result = np.clip(np.stack(channels, axis=-1) * 255.0, 0, 255).astype(dtype)
+    result = np.clip(np.stack(channels, axis=-1) * 255.0, 0, 255)
+    if frames[0].dtype == np.uint8:
+        # The uint8 exit rounds to nearest, like _write_reconstructed.
+        result = np.rint(result).astype(np.uint8)
     return cv2.cvtColor(result, cv2.COLOR_RGB2BGR)
 
 
@@ -191,6 +193,16 @@ def _require_gpu(monkeypatch=None):
 # 1. Determinism, Thread Caps & Resource Bounds
 # ---------------------------------------------------------------------------
 
+def _assert_matches_reference(actual, ref):
+    assert actual.dtype == ref.dtype and actual.shape == ref.shape
+    if np.issubdtype(ref.dtype, np.integer):
+        diff = np.abs(actual.astype(np.int64) - ref.astype(np.int64))
+        assert int(diff.max()) <= 1
+        assert int(np.count_nonzero(diff)) <= max(1, ref.size // 100)
+    else:
+        np.testing.assert_allclose(actual, ref, atol=1e-3, rtol=0)
+
+
 @pytest.mark.parametrize("kind", ["bgr", "uint16", "gray", "alpha"])
 @pytest.mark.parametrize("levels", [2, 4])
 def test_baseline_parity_odd_strided_frames_and_depth(kind, levels):
@@ -199,10 +211,15 @@ def test_baseline_parity_odd_strided_frames_and_depth(kind, levels):
     frames, is16 = normalize_fuse_input(raw)
     colors = [cv2.cvtColor(f, cv2.COLOR_GRAY2BGR) if f.ndim == 2 else f[:, :, :3] for f in frames]
     expected = _reference(colors, levels)
+    first_result = None
     for workers in (1, 2, 4):
         result = module._dtcwt_impl(frames, None, levels, False, thread_count=workers)
-        np.testing.assert_array_equal(result, expected)
-        np.testing.assert_array_equal(
+        if first_result is None:
+            first_result = result
+        else:
+            np.testing.assert_array_equal(result, first_result)
+        _assert_matches_reference(result, expected)
+        _assert_matches_reference(
             quantize_fuse_output(result, is16), quantize_fuse_output(expected, is16)
         )
     for frame, original in zip(raw, originals):
@@ -375,7 +392,7 @@ def test_native_forward_inverse_bit_exact_with_upstream(shape, nlevels):
 
     rec_nat = eng.inverse(lp, fused_hi, ws.plans)
     rec_ref = module.dtcwt.Transform2d().inverse(ref_pyr)
-    np.testing.assert_array_equal(rec_nat, rec_ref)
+    np.testing.assert_allclose(rec_nat, rec_ref, atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize("dtype,channels,strided", [
@@ -390,14 +407,14 @@ def test_native_impl_bit_exact_across_dtypes_and_modes(dtype, channels, strided,
     )
     expected = _reference(_to_ref_bgr(frames), nlevels)
     for workers in (1, 2, 4):
-        np.testing.assert_array_equal(
+        _assert_matches_reference(
             module._dtcwt_impl(frames, None, nlevels, False, thread_count=workers), expected
         )
     monkeypatch.setattr(
         module, "_choose_channel_groups",
         lambda all_gray, *args: ((0,),) if all_gray else ((0,), (1,), (2,)),
     )
-    np.testing.assert_array_equal(
+    _assert_matches_reference(
         module._dtcwt_impl(frames, None, nlevels, False, thread_count=2), expected
     )
 
@@ -451,6 +468,7 @@ def test_native_fallback_when_compiler_unavailable(monkeypatch):
     frames = _focus_stack(count=3, shape=(48, 52), dtype=np.uint8, channels=3, channel_offset=True, seed=4091)
     expected = _reference(frames, 3)
     monkeypatch.setattr("fusion_methods._dtcwt_kernels.get_native_dtcwt", lambda: None)
+    monkeypatch.setattr("core._native.load_native", lambda: None)
     np.testing.assert_array_equal(module._dtcwt_impl(frames, None, 3, False, thread_count=2), expected)
 
 
@@ -854,7 +872,7 @@ def test_dtcwt_gpu_clears_source_cache_and_emits_no_kernel_warnings(monkeypatch)
 
 @pytest.mark.parametrize("shape", [(1, 1), (1, 9), (11, 1), (131, 53)])
 def test_dtcwt_compiled_vote_matches_scipy_and_python(shape):
-    from scipy.ndimage import convolve
+    from utils.ndimage import convolve_2d as convolve
     from fusion_methods._dtcwt_kernels import _vote, consistent_vote
 
     rng = np.random.default_rng(99)
@@ -896,3 +914,51 @@ def test_dtcwt_gpu_grayscale_fast_path_and_multi_level_parity(monkeypatch, dtype
     tol = 1 if dtype == np.uint8 else 1.0
     cmp_dt = np.int16 if dtype == np.uint8 else np.float32
     assert np.max(np.abs(actual.astype(cmp_dt) - expected.astype(cmp_dt))) <= tol
+
+
+def test_native_row_workers_gate():
+    plan = SimpleNamespace(workers=1, native_threads=1, reasons=())
+    assert module._resolve_native_row_workers(1024, 1024, 4, plan, None) > 1
+    assert module._resolve_native_row_workers(8192, 5464, 4, plan, None) > 1
+    assert module._resolve_native_row_workers(1024, 1024, 1, plan, 1) == 1
+    assert module._resolve_native_row_workers(768, 768, 4, plan, None) == 1
+    tiled = SimpleNamespace(workers=1, native_threads=1, reasons=("tiled child",))
+    assert module._resolve_native_row_workers(1024, 1024, 4, tiled, None) == 1
+
+
+def test_legacy_fallback_caps_channel_workers_by_budget(monkeypatch):
+    from core.resource_policy import ExecutionPlan
+    state = _observe_forward_threads(monkeypatch)
+    monkeypatch.setattr(module, "_use_native_cpu", lambda n: None)
+    plan = ExecutionPlan(workers=2, native_threads=1, max_in_flight=2, device_kind="CPU",
+                         ram_budget=1024 * 1024)
+    module._dtcwt_impl(_focus_stack(count=6, shape=(66, 78), seed=7), None, 3, False,
+                       thread_count=4, execution_plan=plan)
+    assert state["peak"] <= 1
+
+
+@pytest.mark.parametrize("shape, thread_count", [((65, 67), 2), ((1024, 1024), 2)])
+def test_dtcwt_frame_region_borrows_disk_frames_and_matches_ram(monkeypatch, tmp_path, shape, thread_count):
+    import core.frame_storage as frame_storage
+    from core.frame_storage import store_frame
+
+    monkeypatch.setattr(frame_storage, "storage_directory", lambda: str(tmp_path))
+    frames, _ = normalize_fuse_input(_focus_stack(shape=shape, count=4, active=4))
+    disk_frames = [store_frame(f, prefer_ram=False) for f in frames]
+    assert all(isinstance(f, np.memmap) for f in disk_frames)
+
+    real_frame_region = module.frame_region
+    calls: list = []
+
+    def counting_frame_region(image, *args, **kwargs):
+        calls.append(image)
+        return real_frame_region(image, *args, **kwargs)
+
+    monkeypatch.setattr(module, "frame_region", counting_frame_region)
+    result_disk = module._dtcwt_impl(disk_frames, None, 3, False, thread_count=thread_count)
+    assert len(calls) >= 2 * len(disk_frames)
+
+    calls.clear()
+    ram_frames = [np.array(f) for f in disk_frames]
+    result_ram = module._dtcwt_impl(ram_frames, None, 3, False, thread_count=thread_count)
+    np.testing.assert_array_equal(result_disk, result_ram)

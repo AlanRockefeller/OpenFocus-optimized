@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import weakref
+from collections import OrderedDict
 
 import numpy as np
 
@@ -15,6 +16,27 @@ from utils.performance_profile import current as _profile
 logger = get_logger(__name__)
 RETAINED_FRAME_LIMIT_BYTES = 2 * 1024 ** 3
 NATIVE_PREPARED_FRAME_LIMIT_BYTES = 16 * 1024 ** 3
+RESIDENT_FLOOR_BYTES = 512 * 1024 ** 2
+CROP_RESIDENT_LIMIT = 256 * 1024 ** 2
+
+def _retained_frame_limit() -> int:
+    """R4: the 2 GiB retention ceiling adapted to the machine/job RAM budget."""
+    from core.resource_policy import probe_memory, ram_budget
+    return min(RETAINED_FRAME_LIMIT_BYTES, max(256 * 1024 ** 2, ram_budget(probe_memory()) // 4))
+
+def _default_resident_bytes(budget, max_bytes):
+    """Bounded working set for resolved entries.
+
+    A stack that fits the retention ceiling keeps every entry resident. A larger
+    lazy stack instead caps the live mapping count at half the RAM budget (never
+    below 512 MiB), because thousands of open scratch mappings -- tile crops
+    above all -- pin hundreds of megabytes of Windows working set that no later
+    tile ever reads again.
+    """
+    if budget <= _retained_frame_limit():
+        return max_bytes
+    from core.resource_policy import probe_memory, ram_budget
+    return min(max_bytes, max(RESIDENT_FLOOR_BYTES, ram_budget(probe_memory()) // 2))
 
 _active = []
 _active_lock = threading.RLock()
@@ -28,7 +50,7 @@ def current():
 
 def within_retention_limit(frames, limit_bytes=None):
     """Whether a stack is small enough for retain_aligned_frames to keep."""
-    limit = RETAINED_FRAME_LIMIT_BYTES if limit_bytes is None else limit_bytes
+    limit = _retained_frame_limit() if limit_bytes is None else limit_bytes
     return sum(frame.nbytes for frame in frames) <= limit
 
 def retain_aligned_frames(frames, should_cancel=None, *, limit_bytes=None):
@@ -186,9 +208,6 @@ def _lazy_frame_stats(frames):
             stack.append(source)
     return total, biggest
 
-def _frame_need(frames):
-    return _lazy_frame_stats(frames)[0]
-
 def mandatory_staging_bytes(frames, *, alignment_steps=0, exposure_match=False, deferred=False):
     """Conservative disk reserve the pipeline itself may need while caching."""
     from core.frame_storage import estimate_fusion_space, estimate_registration_space
@@ -205,8 +224,10 @@ def _validate_source(frame):
     from core.source_frames import validate_frame_source
     validate_frame_source(frame)
 
-def planned_cache_bytes(frames):
+def planned_cache_bytes(frames, *, reuse_only=False):
     """What a render's cache asks for when planned: ``(bytes, source paths)``."""
+    if reuse_only:
+        return 0, _source_paths(frames)
     frames = list(frames)
     need, biggest = _lazy_frame_stats(frames)
     return (need + max(64 * 1024 * 1024, biggest) if need else 0), _source_paths(frames)
@@ -236,12 +257,14 @@ class ResolutionCache:
     """Disk-backed resolution results for one job; never raises into callers."""
 
     def __init__(self, budget_bytes, *, max_bytes=None, mandatory_bytes=0,
-                 floor_bytes=0, directory=None, should_cancel=None):
+                 floor_bytes=0, directory=None, should_cancel=None, resident_bytes=None):
         self.budget = max(0, int(budget_bytes))
         self.max_bytes = max(self.budget, int(max_bytes if max_bytes is not None else budget_bytes))
         self.mandatory, self.floor = max(0, int(mandatory_bytes or 0)), max(0, int(floor_bytes or 0))
         self.directory, self.should_cancel = directory, should_cancel
-        self._entries, self._digests, self._used = {}, {}, 0
+        self.max_resident_bytes = (max(0, int(resident_bytes)) if resident_bytes is not None
+                                   else _default_resident_bytes(self.budget, self.max_bytes))
+        self._entries, self._digests, self._used = OrderedDict(), {}, 0
         self._degraded = self._closed = False
         self._lock = threading.RLock()
 
@@ -275,7 +298,11 @@ class ResolutionCache:
             return None
         with self._lock:
             self._check_cancel(should_cancel)
-            image = self._entries.get(frame)
+            if frame in self._entries:
+                self._entries.move_to_end(frame)
+                image = self._entries[frame]
+            else:
+                image = None
         if (profile := _profile()).enabled:
             profile.cache_event(entry_kind(frame), 'miss' if image is None else 'hit')
         if image is None:
@@ -296,6 +323,26 @@ class ResolutionCache:
             require_disk_space(size + self.mandatory + self.floor, self.directory)
         return True
 
+    def _evict_for(self, size, profile):
+        """Drop least-recently-used entries until ``size`` fits the resident working set."""
+        if self.max_resident_bytes >= self.max_bytes or self._used + size <= self.max_resident_bytes:
+            return
+        evicted = 0
+        while self._entries and self._used + size > self.max_resident_bytes:
+            key, stored = self._entries.popitem(last=False)
+            self._used -= int(stored.nbytes)
+            if (identity := _buffer_identity(stored)) is not None:
+                self._digests.pop(identity, None)
+            if profile.enabled:
+                profile.cache_event(entry_kind(key), 'evict', int(stored.nbytes))
+            evicted += 1
+        # Dropping the last reference closes the mapping and releases its file,
+        # so both scratch disk and the Windows working set shrink immediately.
+        if profile.enabled:
+            profile.cache_state(retained_bytes=self._used)
+        logger.info('frame resolution cache evicted %d entries: used=%d resident=%d max=%d',
+                    evicted, self._used, self.max_resident_bytes, self.max_bytes)
+
     def _degrade(self, profile, msg, *args):
         self._degraded = True
         profile.cache_state(degraded=True)
@@ -313,8 +360,15 @@ class ResolutionCache:
             self._check_cancel(should_cancel)
             if frame in self._entries:
                 stored = self._entries[frame]
+                self._entries.move_to_end(frame)
             else:
                 try:
+                    if entry_kind(frame) == 'crop' and self._used > CROP_RESIDENT_LIMIT:
+                        # A tile crop is visited during its own tile and never by
+                        # a neighboring tile; retaining it would pile thousands of
+                        # single-use mappings into the working set.
+                        return None
+                    self._evict_for(size, profile)
                     if not self._admit(size):
                         return self._degrade(profile, 'used=%d need=%d max=%d', self._used, size, self.max_bytes)
                     from core import frame_storage
@@ -360,7 +414,6 @@ class ScopedCache:
         self._cache = None
         self._attempted = self.read_only = self._closed = False
         self._source_digests, self._file_digests, self._lock = {}, {}, threading.RLock()
-        self._raw_sessions = None
 
     @property
     def enabled(self): return self._cache is not None
@@ -398,7 +451,7 @@ class ScopedCache:
 
     @contextlib.contextmanager
     def reuse_only(self):
-        """Borrow existing snapshots during a known single-pass stage."""
+        """Borrow existing snapshots without retaining more frames."""
         previous, self.read_only = self.read_only, True
         try:
             yield
@@ -468,41 +521,32 @@ class ScopedCache:
                 self._file_digests[key] = (generation, digest)
         return digest
 
-    def unpacked_raw_sessions(self, create: bool = True):
-        """Unpacked RAW sessions this render may reuse, or ``None`` once closed."""
-        with self._lock:
-            if self._closed:
-                return None
-            if self._raw_sessions is None and create:
-                from core.raw_sessions import UnpackedRawSessions
-                self._raw_sessions = UnpackedRawSessions()
-            return self._raw_sessions
-
     def close(self):
         with self._lock:
             self._closed = True
             self._source_digests.clear()
             self._file_digests.clear()
             cache = self._cache
-            sessions, self._raw_sessions = self._raw_sessions, None
-        if sessions is not None:
-            sessions.close()
         if cache is not None:
             cache.close()
 
 @contextlib.contextmanager
-def render_scope(frames, *, mandatory_bytes=0, should_cancel=None):
+def render_scope(frames, *, mandatory_bytes=0, should_cancel=None, reuse_only=False):
     """Bind one lazy resolution scope around a render."""
     from core.frame_storage import scratch_directory
 
-    scope = ScopedCache(frames, mandatory_bytes=mandatory_bytes, should_cancel=should_cancel)
-    try:
-        scope._frames = list(frames)
-    except TypeError:
-        scope._frames = []
-    with scratch_directory():
-        with active(scope):
-            try:
-                yield scope
-            finally:
-                scope.close()
+    scope = ScopedCache(() if reuse_only else frames, mandatory_bytes=mandatory_bytes, should_cancel=should_cancel)
+    scope.read_only = reuse_only
+    with scratch_directory(), active(scope):
+        try:
+            yield scope
+        finally:
+            scope.close()
+
+
+def skip_store_if_unretained(frames, *, force: bool = False):
+    """Suppress ResolutionCache writes when forced (GPU passthrough) or stack exceeds retention."""
+    if force or not within_retention_limit(frames):
+        from core.source_frames import without_storing_resolved_frames
+        return without_storing_resolved_frames()
+    return contextlib.nullcontext()

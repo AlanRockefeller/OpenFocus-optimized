@@ -34,7 +34,7 @@ Put at least two photos of the same subject in one folder, each focused at a dif
 
 1. Drag the folder into the workspace, select **Single Image Stack (load as one stack)**, and click **OK**. In **Downsample Settings**, keep the default loading scale and click **OK**.
 2. Pick a fusion method in the right panel. For your first try, keep the default, **OpenFocus B**.
-3. Leave alignment (lining the photos up) on the default, **ECC**. Choose **No alignment** only if the photos already line up perfectly.
+3. Leave alignment (lining the photos up) on the default, **OpenFocus alignment**. Choose **No alignment** only if the photos already line up perfectly.
 4. Click **Start Render** and wait for it to finish.
 5. Select the result in the output list on the right and choose **File → Save**.
 
@@ -203,7 +203,7 @@ Put at least two photos of the same subject in one folder, each focused at a dif
 
 1. **Add your photos.** Drag the folder into the workspace, select **Single Image Stack (load as one stack)**, and click **OK**. In **Downsample Settings**, keep the default loading scale and click **OK**.
 2. **Pick a method**: choose a fusion method on the right. For a first try, keep the default, OpenFocus B.
-3. **Line up**: leave alignment on the default, ECC. Choose **No alignment** only if the photos already line up.
+3. **Line up**: leave alignment on the default, OpenFocus alignment. Choose **No alignment** only if the photos already line up.
 4. **Start**: click **Start Render** and wait. To preview roughly first, use **Live Preview** in the action bar to try OpenFocus A/B/C on a small color preview.
 5. **Save**: select the result in the output list on the right and choose **File → Save**.
 
@@ -232,7 +232,7 @@ The right panel contains all configuration options organized vertically:
 
 1. **Fusion Settings**: Choose a fusion method and open **Parameters** to adjust its settings.
 2. **Registration Settings**: Choose an alignment method and open **Parameters** when available. Parameter editors start collapsed, leaving more space for the source and output lists.
-3. **Action Buttons**: Start Render, plus reset, **Render settings**, and render all methods. The render settings dialog contains frame order, exposure matching, brightness drift removal, and output sharpening
+3. **Action Buttons**: Start Render, plus reset, **Render settings**, and render all methods. The render settings dialog contains frame order, exposure matching, brightness drift removal, output sharpening, and sensor cleanup
    These options are unchecked for new desktop settings and after reset. Saved choices are preserved.
 4. **Source Images List**: Shows all loaded images with filenames
 5. **Output List**: Shows generated results
@@ -244,6 +244,8 @@ The top menu bar provides access to all functions:
 - **File** groups import, projects, processing templates, result exports, stack exports, and closing commands.
 - **Edit** groups undo and redo, stack transforms, retouching, and reset.
 - **Tools** groups batch processing and queues, preview and analysis, image tools, and overlays.
+  Choose **Tools → Find a command…** or press **Ctrl+K**, then type a command name, menu name or shortcut. Use the arrow keys and press Enter to run it. Dimmed commands are unavailable.
+  In **Advanced Settings**, press **Ctrl+F** to search across pages and option names. Press **Esc** in the search field to clear the filter and keep your edits.
 - **Settings** groups processing and color, acceleration, appearance and language, and restoring defaults.
 - **Help** groups account access, learning, feedback and contact, and version information.
   Contact Us shows the published contact details and community links. Support Us loads the current payment codes.
@@ -521,6 +523,8 @@ writes the entire stack back into a single `.tif`, preserving 16-bit depth.
 Scale bar labels use true bold glyphs when the chosen font family provides them; otherwise a readable font from the same family is used.
 
 Tools → Scale Bar configures a scale bar burned into exported images.
+Choose the target and pixel size under **Calibration**. Use **Appearance** to
+adjust the position, colour and text style while watching the preview.
 The pixel size (µm/px) is auto-detected from TIFF or Linear DNG metadata —
 ImageJ's `unit=micron` convention, OME-TIFF's `PhysicalSizeX`, or an explicit
 centimetre resolution unit — so microscopy stacks (including multi-page
@@ -567,6 +571,10 @@ out in the rotated text coordinate system, anchored at the image centre and
 scaled from each output's own pixel rectangle, so equal-ratio resizes keep
 the same relative size, spacing and phase. Source files and in-memory arrays
 are never modified.
+
+Enter your text under **Content**. **Apply to** chooses the images it covers;
+the checked targets are also listed beside the preview. Use **Appearance**
+to change the style. Switching the preview does not change the checked targets.
 
 For a new watermark, **Add ©** is selected and places the symbol before the
 text. Turn it off or choose the position after the text. Existing watermarks
@@ -909,7 +917,7 @@ Wipe mode and ROI mode share the result panel, so entering one exits the other. 
 
 > **What "alignment" means:** moving the photos so they line up on top of each other. **Read it when:** results look ghosted or shifted. For a first result, keep the default and skip ahead.
 
-Alignment (registration) lines your photos up: handheld shots shift and tilt a little each time, and the app nudges them into the same position before combining. Without it, the result shows double images (ghosting). For a first result, keep the default ECC and come back here only if the result looks doubled.
+Alignment (registration) lines your photos up: handheld shots shift and tilt a little each time, and the app nudges them into the same position before combining. Without it, the result shows double images (ghosting). For a first result, keep the default and come back here only if the result looks doubled.
 
 Hover over an output to see the registration device and the fusion device.
 The details also identify GPU-assisted ECC resizing and registration reused
@@ -917,12 +925,12 @@ from the session or cache.
 
 ### Registration Methods
 
-The workspace shows **No alignment**, **ECC**, and **Match Frame Sizes (Crop Only)** by default.
-For **Homography**, **OpenFocus alignment**, or **Homography → ECC**, go to
+The workspace shows **No alignment**, **ECC**, **OpenFocus (fast)**, and **Match Frame Sizes (Crop Only)** by default.
+For **Homography** or **Homography → ECC**, go to
 **Settings → Advanced Settings → General**, check **Enable legacy features**, and click **OK**.
-An older project or template keeps its saved alignment choice and parameters. Its archived method stays locked until you enable legacy features. Turning legacy features off while the workspace uses an archived method switches that workspace to ECC.
+An older project or template keeps its saved alignment choice and parameters. Its archived method stays locked until you enable legacy features. Turning legacy features off while the workspace uses an archived method switches that workspace to OpenFocus alignment.
 
-#### ECC (default — try this first)
+#### ECC (accurate, a bit slower)
 
 Nudges one frame at a time until it lines up with the reference frame. Good for the small movements of handheld shots; more accurate, a bit slower.
 
@@ -932,7 +940,7 @@ During desktop fusion, ECC can relax a positive scale-change limit when a transf
 
 Finds matching features in the photos first, then straightens each photo. Faster than ECC at first alignment when there is a clear perspective change (for example, shooting a tabletop at an angle). If there are few clear features, use ECC instead.
 
-#### OpenFocus (fast, advanced)
+#### OpenFocus alignment (default — try this first)
 
 This fast method shifts photos horizontally and vertically, rotates them and adjusts their size to correct modest misalignment. It crops the edges by default.
 The search range defaults to 3% of the frame width horizontally and 3% of its height vertically. Use `--align-shift-limit` to change the range in the CLI. Successive shifts can add up beyond that range. For larger changes in perspective, try Homography.
@@ -948,7 +956,7 @@ For a single, non-grouped CLI render with registration, `--alignment-report FILE
 ### Enabling Registration
 
 1. In the right panel, locate the **Registration** group
-2. Choose **ECC**, **No alignment**, or **Match Frame Sizes (Crop Only)**. With legacy features enabled, you can also choose **Homography (Legacy)**, **OpenFocus (fast) (Legacy)** or **Homography → ECC (Legacy)**.
+2. Choose **OpenFocus (fast)**, **ECC**, **No alignment**, or **Match Frame Sizes (Crop Only)**. With legacy features enabled, you can also choose **Homography (Legacy)** or **Homography → ECC (Legacy)**.
 3. Adjust the OpenFocus reference frame and search limits in **Settings → Advanced Settings → Registration**.
 
 ### When to Use Registration
@@ -985,7 +993,7 @@ OpenFocus A, B and C, Guided Filter, GFG-FGF, DCT and DTCWT are the stable
 fusion methods. In **Settings → Advanced Settings → General**, select
 **Enable experimental features** for StackMFF V4 or **Enable legacy features**
 for StackMFF V1/V2/V3. Use `--experimental` for V4 and `--legacy` for V1–V3 in
-the CLI. A fresh desktop profile uses **OpenFocus B** with **ECC** registration.
+the CLI. A fresh desktop profile uses **OpenFocus B** with **OpenFocus alignment** registration.
 
 ### Which method should I pick? (plain-English version)
 
@@ -1127,7 +1135,7 @@ Each neural tile uses every frame. Source frames and alignment scratch can be di
   a saved level is fractional, the field shows the nearest integer and its tooltip
   gives the exact value. Rendering and saving use that value until you edit Smoothing.
 
-ECC is the default registration method for A/B/C. OpenFocus alignment is available after enabling legacy features.
+OpenFocus alignment is the default registration method for A/B/C. ECC is always available; Homography and Homography → ECC require legacy features.
 
 Each method remembers its own settings. For example, use `--method openfocus_b
 --param radius=8 --param smoothing=4 --param feather=3` in the CLI. Existing
@@ -1198,6 +1206,7 @@ filename stems are retained, with the extension of the format you select.
 | OpenFocus C | Depends on stack | Depends on stack | Source blending using the final depth map |
 
 Open **Tools → Compare methods** to adjust several methods independently.
+The toolbar controls alignment and the area to process. The controls above the results change the view. Select a result to inspect it or adopt its settings.
 Each method's name, parameter labels and controls stay together when the window
 narrows. Changes update the preview automatically. **ROI preview (fast)** fuses
 the selected area with surrounding context; **Full-image fusion** checks the
@@ -1456,6 +1465,9 @@ has its own target: the source stack, the registered stack, or output results.
 Output labels can apply to all results or to the selected result by its name;
 renaming or reordering that result does not change the association.
 
+Use **Content** for the label list and text, **Apply to** for the target,
+frame range and numbering, and **Appearance** for the style and position.
+
 Use **Add** to create another label, select an entry to edit it, and use its
 checkbox to enable or disable it. Enter fixed text or insert `{value}` for a
 frame number. The number is the starting value plus the zero-based frame index
@@ -1507,7 +1519,7 @@ unlocks experimental fusion methods. **Enable legacy features** unlocks StackMFF
 **Settings → Advanced Settings**
 
 - **General** — Experimental features, working storage and the output filename prefix. Under **Privacy**, automatic error reports and usage statistics have separate checkboxes. Both start checked. An explicit opt-out stays saved for each. Release builds send an automatic report after a session records an error if you accepted the reporting terms at sign-in or explicitly enabled reporting. A previous native crash requires confirmation.
-- **Fusion** — Choose the resource mode and tile settings. Select **Sensor cleanup** to expand its controls.
+- **Fusion** — Choose the resource mode and tile settings.
 - **Registration** — Set the downscale width. Select **OpenFocus (fast)** to expand the reference frame and search limits.
 - **Startup & updates** — Restore the previous stack, choose the import scale prompt and manage updates.
 
@@ -1539,9 +1551,10 @@ On Windows, the updater builds a separate candidate and moves the portable marke
 
 Flat-field correction requires a white reference image and is currently unavailable for new corrections. Older projects can replay their recorded correction when the original reference is available.
 
-Sensor cleanup is optional and runs on the original sensor-coordinate frames
-before registration. In the desktop application it lives in **Settings →
-Advanced Settings → Fusion → Sensor cleanup**; the batch dialog has the same controls.
+Sensor cleanup is optional. The defect mask repairs the original sensor-coordinate
+frames before registration, while denoising runs once on the fused output frame.
+In the desktop application both live in the **Render settings** dialog; the batch
+dialog has the same controls.
 Select an explicit defect mask to correct known hot or
 dead pixels; OpenFocus does not infer a mask from specimen images. The mask must
 be a single-channel 8-bit or 16-bit image with the same dimensions as the source:
@@ -1550,29 +1563,32 @@ Review its extent before processing. Masks covering more than 10% of the frame,
 or defects without an unmasked neighbor, are rejected. Keep the mask at the
 original resolution and do not select it as a source image.
 For GUI processing, load source frames at full scale when using a defect mask;
-the mask is never resized. Sensor cleanup (including denoise) cannot be applied
-to a GUI stack after a rotation, flip, flat-field correction, or other source
-change: reload the original frames or disable cleanup. This also applies to
-restored projects with such source histories. Pre-aligned ROI processing cannot
-be combined with sensor cleanup; leave ROI mode and render the full stack.
-Cleanup settings belong to the current session and saved project, not global
-application preferences. Batch and CLI process their original inputs separately,
-with sensor cleanup before registration.
+the mask is never resized. A defect mask cannot be applied to a GUI stack after
+a rotation, flip, flat-field correction, or other source change: reload the
+original frames or remove the mask. This also applies to restored projects with
+such source histories. Pre-aligned ROI processing cannot be combined with a
+defect mask; leave ROI mode and render the full stack. Denoising runs on the
+fused output and is unaffected by source history or ROI mode. Cleanup settings
+belong to the current session and saved project, not global application
+preferences. Batch and CLI process their original inputs separately, with mask
+repair before registration and denoising on the fused output.
 Defect masks require source files with neutral EXIF orientation. Oriented files,
 camera RAW files, and sources whose orientation cannot be established are
 rejected because their decoded pixels may no longer match sensor coordinates.
 Use source images and a mask in the same known pixel orientation, with neutral
 orientation metadata. Denoising alone does not require a defect mask.
 
-The optional sensor denoise is independent of the defect mask and is disabled
-by default. Inspect the result at full size to decide whether its smoothing is
-appropriate for the specimen. Sensor cleanup preserves the source files and
+The optional sensor denoise is independent of the defect mask, is disabled by
+default, and runs once on the final fused frame after quantization and before
+output sharpening. Inspect the result at full size to decide whether its
+smoothing is appropriate for the specimen. Sensor cleanup preserves the source
+files and
 8-bit or 16-bit image depth; it is separate from flat-field correction.
 The CLI accepts `--defect-mask-path MASK` and `--sensor-denoise`; recipes and
 the Python recipe API capture these options. Recipes record a mask fingerprint
 and reject a missing or changed mask. CLI cleanup cannot be combined with
-transparent input. Grouped processing applies cleanup to original frames, not
-to intermediate group results.
+transparent input. Grouped processing repairs masks on original frames and
+denoises the combined output, not intermediate group results.
 
 Recipes require their output location to be outside every input folder, and
 reject an explicitly selected input as output. Choose a separate output location
@@ -1658,9 +1674,9 @@ much of the machine a render may use. It never changes the fused image.
 
 | Mode | Behaviour |
 |---|---|
-| Balanced (default) | Keeps roughly 20% of the physical cores and a memory reserve free for the desktop |
+| Maximum (default) | Uses every physical core the memory budget allows |
+| Balanced | Keeps roughly 20% of the physical cores and a memory reserve free for the desktop |
 | Responsive | Uses about half the cores and a smaller in-flight window; slower renders, most responsive machine |
-| Maximum | Uses every physical core the memory budget allows |
 
 The planner considers physical cores, CPU affinity and quotas, and runs one
 parallel layer at a time. Heavy jobs share admission through preparation and
@@ -1803,6 +1819,7 @@ Process multiple folders automatically:
      switches to multi-folder mode and the thumbnails appear as they decode
    - **Remove Folders**: Remove selected folders from the list
 3. Review the fusion and registration choices in **Method**. Grouping and sensor cleanup are in **Options**.
+   Select the format and destination shown beside **Start** to open **Output**. Your queued sources stay in view.
 4. Set the file format and destination in **Output**:
    - **Save to Subfolder**: Creates results in each input folder
    - **Save to Same Folder**: Saves alongside input while preserving existing files
@@ -2166,11 +2183,11 @@ an input or another output. Batch, grouped and dry-run modes reject this option.
 | `--sharpen-output` | Enable sharpening of the fused output (off by default) |
 | `--sharpen-strength PERCENT` | Set integer strength from 0 to 200 (default 100). Applies with `--sharpen-output`; 0 leaves the result unchanged. |
 | `--defect-mask-path MASK` | Sensor-coordinate defect mask repaired before registration |
-| `--sensor-denoise` | Conservative sensor denoising before registration |
+| `--sensor-denoise` | Conservative sensor denoising on the fused output frame |
 | `--kernel, -k` | Odd kernel size for methods that declare `kernel_size`; OpenFocus A/B use `--param radius=...` |
 | `--ai-mode {soft,hard}` | StackMFF V3/V4 output. Probability-weighted blend (default) or most probable frame per pixel. |
 | `--threads, -t` | Worker thread upper limit; `0` = automatic (default), positive values cap concurrency |
-| `--resource-preference` | `balanced` (default), `responsive`, or `maximum`; controls resource scheduling |
+| `--resource-preference` | `maximum` (default), `balanced`, or `responsive`; controls resource scheduling |
 | `--batch-size` | AI tile batch upper limit (default 2); actual inference currently uses one tile per call |
 | `--cpu` | Force CPU even if a GPU is available |
 | `--downscale` | Registration feature-detection downscale width |
@@ -2351,6 +2368,7 @@ Exit codes: `0` success, `1` processing error, `2` usage error. Running
 | `Ctrl+T` | Retouch Result |
 | `Ctrl+M` | Depth Map |
 | `Ctrl+E` | Toggle Wipe compare |
+| `Ctrl+K` | Find a command |
 | `Ctrl+Shift+B` | Batch Processing |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (stack edits) |
 

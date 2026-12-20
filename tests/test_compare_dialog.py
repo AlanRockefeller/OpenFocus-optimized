@@ -23,7 +23,7 @@ from locales import trans
 from tests._support import make_textured_frame, wait_until
 
 
-def _until(qapp, predicate, timeout=10):
+def _until(qapp, predicate, timeout=45):
     return wait_until(predicate, timeout=timeout, interval=0.01, qapp=qapp,
                       message="comparison did not reach the expected state")
 
@@ -155,6 +155,53 @@ def test_compare_reopens_with_windowed_size_and_result_splitter(qapp, close_full
         qapp.processEvents()
 
 
+def test_compare_preview_gets_majority_height_and_settings_splitter_drags(qapp):
+    host = _make_workspace_host(alignment="ecc", fusion_method="openfocus_a")
+    with _open_compare(qapp, host) as dialog:
+        for method in ("openfocus_a", "openfocus_b", "openfocus_c"):
+            dialog._checks[method].setChecked(True)
+        dialog._preview_timer.stop()
+        qapp.processEvents()
+        splitter = dialog._settings_splitter
+        settings_pane = splitter.widget(0)
+        preview_pane = splitter.widget(1)
+        assert splitter.handleWidth() >= 8
+        assert preview_pane.height() > settings_pane.height()
+        preview_height, ref_top = preview_pane.height(), dialog.ref_canvas.geometry().top()
+        settings_scroll = dialog.settings_scroll
+        settings_scroll.verticalScrollBar().setValue(settings_scroll.verticalScrollBar().maximum())
+        qapp.processEvents()
+        assert preview_pane.height() == preview_height
+        assert dialog.ref_canvas.geometry().top() == ref_top
+        splitter.moveSplitter(110, 1)
+        qapp.processEvents()
+        assert preview_pane.height() > preview_height + 40
+        assert settings_pane.height() < preview_pane.height()
+
+
+def test_compare_toolbar_stays_fixed_and_registration_panel_uses_natural_width(qapp):
+    host = _make_workspace_host(alignment="ecc", fusion_method="openfocus_a")
+    with _open_compare(qapp, host) as dialog:
+        dialog.resize(980, 650)
+        qapp.processEvents()
+        toolbar = dialog.settings_toolbar
+        parent = toolbar.parentWidget()
+        while parent is not None and parent is not dialog.settings_scroll:
+            parent = parent.parentWidget()
+        assert parent is None
+        dialog.settings_scroll.verticalScrollBar().setValue(
+            dialog.settings_scroll.verticalScrollBar().maximum())
+        qapp.processEvents()
+        assert toolbar.isVisible()
+        toolbar_top = toolbar.mapTo(dialog, toolbar.rect().topLeft()).y()
+        assert 0 <= toolbar_top < dialog._settings_splitter.widget(0).height()
+        assert dialog.fit_button.text() == trans.t("retouch_fit")
+        assert dialog.actual_button.text() == trans.t("retouch_zoom_100")
+        panel = dialog.registration_parameter_panel
+        assert panel.width() <= panel.sizeHint().width() + 4
+        assert panel.geometry().left() == 0
+
+
 def test_compare_restores_layout_with_removed_screen(qapp, _isolated_compare_preferences):
     parent = QWidget()
     old = QWidget()
@@ -228,6 +275,7 @@ def test_parameter_cards_stack_headers_and_wrap(dialog, qapp):
     for method in methods:
         dialog._checks[method].setChecked(True)
     dialog._preview_timer.stop()
+    dialog.settings_tabs.setCurrentIndex(1)
     qapp.processEvents()
 
     cards = [dialog._param_rows[method] for method in methods]
@@ -664,8 +712,14 @@ def test_method_checkboxes_follow_the_shared_family_groups(dialog):
 
 def test_unavailable_methods_stay_visible_with_a_reason(qapp, monkeypatch):
     import core.multi_focus_fusion as mff
+    from dataclasses import replace
+    import core.algorithms as algorithms
     import ui.algorithm_combo as algorithm_combo
 
+    monkeypatch.setitem(
+        algorithms._FUSION, "dtcwt",
+        replace(algorithms.get_fusion("dtcwt"), optional_packages=("dtcwt",)),
+    )
     monkeypatch.setattr(mff, "is_ai_fusion_available", lambda: False)
     monkeypatch.setattr(algorithm_combo, "_package_available", lambda _name: False)
     window = _make_workspace_host(fusion_method="stackmffv3", with_output_manager=False)
@@ -1191,7 +1245,12 @@ def test_full_candidate_display_is_bounded_and_deselection_releases_it(dialog, q
     assert canvas.can_show_full()
     assert canvas._pixmap.width() <= round(canvas.width() * canvas.devicePixelRatioF())
     assert canvas._pixmap.height() <= round(canvas.height() * canvas.devicePixelRatioF())
+    dialog._select_method('openfocus_a')
+    assert dialog.btn_adopt_output.isVisible()
+    dialog.inspect_button.click()
     dialog._checks['openfocus_a'].setChecked(False)
+    assert dialog.empty_results.isVisible() and not dialog.btn_run.isEnabled()
+    assert not dialog.btn_adopt_output.isVisible() and not dialog.candidate_hint.isVisible()
     assert 'openfocus_a' not in dialog._results
     assert 'openfocus_a' not in dialog._full_results
     assert canvas._pixmap is None

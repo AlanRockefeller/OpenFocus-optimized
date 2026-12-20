@@ -294,6 +294,7 @@ def test_raw_develop_dialog_themes_controls_and_apply(qapp, tmp_path, monkeypatc
                 break
             QtCore.QThread.msleep(15)
         assert dlg._current_pixmap is not None and not dlg._current_pixmap.isNull() and dlg._theme == theme
+        assert str(fake_raw) in dlg.combo_sample.toolTip()
         assert not dlg.slider_wb_temp.isEnabled()
         dlg.combo_wb_mode.setCurrentIndex(dlg.combo_wb_mode.findData("custom"))
         assert dlg.slider_wb_temp.isEnabled() and dlg.slider_wb_tint.isEnabled()
@@ -360,6 +361,7 @@ def test_raw_develop_menu_translations_and_1to1_region_cache(qapp, tmp_path, mon
         assert len(decode_calls) == 2
         dlg = RawDevelopDialog()
         assert not hasattr(dlg, "lbl_jpeg_bypass") and dlg.property("helpTopic") == "raw_preview"
+        assert dlg.btn_cancel_preview.text() == trans.t("btn_cancel") and dlg.btn_cancel_preview.text() != "cancel"
         dlg.close()
         dlg.deleteLater()
         assert not rd.has_cached_raw_develop_region(str(raw_file), cfg2)
@@ -737,7 +739,7 @@ def test_native_demosaic_verdict_gates_and_decode_threads(tmp_path, monkeypatch)
         for cam in (("OpenFocus", "Linear RAW"), ("", "Camera"), ("Example", " ")):
             assert dev(a, cam=cam)[1] == [1] and rnd._verdicts == {}
 
-        # Env / DNG name / DNG flag / post-develop session gates
+        # Env opt-out only; DNG name/flag qualify now (first-frame verdict guards parity)
         for setting in ("env", "dng_name", "dng_flag"):
             with monkeypatch.context() as mp:
                 if setting == "env":
@@ -745,7 +747,8 @@ def test_native_demosaic_verdict_gates_and_decode_threads(tmp_path, monkeypatch)
                 gp = _write_native_dng(tifffile, tmp_path / ("g.dng" if setting == "dng_name" else "g.nef"),
                                        _mosaic_scene(40, 56, 1, black=(64,) * 4))
                 with rawpy.imread(str(gp)) as raw:
-                    assert rnd._plan_native(raw, gp, lk, is_dng=(setting == "dng_flag"), rawpy_module=rawpy) is None
+                    plan = rnd._plan_native(raw, gp, lk, is_dng=(setting == "dng_flag"), rawpy_module=rawpy)
+                    assert plan is None if setting == "env" else plan
         with rawpy.imread(str(a)) as raw:
             assert rnd._plan_native(raw, a, lk, is_dng=False, rawpy_module=rawpy)
             raw.postprocess(**lk)

@@ -20,18 +20,34 @@ from typing import Any
 
 import cv2
 import numpy as np
+from constants import ALIGN_DEFAULT
+from core import _live_preview_helpers
+from core._live_preview_helpers import (
+    session_get_source_frame as session_get_source_frame,
+    session_proxy_size as session_proxy_size,
+    session_render as session_render,
+    unpack_render_result as unpack_render_result,
+)
+from core._live_preview_helpers import (
+    PREVIEW_SIZES, approx_array_bytes, chunk_ranges, lru_get, lru_put, normalize_cached_transforms, normalize_hist_counts,
+    LIVE_PREVIEW_CLASSIC_METHODS,
+    adaptive_proxy_edge, decode_jpeg_reduced, decode_lane_workers, default_preview_cache_bytes,
+    prepare_slot_cost, resolve_target_edge, scale_matrix, transform_to_3x3, translation_3x3,
+    uniform_depth_histogram, valid_crop_from_matrices, weber_laplacian_response,
+)
+from utils.logging_setup import get_logger
 
 __all__ = [
     "PREVIEW_SIZES", "DEFAULT_PREVIEW_SIZE", "LIVE_PREVIEW_METHODS", "LivePreviewCancelled",
     "LivePreviewRequest", "LivePreviewResult", "LivePreviewSession", "extract_cached_transforms",
 ]
 
-PREVIEW_SIZES: dict[str, int] = {"small": 480, "medium": 720, "large": 1024}
+_logger = get_logger(__name__)
 DEFAULT_PREVIEW_SIZE: str = "medium"
 LIVE_PREVIEW_METHODS: tuple[str, ...] = ("openfocus_a", "openfocus_b", "openfocus_c")
 
-_MAX_IO_WORKERS = 8
-_MAX_COMPUTE_WORKERS = 8
+_MAX_IO_WORKERS = 12
+_MAX_COMPUTE_WORKERS = 32
 _ALIGN_EST_EDGE = 240
 _DEFAULT_MAX_CACHE_BYTES = 155 * 1024 * 1024
 _SNAP_LUTS: dict[int, np.ndarray] = {}
@@ -50,104 +66,128 @@ def _resolve_fast_live_preview_engine(method: str) -> str | None:
     return next((b for b in LIVE_PREVIEW_METHODS if spec.runner == get_fusion(b).runner), None)
 
 
+_NUMBA_KERNEL_NAMES = ('_nb_update_max', '_nb_merge_max', '_nb_argmax_u8_chunk',
+                       '_nb_gather_indexed_band', '_nb_gather_continuous_band',
+                       '_nb_gather_normalized_detail_band')
+_NATIVE_KERNEL_NAMES = tuple(n.replace('_nb_', 'of_lp_', 1) for n in _NUMBA_KERNEL_NAMES)
+_NUMBA_LOCK = threading.Lock()
+_NUMBA_STATE = 0  # 0 untried, 1 compiled, 2 unavailable
 _HAS_NUMBA = False
-try:
-    from numba import njit as _numba_njit
 
-    def _opt_njit(fn):
-        try:
-            return _numba_njit(nogil=True, cache=True, fastmath=False)(fn)
-        except Exception:
-            return _numba_njit(nogil=True, cache=False, fastmath=False)(fn)
 
-    @_opt_njit
-    def _nb_update_max(cur: np.ndarray, best: np.ndarray, win: np.ndarray, idx: int) -> None:
-        h, w = cur.shape
-        for y in range(h):
-            for x in range(w):
-                v = cur[y, x]
-                if v > best[y, x]:
-                    best[y, x] = v
-                    win[y, x] = idx
+def _ensure_numba() -> bool:
+    """Bind the native C++17 preview kernels on first use."""
+    global _HAS_NUMBA, _NUMBA_STATE
+    if _NUMBA_STATE:
+        return _HAS_NUMBA
+    with _NUMBA_LOCK:
+        if not _NUMBA_STATE:
+            from core import _native
+            ok = _bind_native_kernels(_native.load_native())
+            _NUMBA_STATE, _HAS_NUMBA = (1, True) if ok else (2, False)
+    return _HAS_NUMBA
 
-    @_opt_njit
-    def _nb_merge_max(src_v: np.ndarray, src_i: np.ndarray, dst_v: np.ndarray, dst_i: np.ndarray) -> None:
-        h, w = src_v.shape
-        for y in range(h):
-            for x in range(w):
-                v = src_v[y, x]
-                if v > dst_v[y, x]:
-                    dst_v[y, x] = v
-                    dst_i[y, x] = src_i[y, x]
 
-    @_opt_njit
-    def _nb_argmax_u8_chunk(w_sub: np.ndarray, c_s: int, c_e: int) -> tuple[np.ndarray, np.ndarray]:
-        lh, lw = w_sub.shape[1], w_sub.shape[2]
-        best = w_sub[c_s].copy()
-        win = np.full((lh, lw), c_s, dtype=np.int16)
-        for i in range(c_s + 1, c_e):
-            plane = w_sub[i]
-            for y in range(lh):
-                for x in range(lw):
-                    v = plane[y, x]
-                    if v > best[y, x]:
-                        best[y, x] = v
-                        win[y, x] = i
+def _bind_native_kernels(mod) -> bool:
+    """Bind the six ``_nb_*`` globals to native ``of_lp_*`` kernels when all six exist."""
+    fns = [getattr(mod, n, None) for n in _NATIVE_KERNEL_NAMES]
+    if not all(fns):
+        return False
+    def argmax_chunk(w_sub, c_s, c_e):
+        lh, lw = w_sub.shape[1:3]
+        best = np.empty((lh, lw), dtype=np.uint8)
+        win = np.empty((lh, lw), dtype=np.int16)
+        fns[2](w_sub, c_s, c_e, best, win)
         return best, win
 
-    @_opt_njit
-    def _nb_gather_indexed_band(stack_bgr: np.ndarray, indices: np.ndarray, out: np.ndarray, rs: int, re: int) -> None:
-        m, _, w, _ = stack_bgr.shape
-        for y in range(rs, re):
-            for x in range(w):
-                idx = min(m - 1, max(0, int(indices[y, x])))
-                for c in range(3):
-                    out[y, x, c] = stack_bgr[idx, y, x, c]
+    for name, fn in zip(_NUMBA_KERNEL_NAMES, (fns[0], fns[1], argmax_chunk, *fns[3:])):
+        globals()[name] = fn
+    return True
 
-    @_opt_njit
-    def _nb_gather_continuous_band(stack_bgr: np.ndarray, depth: np.ndarray, out: np.ndarray, rs: int, re: int) -> None:
-        m, _, w, _ = stack_bgr.shape
-        max_f = np.float32(m - 1)
-        for y in range(rs, re):
-            for x in range(w):
-                d = depth[y, x]
-                if d <= 0.0:
-                    i0 = i1 = w1 = 0
-                elif d >= max_f:
-                    i0 = i1 = m - 1
-                    w1 = 0
-                else:
-                    i0 = int(d)
-                    i1 = i0 + 1
-                    w1 = int((d - i0) * 256.0 + 0.5)
-                w0 = 256 - w1
-                for c in range(3):
-                    out[y, x, c] = (int(stack_bgr[i0, y, x, c]) * w0 + int(stack_bgr[i1, y, x, c]) * w1 + 128) >> 8
 
-    @_opt_njit
-    def _nb_gather_normalized_detail_band(fine_stack: np.ndarray, coarse_stack: np.ndarray, winner: np.ndarray,
-                                          x0_arr: np.ndarray, x1_arr: np.ndarray, fx_arr: np.ndarray,
-                                          y0_arr: np.ndarray, y1_arr: np.ndarray, fy_arr: np.ndarray,
-                                          detail_out: np.ndarray, rs: int, re: int) -> None:
-        m, tw = coarse_stack.shape[0], fine_stack.shape[2]
-        inv255, eps01 = np.float32(1.0 / 255.0), np.float32(0.1)
-        for y in range(rs, re):
-            y0, y1, fy = y0_arr[y], y1_arr[y], fy_arr[y]
-            gy = np.float32(1.0) - fy
-            for x in range(tw):
-                idx = min(m - 1, max(0, int(winner[y, x])))
-                x0, x1, fx = x0_arr[x], x1_arr[x], fx_arr[x]
-                gx = np.float32(1.0) - fx
-                w00, w01, w10, w11 = gy * gx, gy * fx, fy * gx, fy * fx
-                for c in range(3):
-                    up = (np.float32(coarse_stack[idx, y0, x0, c]) * w00 + np.float32(coarse_stack[idx, y0, x1, c]) * w01
-                          + np.float32(coarse_stack[idx, y1, x0, c]) * w10 + np.float32(coarse_stack[idx, y1, x1, c]) * w11) * inv255
-                    fine = np.float32(fine_stack[idx, y, x, c]) * inv255
-                    detail_out[y, x, c] = (fine - up) / (up + eps01)
+def _nb_update_max(cur: np.ndarray, best: np.ndarray, win: np.ndarray, idx: int) -> None:
+    h, w = cur.shape
+    for y in range(h):
+        for x in range(w):
+            v = cur[y, x]
+            if v > best[y, x]:
+                best[y, x] = v
+                win[y, x] = idx
 
-    _HAS_NUMBA = True
-except Exception:
-    _HAS_NUMBA = False
+
+def _nb_merge_max(src_v: np.ndarray, src_i: np.ndarray, dst_v: np.ndarray, dst_i: np.ndarray) -> None:
+    h, w = src_v.shape
+    for y in range(h):
+        for x in range(w):
+            v = src_v[y, x]
+            if v > dst_v[y, x]:
+                dst_v[y, x] = v
+                dst_i[y, x] = src_i[y, x]
+
+
+def _nb_argmax_u8_chunk(w_sub: np.ndarray, c_s: int, c_e: int) -> tuple[np.ndarray, np.ndarray]:
+    lh, lw = w_sub.shape[1], w_sub.shape[2]
+    best = w_sub[c_s].copy()
+    win = np.full((lh, lw), c_s, dtype=np.int16)
+    for i in range(c_s + 1, c_e):
+        plane = w_sub[i]
+        for y in range(lh):
+            for x in range(lw):
+                v = plane[y, x]
+                if v > best[y, x]:
+                    best[y, x] = v
+                    win[y, x] = i
+    return best, win
+
+
+def _nb_gather_indexed_band(stack_bgr: np.ndarray, indices: np.ndarray, out: np.ndarray, rs: int, re: int) -> None:
+    m, _, w, _ = stack_bgr.shape
+    for y in range(rs, re):
+        for x in range(w):
+            idx = min(m - 1, max(0, int(indices[y, x])))
+            for c in range(3):
+                out[y, x, c] = stack_bgr[idx, y, x, c]
+
+
+def _nb_gather_continuous_band(stack_bgr: np.ndarray, depth: np.ndarray, out: np.ndarray, rs: int, re: int) -> None:
+    m, _, w, _ = stack_bgr.shape
+    max_f = np.float32(m - 1)
+    for y in range(rs, re):
+        for x in range(w):
+            d = depth[y, x]
+            if d <= 0.0:
+                i0 = i1 = w1 = 0
+            elif d >= max_f:
+                i0 = i1 = m - 1
+                w1 = 0
+            else:
+                i0 = int(d)
+                i1 = i0 + 1
+                w1 = int((d - i0) * 256.0 + 0.5)
+            w0 = 256 - w1
+            for c in range(3):
+                out[y, x, c] = (int(stack_bgr[i0, y, x, c]) * w0 + int(stack_bgr[i1, y, x, c]) * w1 + 128) >> 8
+
+
+def _nb_gather_normalized_detail_band(fine_stack: np.ndarray, coarse_stack: np.ndarray, winner: np.ndarray,
+                                      x0_arr: np.ndarray, x1_arr: np.ndarray, fx_arr: np.ndarray,
+                                      y0_arr: np.ndarray, y1_arr: np.ndarray, fy_arr: np.ndarray,
+                                      detail_out: np.ndarray, rs: int, re: int) -> None:
+    m, tw = coarse_stack.shape[0], fine_stack.shape[2]
+    inv255, eps01 = np.float32(1.0 / 255.0), np.float32(0.1)
+    for y in range(rs, re):
+        y0, y1, fy = y0_arr[y], y1_arr[y], fy_arr[y]
+        gy = np.float32(1.0) - fy
+        for x in range(tw):
+            idx = min(m - 1, max(0, int(winner[y, x])))
+            x0, x1, fx = x0_arr[x], x1_arr[x], fx_arr[x]
+            gx = np.float32(1.0) - fx
+            w00, w01, w10, w11 = gy * gx, gy * fx, fy * gx, fy * fx
+            for c in range(3):
+                up = (np.float32(coarse_stack[idx, y0, x0, c]) * w00 + np.float32(coarse_stack[idx, y0, x1, c]) * w01
+                      + np.float32(coarse_stack[idx, y1, x0, c]) * w10 + np.float32(coarse_stack[idx, y1, x1, c]) * w11) * inv255
+                fine = np.float32(fine_stack[idx, y, x, c]) * inv255
+                detail_out[y, x, c] = (fine - up) / (up + eps01)
 
 
 class LivePreviewCancelled(InterruptedError):
@@ -165,6 +205,10 @@ class LivePreviewRequest:
     use_gpu: bool = False
     draft: bool = False
     parameters: dict[str, Any] | None = None
+    sensor_denoise: bool = False
+    base_frame: str = "none"
+    sort_mode: str = "asc"
+    exposure_match: bool = True
 
     def __post_init__(self) -> None:
         from core.algorithms import get_fusion, resolve_fusion_parameters
@@ -173,7 +217,7 @@ class LivePreviewRequest:
             raise ValueError(f"Unsupported live preview method {self.method!r}; expected one of {supported}")
         spec_by_key = {p.key: p for p in get_fusion(self.method).parameters}
         supplied = dict(self.parameters) if self.parameters is not None else {}
-        legacy_specs = (("radius", 1, 50, True, 8), ("smoothing", 0.0, 34.0, False, 4.0), ("feather", 0, 10, True, 3))
+        legacy_specs = (("radius", 1, 50, True, 8), ("smoothing", 1.0, 34.0, False, 4.0), ("feather", 0, 10, True, 3))
         for key, lo, hi, is_int, _ in legacy_specs:
             if (explicit := getattr(self, key)) is None:
                 continue
@@ -191,6 +235,7 @@ class LivePreviewRequest:
             object.__setattr__(self, key, val)
         object.__setattr__(self, "parameters", dict(resolved))
         object.__setattr__(self, "draft", bool(self.draft))
+        object.__setattr__(self, "sensor_denoise", bool(self.sensor_denoise))
         if self.substack_range is not None:
             if len(self.substack_range) != 2:
                 raise ValueError("substack_range must be a (start_idx, end_idx) 2-tuple")
@@ -217,32 +262,10 @@ class LivePreviewResult:
         return np.ascontiguousarray(self.image_bgr[:, :, ::-1])
 
 
-@dataclass(frozen=True)
-class _NormalizedTransforms:
-    matrices: tuple[np.ndarray, ...]
-    src_shape: tuple[int, int]
-    dst_size: tuple[int, int] | None = None
-    pre_cropped: bool = False
-    exposure_gains: tuple[Any, ...] | None = None
-
-
 def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
     if cancel_check is not None and cancel_check():
         raise LivePreviewCancelled("Live preview operation cancelled")
 
-
-def _resolve_target_edge(size: str | int) -> tuple[str, int]:
-    if isinstance(size, str):
-        key = size.lower().strip()
-        if key not in PREVIEW_SIZES:
-            raise ValueError(f"Unknown preview size {size!r}; expected one of {tuple(PREVIEW_SIZES)}")
-        return key, PREVIEW_SIZES[key]
-    if isinstance(size, (int, np.integer)) and not isinstance(size, bool):
-        edge = int(size)
-        if not (32 <= edge <= 4096):
-            raise ValueError(f"Preview size edge must be in [32, 4096], got {edge}")
-        return f"{edge}px", edge
-    raise ValueError(f"Invalid preview size specification: {size!r}")
 
 
 def _to_bgr_u8(image: np.ndarray, *, scale_unit_float: bool = True) -> np.ndarray:
@@ -328,6 +351,9 @@ def _apply_proxy_exposure(image: np.ndarray, exposure_proc: Any, *, is_linear: b
         return image
     if not isinstance(gain, (int, float, tuple)):
         gain = tuple(float(v) for v in gain)
+    if target is not None:
+        from core.source_frames import _matched_strip
+        return _matched_strip(image, gain)
     from utils.image_utils import apply_exposure_gain
     return apply_exposure_gain(image, gain)
 
@@ -352,13 +378,16 @@ def _load_single_proxy(item: Any, target_edge: int, *, cancel_check: Callable[[]
         return _to_bgr_u8(small)
     if isinstance(item, np.ndarray):
         return finalize_proxy(item, is_display=(linear_meta is None), meta=linear_meta), item.shape[:2]
-    if isinstance(item, SourceFrame) and item.preview is not None and item.preview_is_available:
-        preview = item.preview.get() if isinstance(item.preview, PreviewPixels) else item.preview
-        return finalize_proxy(preview, is_display=bool(item.preview_is_display), meta=item.linear_metadata), item.shape[:2]
+    if isinstance(item, (str, os.PathLike)):
+        item = scan_source(item, page_index=0, should_cancel=cancel_check)[0]
+    if isinstance(item, SourceFrame):
+        if item.preview is not None and item.preview_is_available and max(item.preview.shape[:2]) >= target_edge:
+            preview = item.preview.get() if isinstance(item.preview, PreviewPixels) else item.preview
+            return finalize_proxy(preview, is_display=bool(item.preview_is_display), meta=item.linear_metadata), item.shape[:2]
+        if (decoded := decode_jpeg_reduced(item, target_edge)) is not None:
+            return finalize_proxy(decoded, is_display=True, meta=None), item.shape[:2]
     with decode_lock if decode_lock is not None else nullcontext():
         _check_cancel(cancel_check)
-        if isinstance(item, (str, os.PathLike)):
-            item = scan_source(item, page_index=0, should_cancel=cancel_check)[0]
         if isinstance(item, SourceFrame):
             preview = ensure_display_preview(item, should_cancel=cancel_check)
             if item.preview_is_available:
@@ -367,27 +396,6 @@ def _load_single_proxy(item: Any, target_edge: int, *, cancel_check: Callable[[]
             resolved = resolve_frame(item, should_cancel=cancel_check)
         return finalize_proxy(resolved, is_display=(linear_meta is None), meta=linear_meta), resolved.shape[:2]
 
-
-def _translation_3x3(dx: float, dy: float) -> np.ndarray:
-    return np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-
-def _as_matrix_3x3(mat: Any) -> np.ndarray:
-    arr = np.asarray(mat, dtype=np.float64)
-    if arr.shape == (9,):
-        arr = arr.reshape(3, 3)
-    elif arr.shape == (2, 3):
-        out = np.eye(3, dtype=np.float64)
-        out[:2, :] = arr
-        return out
-    if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
-        raise ValueError(f"Expected finite 3x3 or 2x3 transform matrix, got shape {arr.shape}")
-    return arr.copy()
-
-
-def _transform_to_3x3(tr: Any) -> np.ndarray:
-    from core.openfocus_alignment import TranslationTransform
-    return _translation_3x3(tr.dx, tr.dy) if isinstance(tr, TranslationTransform) else np.linalg.inv(np.asarray(tr.inverse_matrix, dtype=np.float64))
 
 
 def extract_cached_transforms(aligned_frames: Sequence[Any] | None) -> Any:
@@ -419,13 +427,13 @@ def extract_cached_transforms(aligned_frames: Sequence[Any] | None) -> Any:
                 frame_dst = (int(payload.dsize[0]), int(payload.dsize[1]))
             elif kind == "alignment":
                 found_alignment = True
-                total = _transform_to_3x3(payload) @ total
+                total = transform_to_3x3(payload) @ total
                 if src_shape is None and getattr(payload, "source", None) is not None:
                     src_shape = (int(payload.source.shape[0]), int(payload.source.shape[1]))
             elif kind == "crop":
                 x, y = float(payload.get("x", 0)), float(payload.get("y", 0))
                 if x or y:
-                    total = _translation_3x3(-x, -y) @ total
+                    total = translation_3x3(-x, -y) @ total
                 frame_dst, frame_pre_cropped = (int(payload["width"]), int(payload["height"])), True
         if src_shape is None and hasattr(base, "shape"):
             src_shape = (int(base.shape[0]), int(base.shape[1]))
@@ -435,70 +443,7 @@ def extract_cached_transforms(aligned_frames: Sequence[Any] | None) -> Any:
         exposure_gains.append(tuple(exposures))
     if not found_alignment or not matrices or src_shape is None:
         return None
-    return _NormalizedTransforms(tuple(matrices), src_shape, dst_size, pre_cropped, tuple(exposure_gains) if any(exposure_gains) else None)
-
-
-def _normalize_cached_transforms(cached_transforms: Any, count: int, fallback_src_shape: tuple[int, int]) -> _NormalizedTransforms | None:
-    if cached_transforms is None:
-        return None
-    if isinstance(cached_transforms, _NormalizedTransforms):
-        return cached_transforms if len(cached_transforms.matrices) == count else None
-    from core.openfocus_alignment import AlignmentPlan, TranslationPlan
-    from core.registration import PerspectiveAlignmentPlan, PerspectiveStage
-    if isinstance(cached_transforms, (PerspectiveAlignmentPlan, PerspectiveStage)):
-        stages = cached_transforms.stages if isinstance(cached_transforms, PerspectiveAlignmentPlan) else (cached_transforms,)
-        if not stages or len(stages[0].sources) != count:
-            return None
-        src_shape = (int(stages[0].sources[0].shape[0]), int(stages[0].sources[0].shape[1]))
-        dst_size = (int(stages[-1].dsize[0]), int(stages[-1].dsize[1]))
-        matrices = []
-        for idx in range(count):
-            total = np.eye(3, dtype=np.float64)
-            for stage in stages:
-                total = np.asarray(stage.matrices[idx], dtype=np.float64).reshape(3, 3) @ total
-            matrices.append(total)
-        return _NormalizedTransforms(tuple(matrices), src_shape, dst_size, pre_cropped=True)
-    if isinstance(cached_transforms, (AlignmentPlan, TranslationPlan)):
-        if len(cached_transforms.transforms) != count:
-            return None
-        src_shape = (int(cached_transforms.reference.shape[0]), int(cached_transforms.reference.shape[1]))
-        return _NormalizedTransforms(tuple(_transform_to_3x3(t) for t in cached_transforms.transforms), src_shape)
-    extracted = extract_cached_transforms(cached_transforms)
-    if isinstance(extracted, _NormalizedTransforms) and len(extracted.matrices) == count:
-        return extracted
-    src_shape, raw_list = fallback_src_shape, cached_transforms
-    if isinstance(cached_transforms, dict) and "matrices" in cached_transforms:
-        raw_list = cached_transforms["matrices"]
-        if (sh := cached_transforms.get("source_shape")) is not None:
-            src_shape = (int(sh[0]), int(sh[1]))
-    return _NormalizedTransforms(tuple(_as_matrix_3x3(m) for m in raw_list), src_shape) if isinstance(raw_list, Sequence) and len(raw_list) == count else None
-
-
-def _scale_matrix(matrix: np.ndarray, src_from: tuple[int, int], src_to: tuple[int, int],
-                  dst_from: tuple[int, int] | None = None, dst_to: tuple[int, int] | None = None) -> np.ndarray:
-    h_sf, w_sf = src_from
-    h_st, w_st = src_to
-    h_df, w_df = src_from if dst_from is None else dst_from
-    h_dt, w_dt = src_to if dst_to is None else dst_to
-    return (np.diag([w_dt / max(float(w_df), 1.0), h_dt / max(float(h_df), 1.0), 1.0])
-            @ matrix @ np.diag([w_sf / max(float(w_st), 1.0), h_sf / max(float(h_st), 1.0), 1.0]))
-
-
-def _valid_crop_from_matrices(matrices: Sequence[np.ndarray], shape_hw: tuple[int, int], margin: int = 1) -> tuple[int, int, int, int]:
-    h, w = shape_hw
-    corners = np.array([[0.0, float(w), float(w), 0.0], [0.0, 0.0, float(h), float(h)], [1.0, 1.0, 1.0, 1.0]], dtype=np.float64)
-    top, bottom, left, right = 0.0, float(h), 0.0, float(w)
-    for mat in matrices:
-        t = mat @ corners
-        denom = t[2:3, :]
-        if not np.all(np.isfinite(t)) or np.any(np.abs(denom) < 1e-8):
-            continue
-        xs, ys = t[0] / denom[0], t[1] / denom[0]
-        top, bottom = max(top, float(max(ys[0], ys[1]))), min(bottom, float(min(ys[2], ys[3])))
-        left, right = max(left, float(max(xs[0], xs[3]))), min(right, float(min(xs[1], xs[2])))
-    t_i, b_i = max(0, int(math.ceil(top)) + (margin if top > 0 else 0)), min(h, int(math.floor(bottom)) - (margin if bottom < h else 0))
-    l_i, r_i = max(0, int(math.ceil(left)) + (margin if left > 0 else 0)), min(w, int(math.floor(right)) - (margin if right < w else 0))
-    return (0, h, 0, w) if (b_i - t_i < max(16, h // 3) or r_i - l_i < max(16, w // 3)) else (t_i, b_i, l_i, r_i)
+    return _live_preview_helpers.NormalizedTransforms(tuple(matrices), src_shape, dst_size, pre_cropped, tuple(exposure_gains) if any(exposure_gains) else None)
 
 
 def _estimate_adjacent_pair(prev_f32: np.ndarray, curr_f32: np.ndarray, hann: np.ndarray, *, motion_type: int, max_shift_px: float) -> np.ndarray:
@@ -522,7 +467,8 @@ def _estimate_adjacent_pair(prev_f32: np.ndarray, curr_f32: np.ndarray, hann: np
             raise ValueError("ECC transform outside per-step sanity bounds")
         return np.linalg.inv(mat_inv)
     except Exception:
-        return _translation_3x3(dx_pc, dy_pc)
+        _logger.debug('ECC alignment failed; using translation', exc_info=True)
+        return translation_3x3(dx_pc, dy_pc)
 
 
 def _estimate_proxy_alignment(proxy_bgr: np.ndarray, align_method: str, *, workers: int,
@@ -542,24 +488,25 @@ def _estimate_proxy_alignment(proxy_bgr: np.ndarray, align_method: str, *, worke
             gray = cv2.resize(gray, (est_w, est_h), interpolation=cv2.INTER_AREA)
         return cv2.GaussianBlur(gray.astype(np.float32) * np.float32(1.0 / 255.0), (0, 0), 1.0)
 
-    def _pair_worker(i: int) -> tuple[int, np.ndarray]:
-        _check_cancel(cancel_check)
-        return i - 1, _estimate_adjacent_pair(est_frames[i - 1], est_frames[i], hann, motion_type=motion_type, max_shift_px=max_shift)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="live-align") as pool:
         est_frames = list(pool.map(_prep_est, proxy_bgr))
         _check_cancel(cancel_check)
+        def _pair_worker(i: int, frames: list[np.ndarray] = est_frames) -> tuple[int, np.ndarray]:
+            _check_cancel(cancel_check)
+            return i - 1, _estimate_adjacent_pair(frames[i - 1], frames[i], hann, motion_type=motion_type, max_shift_px=max_shift)
         pair_mats: list[np.ndarray] = [np.empty(0)] * (n - 1)
         for completed, (pair_idx, mat) in enumerate(pool.map(_pair_worker, range(1, n)), start=1):
             pair_mats[pair_idx] = mat
             if progress_cb is not None and (completed == n - 1 or completed % 4 == 0):
                 progress_cb(completed, n - 1, "align")
+    del est_frames
     _check_cancel(cancel_check)
     ref, to_ref = n // 2, [np.eye(3, dtype=np.float64) for _ in range(n)]
     for i in range(ref + 1, n):
         to_ref[i] = to_ref[i - 1] @ pair_mats[i - 1]
     for i in range(ref - 1, -1, -1):
         to_ref[i] = to_ref[i + 1] @ np.linalg.inv(pair_mats[i])
-    return [_scale_matrix(m, (est_h, est_w), (h_p, w_p)) for m in to_ref]
+    return [scale_matrix(m, (est_h, est_w), (h_p, w_p)) for m in to_ref]
 
 
 def _pyramid_levels(height: int, width: int) -> list[tuple[int, int]]:
@@ -606,18 +553,12 @@ def _bgr_mean_gray_u8(bgr: np.ndarray) -> np.ndarray:
     return ((_bgr_sum_u16(bgr).astype(np.uint32) * np.uint32(21846) + np.uint32(32768)) >> np.uint32(16)).astype(np.uint8)
 
 
-def _normalize_hist_counts(counts: np.ndarray, n_total: int, start: int, end: int) -> np.ndarray:
-    hist = np.zeros(n_total, dtype=np.float32)
-    if (total := float(counts.sum())) > 0.0:
-        hist[start : end + 1] = counts.astype(np.float32, copy=False) / np.float32(total)
-    return hist
-
 
 def _histogram_from_indices(indices: np.ndarray, n_total: int, start: int, end: int) -> np.ndarray:
     span = end - start + 1
     if span <= 0 or indices.size == 0:
         return np.zeros(n_total, dtype=np.float32)
-    return _normalize_hist_counts(np.bincount(indices.ravel(), minlength=span)[:span], n_total, start, end)
+    return normalize_hist_counts(np.bincount(indices.ravel(), minlength=span)[:span], n_total, start, end)
 
 
 def _histogram_from_continuous_depth(depth: np.ndarray, n_total: int, start: int, end: int) -> np.ndarray:
@@ -633,25 +574,20 @@ def _histogram_from_continuous_depth(depth: np.ndarray, n_total: int, start: int
     w1 = (flat - i0).astype(np.float32)
     counts = np.bincount(i0, weights=np.float32(1.0) - w1, minlength=span)[:span]
     counts = counts + np.bincount(np.minimum(i0 + 1, span - 1), weights=w1, minlength=span)[:span]
-    return _normalize_hist_counts(counts, n_total, start, end)
+    return normalize_hist_counts(counts, n_total, start, end)
 
-
-def _chunk_ranges(total: int, chunks: int) -> list[tuple[int, int]]:
-    chunks = max(1, min(chunks, total))
-    step = (total + chunks - 1) // chunks
-    return [(i, min(total, i + step)) for i in range(0, total, step)]
 
 
 def _run_row_bands(fn: Callable[[tuple[int, int]], None], h: int, w: int,
                    pool: ThreadPoolExecutor | None, workers: int, min_pixels: int) -> None:
     if pool is not None and workers > 1 and h * w >= min_pixels and h >= workers:
-        list(pool.map(fn, _chunk_ranges(h, workers)))
+        list(pool.map(fn, chunk_ranges(h, workers)))
     else:
         fn((0, h))
 
 
 def _update_max_plane(cur: np.ndarray, best: np.ndarray, win: np.ndarray, idx: int, mask_u8: np.ndarray, mask_bool: np.ndarray) -> None:
-    if _HAS_NUMBA:
+    if _ensure_numba():
         _nb_update_max(cur, best, win, idx)
     else:
         cv2.compare(cur, best, cv2.CMP_GT, dst=mask_u8)
@@ -664,12 +600,12 @@ def _merge_max_chunks(chunks: Sequence[tuple[np.ndarray, ...]]) -> tuple[np.ndar
     sum_acc = chunks[0][2] if len(chunks[0]) > 2 else None
     if len(chunks) == 1:
         return best_v, best_i, sum_acc
-    merge_mask = None if _HAS_NUMBA else np.empty(best_v.shape, dtype=np.uint8)
+    merge_mask = None if _ensure_numba() else np.empty(best_v.shape, dtype=np.uint8)
     merge_bool = None if merge_mask is None else merge_mask.view(bool)
     for part in chunks[1:]:
         if sum_acc is not None:
             sum_acc += part[2]
-        if _HAS_NUMBA:
+        if _ensure_numba():
             _nb_merge_max(part[0], part[1], best_v, best_i)
         else:
             assert merge_mask is not None and merge_bool is not None
@@ -682,7 +618,7 @@ def _merge_max_chunks(chunks: Sequence[tuple[np.ndarray, ...]]) -> tuple[np.ndar
 def _gather_color_indexed(stack_bgr: np.ndarray, indices: np.ndarray, pix_indices: np.ndarray | None = None,
                           *, pool: ThreadPoolExecutor | None = None, workers: int = 1) -> np.ndarray:
     m, h, w, c = stack_bgr.shape
-    if _HAS_NUMBA and c == 3:
+    if _ensure_numba() and c == 3:
         out = np.empty((h, w, 3), dtype=np.uint8)
         _run_row_bands(lambda r: _nb_gather_indexed_band(stack_bgr, indices, out, r[0], r[1]), h, w, pool, workers, 16384)
         return out
@@ -696,7 +632,7 @@ def _gather_color_continuous(stack_bgr: np.ndarray, depth: np.ndarray, pix_indic
     m, h, w, c = stack_bgr.shape
     if m == 1:
         return np.ascontiguousarray(stack_bgr[0])
-    if _HAS_NUMBA and c == 3:
+    if _ensure_numba() and c == 3:
         out = np.empty((h, w, 3), dtype=np.uint8)
         _run_row_bands(lambda r: _nb_gather_continuous_band(stack_bgr, depth if depth.dtype == np.float32 else depth.astype(np.float32), out, r[0], r[1]),
                        h, w, pool, workers, 16384)
@@ -721,7 +657,7 @@ def _gather_normalized_detail_parallel(fine_stack: np.ndarray, coarse_stack: np.
     fx, fy = np.clip(sx - x0_r, 0.0, 1.0).astype(np.float32), np.clip(sy - y0_r, 0.0, 1.0).astype(np.float32)
     x1, y1, x0, y0 = np.clip(x0_r + 1, 0, cw - 1), np.clip(y0_r + 1, 0, ch - 1), np.clip(x0_r, 0, cw - 1), np.clip(y0_r, 0, ch - 1)
     detail_out = np.empty((th, tw, channels), dtype=np.float32)
-    if _HAS_NUMBA and channels == 3:
+    if _ensure_numba() and channels == 3:
         _run_row_bands(lambda r: _nb_gather_normalized_detail_band(
             fine_stack, coarse_stack, winner, x0, x1, fx, y0, y1, fy, detail_out, r[0], r[1]), th, tw, pool, workers, 16384)
         return detail_out
@@ -782,23 +718,10 @@ def _b_guided_smooth(raw_depth: np.ndarray, guide: np.ndarray, smoothing: float,
     return d
 
 
-def _lru_get(cache: OrderedDict, key: Any) -> Any:
-    if (val := cache.get(key)) is not None:
-        cache.move_to_end(key)
-    return val
-
-
-def _lru_put(cache: OrderedDict, key: Any, val: Any, max_entries: int) -> Any:
-    cache[key] = val
-    while len(cache) > max_entries:
-        cache.popitem(last=False)
-    return val
-
-
 class LivePreviewSession:
     """Aligned compact proxy stack + lazy method caches for real-time color preview."""
 
-    def __init__(self, sources: Sequence[Any], *, size: str | int = DEFAULT_PREVIEW_SIZE, align_method: str = "ecc",
+    def __init__(self, sources: Sequence[Any], *, size: str | int = DEFAULT_PREVIEW_SIZE, align_method: str = ALIGN_DEFAULT,
                  cached_transforms: Any = None, aligned_frames: Sequence[Any] | None = None,
                  cancel_check: Callable[[], bool] | None = None, progress_cb: Callable[[int, int, str], None] | None = None,
                  max_workers: int | None = None, max_cache_bytes: int | None = None) -> None:
@@ -806,7 +729,7 @@ class LivePreviewSession:
             raise ValueError("LivePreviewSession requires at least 2 source frames")
         self._lock = threading.RLock()
         self._closed = self._used_cached_alignment = False
-        self._size_name, self._target_edge = _resolve_target_edge(size)
+        self._size_name, self._target_edge = resolve_target_edge(size)
         self._align_method = (align_method or "none").lower().strip()
         cpu = os.cpu_count() or 4
         self._io_workers = max(1, min(_MAX_IO_WORKERS, max_workers or cpu))
@@ -830,7 +753,10 @@ class LivePreviewSession:
             _check_cancel(cancel_check)
             with heavy_job(cancel_check):
                 snapshot = probe_memory()
-                self._max_cache_bytes = min(self._max_cache_bytes, frame_ram_budget(snapshot))
+                if max_cache_bytes is None:
+                    self._max_cache_bytes = default_preview_cache_bytes(frame_ram_budget(snapshot), _DEFAULT_MAX_CACHE_BYTES)
+                if snapshot.ram_known:
+                    self._max_cache_bytes = min(self._max_cache_bytes, frame_ram_budget(snapshot))
                 self._prepare(sources=sources, cached_transforms=cached_transforms, aligned_frames=aligned_frames,
                               cancel_check=cancel_check, progress_cb=progress_cb, snapshot=snapshot)
         except (RegistrationCancelled, InterruptedError) as exc:
@@ -878,24 +804,19 @@ class LivePreviewSession:
     def max_cache_bytes(self) -> int:
         return self._max_cache_bytes
 
+    def _approx_memory_bytes_unlocked(self) -> int:
+        caches = (self._b_detail_top2_cache, self._b_activity_cache, self._b_draft_activity_cache)
+        return approx_array_bytes((
+            self._proxy_bgr, self._draft_bgr, self._pix_indices, self._b_gray_half, self._b_detail_half,
+            *(self._a_burt_levels or ()), *(self._c_gauss_levels or ()), *(self._c_weight_levels or ()),
+            *self._a_bg_mean_cache.values(), *self._b_smooth_cache.values(),
+            *(arr for cache in caches for entry in cache.values() for arr in entry),
+        ))
+
     @property
     def approx_memory_bytes(self) -> int:
-        def _add(arr: Any) -> None:
-            nonlocal total
-            if isinstance(arr, np.ndarray) and id(arr) not in seen:
-                seen.add(id(arr))
-                total += int(arr.nbytes)
         with self._lock:
-            seen, total = set(), 0
-            for item in (self._proxy_bgr, self._draft_bgr, self._pix_indices, self._b_gray_half, self._b_detail_half,
-                         *(self._a_burt_levels or ()), *(self._c_gauss_levels or ()), *(self._c_weight_levels or ()),
-                         *self._a_bg_mean_cache.values(), *self._b_smooth_cache.values()):
-                _add(item)
-            for cache in (self._b_detail_top2_cache, self._b_activity_cache, self._b_draft_activity_cache):
-                for entry in cache.values():
-                    for arr in entry:
-                        _add(arr)
-            return total
+            return self._approx_memory_bytes_unlocked()
 
     def _touch_method_cache(self, method: str) -> None:
         if method in self._method_cache_lru:
@@ -916,25 +837,26 @@ class LivePreviewSession:
             self._c_gauss_levels = self._c_weight_levels = self._c_level_shapes = None
 
     def _enforce_memory_budget(self, incoming_method: str, incoming_bytes: int) -> None:
-        evicted = False
-        while self._method_cache_lru and self.approx_memory_bytes + incoming_bytes > self._max_cache_bytes:
+        # No gc.collect() here: refcounting already frees evicted NumPy arrays;
+        # a full GC pass would stall slider scrubbing on every cache trim.
+        while self._method_cache_lru and self._approx_memory_bytes_unlocked() + incoming_bytes > self._max_cache_bytes:
             victim = next((m for m in self._method_cache_lru if m != incoming_method), None)
             if victim is None:
                 break
             self._evict_method_cache(victim)
-            evicted = True
-        if self._draft_bgr is not None and incoming_method != "openfocus_c" and self.approx_memory_bytes + incoming_bytes > self._max_cache_bytes:
+        if self._draft_bgr is not None and incoming_method != "openfocus_c" and self._approx_memory_bytes_unlocked() + incoming_bytes > self._max_cache_bytes:
             self._draft_bgr = None
-            evicted = True
-        if evicted:
-            gc.collect()
 
     def _trim_render_caches(self, method: str) -> None:
         self._enforce_memory_budget(method, 0)
+        current = self._approx_memory_bytes_unlocked()
+        if current <= self._max_cache_bytes:
+            return
         for cache in (self._a_bg_mean_cache, self._b_smooth_cache, self._b_activity_cache,
                       self._b_draft_activity_cache, self._b_detail_top2_cache):
-            while cache and self.approx_memory_bytes > self._max_cache_bytes:
-                cache.popitem(last=False)
+            while cache and current > self._max_cache_bytes:
+                _, evicted = cache.popitem(last=False)
+                current -= int(evicted.nbytes) if isinstance(evicted, np.ndarray) else sum(int(a.nbytes) for a in evicted if isinstance(a, np.ndarray))
 
     def _pool_map(self, fn: Callable[[Any], Any], items: Iterable[Any]) -> Iterator[Any]:
         with self._lock:
@@ -963,13 +885,12 @@ class LivePreviewSession:
         dh, dw = max(1, (h + 1) // 2), max(1, (w + 1) // 2)
         self._enforce_memory_budget(self._method_cache_lru[-1] if self._method_cache_lru else "", n * dh * dw * 3)
         draft = np.empty((n, dh, dw, 3), dtype=np.uint8)
-
         def _down_chunk(rng: tuple[int, int]) -> None:
             for i in range(rng[0], rng[1]):
                 _check_cancel(cancel_check)
                 cv2.resize(proxy_bgr[i], (dw, dh), dst=draft[i], interpolation=cv2.INTER_AREA)
             _check_cancel(cancel_check)
-        list(self._pool_map(_down_chunk, _chunk_ranges(n, self._compute_workers)))
+        list(self._pool_map(_down_chunk, chunk_ranges(n, self._compute_workers)))
         _check_cancel(cancel_check)
         self._draft_bgr = draft
         return draft
@@ -1007,9 +928,9 @@ class LivePreviewSession:
         if self._closed or self._proxy_bgr is None:
             raise RuntimeError("LivePreviewSession has been closed")
 
-    def _compute_proxy_edge(self, height: int, width: int, bytes_per_pixel: int) -> tuple[int, int]:
+    def _compute_proxy_edge(self, height: int, width: int, bytes_per_pixel: int, *, target_edge: int | None = None) -> tuple[int, int]:
         max_edge = max(height, width)
-        cap = min(self._target_edge, max_edge)
+        cap = min(self._target_edge if target_edge is None else target_edge, max_edge)
         scale = min(cap / max_edge, math.sqrt((self._max_cache_bytes // bytes_per_pixel) / (height * width)))
         min_edge = min(32, self._target_edge, max_edge)
         edge = max(min(cap, max(1, int(max_edge * scale))), min_edge)
@@ -1030,7 +951,7 @@ class LivePreviewSession:
         load_items = aligned_frames if use_already_aligned else sources
         unwrap_processed = cached_transforms is not None or extracted is not None
         exposure_gains: tuple[tuple[Any, ...], ...] | None = None
-        if isinstance(extracted, _NormalizedTransforms) and extracted.exposure_gains is not None:
+        if isinstance(extracted, _live_preview_helpers.NormalizedTransforms) and extracted.exposure_gains is not None:
             exposure_gains = extracted.exposure_gains
         else:
             from core.source_frames import ProcessedFrame
@@ -1040,14 +961,16 @@ class LivePreviewSession:
                                         and all(ok and not stg for _, stg, _, ok in inspected)):
                     unwrap_processed = True
                     exposure_gains = tuple(tuple(exp) for _, _, exp, _ in inspected)
-        from core.resource_policy import require_memory
+        from core.resource_policy import available_decode_budget, require_memory
         from core.source_frames import scan_source
         first_item = load_items[0]
         if isinstance(first_item, (str, os.PathLike)):
             first_item = scan_source(first_item, header_only=True, page_index=0, should_cancel=cancel_check)[0]
         first = _unwrap_source_descriptor(first_item) if unwrap_processed else first_item
-        bytes_per_pixel = 7 * n + 4
-        edge, working_bytes = self._compute_proxy_edge(first.shape[0], first.shape[1], bytes_per_pixel)
+        bytes_per_pixel = 3 * n + min(4 * n, 256) + 8
+        adaptive = adaptive_proxy_edge(n, min(self._target_edge, max(first.shape[:2])),
+                                       self._max_cache_bytes, available_decode_budget(snapshot), first.shape[0] * first.shape[1], src_shape=first.shape[:2])
+        edge, working_bytes = self._compute_proxy_edge(first.shape[0], first.shape[1], bytes_per_pixel, target_edge=adaptive)
         require_memory(working_bytes, snapshot=snapshot, user_limit=self._max_cache_bytes)
         decode_lock = threading.Lock()
         first_proxy, self._source_shape = _load_single_proxy(
@@ -1061,19 +984,27 @@ class LivePreviewSession:
         proxy_stack[0] = first_proxy
         del first_proxy
 
-        def _load_one(idx: int) -> None:
+        def _load_one(idx: int, stack: np.ndarray = proxy_stack) -> None:
             img, _ = _load_single_proxy(load_items[idx], edge, cancel_check=cancel_check, unwrap_processed=unwrap_processed,
                                         decode_lock=decode_lock, exposure_procs=exposure_gains[idx] if exposure_gains else ())
             if img.shape[:2] == (base_h, base_w):
-                proxy_stack[idx] = img
+                stack[idx] = img
             else:
-                cv2.resize(img, (base_w, base_h), dst=proxy_stack[idx], interpolation=cv2.INTER_AREA)
-        with ThreadPoolExecutor(max_workers=self._io_workers, thread_name_prefix="live-load") as io_pool:
+                cv2.resize(img, (base_w, base_h), dst=stack[idx], interpolation=cv2.INTER_AREA)
+        io_workers = self._io_workers
+        try:
+            slot_costs = [prepare_slot_cost(item, edge) for item in load_items[:8]]
+            slot_cost = max((c for c in slot_costs if c is not None and c > 0), default=0)
+            if slot_cost > 0:
+                io_workers = decode_lane_workers(n, slot_cost, available_decode_budget(snapshot), self._io_workers)
+        except Exception:
+            io_workers = self._io_workers
+        with ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="live-load") as io_pool:
             for done, _ in enumerate(io_pool.map(_load_one, range(1, n)), start=2):
                 if progress_cb is not None and (done == n or done % 2 == 0 or n <= 16):
                     progress_cb(done, n, "load")
         _check_cancel(cancel_check)
-        normalized_cached = _normalize_cached_transforms(
+        normalized_cached = normalize_cached_transforms(
             cached_transforms if cached_transforms is not None else extracted, count=n, fallback_src_shape=self._source_shape)
         if use_already_aligned or (normalized_cached is None and self._align_method == "none"):
             self._used_cached_alignment, aligned_stack = use_already_aligned, proxy_stack
@@ -1089,9 +1020,9 @@ class LivePreviewSession:
         del proxy_stack
         _check_cancel(cancel_check)
         self._proxy_bgr = aligned_stack
-        self._pix_indices = np.arange(aligned_stack.shape[1] * aligned_stack.shape[2], dtype=np.int32)
+        # _pix_indices stays None: native gather kernels ignore it; the pure-NumPy fallback materializes it lazily.
 
-    def _apply_cached_transforms(self, proxy_list: np.ndarray, cached: _NormalizedTransforms, *,
+    def _apply_cached_transforms(self, proxy_list: np.ndarray, cached: _live_preview_helpers.NormalizedTransforms, *,
                                  cancel_check: Callable[[], bool] | None, progress_cb: Callable[[int, int, str], None] | None) -> np.ndarray:
         (h_p, w_p), (h_src, w_src) = proxy_list[0].shape[:2], cached.src_shape
         pre = bool(cached.pre_cropped and cached.dst_size is not None)
@@ -1102,7 +1033,7 @@ class LivePreviewSession:
             dst_from, dst_to, dst_size = (h_df, w_df), (dst_h_p, dst_w_p), (dst_w_p, dst_h_p)
         else:
             dst_from = dst_to = dst_size = None
-        return self._warp_proxy_stack(proxy_list, [_scale_matrix(m, (h_src, w_src), (h_p, w_p), dst_from, dst_to) for m in cached.matrices],
+        return self._warp_proxy_stack(proxy_list, [scale_matrix(m, (h_src, w_src), (h_p, w_p), dst_from, dst_to) for m in cached.matrices],
                                       dst_size=dst_size, pre_cropped=pre, cancel_check=cancel_check, progress_cb=progress_cb)
 
     def _warp_proxy_stack(self, proxy_list: np.ndarray, matrices: Sequence[np.ndarray], *, dst_size: tuple[int, int] | None,
@@ -1111,13 +1042,48 @@ class LivePreviewSession:
         if pre_cropped and dst_size is not None:
             out_w, out_h, final_mats = dst_size[0], dst_size[1], list(matrices)
         else:
-            top, bottom, left, right = _valid_crop_from_matrices(matrices, (h_p, w_p), margin=1)
+            top, bottom, left, right = valid_crop_from_matrices(matrices, (h_p, w_p), margin=1)
             out_w, out_h = right - left, bottom - top
-            final_mats = [_translation_3x3(-left, -top) @ m for m in matrices] if (left or top) else list(matrices)
+            final_mats = [translation_3x3(-left, -top) @ m for m in matrices] if (left or top) else list(matrices)
         from core.resource_policy import require_memory
         out_pixels = out_h * out_w
-        require_memory(max((7 * n + 4) * out_pixels, proxy_list.nbytes + n * out_pixels * 3), user_limit=self._max_cache_bytes)
-        out, eye3 = np.empty((n, out_h, out_w, 3), dtype=np.uint8), np.eye(3, dtype=np.float64)
+        eye3 = np.eye(3, dtype=np.float64)
+        in_place = out_h <= h_p and out_w <= w_p and proxy_list.flags.c_contiguous and proxy_list.flags.writeable
+        if in_place:
+            scratch_bytes = min(n, max(1, self._compute_workers)) * out_pixels * 3
+            require_memory(max((3 * n + min(4 * n, 256) + 8) * out_pixels, proxy_list.nbytes + scratch_bytes),
+                           user_limit=self._max_cache_bytes)
+
+            def _warp_in_place(idx: int) -> int:
+                _check_cancel(cancel_check)
+                mat, src = final_mats[idx], proxy_list[idx]
+                if out_h == h_p and out_w == w_p and np.allclose(mat, eye3, atol=1e-4):
+                    return idx
+                if abs(mat[2, 0]) < 1e-9 and abs(mat[2, 1]) < 1e-9 and abs(mat[2, 2] - 1.0) < 1e-6:
+                    warped = cv2.warpAffine(src, mat[:2, :], (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                else:
+                    warped = cv2.warpPerspective(src, mat, (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                proxy_list[idx, :out_h, :out_w] = warped
+                return idx
+
+            for done, _ in enumerate(self._pool_map(_warp_in_place, range(n)), start=1):
+                if progress_cb is not None and (done == n or done % 8 == 0):
+                    progress_cb(done, n, "warp")
+            if out_h == h_p and out_w == w_p:
+                return proxy_list
+            # Compact cropped frames sequentially in-place into a C-contiguous view
+            # (dst offset idx*out_frame <= src offset idx*in_frame, zero extra stack RAM).
+            out_bytes = out_h * out_w * 3
+            flat = proxy_list.reshape(-1)
+            scratch = np.empty((out_h, out_w, 3), dtype=np.uint8)
+            for idx in range(n):
+                _check_cancel(cancel_check)
+                np.copyto(scratch, proxy_list[idx, :out_h, :out_w])
+                flat[idx * out_bytes : (idx + 1) * out_bytes] = scratch.reshape(-1)
+            return flat[: n * out_bytes].reshape((n, out_h, out_w, 3))
+
+        require_memory(max((3 * n + min(4 * n, 256) + 8) * out_pixels, proxy_list.nbytes + n * out_pixels * 3), user_limit=self._max_cache_bytes)
+        out = np.empty((n, out_h, out_w, 3), dtype=np.uint8)
 
         def _warp_one(idx: int) -> int:
             _check_cancel(cancel_check)
@@ -1152,7 +1118,7 @@ class LivePreviewSession:
             else:
                 fast_key = self._resolve_fast_engine(req.method)
                 if fast_key == "openfocus_a":
-                    img_bgr, hist = self._fuse_openfocus_a(req.radius, start, end, draft=use_draft, cancel_check=cancel_check)
+                    img_bgr, hist = self._fuse_openfocus_a(req.radius, req.smoothing, start, end, draft=use_draft, cancel_check=cancel_check)
                 elif fast_key == "openfocus_b":
                     img_bgr, hist = self._fuse_openfocus_b(req.radius, req.smoothing, req.feather, start, end, draft=use_draft, cancel_check=cancel_check)
                 elif fast_key == "openfocus_c":
@@ -1160,6 +1126,9 @@ class LivePreviewSession:
                 else:
                     img_bgr, hist = self._fuse_registered_method(req, start, end, draft=use_draft, cancel_check=cancel_check)
                 self._trim_render_caches(fast_key or req.method)
+            if req.sensor_denoise:
+                from utils.sensor_cleanup import cleanup_sensor_image
+                img_bgr = cleanup_sensor_image(img_bgr, sensor_denoise=True, cancel_callback=cancel_check)
             return LivePreviewResult(img_bgr, hist, (time.perf_counter() - t0) * 1000.0, req.method,
                                      self.proxy_size, self._used_cached_alignment, (start, end), use_draft)
 
@@ -1178,7 +1147,7 @@ class LivePreviewSession:
             hist[start] = 1.0
             return hist
         counts = np.bincount(np.clip(np.rint(norm * (sub_n - 1)).astype(np.int64), 0, sub_n - 1), minlength=sub_n).astype(np.float64)
-        return _normalize_hist_counts(counts, self.frame_count, start, end) if counts.sum() > 0.0 else np.zeros(0, dtype=np.float32)
+        return normalize_hist_counts(counts, self.frame_count, start, end) if counts.sum() > 0.0 else np.zeros(0, dtype=np.float32)
 
     def _fuse_registered_method(self, req: LivePreviewRequest, start: int, end: int, *,
                                 draft: bool, cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray]:
@@ -1194,9 +1163,16 @@ class LivePreviewSession:
                 captured_focus = (np.asarray(positions), float(scale))
             fuse_kwargs["focus_callback"] = _capture_focus
         fused = MultiFocusFusion(algorithm=req.method, fusion_parameters=dict(req.parameters or {}),
-                                 use_gpu=bool(req.use_gpu), tile_enabled=False).fuse(
-            [np.ascontiguousarray(stack[i]) for i in range(start, end + 1)], should_cancel=cancel_check, **fuse_kwargs)
-        hist = self._histogram_from_focus(captured_focus[0], captured_focus[1], start, end) if captured_focus is not None else np.zeros(0, dtype=np.float32)
+                                 use_gpu=bool(req.use_gpu), tile_enabled=False, base_frame=req.base_frame,
+                                 sort_mode=req.sort_mode, exposure_match=bool(req.exposure_match)).fuse(
+            [np.ascontiguousarray(stack[i]) for i in range(start, end + 1)], thread_count=self._compute_workers,
+            should_cancel=cancel_check, **fuse_kwargs)
+        if captured_focus is not None:
+            hist = self._histogram_from_focus(captured_focus[0], captured_focus[1], start, end)
+        elif req.method in LIVE_PREVIEW_CLASSIC_METHODS:
+            hist = uniform_depth_histogram(self.frame_count, start, end)
+        else:
+            hist = np.zeros(0, dtype=np.float32)
         return _to_bgr_u8(fused, scale_unit_float=False), hist
 
     def _resolve_substack_range(self, substack_range: tuple[int, int] | None, n: int) -> tuple[int, int]:
@@ -1211,7 +1187,7 @@ class LivePreviewSession:
                          cancel_check: Callable[[], bool] | None, on_error: Callable[[], None]) -> None:
         self._enforce_memory_budget(method, incoming_bytes)
         try:
-            list(self._pool_map(chunk_fn, _chunk_ranges(n, self._compute_workers)))
+            list(self._pool_map(chunk_fn, chunk_ranges(n, self._compute_workers)))
             _check_cancel(cancel_check)
         except BaseException:
             on_error()
@@ -1239,7 +1215,7 @@ class LivePreviewSession:
                 cur = _bgr_mean_gray_u8(proxy_bgr[i])
                 for lvl, (lh, lw) in enumerate(shapes):
                     red = _down2_mean_u8(cur)
-                    levels[lvl][i] = cv2.convertScaleAbs(cv2.absdiff(cur, cv2.resize(red, (lw, lh), interpolation=cv2.INTER_LINEAR)), alpha=2.0)
+                    levels[lvl][i] = weber_laplacian_response(cur, cv2.resize(red, (lw, lh), interpolation=cv2.INTER_LINEAR))
                     cur = red
             _check_cancel(cancel_check)
         self._run_cache_build("openfocus_a", sum(n * lh * lw for lh, lw in shapes), n, _build_chunk, cancel_check, levels.clear)
@@ -1248,11 +1224,11 @@ class LivePreviewSession:
 
     def _get_a_bg_mean(self, bgr_sub: np.ndarray, start: int, end: int, draft: bool) -> np.ndarray:
         key = (start, end, draft)
-        if (cached := _lru_get(self._a_bg_mean_cache, key)) is not None:
+        if (cached := lru_get(self._a_bg_mean_cache, key)) is not None:
             return cached
-        return _lru_put(self._a_bg_mean_cache, key, np.rint(bgr_sub[::max(1, bgr_sub.shape[0] // 16)].mean(axis=0, dtype=np.float32)).astype(np.uint8), 4)
+        return lru_put(self._a_bg_mean_cache, key, np.rint(bgr_sub[::max(1, bgr_sub.shape[0] // 16)].mean(axis=0, dtype=np.float32)).astype(np.uint8), 4)
 
-    def _fuse_openfocus_a(self, radius: int, start: int, end: int, *, draft: bool = False,
+    def _fuse_openfocus_a(self, radius: int, smoothing: float, start: int, end: int, *, draft: bool = False,
                           cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray]:
         levels = self._ensure_a_cache(cancel_check)
         assert self._proxy_bgr is not None
@@ -1265,7 +1241,7 @@ class LivePreviewSession:
         max_lvl = len(levels)
         levels_f = min(float(max_lvl), math.log2(max(1.0, float(radius))) + 2.0)
         n_full, frac_q8 = int(math.floor(levels_f)), int(round((levels_f - int(math.floor(levels_f))) * 256.0))
-        pool_k = max(1, int(round(1.0 + radius * 0.45)) | 1)
+        pool_k = max(1, int(round(1.0 + radius * 0.45 + max(0.0, float(smoothing or 0.0)))) | 1)
 
         def _eval_chunk(rng: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
             best_val, best_idx = np.zeros((out_h, out_w), dtype=np.uint16), np.zeros((out_h, out_w), dtype=np.int16)
@@ -1304,7 +1280,7 @@ class LivePreviewSession:
                 else:
                     _update_max_plane(resp, best_val, best_idx, local_i, mask_u8, mask_bool)
             return best_val, best_idx
-        best_val, best_idx, _ = _merge_max_chunks(list(self._pool_map(_eval_chunk, _chunk_ranges(m, self._compute_workers))))
+        best_val, best_idx, _ = _merge_max_chunks(list(self._pool_map(_eval_chunk, chunk_ranges(m, self._compute_workers))))
         _check_cancel(cancel_check)
         if use_draft and (h1, w1) != (h, w):
             best_idx = cv2.resize(best_idx, (w, h), interpolation=cv2.INTER_NEAREST)
@@ -1339,7 +1315,7 @@ class LivePreviewSession:
 
     def _b_detail_top2(self, start: int, end: int, detail_half: np.ndarray, *, cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         key = (start, end)
-        if (cached := _lru_get(self._b_detail_top2_cache, key)) is not None:
+        if (cached := lru_get(self._b_detail_top2_cache, key)) is not None:
             return cached
         d_sub = detail_half[start : end + 1]
         m, hh, hw = d_sub.shape
@@ -1359,14 +1335,14 @@ class LivePreviewSession:
                 np.copyto(det_best, det, where=m1_b)
                 np.copyto(det_winner, local_i, where=m1_b)
             return det_best, det_second, det_winner
-        chunks = list(self._pool_map(_eval_det_chunk, _chunk_ranges(m, self._compute_workers)))
+        chunks = list(self._pool_map(_eval_det_chunk, chunk_ranges(m, self._compute_workers)))
         _check_cancel(cancel_check)
         det_best, det_second, det_winner = chunks[0]
         for db, ds, dw in chunks[1:]:
             take_d1 = db > det_best
             det_second = np.where(take_d1, np.maximum(det_best, ds), np.maximum(det_second, db))
             det_best, det_winner = np.where(take_d1, db, det_best), np.where(take_d1, dw, det_winner)
-        return _lru_put(self._b_detail_top2_cache, key, (det_best.astype(np.float32), det_second.astype(np.float32), det_winner.astype(np.float32)), 3)
+        return lru_put(self._b_detail_top2_cache, key, (det_best.astype(np.float32), det_second.astype(np.float32), det_winner.astype(np.float32)), 3)
 
     def _b_compute_activity(self, g_sub: np.ndarray, radius: int, cancel_check: Callable[[], bool] | None,
                             *, subsample_conf: bool, contiguous_slice: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1392,7 +1368,7 @@ class LivePreviewSession:
                 sum_act += act
                 _update_max_plane(act, best_act, best_idx, local_i, mask_u8, mask_bool)
             return best_act, best_idx, sum_act
-        best_act, best_idx, sum_act = _merge_max_chunks(list(self._pool_map(_eval_chunk, _chunk_ranges(m, self._compute_workers))))
+        best_act, best_idx, sum_act = _merge_max_chunks(list(self._pool_map(_eval_chunk, chunk_ranges(m, self._compute_workers))))
         _check_cancel(cancel_check)
         assert sum_act is not None
         conf = np.abs(best_act - sum_act * np.float32(1.0 / max(1, m)))
@@ -1402,28 +1378,28 @@ class LivePreviewSession:
 
     def _b_stage1_activity(self, radius: int, start: int, end: int, *, cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         key = (radius, start, end)
-        if (cached := _lru_get(self._b_activity_cache, key)) is not None:
+        if (cached := lru_get(self._b_activity_cache, key)) is not None:
             return cached
         gray_half, detail_half = self._ensure_b_cache(cancel_check)
         det_best_f, det_second_f, det_winner_f = self._b_detail_top2(start, end, detail_half, cancel_check=cancel_check)
         best_act, best_idx, guide = self._b_compute_activity(gray_half[start : end + 1], radius, cancel_check, subsample_conf=True, contiguous_slice=False)
         detail_mask = (det_best_f >= 128.0) & (det_best_f > 4.0 * (best_act * np.float32(65535.0) + 1.0)) & (2.0 * (det_best_f - det_second_f) > det_best_f)
-        return _lru_put(self._b_activity_cache, key, (best_idx.astype(np.float32), guide, detail_mask, det_winner_f), 3)
+        return lru_put(self._b_activity_cache, key, (best_idx.astype(np.float32), guide, detail_mask, det_winner_f), 3)
 
     def _b_stage2_smooth(self, radius: int, smoothing: float, start: int, end: int, raw_depth: np.ndarray, guide: np.ndarray) -> np.ndarray:
         s_key = round(float(smoothing), 4)
         key = (radius, s_key, start, end)
-        if (cached := _lru_get(self._b_smooth_cache, key)) is not None:
+        if (cached := lru_get(self._b_smooth_cache, key)) is not None:
             return cached
-        return _lru_put(self._b_smooth_cache, key, _b_guided_smooth(raw_depth, guide, s_key, lo_min=1.2), 4)
+        return lru_put(self._b_smooth_cache, key, _b_guided_smooth(raw_depth, guide, s_key, lo_min=1.2), 4)
 
     def _b_stage1_activity_draft(self, radius: int, start: int, end: int, *, cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray]:
         key = (radius, start, end)
-        if (cached := _lru_get(self._b_draft_activity_cache, key)) is not None:
+        if (cached := lru_get(self._b_draft_activity_cache, key)) is not None:
             return cached
         gray_half, _ = self._ensure_b_cache(cancel_check)
         _, best_idx, guide = self._b_compute_activity(gray_half[start : end + 1, ::2, ::2], radius, cancel_check, subsample_conf=False, contiguous_slice=True)
-        return _lru_put(self._b_draft_activity_cache, key, (best_idx.astype(np.float32), guide), 3)
+        return lru_put(self._b_draft_activity_cache, key, (best_idx.astype(np.float32), guide), 3)
 
     def _b_gather_output(self, depth: np.ndarray, start: int, end: int, draft: bool, cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray]:
         assert self._proxy_bgr is not None
@@ -1505,7 +1481,7 @@ class LivePreviewSession:
                     fine_u8 = coarse_u8
             _check_cancel(cancel_check)
         try:
-            list(self._pool_map(_build_chunk, _chunk_ranges(n, self._compute_workers)))
+            list(self._pool_map(_build_chunk, chunk_ranges(n, self._compute_workers)))
             _check_cancel(cancel_check)
         except BaseException:
             gauss_levels.clear()
@@ -1521,13 +1497,13 @@ class LivePreviewSession:
                                cancel_check: Callable[[], bool] | None) -> np.ndarray:
         m = w_sub.shape[0]
         if ksize == 1:
-            if _HAS_NUMBA:
+            if _ensure_numba():
                 return _merge_max_chunks(list(self._pool_map(
-                    lambda r: _nb_argmax_u8_chunk(w_sub, r[0], r[1]), _chunk_ranges(m, lvl_workers))))[1] if lvl_workers > 1 else _nb_argmax_u8_chunk(w_sub, 0, m)[1]
+                    lambda r: _nb_argmax_u8_chunk(w_sub, r[0], r[1]), chunk_ranges(m, lvl_workers))))[1] if lvl_workers > 1 else _nb_argmax_u8_chunk(w_sub, 0, m)[1]
             if lvl_workers > 1 and lh >= lvl_workers:
                 winner = np.empty((lh, lw), dtype=np.int16)
                 list(self._pool_map(lambda r: (_check_cancel(cancel_check), winner.__setitem__(slice(r[0], r[1]), np.argmax(w_sub[:, r[0]:r[1], :], axis=0))),
-                                    _chunk_ranges(lh, lvl_workers)))
+                                    chunk_ranges(lh, lvl_workers)))
                 return winner
             return np.argmax(w_sub, axis=0).astype(np.int16)
 
@@ -1549,7 +1525,7 @@ class LivePreviewSession:
                 else:
                     _update_max_plane(cur, best_w, win, local_i, mask_u8, mask_bool)
             return best_w, win
-        return _merge_max_chunks(list(self._pool_map(_select_chunk, _chunk_ranges(m, lvl_workers))))[1] if lvl_workers > 1 else _select_chunk((0, m))[1]
+        return _merge_max_chunks(list(self._pool_map(_select_chunk, chunk_ranges(m, lvl_workers))))[1] if lvl_workers > 1 else _select_chunk((0, m))[1]
 
     def _fuse_openfocus_c(self, smoothing: float, start: int, end: int, *, draft: bool = False,
                           cancel_check: Callable[[], bool] | None) -> tuple[np.ndarray, np.ndarray]:

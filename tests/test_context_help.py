@@ -1,5 +1,5 @@
 """Regression tests for compact parameters, single-row controls, and context help."""
-from PyQt6.QtCore import QPoint, QTimer, Qt, QUrl
+from PyQt6.QtCore import QEvent, QPoint, QTimer, Qt, QUrl
 from PyQt6.QtGui import QImage, QKeyEvent, QMouseEvent, QTextDocument
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLineEdit, QPushButton, QVBoxLayout, QWidget
@@ -125,6 +125,71 @@ def test_dragging_beacon_onto_target_opens_illustrated_help(qapp, monkeypatch, h
     assert trans.t("ctx_help_fusion_body") in text
     assert isinstance(img, QImage) and not img.isNull()
     assert QApplication.overrideCursor() is None
+
+
+def test_beacon_real_mouse_drag_and_stray_release_open_illustrated_help(qapp, monkeypatch, help_host):
+    monkeypatch.setattr(trans, "current_lang", "zh")
+    owner, layout, manager = help_host
+    beacon = ContextHelpBeacon(owner)
+    target = QPushButton("Fusion Area", owner)
+    register_help_target(target, "fusion")
+    layout.addWidget(beacon)
+    layout.addWidget(target)
+    manager.attach_beacon(beacon)
+    owner.resize(360, 220)
+    owner.show()
+    qapp.processEvents()
+    shown = []
+    seen = set()
+
+    def capture():
+        dlg = owner.findChild(HelpDialog)
+        if dlg is not None and id(dlg) not in seen:
+            seen.add(id(dlg))
+            shown.append(dlg.windowTitle())
+            dlg.accept()
+
+    timer = QTimer(owner, interval=20)
+    timer.timeout.connect(capture)
+    timer.start()
+    end_global = target.mapToGlobal(target.rect().center())
+    end_local_on_beacon = beacon.mapFromGlobal(end_global)
+    try:
+        # Grab-delivered sequence: press on the beacon, move (delivered to
+        # the grabber), release over the target.
+        QTest.mousePress(beacon, Qt.MouseButton.LeftButton, pos=beacon.rect().center())
+        QTest.mouseMove(beacon, end_local_on_beacon)
+        assert manager.mode() == "drag" and beacon._dragging
+        QTest.mouseRelease(beacon, Qt.MouseButton.LeftButton, pos=end_local_on_beacon)
+        for _ in range(30):
+            qapp.processEvents()
+            if shown:
+                break
+            QTest.qWait(10)
+        assert shown == [trans.t("ctx_help_fusion_title")]
+        assert manager.mode() == "idle"
+
+        # A release that never reaches the beacon still finishes the drag.
+        shown.clear()
+        QTest.mousePress(beacon, Qt.MouseButton.LeftButton, pos=beacon.rect().center())
+        QTest.mouseMove(beacon, end_local_on_beacon)
+        assert manager.mode() == "drag"
+        stray_release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            owner.mapFromGlobal(end_global).toPointF(), end_global.toPointF(),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(owner, stray_release)
+        for _ in range(30):
+            qapp.processEvents()
+            if shown:
+                break
+            QTest.qWait(10)
+        assert shown == [trans.t("ctx_help_fusion_title")]
+        assert manager.mode() == "idle"
+        assert beacon._press_pos is None and not beacon._dragging
+    finally:
+        timer.stop()
+        manager.cancel()
 
 
 def test_hold_h_intercepts_click_in_dialog_and_skips_text_inputs(qapp, monkeypatch, help_host):
@@ -404,7 +469,6 @@ def test_advanced_settings_removes_inline_captions_and_covers_all_tabs(make_help
             (dlg.raw_dng_converter_path, "adv_raw_decode"),
             (dlg.combo_resources, "adv_resources"),
             (dlg.spin_block, "tiles"),
-            (dlg.sensor_cleanup.path, "sensor_cleanup"),
             (dlg.openfocus_registration_panel, "registration"),
             (dlg.chk_restore, "adv_startup"),
             (dlg.chk_danmaku_enabled, "adv_gallery"),
@@ -537,8 +601,8 @@ def test_right_panel_icon_action_tooltips_and_help_beacon_labels(qapp, monkeypat
     plain_btn.deleteLater()
 
     for lang, expected_beacon in (
-        ("zh", "帮助（拖拽 / 按住 H）"),
-        ("en", "Help (Drag / Hold H)"),
+        ("zh", "帮助"),
+        ("en", "Help"),
     ):
         monkeypatch.setattr(trans, "current_lang", lang)
         parts = create_right_panel()
@@ -561,67 +625,93 @@ def test_right_panel_icon_action_tooltips_and_help_beacon_labels(qapp, monkeypat
             parts.widget.deleteLater()
 
 
-def test_right_panel_method_help_buttons_open_localized_dialogs(qapp, make_help_window):
-    from dialogs.help import RegistrationHelpDialog, RenderMethodHelpDialog
-
+def test_right_panel_method_groups_resolve_to_context_help_topics(qapp, make_help_window):
     window = make_help_window("en")
     parts = window.right_panel_components
-    shown = []
-    observer = QTimer(window, interval=1)
 
-    def close_dialog():
-        dialog = qapp.activeModalWidget()
-        if dialog is not None:
-            observer.stop()
-            shown.append((type(dialog), dialog.windowTitle(), dialog.parentWidget()))
-            dialog.close()
+    assert not hasattr(parts, "btn_method_help")
+    assert not hasattr(parts, "btn_reg_help")
+    assert resolve_help_target(parts.combo_fusion) == (parts.combo_fusion, "fusion")
+    assert resolve_help_target(parts.combo_align) == (parts.combo_align, "registration")
+    assert resolve_help_target(parts.method_group) == (parts.method_group, "fusion")
+    assert resolve_help_target(parts.registration_group) == (
+        parts.registration_group, "registration")
 
-    observer.timeout.connect(close_dialog)
-    try:
-        cases = (
-            (parts.btn_method_help, "fusion", "help_render_title", RenderMethodHelpDialog),
-            (parts.btn_reg_help, "registration", "help_registration_title", RegistrationHelpDialog),
-        )
-        for button, _, title_key, _ in cases:
-            assert isinstance(button, QPushButton)
-            assert button.toolTip() == button.accessibleName() == trans.t(title_key)
-        window.set_language("zh")
-        parts.widget.setFixedWidth(parts.widget.minimumWidth())
-        qapp.processEvents()
-        viewport = parts.config_scroll.viewport()
 
-        for button, topic, title_key, dialog_type in cases:
-            title = trans.t(title_key)
-            assert button.toolTip() == button.accessibleName() == title
-            assert resolve_help_target(button) == (button, topic)
-            parts.config_scroll.ensureWidgetVisible(button)
-            assert button.isVisibleTo(window) and button.isEnabled()
-            assert viewport.rect().contains(button.mapTo(viewport, button.rect().center()))
+def test_output_list_height_follows_count_until_level_with_sources(qapp, make_help_window):
+    window = make_help_window("en")
+    parts = window.right_panel_components
+    window.resize(1440, 900)
+    qapp.processEvents()
+    splitter = parts.splitter
+    output_min = splitter.widget(2).minimumSizeHint().height()
 
-            observer.start()
-            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-            observer.stop()
-            assert shown == [(dialog_type, title, window)]
-            assert qapp.activeModalWidget() is None
-            shown.clear()
-    finally:
-        observer.stop()
+    def pump():
+        for _ in range(40):
+            qapp.processEvents()
+            timer = getattr(parts, "_fit_config_timer", None)
+            if timer is None or not timer.isActive():
+                break
+            QTest.qWait(5)
+
+    parts.fit_configuration(output_changed=True)
+    qapp.processEvents()
+    assert splitter.sizes()[2] == output_min
+    assert splitter.sizes()[1] > splitter.sizes()[2]
+
+    for i in range(2):
+        parts.output_list.addItem(f"output-{i}")
+    pump()
+    assert splitter.sizes()[2] > output_min
+
+    for i in range(2, 40):
+        parts.output_list.addItem(f"output-{i}")
+    pump()
+    capped = splitter.sizes()
+    assert abs(capped[2] - capped[1]) <= 2
+
+    for i in range(40, 45):
+        parts.output_list.addItem(f"output-{i}")
+    pump()
+    assert splitter.sizes()[2] == capped[2]
+
+    parts.output_list.clear()
+    pump()
+    assert splitter.sizes()[2] == output_min
 
 
 def test_help_beacon_mounts_in_menubar_corner_and_retranslates_without_clipping(qapp, make_help_window):
+    from ui.utility_pills import command_finder_shortcut_label
+
     window = make_help_window("zh")
     beacon = window.btn_context_help
+    finder = window.btn_find_command
     menubar = window.menuBar()
     assert beacon is not None
+    assert finder is not None
+    assert beacon._glyph_kind == "help_circle"
+    assert finder._glyph_kind == "search"
+    assert finder.text() == command_finder_shortcut_label()
     if not menubar.isNativeMenuBar():
         corner = menubar.cornerWidget(Qt.Corner.TopRightCorner)
-        assert corner is not None and corner.isAncestorOf(beacon)
+        assert corner is not None and corner.isAncestorOf(beacon) and corner.isAncestorOf(finder)
         assert not window.right_panel_components.context_help_host.isVisible()
-        assert beacon.text() == "帮助（拖拽 / 按住 H）"
+        assert finder.geometry().right() < beacon.geometry().left()
+        assert beacon.text() == "帮助"
         assert beacon.width() >= beacon.sizeHint().width()
+        assert finder.width() >= finder.sizeHint().width()
 
         trans.current_lang = "en"
         window.update_ui_text()
         qapp.processEvents()
-        assert beacon.text() == "Help (Drag / Hold H)"
+        assert beacon.text() == "Help"
         assert beacon.width() >= beacon.sizeHint().width()
+        assert finder.width() >= finder.sizeHint().width()
+        assert "Find a command" in finder.toolTip()
+
+    triggered = []
+    action = window.ui_objs["action_find_command"]
+    action.triggered.disconnect()
+    action.triggered.connect(lambda _checked=False: triggered.append(True))
+    finder.click()
+    assert triggered == [True]

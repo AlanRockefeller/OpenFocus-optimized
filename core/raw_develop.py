@@ -404,9 +404,21 @@ class _LinearPreviewEntry:
 _RAW_PREVIEW_CACHE: OrderedDict[tuple[Any, ...], _LinearPreviewEntry] = OrderedDict()
 _RAW_PREVIEW_CACHE_LOCK = threading.Lock()
 _RAW_PREVIEW_CACHE_MAX_ENTRIES = 6
-_RAW_PREVIEW_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_RAW_PREVIEW_CEILING_MIN_BYTES = 32 * 1024 * 1024
+_RAW_PREVIEW_CEILING_MAX_BYTES = 512 * 1024 * 1024
 _RAW_REGION_CACHE_LOCK = threading.Lock()
 _RAW_REGION_CACHE_ENTRY: Optional[tuple[tuple[Any, ...], np.ndarray, Any]] = None
+
+def _raw_preview_cache_ceiling() -> int:
+    """Dynamic preview-cache ceiling: the 32 MiB floor unless more frame RAM is
+    available, capped at 512 MiB so one huge 8K frame cannot monopolise memory."""
+    try:
+        from core.resource_policy import frame_ram_budget, probe_memory
+        budget = frame_ram_budget(probe_memory())
+    except Exception:
+        budget = 0
+    return max(_RAW_PREVIEW_CEILING_MIN_BYTES,
+               min(_RAW_PREVIEW_CEILING_MAX_BYTES, int(budget) // 8))
 
 def clear_raw_develop_region_cache() -> None:
     """Evict the bounded single-entry 1:1 RAW inspect full-frame cache."""
@@ -573,16 +585,20 @@ def _try_extract_linear_dng_preview_entry(path: str, max_edge: int) -> Optional[
             if raw_page.is_memmappable:
                 mapped = raw_page.asarray(out="memmap")
                 view = mapped[y0:y1, x0:x1]
-                sampled = (np.ascontiguousarray(view) if (x0, y0, x1, y1) != (0, 0, w, h) or max(ch, cw) <= max_edge
+                # Retain the sliced view (no contiguous crop copy) except for the
+                # full-frame memmap case, which downsamples before orientation.
+                sampled = (view if (x0, y0, x1, y1) != (0, 0, w, h) or max(ch, cw) <= max_edge
                            else _resize_rgb_to_max_edge(view, max_edge))
                 del view, mapped
             else:
-                full = raw_page.asarray(maxworkers=4)
-                sampled = np.ascontiguousarray(full[y0:y1, x0:x1])
-                del full
+                sampled = raw_page.asarray(maxworkers=4)[y0:y1, x0:x1]
     except Exception:
+        logger.debug("Linear DNG preview extraction failed", exc_info=True)
         return None
-    linear_rgb = _resize_rgb_to_max_edge(_apply_exif_orientation(sampled, orientation), max_edge).astype(np.float32)
+    oriented = _apply_exif_orientation(sampled, orientation)
+    resized = _resize_rgb_to_max_edge(oriented, max_edge)
+    del sampled, oriented
+    linear_rgb = resized.astype(np.float32)
     if np.any(black != 0.0):
         linear_rgb -= black[None, None, :]
         np.maximum(linear_rgb, 0.0, out=linear_rgb)
@@ -669,12 +685,13 @@ def _render_from_linear_entry(entry: _LinearPreviewEntry, cfg: RawDevelopSetting
     return np.ascontiguousarray(cv2.cvtColor(out.astype(np.uint8), cv2.COLOR_RGB2BGR))
 
 def _store_raw_preview_entry(key: tuple[Any, ...], entry: _LinearPreviewEntry) -> None:
+    max_bytes = _raw_preview_cache_ceiling()
     with _RAW_PREVIEW_CACHE_LOCK:
         _RAW_PREVIEW_CACHE.pop(key, None)
         _RAW_PREVIEW_CACHE[key] = entry
         total_bytes = sum(item.nbytes for item in _RAW_PREVIEW_CACHE.values())
         while len(_RAW_PREVIEW_CACHE) > _RAW_PREVIEW_CACHE_MAX_ENTRIES or (
-            len(_RAW_PREVIEW_CACHE) > 1 and total_bytes > _RAW_PREVIEW_CACHE_MAX_BYTES
+            len(_RAW_PREVIEW_CACHE) > 1 and total_bytes > max_bytes
         ):
             total_bytes -= _RAW_PREVIEW_CACHE.popitem(last=False)[1].nbytes
 

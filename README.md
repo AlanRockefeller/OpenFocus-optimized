@@ -56,7 +56,7 @@
 ## 📢 News
 
 > [!NOTE]
-> **OpenFocus 2.1.6** improves touchpad navigation and the downsampling preview. Eligible OpenFocus 2.1.5 installations can update with a smaller download on Windows x64, macOS with Apple silicon, and Linux x86-64. [Download](https://openfocus.top/#download) · [Changelog](./CHANGELOG.md)
+> **OpenFocus 2.2.1** accelerates the default fusion, alignment, RAW/DNG, TIFF, PSD/PSB, Mosaic, Method Compare, Retouch, and Watch Folder paths (including single-pass float64 online log-sum-exp in OpenFocus A soft mode with ~38% lower 8K peak RAM), switches the default resource mode to Maximum across desktop, CLI, batch, and watch-folder workflows, adds native title-bar dark/light sync on Windows and macOS, places a quick Command Finder (`Ctrl+K` / `⌘K`) pill next to a compact Help button, fixes duplicate update-ready status text, onboarding step 4 compare spotlight, Live Preview zoom-fit jitter, and RAW Develop cancel translation, and ships in-app incremental updates for the five latest stable releases (2.1.6–2.2.0 on Windows x64, macOS Apple silicon, and Linux x86-64; 2.1.7–2.2.0 on macOS Intel). [Download](https://openfocus.top/#download) · [Changelog](./CHANGELOG.md)
 
 📸 If you publish images created with OpenFocus, please consider adding a note such as:
 
@@ -256,16 +256,14 @@ Install the headless CLI on Windows, macOS, or Linux:
 
 ```bash
 pip install openfocus
-openfocus -i ./stack_folder -o ./result/fused.png
+openfocus inspect ./stack_folder                  # check frames, bit depth & RAM estimate
+openfocus preview ./stack_folder -m openfocus_a -r 1 -s 1   # fast proxy preview
+openfocus fuse ./stack_folder -m openfocus_a -r 1 -s 1      # full-res (auto-aligned & named)
+openfocus batch ./stackA ./stackB -d ./results --resume     # batch folders
+openfocus doctor --json                                     # hardware & C++17 kernel check
 ```
 
-Run unattended Auto Background cleanup while keeping the original fusion and missing-data map:
-
-```bash
-openfocus -i ./stack_folder -o ./result/fused.tif --auto-background auto --save-stacked --missing-data-map
-```
-
-Folder inputs use EXIF focus steps when available and fall back to natural filename order (override with `--frame-order name`). See the [CLI manual](./docs/USER_MANUAL_EN.md#14-command-line-interface).
+Legacy flat syntax (`openfocus -i ./stack_folder -o ./result/fused.png`) stays 100% supported. Pass bare `--json` to any subcommand for structured JSON stdout output (human- and agent-ready). See the [CLI Guide](./docs/CLI.md) and [User Manual](./docs/USER_MANUAL_EN.md#14-command-line-interface).
 
 <a id="community"></a>
 ## Community &amp; Support
@@ -333,6 +331,15 @@ Or run the parallel test runner used by CI:
 ```bash
 python tools/parallel_tests.py --timeout=180 --timeout-method=thread
 ```
+
+Unified verification gate (CI and agents):
+
+```bash
+python tools/verify.py arch            # static guardrails, ruff, mypy, manuals, static tests — no GUI
+python tools/verify.py fast --changed  # arch plus targeted tests for changed paths
+```
+
+Profiles: `arch`, `fast`, `headless`, `gui`, `full`; layer boundaries in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 On a headless host, set `QT_QPA_PLATFORM=offscreen`. Keep algorithm descriptors in `core/algorithms.py`, shared processing in `core`/`utils`, and UI orchestration in `controllers`.
 

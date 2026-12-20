@@ -784,7 +784,7 @@ def download_verified(url: str, size: int, sha256: str, directory: Union[str, Pa
                 if part.exists():
                     part.unlink()
                 if restarted:
-                    raise DownloadError(f"{label}: the server could not resume or restart cleanly")
+                    raise DownloadError(f"{label}: the server could not resume or restart cleanly") from None
                 restarted = True
             except urllib.error.HTTPError as exc:
                 if exc.code not in (408, 429, 500, 502, 503, 504):

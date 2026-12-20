@@ -5,6 +5,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from fusion_methods import _frame_prefetch
+from fusion_methods._gpu_ingest_helper import (
+    ingest_passthrough_active,
+    ingest_raw_upload_bytes,
+    ingest_workspace_bytes,
+    prepare_raw_ingest_upload,
+    run_device_ingest,
+)
 from fusion_methods._openfocus_gpu import _alloc_upload_ring, _rw_buf
 from fusion_methods._openfocus_gpu_base import (
     _CL_PIXEL_LOAD_PRELUDE,
@@ -17,9 +25,8 @@ from fusion_methods._openfocus_gpu_base import (
     _check_float_frame,
     _compute_ping_pong,
     _get_transfer_queue,
-    _iter_prefetched_indices,
-    _prefetch_slots_cap6,
     _release_buffers,
+    _source_staging_bytes_common,
     _upload_kind,
 )
 from fusion_methods.openfocus_ab import _check_cancel
@@ -588,12 +595,10 @@ def _estimate_vram_bytes(specs: list[_LevelSpec], count: int, src_bytes: int, ou
 
 
 def _source_staging_bytes(frame):
-    from core.source_frames import frame_has_mapped_pixels, frame_resolution_bytes
-    resolution = frame_resolution_bytes(frame)
-    if frame_has_mapped_pixels(frame):
-        resolution = max(resolution, frame.nbytes)
-    packed = 0 if isinstance(frame, np.ndarray) and frame.flags.c_contiguous else frame.nbytes
-    return resolution + packed + frame.nbytes
+    # Shared non-resized staging model (decode peak, packed copy, and one
+    # sample-width pass) so DTCWT cannot drift from the DCT/guided-filter
+    # pipelines; GPU DTCWT only admits uint8/uint16/float32 frames.
+    return _source_staging_bytes_common(frame, False, 0)
 
 
 class GpuDtcwt(GpuBase):
@@ -604,10 +609,14 @@ class GpuDtcwt(GpuBase):
     def __init__(self):
         self._init_device(_CACHE, 'OpenCL GPU DTCWT', discover_only=True)
 
-    def fuse(self, images, nlevels, should_cancel=None, progress_callback=None):
+    def _run(self, kernel, gsize, *args, lsize=None, wait_for=None, pad=True):
+        return super()._run(kernel, gsize, *args, lsize=lsize, wait_for=wait_for, pad=pad)
+
+    def fuse(self, images, nlevels, should_cancel=None, progress_callback=None, device_ingest=None):
+        kw = {'device_ingest': device_ingest} if device_ingest is not None else {}
         return self._execute_locked(
             should_cancel,
-            lambda wrap_cb: self._fuse_locked(images, nlevels, should_cancel, wrap_cb(progress_callback)),
+            lambda wrap_cb: self._fuse_locked(images, nlevels, should_cancel, wrap_cb(progress_callback), **kw),
             'OpenCL GPU DTCWT',
         )
 
@@ -697,9 +706,11 @@ class GpuDtcwt(GpuBase):
         self._run(self.k['dtcwt_colfilter_h_add0'], (cq, rq), y1, y2, z_a, np.int32(rq), np.int32(cq))
         return z_a
 
-    def _fuse_locked(self, images, nlevels, should_cancel, progress_callback):
+    def _fuse_locked(self, images, nlevels, should_cancel, progress_callback, device_ingest=None):
         from core import resource_policy
-        from core.source_frames import resolve_frame, without_source_cache_growth
+        from core.source_frames import (
+            resolve_frame, without_source_cache_growth, without_storing_resolved_frames,
+        )
 
         if not images or len(images) < 2:
             raise ValueError('At least two images are required for fusion.')
@@ -736,6 +747,15 @@ class GpuDtcwt(GpuBase):
                 all_gray = False
             source_peak = max(source_peak, _source_staging_bytes(frame))
             src_bytes = max(src_bytes, frame.nbytes)
+        device_path = ingest_passthrough_active(device_ingest, images, None, orig_h, orig_w)
+        if device_path:
+            raw_src_bytes, raw_peak = ingest_raw_upload_bytes(images)
+            src_bytes, source_peak = raw_src_bytes, raw_peak
+            work_bytes, code_bytes, _ = ingest_workspace_bytes(
+                orig_h, orig_w, max(1 if f.ndim == 2 or f.shape[2] == 1 else int(f.shape[2]) for f in images),
+                is_u8=all(f.dtype == np.uint8 for f in images))
+        else:
+            work_bytes = code_bytes = 0
         active_bytes = count * nlevels * np.dtype(np.uint32).itemsize
         staging = max(source_peak, out_bytes * 2) + active_bytes + _WORKSPACE_RESERVE_BYTES
         if staging > host_budget:
@@ -745,7 +765,8 @@ class GpuDtcwt(GpuBase):
         hp_level_bytes = [sp.hp_h * sp.hp_w * 6 * 8 for sp in specs]
         quad_bytes = r0 * c0 * 4
         lolo_b_bytes = max(1, max(s0.hp_h * s0.hp_w, specs[1].lolo_h * specs[1].lolo_w if nlevels > 1 else 0) * 4)
-        _, _, need_1ch, need_3ch, largest = _estimate_vram_bytes(specs, count, src_bytes, out_bytes)
+        _, _, need_1ch, need_3ch, largest = _estimate_vram_bytes(
+            specs, count, src_bytes + work_bytes + code_bytes, out_bytes)
         limit, _ = _admit_workspace(self.device, snapshot, host_budget, staging, need_1ch, largest, 'DTCWT GPU')
         ch_mode_3 = (not all_gray) and (need_3ch <= limit)
         total_steps = 2 * count + 1
@@ -757,7 +778,9 @@ class GpuDtcwt(GpuBase):
 
         def prepare_upload(index, cancelled):
             _check_cancel(cancelled)
-            with without_source_cache_growth():
+            if device_path:
+                return prepare_raw_ingest_upload(images[index], orig_h, orig_w, 'DTCWT', cancelled)
+            with without_source_cache_growth(), without_storing_resolved_frames():
                 raw = resolve_frame(images[index], should_cancel=cancelled)
             _check_cancel(cancelled)
             _check_float_frame(raw)
@@ -771,11 +794,12 @@ class GpuDtcwt(GpuBase):
 
         prefetch_budget, prefetch_slots, ping_pong = _compute_ping_pong(
             self.device, count, need_3ch if ch_mode_3 else need_1ch,
-            src_bytes, limit, host_budget, staging, source_peak, cap6=True,
+            src_bytes, limit, host_budget, staging, source_peak, max_slots=6,
         )
 
         src_bufs, scratch, best_act, best_idx, decisions = (), {}, [], [], []
         active_buf = w_tmp_h = w_buf = w_sum_buf = out_buf = fused_hps = fused_lps = None
+        work_buf = code_buf = None
         uploader = pass1_iter = pass2_iter = None
         cancel_fn = lambda: _check_cancel(should_cancel)
 
@@ -783,14 +807,24 @@ class GpuDtcwt(GpuBase):
             src_bufs, uploader = _alloc_upload_ring(self, src_bytes, ping_pong)
             scratch = {'plane': _rw_buf(self, quad_bytes), 'lo': _rw_buf(self, quad_bytes),
                        'hi': _rw_buf(self, quad_bytes), 'lolo_b': _rw_buf(self, lolo_b_bytes)}
+            if device_path:
+                work_buf = _rw_buf(self, work_bytes)
+                code_buf = _rw_buf(self, code_bytes)
             best_act = [_rw_buf(self, sp.hp_h * sp.hp_w * 4) for sp in specs]
             best_idx = [_rw_buf(self, sp.hp_h * sp.hp_w * 4) for sp in specs]
 
-            pass1_iter = _iter_prefetched_indices(range(count), prepare_upload,
-                                                  slots=prefetch_slots, should_cancel=should_cancel)
+            pass1_iter = _frame_prefetch._iter_prefetched_indices(range(count), prepare_upload,
+                                                                  slots=prefetch_slots, item_bytes=src_bytes, should_cancel=should_cancel)
             ring1 = _SlotRing(self.cl, self.q, src_bufs, ping_pong, uploader, cancel_fn)
-            for index, (h_src, ch, kind) in pass1_iter:
+            for index, item in pass1_iter:
+                h_src, ch, kind = item[:3]
+                bgr_rev = item[3] if len(item) > 3 else 0
                 slot, src_buf, wait_upload, upload = ring1.begin(index, h_src)
+                if device_path:
+                    src_buf, kind, bgr_rev = run_device_ingest(
+                        device_ingest, self.q, src_buf, work_buf, code_buf,
+                        h_src, index, orig_h, orig_w, ch, bgr_rev, wait_for=wait_upload)
+                    wait_upload = None
                 extract_ev = self._run(
                     self.k[f'dtcwt_extract_luma_{kind}'], (c0, r0), src_buf, scratch['plane'],
                     np.int32(orig_h), np.int32(orig_w), np.int32(r0), np.int32(c0), np.int32(ch),
@@ -831,7 +865,7 @@ class GpuDtcwt(GpuBase):
             lp_buf_bytes = lp_n * 4
             w_tmp_h, w_buf, w_sum_buf = (_rw_buf(self, lp_buf_bytes) for _ in range(3))
             zero_f32 = np.float32(0.0)
-            p2_slots = _prefetch_slots_cap6(prefetch_budget, staging, source_peak, len(active_indices))
+            p2_slots = _frame_prefetch.prefetch_window(prefetch_budget, staging, source_peak, len(active_indices), max_slots=6)
             streaming_3ch = not all_gray and not ch_mode_3
             n_accum = 3 if ch_mode_3 else 1
             batches = ((0,), (1,), (2,)) if streaming_3ch else (((0,) if all_gray else (0, 1, 2)),)
@@ -849,8 +883,8 @@ class GpuDtcwt(GpuBase):
                         self.cl.enqueue_fill_buffer(self.q, fused_hps[c_buf][lvl], zero_f32, 0, b)
                 self.cl.enqueue_fill_buffer(self.q, w_sum_buf, zero_f32, 0, lp_buf_bytes)
 
-                pass2_iter = _iter_prefetched_indices(active_indices, prepare_upload,
-                                                      slots=p2_slots, should_cancel=should_cancel)
+                pass2_iter = _frame_prefetch._iter_prefetched_indices(active_indices, prepare_upload,
+                                                                      slots=p2_slots, item_bytes=src_bytes, should_cancel=should_cancel)
                 ring2 = _SlotRing(self.cl, self.q, src_bufs, ping_pong, uploader, cancel_fn)
                 next_progress = 0
 
@@ -863,8 +897,16 @@ class GpuDtcwt(GpuBase):
                             progress_callback(done, total_steps)
                             next_progress += 1
 
-                for step_pos, (index, (h_src, ch, kind)) in enumerate(pass2_iter):
+                for step_pos, item in enumerate(pass2_iter):
+                    index = item[0]
+                    h_src, ch, kind = item[1][:3]
+                    bgr_rev = item[1][3] if len(item[1]) > 3 else 0
                     slot, src_buf, wait_upload, upload = ring2.begin(step_pos, h_src)
+                    if device_path:
+                        src_buf, kind, bgr_rev = run_device_ingest(
+                            device_ingest, self.q, src_buf, work_buf, code_buf,
+                            h_src, index, orig_h, orig_w, ch, bgr_rev, wait_for=wait_upload)
+                        wait_upload = None
                     need_lp_i = coarse_active[index]
                     if need_lp_i:
                         self._run(self.k['dtcwt_lp_mask_resize'], (lp_w, lp_h), decisions[-1], scratch['plane'],
@@ -941,4 +983,5 @@ class GpuDtcwt(GpuBase):
                 if obj is not None:
                     obj.close()
             _release_buffers(src_bufs, scratch, best_act, best_idx, decisions, active_buf,
-                             w_tmp_h, w_buf, w_sum_buf, out_buf, fused_hps, fused_lps)
+                             w_tmp_h, w_buf, w_sum_buf, out_buf, fused_hps, fused_lps,
+                             work_buf, code_buf)

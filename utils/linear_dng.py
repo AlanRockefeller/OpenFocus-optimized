@@ -13,7 +13,10 @@ import struct
 import cv2
 import numpy as np
 from PIL import Image
-import rawpy
+try:
+    import rawpy
+except ImportError:
+    rawpy = None
 import tifffile
 
 from core.resource_policy import require_memory
@@ -70,6 +73,11 @@ class _DirectLinearDNGInfo:
 def _ensure(cond, msg):
     if not cond:
         raise ValueError(msg)
+
+
+def _require_rawpy():
+    if rawpy is None:
+        raise ImportError("Camera RAW support is unavailable: rawpy (LibRaw) is not installed")
 
 
 def _check_cancel(should_cancel, exc_factory):
@@ -605,15 +613,13 @@ def load_linear_raw(path, scale_factor=1.0, *, before_decode=None, develop_setti
             "Invalid DNG: DNGVersion tag is missing or unreadable")
     from core.raw_develop import (
         RawDevelopSettings, _check_develop_cancel, build_linear_rawpy_postprocess_kwargs,
-        load_raw_develop_settings,
+        load_raw_develop_settings, open_raw_with_dng_fallback,
     )
-    from core.raw_sessions import open_unpacked_raw
     fallback_cfg = (develop_settings.normalized() if isinstance(develop_settings, RawDevelopSettings)
                     else load_raw_develop_settings())
+    _require_rawpy()
     try:
-        # Inside a render, alignment may already have unpacked this file.
-        with open_unpacked_raw(path, fallback_cfg, rawpy_module=rawpy, should_cancel=should_cancel) as (
-                raw, opened_path, unpacked, _retain):
+        with open_raw_with_dng_fallback(path, fallback_cfg, rawpy_module=rawpy, should_cancel=should_cancel) as (raw, opened_path):
             from core.resource_policy import raw_decode_bytes, raw_sensor_shape
             sizes = raw.sizes
             height, width = raw_sensor_shape(sizes)
@@ -623,8 +629,7 @@ def load_linear_raw(path, scale_factor=1.0, *, before_decode=None, develop_setti
             # RawPy sensor properties implicitly unpack, so admit before inspecting mosaic.
             require_memory(width * height * 8)
             _check_develop_cancel(should_cancel)
-            if not unpacked:
-                raw.unpack()
+            raw.unpack()
             _check_develop_cancel(should_cancel)
             pattern = raw.raw_pattern if raw.raw_type == rawpy.RawType.Flat else None
             half_size = (scale_factor <= 0.5 and pattern is not None and np.shape(pattern) == (2, 2)
@@ -696,8 +701,10 @@ def load_linear_raw(path, scale_factor=1.0, *, before_decode=None, develop_setti
 
 
 def develop_linear(linear_bgr, metadata, *, develop_settings=None,
-                   workers=min(8, os.cpu_count() or 1), should_cancel=None):
+                   workers=None, should_cancel=None):
     """Render camera-linear pixels. A caller may lend workers within RAM admission."""
+    if workers is None:
+        workers = min(8, os.cpu_count() or 1)
     cancel = lambda: _check_cancel(should_cancel, lambda: InterruptedError('RAW development cancelled'))
     cancel()
     _validate_image(linear_bgr)
@@ -873,7 +880,11 @@ def _write_linear_dng_atomic(path, linear_bgr, metadata, *, should_cancel=None,
     def strips():
         for start in range(0, linear_bgr.shape[0], rows_per_strip):
             cancel()
-            yield np.ascontiguousarray(linear_bgr[start:start + rows_per_strip, :, ::-1], dtype='<u2').tobytes()
+            strip = linear_bgr[start:start + rows_per_strip]
+            if np.little_endian and strip.flags.c_contiguous:
+                yield cv2.cvtColor(strip, cv2.COLOR_BGR2RGB).tobytes()
+            else:
+                yield np.ascontiguousarray(strip[:, :, ::-1], dtype='<u2').tobytes()
 
     def write_dng(temporary):
         with tifffile.TiffWriter(temporary, byteorder='<') as writer:
@@ -996,6 +1007,7 @@ def convert_raw_to_dng(path, source, *, should_cancel=None):
     """Export CFA samples losslessly, or preserve an existing DNG verbatim."""
     from core.registration import RegistrationCancelled
     from utils.logging_setup import log_action, log_operation
+    _require_rawpy()
     if os.path.exists(path) and os.path.samefile(path, source):
         raise ValueError('DNG destination must differ from its source')
     st = os.stat(source)

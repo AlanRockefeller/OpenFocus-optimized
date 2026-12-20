@@ -666,14 +666,17 @@ For color sources, both methods form depth gray codes before resizing using an
 equal-channel sum scaled by 85/256. Eight-bit samples enter that calculation
 at 256 codes per value; 16-bit samples retain their input code precision.
 
-B/C's Q12 recurrence runs in a lazily compiled, GIL-free Numba CPU kernel.
-A separate 256-MiB startup check covers compilation before workspace planning;
-later plans see the compiler's resident memory in the physical-RAM snapshot.
-Required layouts compile serially before the producer pool starts. Parallel
-producers use private RAM scratch only after their full resident envelopes fit;
-serial low-RAM work and global maps retain temporary mappings. Compilation stays
-in memory, so read-only installed/frozen modules need no writable JIT cache.
-The first fusion in a fresh process includes compilation time.
+B/C's Q12 recurrence runs in the native C++ kernel; frozen builds exclude the
+optional Numba/llvmlite runtime entirely. Source checkouts with Numba
+importable instead lazily compile a GIL-free CPU kernel, with plain NumPy as
+the last fallback. A separate 256-MiB startup check covers that compilation
+before workspace planning; later plans see the compiler's resident memory in
+the physical-RAM snapshot. Required layouts compile serially before the
+producer pool starts. Parallel producers use private RAM scratch only after
+their full resident envelopes fit; serial low-RAM work and global maps retain
+temporary mappings. Compilation stays in memory, so read-only installed
+modules need no writable JIT cache. The first fusion in a fresh process
+includes compilation time.
 
 Native pool limits belong to the owner thread. Workers and late initializers
 join before BLAS/OpenMP limits and the caller's OpenCV thread count are restored,
@@ -1124,8 +1127,8 @@ Rules the planner enforces:
 - **Available CPU capacity.** Physical-core discovery uses platform topology;
   affinity and cgroup quotas constrain the usable budget. Unknown topology is
   handled conservatively rather than reported as a measured core count.
-- **Resource mode** (Balanced / Responsive / Maximum) scales the core share
-  (80% / 50% / 100%) and never touches the numeric path.
+- **Resource mode** (Maximum [default] / Balanced / Responsive) scales the core share
+  (100% / 80% / 50%) and never touches the numeric path.
 
 ## Streaming back-ends (v1.69)
 
@@ -1193,7 +1196,7 @@ disabled, with one tile per inference call on every device.
   the caller restores source depth. General GPU preferences no longer select
   the numerically different CuPy registration backend.
 - New settings and CLI use automatic threads (`0`); saved positive limits are
-  preserved. CLI accepts `--resource-preference balanced|responsive|maximum`.
+  preserved. CLI accepts `--resource-preference maximum|balanced|responsive` (default: `maximum`).
 
 At that review (Windows/Python 3.12): **1021 passed, 12 skipped**. The eight
 fusion algorithms registered at that time matched baseline `4659b7b`

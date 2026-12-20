@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 from threading import Event
 import time
+from types import SimpleNamespace
+from unittest import mock
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtTest import QTest
@@ -327,9 +329,18 @@ def test_report_delivery_keeps_its_own_quit_after_an_early_close():
     from ui import shutdown_reports
 
     assert not shutdown_reports.shutdown_reports_active()
+    scheduled = []
+    app, closed = SimpleNamespace(quit=object()), SimpleNamespace(_shutdown_complete=True)
     marker = object()
-    shutdown_reports._ACTIVE_JOBS.add(marker)
-    try:
-        assert shutdown_reports.shutdown_reports_active()
-    finally:
-        shutdown_reports._ACTIVE_JOBS.discard(marker)
+    with mock.patch.object(shutdown_reports.QTimer, "singleShot", lambda delay, slot: scheduled.append(slot)):
+        shutdown_reports._ACTIVE_JOBS.add(marker)
+        try:
+            assert shutdown_reports.shutdown_reports_active()
+            shutdown_reports.quit_if_closed_before_loop(app, closed)
+            assert scheduled == []
+        finally:
+            shutdown_reports._ACTIVE_JOBS.discard(marker)
+        shutdown_reports.quit_if_closed_before_loop(app, SimpleNamespace(_shutdown_complete=False))
+        assert scheduled == []
+        shutdown_reports.quit_if_closed_before_loop(app, closed)
+        assert scheduled == [app.quit]

@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-import logging
 import os
 import threading
 from typing import Any, Callable, Mapping, Sequence
@@ -438,7 +437,6 @@ def _load_path_qimage(path: str) -> QImage:
     if os.path.splitext(path)[1].lower() in (".tif", ".tiff", ".png"):
         try:
             from utils.image_utils import imread_unicode
-
             raw = imread_unicode(path)
             if raw is not None and raw.dtype != "uint8":
                 rgb = _array_to_uint8_rgb(raw)
@@ -452,7 +450,6 @@ def _load_path_qimage(path: str) -> QImage:
     try:
         import numpy as np
         from PIL import Image
-
         with Image.open(path) as pil_img:
             arr = np.asarray(pil_img)
             if arr.ndim == 2:
@@ -463,6 +460,7 @@ def _load_path_qimage(path: str) -> QImage:
                 rgb = np.ascontiguousarray(np.asarray(pil_img.convert("RGB"), dtype=np.uint8))
             return _rgb_to_qimage(rgb)
     except Exception:
+        _logger.debug("PIL fallback decode failed for %s", path, exc_info=True)
         return QImage()
 
 
@@ -819,7 +817,7 @@ def _extract_exif_dict(source: Any, media_helper: Any = None) -> dict[str, str]:
         if isinstance(res, Mapping):
             return {str(k): str(v) for k, v in res.items() if v not in (None, "")}
     except Exception:
-        pass
+        _logger.debug("EXIF summary extraction failed", exc_info=True)
     return {}
 
 
@@ -1920,6 +1918,7 @@ class WorkDetailDialog(_GalleryBaseDialog):
 
             return load_danmaku_settings().translation_mode
         except Exception:
+            _logger.debug("danmaku translation mode load failed", exc_info=True)
             return "auto"
 
     def set_danmaku_translation_mode(self, mode: str) -> None:
@@ -2374,8 +2373,8 @@ class GalleryHubDialog(_GalleryBaseDialog):
             if body_txt:
                 text_col.addWidget(_lbl(body_txt, object_name="announcementBody", word_wrap=True))
             b_row.addLayout(text_col, 1)
-            if _is_safe_https_url(link_url):
-                b_row.addWidget(_btn(t_gallery("gallery_btn_open"), lambda _=False, target=link_url.strip(): QDesktopServices.openUrl(QUrl(target)), cid=f"gallery_announcement_link_{cid_suffix}", flat=True, pointer=True))
+            if _is_safe_https_url(link_url) and (target_url := link_url.strip()):
+                b_row.addWidget(_btn(t_gallery("gallery_btn_open"), lambda _=False, target=target_url: QDesktopServices.openUrl(QUrl(target)), cid=f"gallery_announcement_link_{cid_suffix}", flat=True, pointer=True))
             self._announcements_layout.addWidget(banner)
             shown += 1
         self.announcements_container.setVisible(shown > 0)
@@ -3447,7 +3446,7 @@ class GalleryHubDialog(_GalleryBaseDialog):
                         try:
                             setattr(work, "allow_download", val)
                         except Exception:
-                            pass
+                            _logger.debug("allow_download attribute set failed", exc_info=True)
 
         def _rollback(exc: Exception) -> None:
             cb = self._my_work_checkboxes.get(work_id)

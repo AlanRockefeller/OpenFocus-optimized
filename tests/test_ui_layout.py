@@ -132,12 +132,18 @@ def test_button_caption_recovers_after_temporary_width_constraint(qapp):
 
 def test_main_selector_explains_missing_dtcwt(qapp, monkeypatch):
     from types import SimpleNamespace
+    from dataclasses import replace
     from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QComboBox
+    import core.algorithms as algorithms
     import main
     import ui.algorithm_combo as algorithm_combo
     from locales import trans
 
+    monkeypatch.setitem(
+        algorithms._FUSION, 'dtcwt',
+        replace(algorithms.get_fusion('dtcwt'), optional_packages=('dtcwt',)),
+    )
     combo = QComboBox()
     algorithm_combo.fill_fusion_combo(combo)
     host = SimpleNamespace(combo_fusion=combo, combo_align=QComboBox(),
@@ -429,7 +435,7 @@ def test_batch_dialog_offers_real_method_choices(qapp):
     dlg = BatchProcessingDialog(None)
     try:
         align = dlg.align_combo
-        assert [align.itemData(index) for index in range(align.count())] == ["none", "ecc"]
+        assert [align.itemData(index) for index in range(align.count())] == ["none", "ecc", "openfocus"]
         assert all(align.model().item(index).isEnabled() for index in range(align.count()))
 
         fusion = dlg.fusion_combo
@@ -696,8 +702,20 @@ def test_batch_queue_stays_visible_when_switching_from_method_to_output(qapp):
         output = next(i for i in range(tabs.count())
                       if tabs.tabText(i) == trans.t('batch_output_group'))
         assert output > tabs.currentIndex()
-        tabs.setCurrentIndex(output)
+        dlg.output_summary.click()
+        assert tabs.currentIndex() == output
         assert dlg.save_aligned_cb.isVisible() and dlg.path_input.isVisible()
+        # ElidingButton exposes its full caption through full_text(), not text().
+        dlg.format_combo.setCurrentText('TIFF')
+        dlg.rb_custom_folder.setChecked(True)
+        dlg.custom_folder_path.setText('photos/A&B')
+        assert 'TIFF' in dlg.output_summary.full_text() and 'photos/A&B' in dlg.output_summary.toolTip()
+        dlg.rb_same_folder.setChecked(True)
+        assert 'photos/A&B' not in dlg.output_summary.toolTip()
+        assert dlg.rb_same_folder.text() in dlg.output_summary.toolTip()
+        dlg.rb_subfolder.setChecked(True)
+        dlg.subfolder_name.setText('exports')
+        assert 'exports' in dlg.output_summary.text()
         assert not dlg.fusion_combo.isVisible()
     finally:
         dlg.deleteLater()

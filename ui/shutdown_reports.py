@@ -53,9 +53,22 @@ def shutdown_reports_active() -> bool:
     return bool(_ACTIVE_JOBS)
 
 
+def quit_if_closed_before_loop(app, window) -> None:
+    """Quit once the event loop starts if the window already shut down before it.
+
+    Sign-in cancelled from a dialog shown during startup closes the window
+    before app.exec(), so the quit it requested was lost. A report delivery
+    started by that shutdown quits when it ends.
+    """
+    if getattr(window, '_shutdown_complete', False) and not shutdown_reports_active():
+        QTimer.singleShot(0, app.quit)
+
+
 def start_shutdown_reports(window):
-    """Keep only the event loop alive for up to five seconds after UI closure."""
+    """Keep only the event loop alive for up to 1.5 seconds after UI closure."""
     settings = get_settings()
+    if not automatic_reports_allowed(settings):
+        return
     if not (user_data_dir() / 'reports' / 'reports.json').exists() or (app := QApplication.instance()) is None:
         return
     app.setQuitOnLastWindowClosed(False)
@@ -69,5 +82,5 @@ def start_shutdown_reports(window):
     timer.timeout.connect(lambda: (job.cancel.set(), app.quit()))
     job.finished.connect(app.quit)
     job.finished.connect(timer.stop)
-    timer.start(5000)
+    timer.start(1500)
     job.start()

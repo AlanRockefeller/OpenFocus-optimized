@@ -15,12 +15,11 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
-    QPushButton,
     QTextEdit,
     QWidget,
 )
 
-from core.algorithms import fusion_algorithms, registration_algorithms
+from core.algorithms import registration_algorithms
 from dialogs.help import HelpDialog
 from locales import trans
 from ui.context_help_diagrams import render_help_diagram
@@ -275,12 +274,6 @@ def _make_help_cursor(theme: str = "light") -> QCursor:
     p.setPen(QPen(QColor(colors["accent"]), 2.0))
     p.setBrush(QColor(colors["surface"]))
     p.drawEllipse(QRectF(2, 2, size - 4, size - 4))
-    font = QFont()
-    font.setPointSize(11)
-    font.setBold(True)
-    p.setFont(font)
-    p.setPen(QColor(colors["accentSoftText"]))
-    p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "?")
     p.end()
     return QCursor(pm, size // 2, size // 2)
 
@@ -340,8 +333,12 @@ class _HelpTargetOverlay(QWidget):
         fm = p.fontMetrics()
 
         if self._banner_text:
-            text_w = min(self.width() - 32, fm.horizontalAdvance(self._banner_text) + 28)
+            banner_font = QFont(font)
+            banner_font.setWeight(QFont.Weight.Normal)
+            p.setFont(banner_font)
+            text_w = min(self.width() - 32, p.fontMetrics().horizontalAdvance(self._banner_text) + 28)
             self._draw_pill(p, QRectF((self.width() - text_w) * 0.5, 10.0, text_w, 28.0), 14.0, _alpha(colors["surface"], 242), QPen(accent, 1.5), QColor(colors["text"]), self._banner_text)
+            p.setFont(font)
 
         if self._target_rect is not None and self._target_rect.isValid():
             r = QRectF(self._target_rect).adjusted(-2, -2, 2, 2)
@@ -559,6 +556,18 @@ class ContextHelpManager(QObject):
                 show_context_help(topic, target_widget)
                 return True
 
+        if etype == QEvent.Type.MouseButtonRelease and self._mode == "drag" \
+                and event.button() == Qt.MouseButton.LeftButton:
+            # Fallback for a release that never reaches the beacon (lost
+            # grab): finish the drag at the release position here.
+            gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QCursor.pos()
+            self.finish_drag_help(gp)
+            if self._beacon is not None and not sip.isdeleted(self._beacon):
+                self._beacon._press_pos, self._beacon._dragging = None, False
+                self._beacon.setCursor(Qt.CursorShape.OpenHandCursor)
+                self._beacon.releaseMouse()
+            return True
+
         if etype == QEvent.Type.MouseButtonRelease and self._suppress_release:
             self._suppress_release = False
             return True
@@ -566,11 +575,14 @@ class ContextHelpManager(QObject):
         return False
 
 
-class ContextHelpBeacon(QPushButton):
-    """Draggable & clickable '?' beacon placed in the top-right utility bar."""
+from ui.utility_pills import IconPillButton
+
+
+class ContextHelpBeacon(IconPillButton):
+    """Draggable & clickable '(?) Help' beacon placed in the top-right utility bar."""
 
     def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
+        super().__init__(glyph_kind="help_circle", parent=parent)
         self.setObjectName("contextHelpBeacon")
         self.setProperty("controlId", "btn_context_help")
         self.setCheckable(True)
@@ -582,16 +594,21 @@ class ContextHelpBeacon(QPushButton):
         self.retranslate()
 
     def retranslate(self) -> None:
-        label = trans.t("ctx_help_beacon_label")
+        label = trans.t("menu_help")
         self.setText(label)
         self.setAccessibleName(label)
         self.setToolTip(trans.t("ctx_help_beacon_tooltip"))
+        self.updateGeometry()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_pos = event.globalPosition().toPoint()
             self._dragging = False
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            # Without the QPushButton press handler no mouse grab is taken,
+            # so drag moves/releases would be delivered to the widget under
+            # the cursor instead of this beacon and a drag would never land.
+            self.grabMouse()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -614,6 +631,7 @@ class ContextHelpBeacon(QPushButton):
             gp, was_dragging = event.globalPosition().toPoint(), self._dragging
             self._press_pos, self._dragging = None, False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.releaseMouse()
             if self._manager is not None:
                 (self._manager.finish_drag_help(gp) if was_dragging else self._manager.toggle_pick_mode(self))
             else:

@@ -228,8 +228,50 @@ def is_raw_proxy_candidate(frame: Any) -> bool:
     return unwrap_raw_proxy_source(frame) is not None
 
 
-def unwrap_raw_geometry_chain(frame: Any) -> Optional[tuple[Any, tuple[Any, ...]]]:
-    """Unwrap spatial warp/crop/exposure wrappers down to an unaltered RAW ``SourceFrame``."""
+def unwrap_jpeg_proxy_source(frame: Any):
+    """The underlying single-scan JPEG ``SourceFrame`` if pixels are unaltered.
+
+    Unlike the RAW proxy, a JPEG proxy tolerates spatial warp/crop/exposure
+    processors on the chain (``unwrap_jpeg_geometry_chain`` re-applies them at
+    half resolution); only a retained/resolved raster or an unrecognised
+    processor disqualifies the source.
+    """
+    from core import openfocus_alignment as _oa
+    from core.image_loader import _JPEG_EXTENSIONS
+    from core.registration import PerspectiveWarp
+    from core.source_frames import (
+        PreparedFrame, ProcessedFrame, RetainedFrame, SourceFrame, _crop_pixels, _ExposureGain)
+    current = frame
+    while isinstance(current, ProcessedFrame):
+        if isinstance(current, (PreparedFrame, RetainedFrame)):
+            return None
+        proc = current.processor
+        if (isinstance(proc, (_ExposureGain, PerspectiveWarp))
+                or (isinstance(proc, partial) and proc.func in (
+                    _crop_pixels, _oa._ORIGINAL_APPLY_ALIGNMENT, _oa.apply_alignment,
+                    _oa._ORIGINAL_APPLY_TRANSLATION, _oa.apply_translation))):
+            current = current.source
+            continue
+        return None
+    if type(current) is not SourceFrame:
+        return None
+    if (current.transforms or current.scale != 1.0 or not current.path or not current.fingerprint
+            or os.path.splitext(current.path)[1].lower() not in _JPEG_EXTENSIONS
+            or current._rgb_tiff_offset is not None
+            or len(current.shape) != 3 or current.shape[2] != 3
+            or np.dtype(current.dtype) != np.dtype(np.uint8)
+            or current._jpeg_single_scan is not True or current.orientation != 1):
+        return None
+    return current
+
+
+def unwrap_jpeg_geometry_chain(frame: Any):
+    """Like :func:`unwrap_raw_geometry_chain` but rooted at a JPEG source."""
+    return unwrap_geometry_chain(frame, unwrap_jpeg_proxy_source)
+
+
+def unwrap_geometry_chain(frame: Any, tail) -> Optional[tuple[Any, tuple[Any, ...]]]:
+    """Unwrap spatial warp/crop/exposure wrappers down to ``tail(current)``."""
     from core import openfocus_alignment as _oa
     from core.registration import PerspectiveWarp
     from core.source_frames import (
@@ -255,11 +297,16 @@ def unwrap_raw_geometry_chain(frame: Any) -> Optional[tuple[Any, tuple[Any, ...]
         else:
             return None
         current = current.source
-    source = unwrap_raw_proxy_source(current)
+    source = tail(current)
     if source is None:
         return None
     ops.reverse()
     return source, tuple(ops)
+
+
+def unwrap_raw_geometry_chain(frame: Any) -> Optional[tuple[Any, tuple[Any, ...]]]:
+    """Unwrap spatial warp/crop/exposure wrappers down to an unaltered RAW ``SourceFrame``."""
+    return unwrap_geometry_chain(frame, unwrap_raw_proxy_source)
 
 
 def apply_proxy_geometry_ops(
@@ -306,14 +353,15 @@ def apply_proxy_geometry_ops(
                                  borderMode=cv2.BORDER_CONSTANT)
             cur_full_h, cur_full_w = int(out_shape[0]), int(out_shape[1])
         elif kind == "exposure":
-            if payload.gain is None:
+            if payload.gain is None or (isinstance(payload.gain, tuple) and cur.ndim != 3):
                 return None
             if payload.normalize and cur.dtype != np.float32:
                 scale = np.float32(255.0 / 65535.0) if cur.dtype == np.uint16 else np.float32(1.0)
                 cur = cur.astype(np.float32) * scale
             if payload.gain != 1.0:
-                from utils.image_utils import apply_exposure_gain
-                cur = apply_exposure_gain(cur, payload.gain)
+                cur = payload.preview(cur, is_display=False, linear_metadata=None)
+                if cur is None:
+                    return None
             cur_full_h, cur_full_w = int(out_shape[0]), int(out_shape[1])
         else:
             return None
@@ -359,7 +407,7 @@ def _handle_proxy_exc(exc: Exception, should_cancel) -> None:
     from core.registration import RegistrationCancelled
     from core.resource_policy import ResourceLimitError
     if isinstance(exc, (RegistrationCancelled, ResourceLimitError)):
-        raise
+        raise exc
     if should_cancel is not None and should_cancel():
         raise RegistrationCancelled() from exc
 
@@ -419,22 +467,33 @@ def _read_linear_raw_tiff_proxy(
         else:
             require_memory(int(sampled.nbytes) + resize_bytes)
             sampled = np.ascontiguousarray(sampled, dtype=np.uint16)
+    is_bgr = False
     if sampled_is_u16 and needs_calib:
         lut_u16 = _luma_lut(float(black_val), float(white_val), gamma_a, gamma_b, 1.0, np.dtype(np.uint16).str)
-        rows, cols = int(sampled.shape[0]), int(sampled.shape[1])
-        chunk_rows = max(1, _CALIBRATE_STRIP_PIXELS // max(1, cols * 3))
         if not sampled.flags.writeable and not reserved_readonly_calib:
             require_memory(int(sampled.nbytes) + resize_bytes)
         dst = sampled if sampled.flags.writeable else np.empty_like(sampled)
-        for r0 in range(0, rows, chunk_rows):
-            r1 = min(rows, r0 + chunk_rows)
-            np.take(lut_u16, sampled[r0:r1], out=dst[r0:r1])
+        from core._native import load_native
+        lut_fn = getattr(load_native(), "of_lut_swap_bgr_u16", None)
+        if lut_fn is not None and sampled.flags.aligned:
+            lut_fn(sampled, dst, lut_u16, 0, -1, 1)
+            is_bgr = True
+        else:
+            rows, cols = sampled.shape[:2]
+            chunk_rows = max(1, _CALIBRATE_STRIP_PIXELS // max(1, cols * 3))
+            for r0 in range(0, rows, chunk_rows):
+                r1 = min(rows, r0 + chunk_rows)
+                np.take(lut_u16, sampled[r0:r1], out=dst[r0:r1])
         sampled = dst
+        del dst
     if (sampled.shape[0], sampled.shape[1]) != (pre_h, pre_w):
         sampled = cv2.resize(sampled, (pre_w, pre_h), interpolation=cv2.INTER_AREA)
     if orientation != 1:
         sampled = _apply_orientation_value(sampled, orientation)
-    out = cv2.cvtColor(sampled, cv2.COLOR_RGB2GRAY if is_luma else cv2.COLOR_RGB2BGR)
+    if is_bgr:
+        out = cv2.cvtColor(sampled, cv2.COLOR_BGR2GRAY) if is_luma else sampled
+    else:
+        out = cv2.cvtColor(sampled, cv2.COLOR_RGB2GRAY if is_luma else cv2.COLOR_RGB2BGR)
     del sampled
     if out.dtype != out_dtype:
         if out.dtype == np.uint16 and out_dtype == np.uint8:
@@ -547,12 +606,22 @@ def _bayer_luma_proxy(
     """Compute Rec.601 weighted RGBG Bayer luma proxy at half or full resolution."""
     h, w = vis.shape
     wb_r, _, wb_b = wb_rgb
+    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if not full_res and vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        from core._native import load_native
+        if (fn := getattr(load_native(), "of_io_bayer_luma_half", None)) is not None:
+            gh, gw = vis[layout[0][0]::2, layout[0][1]::2].shape
+            out = np.empty((gh, gw), dtype=out_dtype)
+            (rr, rc), (g0r, g0c), (g1r, g1c), (br, bc) = layout
+            fn(vis, rr, rc, g0r, g0c, g1r, g1c, br, bc,
+               float(blacks[0]), float(blacks[1]), float(blacks[2]), float(blacks[3]),
+               float(white_val), float(wb_r), float(wb_b), float(exp_shift), srgb_lut, out, 0)
+            return out
     r_lin, g0_lin, g1_lin, b_lin = (
         np.clip((vis[r::2, c::2].astype(np.float32) - np.float32(blk))
                 * np.float32(wb * exp_shift / max(1.0, white_val - blk)), 0.0, 1.0)
         for (r, c), blk, wb in zip(layout, blacks, (wb_r, 1.0, 1.0, wb_b))
     )
-    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
     if not full_res:
         luma = np.float32(0.299) * r_lin + np.float32(0.587 * 0.5) * (g0_lin + g1_lin) + np.float32(0.114) * b_lin
         del r_lin, g0_lin, g1_lin, b_lin
@@ -578,6 +647,108 @@ def _bayer_luma_proxy(
         np.clip(lin_blk, 0, 65535, out=lin_blk)
         out[y0:y1] = srgb_lut[lin_blk]
     return out
+
+
+def _proxy_gamma_exp(source, cfg):
+    """(gamma_a, gamma_b, exposure shift) for a proxy decode under ``cfg``."""
+    if source.linear_metadata is not None:
+        return 1.0, 0.0, 1.0
+    from core.raw_develop import _COLOR_SPACE_GAMMA
+    gamma_a, gamma_b = _COLOR_SPACE_GAMMA.get(cfg.output_color, (2.4, 12.92))
+    return gamma_a, gamma_b, float(2.0 ** cfg.exposure_ev) if abs(cfg.exposure_ev) > 1e-6 else 1.0
+
+
+def _xtrans_colors(raw) -> Optional[np.ndarray]:
+    """Channel indices (0=R, 1=G, 2=B) of a 6x6 X-Trans pattern, or None."""
+    try:
+        if raw.raw_type != raw.raw_type.Flat or int(raw.num_colors) != 3:
+            return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    pattern = getattr(raw, "raw_pattern", None)
+    if pattern is None or np.shape(pattern) != (6, 6):
+        return None
+    desc_raw = getattr(raw, "color_desc", b"")
+    desc = desc_raw.decode("ascii", errors="ignore") if isinstance(desc_raw, bytes) else str(desc_raw)
+    colors = np.empty((6, 6), dtype=np.uint8)
+    for row in range(6):
+        for col in range(6):
+            index = int(pattern[row, col])
+            if not (0 <= index < len(desc)) or desc[index] not in "RGB":
+                return None
+            colors[row, col] = "RGB".index(desc[index])
+    return colors
+
+
+def _xtrans_luma_proxy(
+    vis: np.ndarray, colors: np.ndarray, blacks: tuple[float, float, float], white_val: float,
+    wb_rgb: tuple[float, float, float], exp_shift: float, gamma_a: float, gamma_b: float,
+    out_dtype: np.dtype, *, require_memory_fn,
+) -> np.ndarray:
+    """Half-resolution Rec.601 luma from 2x2-block channel means of an X-Trans mosaic."""
+    h, w = vis.shape
+    gh, gw = h // 2, w // 2
+    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        from core._native import load_native
+        if (fn := getattr(load_native(), "of_io_xtrans_luma_half", None)) is not None:
+            require_memory_fn(gh * gw * out_dtype.itemsize)
+            out = np.empty((gh, gw), dtype=out_dtype)
+            fn(vis, np.ascontiguousarray(colors, dtype=np.uint8),
+               float(blacks[0]), float(blacks[1]), float(blacks[2]),
+               float(white_val), float(wb_rgb[0]), float(wb_rgb[1]), float(wb_rgb[2]),
+               float(exp_shift), srgb_lut, out, 0)
+            return out
+    require_memory_fn(h * w * 8)
+    blocks = vis[:gh * 2, :gw * 2].reshape(gh, 2, gw, 2).astype(np.float32)
+    chan = np.tile(colors, (gh // 3 + 1, gw // 3 + 1))[:h, :w][:gh * 2, :gw * 2].reshape(gh, 2, gw, 2)
+    sums, counts = [], []
+    for channel in range(3):
+        selected = chan == channel
+        sums.append(np.where(selected, blocks, 0.0).sum(axis=(1, 3)))
+        counts.append(selected.sum(axis=(1, 3)))
+    green_mean = sums[1] / np.maximum(counts[1], 1)
+    luma = np.float32(0.0)
+    for channel, weight in enumerate((np.float32(0.299), np.float32(0.587), np.float32(0.114))):
+        mean = np.where(counts[channel] > 0, sums[channel] / np.maximum(counts[channel], 1), green_mean)
+        mean = (mean - np.float32(blacks[channel])) * np.float32(
+            wb_rgb[channel] * exp_shift / max(1.0, white_val - blacks[channel]))
+        luma += weight * np.clip(mean, 0.0, 1.0)
+    np.clip(luma, 0.0, 1.0, out=luma)
+    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    return srgb_lut[np.rint(luma * np.float32(65535.0)).astype(np.uint16)]
+
+
+def _bayer_rgb_proxy(
+    vis: np.ndarray, layout: tuple, blacks: tuple[float, float, float, float], white_val: float,
+    wb_rgb: tuple[float, float, float], exp_shift: float, gamma_a: float, gamma_b: float,
+    out_dtype: np.dtype, *, require_memory_fn,
+) -> np.ndarray:
+    """Half-resolution BGR site proxy of a 2x2 Bayer mosaic, matching postprocess channel order."""
+    from core.image_loader import _exchange_red_blue
+    srgb_lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        from core._native import load_native
+        if (fn := getattr(load_native(), "of_io_bayer_bgr_half", None)) is not None:
+            gh, gw = vis[layout[0][0]::2, layout[0][1]::2].shape
+            require_memory_fn(gh * gw * 3 * out_dtype.itemsize)
+            out = np.empty((gh, gw, 3), dtype=out_dtype)
+            (rr, rc), (g0r, g0c), (g1r, g1c), (br, bc) = layout
+            fn(vis, rr, rc, g0r, g0c, g1r, g1c, br, bc,
+               float(blacks[0]), float(blacks[1]), float(blacks[2]), float(blacks[3]),
+               float(white_val), float(wb_rgb[0]), float(wb_rgb[2]), float(exp_shift), srgb_lut, out, 0)
+            return out
+    require_memory_fn(vis.size * 12)
+
+    def _plane(site, blk, wb):
+        return np.clip((vis[site[0]::2, site[1]::2].astype(np.float32) - np.float32(blk))
+                       * np.float32(wb * exp_shift / max(1.0, white_val - blk)), 0.0, 1.0)
+
+    green = (_plane(layout[1], blacks[1], 1.0) + _plane(layout[2], blacks[2], 1.0)) * np.float32(0.5)
+    planes = [_plane(layout[0], blacks[0], wb_rgb[0]), green, _plane(layout[3], blacks[3], wb_rgb[2])]
+    rgb = np.stack([srgb_lut[np.rint(plane * np.float32(65535.0)).astype(np.uint16)] for plane in planes], axis=-1)
+    _exchange_red_blue(rgb)
+    return rgb
 
 
 def _convert_u8_u16(arr: np.ndarray, out_dtype: np.dtype) -> np.ndarray:
@@ -606,15 +777,13 @@ def _decode_raw_proxy(
     import rawpy
     from core.raw_develop import (
         _COLOR_SPACE_GAMMA, build_linear_rawpy_postprocess_kwargs,
-        build_rawpy_postprocess_kwargs, load_raw_develop_settings,
+        build_rawpy_postprocess_kwargs, load_raw_develop_settings, open_raw_with_dng_fallback,
     )
-    from core.raw_sessions import open_unpacked_raw
     from core.resource_policy import raw_decode_bytes, raw_sensor_shape, require_memory
 
-    cfg = load_raw_develop_settings()
+    cfg = getattr(source, '_raw_develop_override', None) or load_raw_develop_settings()
     try:
-        with open_unpacked_raw(source.path, cfg, rawpy_module=rawpy,
-                               keep_stamp=source.fingerprint) as (raw, opened_path, unpacked, retain):
+        with open_raw_with_dng_fallback(source.path, cfg, rawpy_module=rawpy) as (raw, opened_path):
             _check_cancel(should_cancel)
             sizes = raw.sizes
             oriented_h, oriented_w, orientation = _raw_oriented_shape(sizes)
@@ -626,12 +795,40 @@ def _decode_raw_proxy(
             est_out = ((oriented_h + 1) // 2) * ((oriented_w + 1) // 2) * 6
             require_memory(raw_decode_bytes(sensor_w, sensor_h, est_out, file_bytes))
             _check_cancel(should_cancel)
-            if not unpacked:
-                raw.unpack()
+            raw.unpack()
             _check_cancel(should_cancel)
             is_cfa = raw.raw_type == rawpy.RawType.Flat
+            layout = _bayer_rgb_layout(raw) if is_cfa else None
             if is_luma:
-                layout = _bayer_rgb_layout(raw)
+                if (layout is None and is_cfa and int(raw.num_colors) == 1
+                        and int(sizes.width) % 2 == 0 and int(sizes.height) % 2 == 0
+                        and math.isclose(float(sizes.pixel_aspect), 1.0, abs_tol=1e-6)
+                        and (vis := np.asarray(raw.raw_image_visible)).shape == (int(sizes.height), int(sizes.width))
+                        and vis.dtype == np.uint16):
+                    black_arr = np.asarray(raw.black_level_per_channel, dtype=np.float64)
+                    black_val = float(black_arr[0]) if black_arr.size and math.isfinite(float(black_arr[0])) else 0.0
+                    white_val = float(raw.white_level)
+                    if not math.isfinite(white_val) or white_val <= black_val:
+                        white_val = 65535.0
+                    if source.linear_metadata is not None:
+                        gamma_a, gamma_b, exp_shift = 1.0, 0.0, 1.0
+                    else:
+                        gamma_a, gamma_b = _COLOR_SPACE_GAMMA.get(cfg.output_color, (2.4, 12.92))
+                        exp_shift = float(2.0 ** cfg.exposure_ev) if abs(cfg.exposure_ev) > 1e-6 else 1.0
+                    pre_h, pre_w = (out_w, out_h) if orientation in (5, 6, 7, 8) else (out_h, out_w)
+                    mono = vis if pre_w > (int(sizes.width) // 2) else vis[::2, ::2]
+                    require_memory(mono.size * 4)
+                    linear = np.clip((mono.astype(np.float32) - np.float32(black_val))
+                                     * np.float32(exp_shift / max(1.0, white_val - black_val)), 0.0, 1.0)
+                    mono = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)[
+                        np.rint(linear * np.float32(65535.0)).astype(np.uint16)]
+                    del linear
+                    if (mono.shape[0], mono.shape[1]) != (pre_h, pre_w):
+                        mono = cv2.resize(mono, (pre_w, pre_h), interpolation=cv2.INTER_AREA)
+                    if orientation != 1:
+                        mono = _apply_orientation_value(mono, orientation)
+                    _check_cancel(should_cancel)
+                    return mono
                 if (layout is not None and int(sizes.width) % 2 == 0 and int(sizes.height) % 2 == 0
                         and math.isclose(float(sizes.pixel_aspect), 1.0, abs_tol=1e-6) and is_cfa):
                     vis = np.asarray(raw.raw_image_visible)
@@ -663,10 +860,54 @@ def _decode_raw_proxy(
                         if orientation != 1:
                             green = _apply_orientation_value(green, orientation)
                         _check_cancel(should_cancel)
-                        # Only the sensor was read, so a later full develop of this
-                        # file may start from this session instead of unpacking again.
-                        retain()
                         return green
+                if (is_cfa and int(raw.num_colors) == 3 and np.shape(raw.raw_pattern) == (6, 6)
+                        and int(sizes.width) % 2 == 0 and int(sizes.height) % 2 == 0
+                        and math.isclose(float(sizes.pixel_aspect), 1.0, abs_tol=1e-6)):
+                    vis = np.asarray(raw.raw_image_visible)
+                    if vis.shape == (int(sizes.height), int(sizes.width)) and vis.dtype == np.uint16 \
+                            and (colors := _xtrans_colors(raw)) is not None:
+                        black_arr = np.asarray(raw.black_level_per_channel, dtype=np.float64)
+                        blacks = tuple(float(black_arr[c]) if c < black_arr.size and math.isfinite(float(black_arr[c])) else 0.0 for c in range(3))
+                        white_val = float(raw.white_level)
+                        if not math.isfinite(white_val) or white_val <= max(blacks):
+                            white_val = 65535.0
+                        gamma_a, gamma_b, exp_shift = _proxy_gamma_exp(source, cfg)
+                        wb_rgb = _bayer_wb_multipliers(raw, cfg, linear_mode=(source.linear_metadata is not None))
+                        pre_h, pre_w = (out_w, out_h) if orientation in (5, 6, 7, 8) else (out_h, out_w)
+                        luma = _xtrans_luma_proxy(vis, colors, blacks, white_val, wb_rgb, exp_shift, gamma_a, gamma_b, out_dtype, require_memory_fn=require_memory)
+                        if (luma.shape[0], luma.shape[1]) != (pre_h, pre_w):
+                            luma = cv2.resize(luma, (pre_w, pre_h), interpolation=cv2.INTER_AREA)
+                        if orientation != 1:
+                            luma = _apply_orientation_value(luma, orientation)
+                        _check_cancel(should_cancel)
+                        return luma
+            else:
+                if (layout is not None and int(sizes.width) % 2 == 0 and int(sizes.height) % 2 == 0
+                        and math.isclose(float(sizes.pixel_aspect), 1.0, abs_tol=1e-6)):
+                    vis = np.asarray(raw.raw_image_visible)
+                    if vis.shape == (int(sizes.height), int(sizes.width)) and vis.dtype == np.uint16:
+                        black_arr = np.asarray(raw.black_level_per_channel, dtype=np.float64)
+
+                        def _site_black(pos: tuple[int, int]) -> float:
+                            ch_idx = int(raw.raw_pattern[pos[0], pos[1]])
+                            return float(black_arr[ch_idx]) if ch_idx < black_arr.size and math.isfinite(float(black_arr[ch_idx])) else 0.0
+
+                        blacks = (_site_black(layout[0]), _site_black(layout[1]),
+                                  _site_black(layout[2]), _site_black(layout[3]))
+                        white_val = float(raw.white_level)
+                        if not math.isfinite(white_val) or white_val <= max(blacks):
+                            white_val = 65535.0
+                        gamma_a, gamma_b, exp_shift = _proxy_gamma_exp(source, cfg)
+                        wb_rgb = _bayer_wb_multipliers(raw, cfg, linear_mode=(source.linear_metadata is not None))
+                        pre_h, pre_w = (out_w, out_h) if orientation in (5, 6, 7, 8) else (out_h, out_w)
+                        rgb = _bayer_rgb_proxy(vis, layout, blacks, white_val, wb_rgb, exp_shift, gamma_a, gamma_b, out_dtype, require_memory_fn=require_memory)
+                        if (rgb.shape[0], rgb.shape[1]) != (pre_h, pre_w):
+                            rgb = cv2.resize(rgb, (pre_w, pre_h), interpolation=cv2.INTER_AREA)
+                        if orientation != 1:
+                            rgb = _apply_orientation_value(rgb, orientation)
+                        _check_cancel(should_cancel)
+                        return rgb
             even_2x2 = (is_cfa and int(sizes.width) % 2 == 0 and int(sizes.height) % 2 == 0
                         and int(raw.num_colors) == 3)
             half_scale = ((even_2x2 and np.shape(raw.raw_pattern) == (2, 2))

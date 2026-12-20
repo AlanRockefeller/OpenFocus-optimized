@@ -78,7 +78,7 @@ class TestComputeFocusIndex:
     ])
     def test_openfocus_smoothing_changes_depth_transition(self, method, parameter):
         frames = _synthetic_thirds(80, 120)
-        sharp = compute_focus_index(frames, method, {parameter: 0})
+        sharp = compute_focus_index(frames, method, {parameter: 1})
         smooth = compute_focus_index(frames, method, {parameter: 8})
         assert np.any(np.abs(sharp - smooth) > 0.01)
         assert smooth[:, :30].mean() < smooth[:, 90:].mean()
@@ -785,7 +785,6 @@ def test_gfg_depth_reuses_fusions_downsampled_focus_decision(monkeypatch):
 
 
 def test_dtcwt_depth_preserves_near_tied_wavelet_energy():
-    pytest.importorskip("dtcwt")
     from fusion_methods.dtcwt import dtcwt
     from utils.image_utils import normalize_fuse_input
 

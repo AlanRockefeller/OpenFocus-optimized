@@ -19,10 +19,14 @@ from core.algorithms import (CROP_ONLY_ALIGNMENT, fusion_algorithms, get_fusion,
 from locales import trans
 from utils import app_paths
 from constants import (RETOUCH_UNDO_DEFAULT_MIB, RETOUCH_UNDO_DEFAULT_STROKES,
+    RESOURCE_PREFERENCE_DEFAULT,
                        TILE_BLOCK_MIN, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD)
 from utils.design_tokens import PALETTES, UI_FONT_PRESETS, UI_FONT_RANGE
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, validate_sharpen_strength
 from utils.validators import normalize_kernel_size
+from utils.logging_setup import get_logger
+
+_logger = get_logger(__name__)
 
 ORGANIZATION = "OpenFocus"
 APPLICATION = "OpenFocus"
@@ -121,7 +125,7 @@ _CASTERS: dict[Any, Any] = {
 
 _PERSISTED_FIELDS = {
     "thread_count": ("rendering/thread_count", 0, int),
-    "resource_preference": ("rendering/resource_preference", "balanced", str),
+    "resource_preference": ("rendering/resource_preference", RESOURCE_PREFERENCE_DEFAULT, str),
     "storage_directory": ("rendering/storage_directory", "", str),
     "tile_enabled": ("rendering/tile_enabled", True, bool),
     "tile_block_size": ("rendering/tile_block_size", TILE_BLOCK_SIZE, int),
@@ -214,7 +218,7 @@ def reset_settings_singleton() -> None:
             try:
                 _settings_singleton.sync()
             except Exception:
-                pass
+                _logger.debug("Settings sync skipped during reset", exc_info=True)
         _settings_singleton = None
 
 
@@ -554,6 +558,7 @@ def get_saved_language():
     try:
         return lang if trans.has_language(lang) else None
     except Exception:
+        _logger.debug("Persisted language probe failed", exc_info=True)
         return lang if lang in ('en', 'zh', 'ja', 'es') else None
 
 
@@ -567,7 +572,7 @@ def save_window_layout(window) -> None:
         if getattr(window, "right_splitter", None) is not None:
             settings.setValue(RIGHT_SPLITTER_KEY, window.right_splitter.saveState())
     except Exception:
-        pass
+        _logger.debug("Window layout save failed", exc_info=True)
 
 
 def restore_window_layout(window) -> bool:
@@ -588,7 +593,7 @@ def restore_window_layout(window) -> bool:
         if (right_state := settings.value(RIGHT_SPLITTER_KEY)) is not None and getattr(window, "right_splitter", None) is not None:
             return window.right_splitter.restoreState(right_state)
     except Exception:
-        pass
+        _logger.debug("Window layout restore failed", exc_info=True)
     return False
 
 

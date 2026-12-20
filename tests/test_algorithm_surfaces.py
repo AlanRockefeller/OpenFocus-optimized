@@ -82,9 +82,9 @@ def test_openfocus_default_alignment_respects_explicit_selection(algorithm_host)
     window = algorithm_host
     window._alignment_choice_explicit = False
     window.set_fusion_method('openfocus_a')
-    assert window.current_alignment_method() == 'ecc'
+    assert window.current_alignment_method() == 'openfocus'
     window.set_fusion_method('guided_filter')
-    assert window.current_alignment_method() == 'ecc'
+    assert window.current_alignment_method() == 'openfocus'
     window.set_alignment_method('ecc')
     window.set_fusion_method('openfocus_b')
     assert window.current_alignment_method() == 'ecc'
@@ -102,7 +102,7 @@ def test_fresh_panel_defaults_and_recommended_labels(qapp):
     parts = create_right_panel()
     try:
         assert parts.combo_fusion.currentData() == "openfocus_b"
-        assert parts.combo_align.currentData() == "ecc"
+        assert parts.combo_align.currentData() == "openfocus"
         assert trans.t("recommended") in parts.combo_fusion.currentText()
         assert trans.t("recommended") in parts.combo_align.currentText()
         assert parts.chk_exposure_match.isChecked()
@@ -141,9 +141,7 @@ def test_openfocus_failure_policy_is_reachable_in_workspace(algorithm_host):
     host.set_alignment_method('openfocus')
     panel = host.registration_parameter_panel
     assert panel.isHidden()
-    assert not panel.disclosure.isHidden()
-    panel.disclosure.click()
-    assert not panel.isHidden()
+    assert panel.disclosure.isHidden()
     assert set(panel.editors) == {'failure_policy'}
     policy = panel.editors['failure_policy']
     assert policy.currentData() == 'fail'
@@ -326,7 +324,7 @@ def test_exposure_defaults_on_preserves_choice_and_reset(algorithm_host):
     host.lbl_result_img = SimpleNamespace(reset_view=lambda: None)
     OpenFocus.reset_to_default(host)
     assert host.current_fusion_method() == "openfocus_b"
-    assert host.current_alignment_method() == "ecc"
+    assert host.current_alignment_method() == "openfocus"
     assert host.chk_exposure_match.isChecked()
     assert not any(option.isChecked() for option in (
         host.chk_reverse_order,
@@ -432,13 +430,16 @@ def test_openfocus_smoothing_edits_whole_levels(algorithm_host, method):
     assert editor.text() == '4' and host.fusion_parameters_for(method)['smoothing'] == 4
 
 
-def test_openfocus_a_omits_noop_smoothing_editor_and_preserves_saved_value(algorithm_host):
+def test_openfocus_a_exposes_smoothing_and_openfocus_b_hides_feather(algorithm_host):
     host = algorithm_host
     host.set_fusion_parameters('openfocus_a', {'smoothing': 6.0})
     host.set_fusion_method('openfocus_a')
     panel = host.fusion_parameter_panel
-    assert 'smoothing' not in panel.editors
+    assert panel.editors['smoothing'].text() == '6'
     assert panel.values()['smoothing'] == 6.0
+    host.set_fusion_method('openfocus_b')
+    assert 'feather' not in panel.editors
+    assert panel.values()['feather'] == 3
 
 
 def test_saved_fraction_survives_other_edits_and_method_switch(algorithm_host):
@@ -479,7 +480,8 @@ def test_compare_and_batch_edit_smoothing_locally(algorithm_host):
     try:
         widgets = compare.param_widgets[method]
         assert widgets['smoothing'].text() == '7'
-        widgets['feather'].stepUp()
+        assert 'feather' not in widgets
+        assert compare._method_params[method]['feather'] == 3
         assert compare._method_params[method]['smoothing'] == exact
         widgets['smoothing'].stepDown()
         assert compare._method_params[method]['smoothing'] == 6

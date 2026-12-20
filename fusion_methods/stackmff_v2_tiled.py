@@ -8,7 +8,7 @@ source pixels are selected.
 import cv2
 import numpy as np
 
-from constants import TILE_OVERLAP
+from constants import TILE_OVERLAP, RESOURCE_PREFERENCE_DEFAULT
 from core.frame_storage import create_frame
 from fusion_methods import neural_common as common
 from fusion_methods.stackmff_v2 import _STRIP_ROWS, _expected_positions, _sample
@@ -270,7 +270,7 @@ def _stage_direct_rgb_chunk(source, y, chunk_xs, block, source_h, source_w,
 
 
 def tiled_depth(source, model_path, use_gpu, should_cancel=None, execution_plan=None,
-                thread_count=None, resource_preference='balanced', tile_size=None,
+                thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT, tile_size=None,
                 tile_overlap=TILE_OVERLAP, progress_callback=None, result_count=0):
     """Return globally normalized depth and sampled indices for a source."""
     with common.neural_lease(execution_plan, should_cancel):
@@ -280,7 +280,7 @@ def tiled_depth(source, model_path, use_gpu, should_cancel=None, execution_plan=
 
 
 def _tiled_depth_under_lease(source, model_path, use_gpu, should_cancel=None, execution_plan=None,
-                             thread_count=None, resource_preference='balanced', tile_size=None,
+                             thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT, tile_size=None,
                              tile_overlap=TILE_OVERLAP, progress_callback=None, result_count=0,
                              tile_grid_callback=None):
     from core.multi_focus_fusion import _effective_tile_overlap, _tile_axis_starts
@@ -382,6 +382,10 @@ def _tiled_depth_under_lease(source, model_path, use_gpu, should_cancel=None, ex
                 _accumulate_tile(xs[i], y, planes)
                 del planes
     common.cancel(should_cancel)
+    if kernels is not None:
+        # The direct-RGB staging scratch is spent once the tiles are fused; free
+        # it before the full-canvas depth/index maps are allocated.
+        del worker_buffers, all_rows, all_cols
     if weight is not None:
         for start in range(0, h, _STRIP_ROWS):
             common.cancel(should_cancel)
@@ -400,7 +404,7 @@ def _tiled_depth_under_lease(source, model_path, use_gpu, should_cancel=None, ex
 
 
 def tiled_fusion(input_source, img_resize, model_path, use_gpu, should_cancel=None, execution_plan=None,
-                 thread_count=None, resource_preference='balanced', tile_size=None,
+                 thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT, tile_size=None,
                  tile_overlap=TILE_OVERLAP, progress_callback=None, exposure_gains=None,
                  source_all_uint8=None):
     """Fuse a list or directory without materializing a full-frame stack."""
@@ -412,7 +416,7 @@ def tiled_fusion(input_source, img_resize, model_path, use_gpu, should_cancel=No
 
 
 def _tiled_fusion_under_lease(input_source, img_resize, model_path, use_gpu, should_cancel=None,
-                              execution_plan=None, thread_count=None, resource_preference='balanced',
+                              execution_plan=None, thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT,
                               tile_size=None, tile_overlap=TILE_OVERLAP, progress_callback=None,
                               exposure_gains=None, source_all_uint8=None, focus_callback=None,
                               tile_grid_callback=None):

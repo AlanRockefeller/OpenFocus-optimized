@@ -1,16 +1,21 @@
 """Bounded OpenFocus C gray reduction and final depth expansion."""
 from operator import index
-from typing import NamedTuple
 import numpy as np
-from llvmlite import ir
-from numba import types
-from numba.extending import intrinsic
 
 from core.algorithm_adapters import DEPTH_KERNEL_STARTUP_BYTES
 from core.frame_storage import create_transient_frame
 from core.resource_policy import require_memory
-from fusion_methods._depth_kernel import njit
+from fusion_methods._openfocus_axes import _axis_plan, half_gray_axes
 from fusion_methods._openfocus_execution import cancellation_check, run_bands
+
+def njit(*args, **kwargs):
+    """Identity decorator keeping reference kernels plain without Numba."""
+    def decorate(function):
+        function.signatures = frozenset()
+        return function
+    if len(args) == 1 and not kwargs and callable(args[0]):
+        return decorate(args[0])
+    return decorate
 
 _SUPPORT, _BAND_ROWS = np.float32(1.9989999532699585), 128
 _LUT = np.frombuffer(np.array([
@@ -24,22 +29,42 @@ _LUT = np.frombuffer(np.array([
     -0.023671394, -0.018128583, -0.013110672, -0.008734948, -0.005118754, -0.002379417, -0.000634261, -0.000000612,
 ], dtype=np.float32).tobytes(), dtype=np.float32)
 
-class _AxisPlan(NamedTuple):
-    source_length: int
-    indices: np.ndarray
-    weights: np.ndarray
-    counts: np.ndarray
-
-@intrinsic
-def _fma_f32(typing_context, left, right, accumulator):
-    if left != types.float32 or right != types.float32 or accumulator != types.float32:
-        return None
-
-    def codegen(context, builder, sig, arguments):
-        scalar = ir.FloatType()
-        return builder.call(builder.module.declare_intrinsic('llvm.fma', [scalar], ir.FunctionType(scalar, [scalar] * 3)), arguments)
-
-    return types.float32(types.float32, types.float32, types.float32), codegen
+def _fma_f32(left, right, accumulator):
+    """Exact float32 fused product-sum, rounded once (mirrors IEEE 754 fmaf)."""
+    la, lb, lc = float(left), float(right), float(accumulator)
+    na, da = la.as_integer_ratio()
+    nb, db = lb.as_integer_ratio()
+    nc, dc = lc.as_integer_ratio()
+    numerator = na * nb * dc + nc * da * db  # the exact sum over one power-of-two denominator
+    scale = da.bit_length() + db.bit_length() + dc.bit_length() - 3
+    if numerator == 0:
+        # Round-to-nearest gives +0 for an exact zero, unless both addends are -0.
+        if np.copysign(1.0, la * lb) < 0.0 and np.copysign(1.0, lc) < 0.0:
+            return np.float32(-0.0)
+        return np.float32(0.0)
+    negative = numerator < 0
+    magnitude = -numerator if negative else numerator
+    bits = magnitude.bit_length()
+    exponent = bits - 1 - scale
+    normal = exponent >= -126
+    keep = bits - 24 if normal else scale - 149  # the subnormal grid is 2**-149
+    if keep > 0:
+        quotient, remainder = divmod(magnitude, 1 << keep)
+        half = 1 << (keep - 1)
+        if remainder > half or (remainder == half and quotient & 1):
+            quotient += 1  # ties round to even
+    else:
+        quotient = magnitude << -keep
+    if normal:
+        if quotient == 1 << 24:  # the rounding carried into the next binade
+            quotient >>= 1
+            exponent += 1
+        if exponent > 127:
+            return np.float32(-np.inf) if negative else np.float32(np.inf)
+        value = np.ldexp(quotient, exponent - 23)
+    else:  # underflow to zero keeps the sign
+        value = np.ldexp(quotient, -149)
+    return np.float32(-value if negative else value)
 
 @njit(nogil=True, fastmath=False)
 def _lut_weight(argument):
@@ -78,28 +103,6 @@ def _fill_linear_axis(source_length, indices, weights, counts):
         indices[position, 0], indices[position, 1] = min(source_length - 1, max(0, lower)), min(source_length - 1, max(0, lower + 1))
         weights[position, 0], weights[position, 1], counts[position] = np.float32(np.float32(1.0) - fraction), fraction, 2
 
-_DEFAULT_FILL_HALF_AXIS, _DEFAULT_FILL_LINEAR_AXIS = _fill_half_axis, _fill_linear_axis
-
-def _axis_plan(source_length, target_length, linear=False):
-    from core._native import load_native
-    taps, fill = (2, _fill_linear_axis) if linear else (8, _fill_half_axis)
-    native = load_native() if (_fill_half_axis is _DEFAULT_FILL_HALF_AXIS and _fill_linear_axis is _DEFAULT_FILL_LINEAR_AXIS) else None
-    use_native = native is not None and hasattr(native, 'of_fill_half_axis') and hasattr(native, 'of_fill_linear_axis')
-    require_memory(2 * target_length * (taps * 12 + 8) + (0 if (use_native or fill.signatures) else DEPTH_KERNEL_STARTUP_BYTES))
-    indices, weights, counts = np.zeros((target_length, taps), dtype=np.int64), np.zeros((target_length, taps), dtype=np.float32), np.empty(target_length, dtype=np.int64)
-    if use_native:
-        (native.of_fill_linear_axis if linear else native.of_fill_half_axis)(int(source_length), indices, weights, counts)
-    else:
-        fill(source_length, indices, weights, counts)
-    return _AxisPlan(source_length, np.frombuffer(indices.tobytes(), dtype=np.int64).reshape(indices.shape),
-                     np.frombuffer(weights.tobytes(), dtype=np.float32).reshape(weights.shape), np.frombuffer(counts.tobytes(), dtype=np.int64))
-
-def half_gray_axes(height, width):
-    height, width = index(height), index(width)
-    if height <= 0 or width <= 0:
-        raise ValueError('Gray source dimensions must be positive')
-    return _axis_plan(height, max(1, height // 2)), _axis_plan(width, max(1, width // 2))
-
 @njit(nogil=True, fastmath=False)
 def _store_code(out, x, accumulator):
     rounded = np.float32(accumulator + np.float32(0.5))
@@ -128,43 +131,81 @@ def _repeated_columns(indices, weights, counts):
         last += 1
     return first, last
 
+def _fma_f32_vec(left, right, accumulator):
+    """Vectorized exact IEEE-754 float32 FMA via Boldo-Melquiond round-to-odd."""
+    af = np.asarray(left, dtype=np.float32).astype(np.float64)
+    bf = np.asarray(right, dtype=np.float32).astype(np.float64)
+    cf = np.asarray(accumulator, dtype=np.float32).astype(np.float64)
+    p = af * bf
+    s = p + cf
+    v = s - p
+    e = (p - (s - v)) + (cf - v)
+    sb = s.view(np.uint64)
+    adjust = (e != 0.0) & np.isfinite(s) & (s != 0.0) & ((sb & np.uint64(1)) == np.uint64(0))
+    if np.any(adjust):
+        same_sign = (s > 0.0) == (e > 0.0)
+        sb = sb.copy()
+        sb[adjust & same_sign] += np.uint64(1)
+        sb[adjust & ~same_sign] -= np.uint64(1)
+        s = sb.view(np.float64)
+    out = s.astype(np.float32)
+    exact_zero = (s == 0.0) & (e == 0.0)
+    if np.any(exact_zero):
+        neg_zero = exact_zero & (np.copysign(1.0, p) < 0.0) & (np.copysign(1.0, cf) < 0.0)
+        out = np.where(exact_zero, np.where(neg_zero, np.float32(-0.0), np.float32(0.0)), out)
+    return out
+
+
+def _store_code_vec(out, accumulator):
+    rounded = (accumulator + np.float32(0.5)).astype(np.float32)
+    out[:] = np.where(
+        rounded <= np.float32(0.0), 0,
+        np.where(rounded >= np.float32(65535.0), 65535, rounded),
+    ).astype(np.uint16)
+
+
 @njit(nogil=True, fastmath=False)
 def _resample_columns(row, out, indices, weights, counts, first, last):
-    out, indices, weights, counts = out[first:last], indices[first:last], weights[first:last], counts[first:last]
-    for x in range(out.shape[0]):
-        accumulator = np.float32(0.0)
-        for tap in range(counts[x]):
-            accumulator = _fma_f32(weights[x, tap], row[indices[x, tap]], accumulator)
-        _store_code(out, x, accumulator)
+    n = last - first
+    if n <= 0:
+        return
+    c = counts[first:last]
+    idx = indices[first:last]
+    wt = weights[first:last]
+    acc = np.zeros(n, dtype=np.float32)
+    for tap in range(int(c.max())):
+        mask = tap < c
+        if np.all(mask):
+            acc = _fma_f32_vec(wt[:, tap], row[idx[:, tap]], acc)
+        else:
+            acc[mask] = _fma_f32_vec(wt[mask, tap], row[idx[mask, tap]], acc[mask])
+    _store_code_vec(out[first:last], acc)
 
 @njit(nogil=True, fastmath=False)
 def _resample_rows(source, output, vertical_indices, vertical_weights, vertical_counts,
                    horizontal_indices, horizontal_weights, horizontal_counts, start, stop, scratch, sums):
     for y in range(start, stop):
         row = scratch[y - start]
-        for x in range(source.shape[1]):
-            row[x] = np.float32(0.0)
-        for tap in range(vertical_counts[y]):
-            weight, line = vertical_weights[y, tap], source[vertical_indices[y, tap]]
-            for x in range(source.shape[1]):
-                row[x] = _fma_f32(weight, np.float32(line[x]), row[x])
+        row.fill(np.float32(0.0))
+        for tap in range(int(vertical_counts[y])):
+            row[:] = _fma_f32_vec(vertical_weights[y, tap], source[vertical_indices[y, tap]], row)
     width = output.shape[1]
     first, last = _repeated_columns(horizontal_indices, horizontal_weights, horizontal_counts)
     last = min(last, first + sums.shape[0])
+    n_rep = last - first
     for y in range(start, stop):
         row, out = scratch[y - start], output[y]
         _resample_columns(row, out, horizontal_indices, horizontal_weights, horizontal_counts, 0, first)
         _resample_columns(row, out, horizontal_indices, horizontal_weights, horizontal_counts, last, width)
-        if last > first:
-            repeated = out[first:last]
-            for x in range(last - first):
-                sums[x] = np.float32(0.0)
+        if n_rep > 0:
+            acc = np.zeros(n_rep, dtype=np.float32)
             for tap in range(0, horizontal_indices.shape[1], 2):
-                even, odd, line = horizontal_weights[first, tap], horizontal_weights[first, tap + 1], row[horizontal_indices[first, tap]:]
-                for x in range(last - first):
-                    sums[x] = _fma_f32(odd, line[2 * x + 1], _fma_f32(even, line[2 * x], sums[x]))
-            for x in range(last - first):
-                _store_code(repeated, x, sums[x])
+                even, odd = horizontal_weights[first, tap], horizontal_weights[first, tap + 1]
+                base = int(horizontal_indices[first, tap])
+                line = row[base:base + 2 * n_rep]
+                acc = _fma_f32_vec(odd, line[1::2], _fma_f32_vec(even, line[0::2], acc))
+            sums[:n_rep] = acc
+            _store_code_vec(out[first:last], acc)
 
 _DEFAULT_RESAMPLE_ROWS = _resample_rows
 

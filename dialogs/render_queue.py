@@ -6,7 +6,7 @@ from typing import Optional
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog, QFrame, QLabel, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QWidget,
 )
 
 from core.algorithms import CROP_ONLY_ALIGNMENT, get_registration
@@ -281,8 +281,8 @@ class RenderQueueDialog(QDialog):
         header_layout = make_vbox(header, margins=(SPACE["lg"], SPACE["md"], SPACE["lg"], SPACE["md"]), spacing=SPACE["sm"])
 
         title_row = make_hbox(spacing=SPACE["sm"])
-        self.lbl_title = QLabel(objectName="queueTitle")
-        self.lbl_summary = QLabel(objectName="queueSummary")
+        self.lbl_title = QLabel(objectName="queueTitle", wordWrap=True)
+        self.lbl_summary = QLabel(objectName="queueSummary", wordWrap=True)
         title_row.addWidget(self.lbl_title)
         title_row.addStretch(1)
         title_row.addWidget(self.lbl_summary)
@@ -382,6 +382,7 @@ class RenderQueueDialog(QDialog):
             hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty_layout.addWidget(title)
             empty_layout.addWidget(hint)
+            self._list_layout.addStretch(1)
             self._list_layout.addWidget(empty)
             self._list_layout.addStretch(1)
             self._fit_window_to_items(0)

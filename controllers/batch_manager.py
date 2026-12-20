@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+from constants import RESOURCE_PREFERENCE_DEFAULT
 from copy import deepcopy
 import os
 import time
 from typing import Any, Iterable, Optional
 
-from PyQt6.QtCore import QThread, Qt
+from PyQt6.QtCore import QCoreApplication, QThread, Qt
 from PyQt6.QtWidgets import QMessageBox
 
 from locales import trans
 from ui import styles as ui_styles
 from utils.frame_pixels import _PixelProgress, is_qobject_alive, window_unavailable
+from utils.logging_setup import get_logger
 from utils.platform_utils import configure_native_worker_stack
+
+_logger = get_logger(__name__)
 
 
 def _get_batch_worker():
@@ -30,14 +34,30 @@ def __getattr__(name: str):
 
 _ORPHAN_WORKERS: list = []
 
+
+def wait_orphan_workers(timeout_ms: int = 3000) -> int:
+    """Cancel and bounded-join orphaned batch threads left running at shutdown."""
+    waited = 0
+    for thread, worker in tuple(_ORPHAN_WORKERS):
+        waited += 1
+        if is_qobject_alive(worker):
+            worker.cancel()
+        if is_qobject_alive(thread) and thread.isRunning():
+            thread.quit()
+            thread.wait(max(1, int(timeout_ms)))
+        if not is_qobject_alive(thread) or not thread.isRunning():
+            if (thread, worker) in _ORPHAN_WORKERS:
+                _ORPHAN_WORKERS.remove((thread, worker))
+    return waited
+
 _RUNTIME_DEFAULTS = (
     ('reg_downscale_width', None),
     ('tile_enabled', None),
     ('tile_block_size', None),
     ('tile_overlap', None),
     ('tile_threshold', None),
-    ('thread_count', 4),
-    ('resource_preference', 'balanced'),
+    ('thread_count', 0),
+    ('resource_preference', RESOURCE_PREFERENCE_DEFAULT),
     ('ai_batch_size', 2),
     ('use_gpu', True),
 )
@@ -62,6 +82,12 @@ class BatchManager:
         self._finishing_batch = False
         self._batch_options = None
         self._pending_retry = None
+        application = QCoreApplication.instance()
+        if application is not None:
+            try:
+                application.aboutToQuit.connect(wait_orphan_workers, Qt.ConnectionType.UniqueConnection)
+            except TypeError:
+                pass
 
     def add_folder(self, folder_path: str) -> None:
         from dialogs import BatchProcessingDialog
@@ -110,7 +136,7 @@ class BatchManager:
             split_method=split_method,
             split_param=split_param,
             single_folder_images_with_times=list(single_folder_images_with_times or ()),
-            exposure_match=bool(runtime.get('exposure_match', False)),
+            exposure_match=bool(runtime.get('exposure_match', True)),
             runtime_settings=runtime,
             registration_parameters=settings.get('registration_parameters', {}),
         )
@@ -125,7 +151,7 @@ class BatchManager:
                 try:
                     widget.setEnabled(True)
                 except Exception:
-                    pass
+                    _logger.debug("batch control re-enable failed: %s", name, exc_info=True)
             else:
                 widget.setEnabled(False)
 
@@ -205,7 +231,9 @@ class BatchManager:
             self._close_progress_dialog()
             return
         from utils.logging_setup import log_action
-        log_action("batch_finished", **{k: results.get(k) for k in ("success", "total", "cancelled")})
+        counts = results.get("counts") or {}
+        log_action("batch_finished", **{k: results.get(k) for k in ("success", "total", "cancelled")},
+                   failed_count=counts.get("failed", 0), partial_count=counts.get("partial", 0))
         self._finishing_batch = True
         self._close_progress_dialog()
         try:

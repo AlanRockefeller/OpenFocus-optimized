@@ -278,10 +278,12 @@ def _exact_fill_bounds(frame, crop):
         left, top, right, bottom = int(tx), int(ty), int(tx) + src_w, int(ty) + src_h
     elif isinstance(processor, partial):
         transform = processor.keywords.get('transform')
-        if (processor.func is apply_translation and isinstance(transform, TranslationTransform)
-                or (processor.func is apply_alignment and isinstance(transform, AlignmentTransform)
-                    and transform.f8[4] == 0)):
+        if processor.func is apply_translation and isinstance(transform, TranslationTransform):
             left, top, right, bottom = transform.valid_bounds
+        elif processor.func is apply_alignment and isinstance(transform, AlignmentTransform):
+            left, top, right, bottom = transform.valid_bounds
+            if transform.f8[4] != 0 and not (left <= x and top <= y and x + width <= right and y + height <= bottom):
+                return None
         else:
             return None
     else:
@@ -370,9 +372,15 @@ class RenderAlignmentMask:
 
     def complete(self):
         """Visit only sources a tiled or cached backend never borrowed whole."""
-        for frame in list(self._pending.values()):
+        from core.precision import is_fast
+        fast = is_fast()
+        for key, frame in list(self._pending.items()):
             if self._failed:
                 break
+            if fast and (bounds := self._fill_bounds.pop(key, None)) is not None:
+                self._pending.pop(key, None)
+                self._accumulate_bounds(bounds)
+                continue
             try:
                 self.capture(frame, resolve_frame(frame, should_cancel=self._should_cancel))
             except (OSError, MemoryError):
@@ -499,8 +507,7 @@ class RenderContext:
                 and all((a.frame_id, a.name, a.aligned, a.width, a.height, a.offset_x, a.offset_y) ==
                         (b.frame_id, b.name, b.aligned, b.width, b.height, b.offset_x, b.offset_y)
                         for a, b in zip(self.frames, other.frames))
-                and all(self.parameters.get(k) == other.parameters.get(k) for k in (
-                    'defect_mask_path', 'sensor_denoise'))
+                and self.parameters.get('defect_mask_path') == other.parameters.get('defect_mask_path')
                 and bool(self.parameters.get('auto_defect_repair')) == bool(
                     other.parameters.get('auto_defect_repair'))
                 and not self.parameters.get('defect_mask_path')

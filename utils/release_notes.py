@@ -9,6 +9,304 @@ import re
 LANGUAGES = ("en", "zh", "ja", "es", "de", "fr", "ru", "ko", "pt", "it", "nl", "pl")
 
 RELEASE_NOTES = {
+    "2.2.1": {
+        "en": """- Leaner, faster native C++17 runtime: removed `scipy` (~108 MiB unpacked), `dtcwt==0.14.0`, `six`, and all residual Numba/`llvmlite` runtime code in favor of built-in C++17 `ndimage`, TIFF/PackBits/RAW-proxy I/O kernels (8×–146× faster, up to 50× lower peak RAM), built-in 2D DTCWT (native Python 3.13+ support), self-contained mosaic sparse solvers, and ~14% faster cold startup.
+- Faster default pipeline and I/O across the stack: reused OpenFocus B tile activity, single-pass float64 online log-sum-exp for OpenFocus A soft blending (~38% lower 8K peak RAM), faster RAW proxy calibration, Linear DNG RGB16 and PackBits TIFF export, PSD/PSB streaming strips, bounded ORF focus metadata scanning, and smarter companion JPEG and Watch Folder scans.
+- Default resource mode is now Maximum across desktop, CLI, batch, and watch-folder workflows for full-speed rendering out of the box, alongside unified execution backend routing and reduced temporary allocations across Mosaic stitching, Method Compare ROI caching, Retouch large brush masks, and Render Queue progress events.
+- Refined desktop UI polish: native title-bar dark/light synchronization on Windows and macOS across all windows and dialogs, a quick Command Finder (`Ctrl+K` / `⌘K`) pill next to a compact Help button, pinned Live Preview zoom-fit width to prevent toolbar jitter, and a fixed Onboarding Tour step 4 compare spotlight.
+- Fixed duplicate "update ready" status bar text, RAW Develop Cancel translation, control-server load callback/scale validation, RAW passthrough & GPU/streaming edge cases, and eligible 2.1.6–2.2.0 installations (2.1.7–2.2.0 on macOS Intel) receive a smaller incremental in-app update.""",
+        "zh": """- 更轻量、更快的纯 C++17 原生运行时：彻底移除 `scipy`（解压后约 108 MiB）、`dtcwt==0.14.0`、`six` 及全部残留 Numba/`llvmlite` 代码，改由自研 C++17 `ndimage`、TIFF/PackBits/RAW 代理 I/O 内核（提速 8×–146×、峰值内存最高降 50×）、内置 2D DTCWT（原生支持 Python 3.13+）与自研全景稀疏求解器承担，冷启动再提速约 14%。
+- 全链路默认融合与 I/O 进一步提速：复用 OpenFocus B 分块活跃度、OpenFocus A 柔和模式升级为单遍 float64 在线 LSE（8K 峰值内存降低约 38%），同时加速 RAW 代理校准、线性 DNG RGB16 与 PackBits TIFF 导出、PSD/PSB 流式条带写入、ORF 焦点元数据有界扫描以及伴随 JPEG 与监控文件夹扫描。
+- 桌面端、CLI、批处理与监控文件夹默认资源模式统一调整为「全速」以开箱即享最高性能，同时统一执行后端路由，并显著减少全景拼接、方法对比 ROI 局部缓存命中、局部修图大画笔掩码及渲染队列进度通知中的临时内存与开销。
+- 桌面界面细节全面打磨：支持 Windows 与 macOS 全窗口/对话框原生标题栏深浅色自动同步，帮助按钮左侧新增「命令搜索（`Ctrl+K` / `⌘K`）」胶囊并精简帮助按钮样式，锁定实时预览缩放按钮最小宽度消除工具栏抖动，并修复新手引导第 4 步「对比」按钮未高亮框选的问题。
+- 修复更新就绪状态栏重复提示、RAW 冲洗取消按钮翻译、控制通道回调/缩放校验及 RAW 直通与 GPU/流式边界问题；Windows x64、Apple 芯片 Mac 与 Linux x86-64 上的 2.1.6–2.2.0（Intel Mac 2.1.7–2.2.0）可应用内下载更小增量更新包。""",
+        "ja": """- より軽量で高速な純 C++17 ネイティブ実行環境：`scipy`（展開時約 108 MiB）、`dtcwt==0.14.0`、`six` および残留 Numba/`llvmlite` コードをすべて撤廃し、自前の C++17 `ndimage`・TIFF/PackBits/RAW プロキシ I/O カーネル（8×〜146× 高速化、ピーク RAM 最大 50× 削減）、内蔵 2D DTCWT（Python 3.13+ 標準対応）、自前スパースソルバーへ移行し、コールド起動も約 14% 高速化。
+- デフォルトのパイプラインと I/O をスタック全体で高速化：OpenFocus B のタイル活性再利用、OpenFocus A ソフトブレンドの単一パス float64 オンライン LSE（8K ピーク RAM 約 38% 削減）、Linear DNG RGB16／PackBits TIFF 書き出し、PSD/PSB ストリップ、ORF メタデータ走査、関連 JPEG／ウォッチフォルダー走査を改善。
+- デスクトップ、CLI、バッチ、ウォッチフォルダーの既定リソースモードを「最大」に統一し、実行バックエンドのルーティング統合とモザイク合成・メソッド比較 ROI キャッシュ・レタッチ大型ブラシ・レンダーキュー通知の一時メモリ削減を実現。
+- デスクトップ UI を刷新：Windows/macOS 全ウィンドウでのタイトルバー明暗同期、コンパクトなヘルプ横のコマンド検索（`Ctrl+K` / `⌘K`）ピル、ライブプレビューのズーム幅固定、オンボーディング手順 4 の比較スポットライト修正。
+- ステータスバーの重複通知、RAW 現像キャンセル訳、制御サーバーのコールバック／スケール検証、RAW パススルーおよび GPU／ストリーミングの境界不具合を修正。対象の 2.1.6–2.2.0（Intel Mac は 2.1.7–2.2.0）は差分更新に対応。""",
+        "es": """- Entorno nativo C++17 más ligero y rápido: se eliminaron `scipy` (~108 MiB), `dtcwt==0.14.0`, `six` y todo código residual de Numba/`llvmlite`, reemplazados por núcleos C++17 propios de `ndimage` y E/S TIFF/PackBits/RAW-proxy (8×–146× más rápidos, hasta 50× menos RAM máxima), DTCWT 2D integrado (compatible con Python 3.13+), solucionadores dispersos propios y arranque en frío ~14% más rápido.
+- Pipeline predeterminado y E/S más rápidos: reutilización de actividad de teselas de OpenFocus B, LSE en línea float64 de una pasada para OpenFocus A (~38% menos RAM máxima en 8K), exportación Linear DNG RGB16 y PackBits TIFF, tiras PSD/PSB, escaneo acotado ORF y mejores escaneos de JPEG complementarios y carpetas vigiladas.
+- El modo de recursos predeterminado es ahora Máximo en escritorio, CLI, lotes y carpetas vigiladas, con enrutamiento unificado de backends y menos asignaciones temporales en mosaicos, Comparar métodos, Retoque y la cola de renderizado.
+- UI de escritorio refinada: sincronización nativa claro/oscuro de la barra de título en Windows y macOS, píldora de Buscador de comandos (`Ctrl+K` / `⌘K`) junto a Ayuda, ancho fijo de ajuste de zoom en Vista previa en vivo y paso 4 del Tour corregido.
+- Se corrigieron avisos duplicados de actualización, la traducción de Cancelar en revelado RAW, la validación de escala/callbacks del servidor de control y casos límite RAW/GPU; las instalaciones 2.1.6–2.2.0 (2.1.7–2.2.0 en macOS Intel) reciben descarga incremental más pequeña.""",
+        "de": """- Schlankere, schnellere native C++17-Laufzeit: `scipy` (~108 MiB), `dtcwt==0.14.0`, `six` sowie sämtlicher Numba/`llvmlite`-Restcode wurden entfernt und durch eigene C++17-`ndimage`- und TIFF/PackBits/RAW-Proxy-I/O-Kerne (8×–146× schneller, bis zu 50× weniger Spitzen-RAM), integrierte 2D-DTCWT (nativ unter Python 3.13+), eigene Sparse-Solver und ~14 % schnelleren Kaltstart ersetzt.
+- Schnellere Standard-Pipeline und E/A: wiederverwendete Tile-Aktivität in OpenFocus B, einstufiges float64-Online-LSE für OpenFocus A (~38 % weniger 8K-Spitzen-RAM), schnellerer Linear-DNG-RGB16-/PackBits-TIFF-Export, PSD/PSB-Streaming-Strips, begrenztes ORF-Scanning und schlauere Begleit-JPEG-/Ordner-Scans.
+- Der Standard-Ressourcenmodus ist nun überall „Maximum“ (Desktop, CLI, Batch, überwachte Ordner), ergänzt durch einheitliches Backend-Routing und geringere temporäre Allokationen bei Mosaik, Methodenvergleich, Retusche und Render Queue.
+- Desktop-UI-Feinschliff: native Hell/Dunkel-Titelleisten unter Windows und macOS, Command-Finder-Pill (`Ctrl+K` / `⌘K`) neben kompakter Hilfe, fixierte Live-Preview-Zoombreite und korrigiertes Onboarding-Schritt-4-Spotlight.
+- Behoben: doppelte „Update bereit“-Anzeige, fehlende Abbrechen-Übersetzung im RAW-Dialog, Control-Server-Callback-/Scale-Prüfungen sowie RAW-/GPU-/Streaming-Grenzfälle; berechtigte 2.1.6–2.2.0-Installationen (2.1.7–2.2.0 auf Intel-Mac) erhalten kleinere inkrementelle Updates.""",
+        "fr": """- Exécution native C++17 plus légère et plus rapide : suppression de `scipy` (~108 Mio), `dtcwt==0.14.0`, `six` et de tout code résiduel Numba/`llvmlite`, remplacés par des noyaux C++17 `ndimage` et E/S TIFF/PackBits/proxy RAW (8×–146× plus rapides, jusqu'à 50× moins de RAM de pointe), DTCWT 2D intégré (Python 3.13+), solveurs creux intégrés et démarrage à froid ~14 % plus rapide.
+- Pipeline par défaut et E/S accélérés : activité de tuiles OpenFocus B réutilisée, LSE en ligne float64 en une passe pour OpenFocus A (~38 % de RAM de pointe en 8K en moins), exports Linear DNG RGB16 et PackBits TIFF, bandes PSD/PSB, analyse ORF bornée et analyses JPEG/dossiers surveillés plus rapides.
+- Le mode de ressources par défaut passe à Maximum (bureau, CLI, lots, dossiers surveillés) avec routage unifié des backends et moins d'allocations temporaires dans Mosaïque, Comparer les méthodes, Retouche et la file de rendu.
+- Finition de l'interface : synchronisation native clair/sombre de la barre de titre sur Windows et macOS, bouton-pilule Recherche de commandes (`Ctrl+K` / `⌘K`) près d'Aide, largeur fixe du zoom d'Aperçu en direct et étape 4 du Tour corrigée.
+- Corrections : texte « mise à jour prête » dupliqué, traduction Annuler en Développement RAW, validation d'échelle/rappels du serveur de contrôle et cas limites RAW/GPU ; mises à jour incrémentielles réduites depuis 2.1.6–2.2.0 (2.1.7–2.2.0 sur macOS Intel).""",
+        "ru": """- Более лёгкая и быстрая нативная среда C++17: удалены `scipy` (~108 МиБ), `dtcwt==0.14.0`, `six` и весь остаточный код Numba/`llvmlite`, их заменили собственные C++17-ядра `ndimage` и ввода-вывода TIFF/PackBits/RAW-прокси (ускорение в 8×–146×, до 50× меньше пиковой RAM), встроенный 2D DTCWT (поддержка Python 3.13+), автономные разреженные решатели и ускорение холодного запуска на ~14%.
+- Ускоренный конвейер по умолчанию и ввод-вывод: повторное использование активности плиток OpenFocus B, однопроходный float64 онлайн LSE для OpenFocus A (~38% меньше пиковой RAM в 8K), ускоренный экспорт Linear DNG RGB16 и PackBits TIFF, потоковые полосы PSD/PSB, ограниченное сканирование ORF и более быстрые сканы сопутствующих JPEG и папок наблюдения.
+- Режим ресурсов по умолчанию теперь «Максимум» (интерфейс, CLI, пакетный режим, папки наблюдения), унифицирована маршрутизация бэкендов и уменьшены временные выделения памяти в мозаике, сравнении методов, ретуши и очереди рендеринга.
+- Улучшения интерфейса: нативная синхронизация темы заголовков окон в Windows и macOS, кнопка-пилюля «Поиск команд» (`Ctrl+K` / `⌘K`) рядом с компактной справкой, закреплённая ширина кнопки масштаба предпросмотра и исправленная подсветка шага 4 тура.
+- Исправлены дублирующийся статус обновления, перевод кнопки «Отмена» в проявке RAW, проверки масштаба/колбэков сервера управления и пограничные случаи RAW/GPU; для 2.1.6–2.2.0 (2.1.7–2.2.0 на Intel Mac) доступны уменьшенные инкрементальные обновления.""",
+        "ko": """- 더 가볍고 빠른 순수 C++17 네이티브 런타임: `scipy`(약 108 MiB), `dtcwt==0.14.0`, `six` 및 잔여 Numba/`llvmlite` 코드를 모두 제거하고 자체 C++17 `ndimage`·TIFF/PackBits/RAW 프록시 I/O 커널(8×–146× 고속화, 피크 RAM 최대 50× 절감), 내장 2D DTCWT(Python 3.13+ 기본 지원), 자체 희소 솔버로 전환하여 콜드 스타트도 약 14% 단축.
+- 스택 전반의 기본 파이프라인 및 I/O 가속: OpenFocus B 타일 활성도 재사용, OpenFocus A 소프트 블렌딩 단일 패스 float64 온라인 LSE(8K 피크 RAM 약 38% 절감), Linear DNG RGB16·PackBits TIFF 내보내기, PSD/PSB 스트리밍 스트립, ORF 초점 메타데이터 범위 제한 및 연관 JPEG·감시 폴더 스캔 개선.
+- 데스크톱, CLI, 배치, 감시 폴더의 기본 리소스 모드를 최대로 통일하고, 실행 백엔드 라우팅 통합 및 모자이크, 메서드 비교 ROI 캐시, 리터치 대형 브러시, 렌더 큐의 임시 메모리 할당을 줄였습니다.
+- 데스크톱 UI 마감 개선: Windows·macOS 전 창 제목 표시줄 다크/라이트 동기화, 도움말 옆 명령 찾기(`Ctrl+K` / `⌘K`) 필 버튼, 라이브 프리뷰 줌 폭 고정, 온보딩 4단계 비교 스포트라이트 수정.
+- 상태 표시줄 중복 알림, RAW 현상 취소 버튼 번역, 제어 서버 콜백/배율 검증 및 RAW 패스스루·GPU 경계 버그를 수정했으며, 대상 2.1.6–2.2.0(Intel Mac 2.1.7–2.2.0)은 더 작은 증분 업데이트를 지원합니다.""",
+        "pt": """- Runtime nativo C++17 mais enxuto e rápido: removidos `scipy` (~108 MiB), `dtcwt==0.14.0`, `six` e todo código residual de Numba/`llvmlite`, substituídos por kernels C++17 próprios de `ndimage` e E/S TIFF/PackBits/proxy RAW (8×–146× mais rápidos, até 50× menos RAM de pico), DTCWT 2D integrado (Python 3.13+), solucionadores esparsos próprios e inicialização a frio ~14% mais rápida.
+- Pipeline padrão e E/S mais rápidos: reutilização de atividade de tiles do OpenFocus B, LSE online float64 de passagem única no OpenFocus A (~38% menos RAM de pico em 8K), exportação Linear DNG RGB16 e PackBits TIFF, faixas PSD/PSB, varredura limitada ORF e varreduras mais inteligentes de JPEGs e pastas monitoradas.
+- O modo de recursos padrão agora é Máximo em desktop, CLI, lote e pastas monitoradas, com roteamento unificado de backends e menos alocações temporárias em mosaicos, Comparar métodos, Retoque e fila de renderização.
+- Refinamento da UI: sincronização nativa claro/escuro da barra de título no Windows e macOS, pílula Localizador de comandos (`Ctrl+K` / `⌘K`) ao lado de Ajuda, largura fixa do zoom na Pré-visualização ao vivo e etapa 4 do Tour corrigida.
+- Corrigidos aviso duplicado de atualização, tradução de Cancelar no RAW Develop, validação de escala/callbacks do servidor de controle e casos limite de RAW/GPU; instalações 2.1.6–2.2.0 (2.1.7–2.2.0 no macOS Intel) recebem download incremental menor.""",
+        "it": """- Runtime nativo C++17 più snello e veloce: rimossi `scipy` (~108 MiB), `dtcwt==0.14.0`, `six` e ogni codice residuo Numba/`llvmlite`, sostituiti da kernel C++17 integrati per `ndimage` e I/O TIFF/PackBits/proxy RAW (8×–146× più veloci, fino a 50× meno RAM di picco), DTCWT 2D integrata (Python 3.13+), risolutori sparsi autonomi e avvio a freddo ~14% più rapido.
+- Pipeline predefinita e I/O accelerati: riutilizzo dell'attività dei tile di OpenFocus B, LSE online float64 a passata singola per OpenFocus A (~38% meno RAM di picco in 8K), esportazione Linear DNG RGB16 e PackBits TIFF, strisce PSD/PSB, scansione ORF limitata e scansioni più intelligenti di JPEG e cartelle monitorate.
+- La modalità risorse predefinita è ora Massimo su desktop, CLI, batch e cartelle monitorate, con routing unificato dei backend e minori allocazioni temporanee in mosaici, Confronta metodi, Ritocco e coda di rendering.
+- Rifinitura UI desktop: sincronizzazione nativa chiaro/scuro della barra del titolo su Windows e macOS, pillola Localizzatore di comandi (`Ctrl+K` / `⌘K`) accanto a Guida, larghezza zoom fissata nell'Anteprima dal vivo e passaggio 4 del Tour corretto.
+- Corretti avviso di aggiornamento duplicato, traduzione di Annulla in Sviluppo RAW, validazione scala/callback del server di controllo e casi limite RAW/GPU; le installazioni 2.1.6–2.2.0 (2.1.7–2.2.0 su macOS Intel) ricevono aggiornamenti incrementali più leggeri.""",
+        "nl": """- Slankere, snellere native C++17-runtime: `scipy` (~108 MiB), `dtcwt==0.14.0`, `six` en alle resterende Numba/`llvmlite`-code verwijderd en vervangen door eigen C++17-`ndimage`- en TIFF/PackBits/RAW-proxy-I/O-kernels (8×–146× sneller, tot 50× minder piek-RAM), ingebouwde 2D-DTCWT (Python 3.13+), zelfstandige sparse-solvers en ~14% snellere koude start.
+- Snellere standaardpipeline en I/O: hergebruikte tegelactiviteit in OpenFocus B, single-pass float64 online LSE voor OpenFocus A (~38% minder 8K-piek-RAM), snellere Linear DNG RGB16- en PackBits TIFF-export, PSD/PSB-strips, begrensde ORF-scans en slimmere JPEG-/mapscans.
+- De standaard resourcemodus is nu Maximaal in desktop, CLI, batch en bewaakte mappen, met uniforme backend-routing en minder tijdelijke toewijzingen bij mozaïek, Method Compare, Retouch en Render Queue.
+- Desktop-UI verfijnd: native licht/donker-titelbalken op Windows en macOS, Command Finder-pil (`Ctrl+K` / `⌘K`) naast Help, vastgezette Live Preview-zoombreedte en gecorrigeerde stap 4 van de Onboarding Tour.
+- Opgelost: dubbele update-melding, Annuleren-vertaling in RAW Develop, control-server callback-/schaalvalidatie en RAW/GPU-randgevallen; geschikte 2.1.6–2.2.0-installaties (2.1.7–2.2.0 op Intel-Mac) krijgen een kleinere incrementele update.""",
+        "pl": """- Lżejsze i szybsze natywne środowisko C++17: usunięto `scipy` (~108 MiB), `dtcwt==0.14.0`, `six` oraz cały pozostały kod Numba/`llvmlite`, zastępując je własnymi jądrami C++17 `ndimage` i I/O TIFF/PackBits/proxy RAW (8×–146× szybciej, do 50× mniej szczytowej pamięci RAM), wbudowaną transformatą 2D DTCWT (Python 3.13+), własnymi solverami rzadkimi oraz ~14% szybszym zimnym startem.
+- Szybszy domyślny potok i I/O: ponowne użycie aktywności kafelków OpenFocus B, jednoprzebiegowy float64 online LSE dla OpenFocus A (~38% mniej szczytowej RAM w 8K), szybszy eksport Linear DNG RGB16 i PackBits TIFF, pasy PSD/PSB, ograniczone skanowanie ORF oraz sprawniejsze skanowanie JPEG i folderów.
+- Domyślny tryb zasobów to teraz Maksimum (pulpit, CLI, zadania wsadowe, obserwowane foldery) z ujednoliconym wyborem backendu i mniejszymi alokacjami tymczasowymi w mozaice, Porównaniu metod, Retuszu i kolejce renderowania.
+- Dopracowany interfejs: natywna synchronizacja motywu paska tytułu w Windows i macOS, przycisk Wyszukiwarki poleceń (`Ctrl+K` / `⌘K`) obok Pomocy, stała szerokość przycisku dopasowania zoomu Podglądu na żywo i naprawiony krok 4 samouczka.
+- Naprawiono zdublowany komunikat o aktualizacji, tłumaczenie Anuluj w wywoływaniu RAW, walidację skali/wywołań serwera sterowania oraz przypadki brzegowe RAW/GPU; instalacje 2.1.6–2.2.0 (2.1.7–2.2.0 na macOS Intel) otrzymają mniejsze aktualizacje przyrostowe.""",
+    },
+    "2.2.0": {
+        "en": """- Single-pass zero-wait streaming alignment and fusion across all seven methods—unified across GUI, Render Queue, Batch, Watch Folder, and CLI—plus upgraded OpenFocus A/B/C quality and coarse-to-fine alignment stability.
+- Pure C++17 native runtime (dropping Numba/llvmlite from installers) with new native kernels for OpenFocus A, Guided Filter, DCT, Live Preview, StackMFF-V2, and 11 Apple silicon ARM64 NEON kernels, alongside ~16+ MB leaner installers.
+- ~2× faster cold startup and instant exit (~60 ms), single-open reduced-DCT JPEG previews, faster grayscale alignment/exposure matching and PNG export, GPU zero-copy device ingest and on-device live preview tracking, and tighter 8K Live Preview memory bounds.
+- Redesigned unified CLI (`openfocus` and `python -m core.cli`) with zero login required, slider fusion controls with per-stack reset, streamlined registration UI (advanced options moved to Advanced Settings), and shorter default output names.
+- Eligible OpenFocus 2.1.5–2.1.9 installations on Windows x64, macOS Apple silicon, and Linux x86-64 (and 2.1.7–2.1.9 on macOS Intel) can update in the app with a smaller incremental download.""",
+        "zh": """- 全部 7 种融合算法接入单遍零等待流式对齐与融合管线（主界面、渲染队列、批处理、监控文件夹与 CLI 全端统一），并全面提升 OpenFocus A/B/C 通用画质与粗到精配准稳定性。
+- 全面升级为纯 C++17 原生运行时（安装包移除 Numba/llvmlite），新增 OpenFocus A、Guided Filter、DCT、实时彩色预览、StackMFF-V2 原生内核及 11 个 Apple 芯片 ARM64 NEON 内核，并进一步精简 16+ MB 安装包体积。
+- 冷启动提速约 2×、退出提速至 ~60 ms（窗口 <5 ms 即隐藏），新增单次打开直解 JPEG 缩略图、灰度降采样对齐/曝光匹配、更快 PNG 导出、GPU 零拷贝直入与片上实时预览追踪，并显著收紧 8K 实时预览峰值内存。
+- 全新重构统一 CLI（`openfocus` 与 `python -m core.cli`，无头运行免登录），新增参数滑动条与换栈自动重置，精简主面板配准控件（详细参数移至高级设置），并缩短默认输出文件名。
+- Windows x64、Apple 芯片 Mac 与 Linux x86-64 上符合条件的 OpenFocus 2.1.5–2.1.9（以及 Intel Mac 上的 2.1.7–2.1.9）均可在应用内下载更小的增量更新包。""",
+        "ja": """- 全 7 種類の融合方式に待機時間ゼロの単一パス・ストリーミング位置合わせ＋融合を統合（GUI・レンダーキュー・バッチ・監視フォルダ・CLI 共通）し、OpenFocus A/B/C の画質と粗密位置合わせの安定性も向上しました。
+- Numba/llvmlite を不要にした純 C++17 ネイティブ実行環境へ移行し、OpenFocus A・Guided Filter・DCT・ライブプレビュー・StackMFF-V2 用カーネルと 11 個の Apple シリコン NEON カーネルを追加。インストーラーもさらに約 16 MB 以上軽量化しました。
+- コールド起動を約 2 倍高速化し終了も約 60 ms に短縮。単一オープン縮小 DCT JPEG プレビュー、グレースケール位置合わせ／露出補正、高速 PNG 書き出し、GPU ゼロコピー入力、8K ライブプレビューの省メモリ化を実現しました。
+- ログイン不要で使える統合 CLI（`openfocus` / `python -m core.cli`）を全面刷新し、スライダー式パラメータ操作とスタック切替時リセット、詳細設定への位置合わせ項目整理、より簡潔な既定ファイル名を導入しました。
+- 対応する Windows x64、Apple シリコン Mac、Linux x86-64 の OpenFocus 2.1.5–2.1.9（Intel Mac は 2.1.7–2.1.9）では、アプリ内から小さい差分更新を利用できます。""",
+        "es": """- Alineación y fusión en streaming de una sola pasada sin espera en los siete métodos—unificadas en interfaz, cola, lotes, carpeta vigilada y CLI—junto con mayor calidad en OpenFocus A/B/C y estabilidad de alineación.
+- Entorno nativo puro en C++17 (eliminando Numba/llvmlite de los instaladores) con nuevos núcleos para OpenFocus A, Guided Filter, DCT, Vista previa en vivo, StackMFF-V2 y 11 núcleos ARM64 NEON en Apple Silicon, además de instaladores >16 MB más ligeros.
+- Arranque en frío ~2× más rápido y cierre instantáneo (~60 ms), vistas previas JPEG DCT en una sola apertura, alineación/exposición en escala de grises y exportación PNG más rápidas, ingesta GPU sin copias y menor pico de RAM en Vista previa en vivo 8K.
+- CLI unificada rediseñada (`openfocus` y `python -m core.cli`) sin inicio de sesión, controles deslizantes de fusión con reinicio por pila, panel de registro simplificado y nombres de archivo predeterminados más cortos.
+- Las instalaciones compatibles de OpenFocus 2.1.5–2.1.9 en Windows x64, macOS Apple Silicon y Linux x86-64 (y 2.1.7–2.1.9 en macOS Intel) pueden actualizarse desde la aplicación con una descarga incremental más pequeña.""",
+        "de": """- Einstufiges Streaming-Ausrichten und -Fusionieren ohne Wartezeit für alle sieben Verfahren—einheitlich in GUI, Warteschlange, Stapelverarbeitung, Überwachungsordner und CLI—samt verbesserter OpenFocus-A/B/C-Qualität und stabilerer Ausrichtung.
+- Reine native C++17-Laufzeit (ohne Numba/llvmlite im Installer) mit neuen Kernen für OpenFocus A, Guided Filter, DCT, Live-Vorschau, StackMFF-V2 und 11 Apple-Silicon-NEON-Kernen sowie über 16 MB schlankeren Paketen.
+- Rund 2× schnellerer Kaltstart und sofortiges Beenden (~60 ms), Single-Open-DCT-JPEG-Vorschauen, schnellere Graustufen-Ausrichtung/-Belichtung und PNG-Exporte, Zero-Copy-GPU-Ingest sowie enger begrenzter 8K-Live-Vorschau-RAM.
+- Neu gestaltete einheitliche CLI (`openfocus` / `python -m core.cli`) ohne Anmeldung, Schieberegler für Fusionsparameter mit Reset pro Stapel, aufgeräumte Ausrichtungs-UI und kürzere Standard-Dateinamen.
+- Geeignete OpenFocus-Installationen 2.1.5–2.1.9 unter Windows x64, macOS Apple Silicon und Linux x86-64 (sowie 2.1.7–2.1.9 unter macOS Intel) können sich in der App mit einem kleineren inkrementellen Download aktualisieren.""",
+        "fr": """- Alignement et fusion en streaming sans attente sur les sept méthodes—unifiés entre interface, file de rendu, traitement par lots, dossier surveillé et CLI—avec qualité OpenFocus A/B/C renforcée et alignement plus stable.
+- Exécution 100 % native en C++17 (suppression de Numba/llvmlite des paquets) avec de nouveaux noyaux pour OpenFocus A, Guided Filter, DCT, Aperçu en direct, StackMFF-V2 et 11 noyaux ARM64 NEON Apple Silicon, pour des installeurs allégés de plus de 16 Mo.
+- Démarrage à froid ~2× plus rapide et fermeture quasi instantanée (~60 ms), aperçus JPEG DCT en une ouverture, alignement/exposition en niveaux de gris et export PNG accélérés, transfert GPU sans copie et mémoire mieux bornée en Aperçu 8K.
+- CLI unifiée entièrement refondue (`openfocus` et `python -m core.cli`) sans connexion requise, curseurs de paramètres avec réinitialisation par pile, panneau d’alignement épuré et noms de sortie plus concis.
+- Les installations compatibles d’OpenFocus 2.1.5–2.1.9 sous Windows x64, macOS Apple Silicon et Linux x86-64 (et 2.1.7–2.1.9 sur macOS Intel) peuvent se mettre à jour depuis l’application avec un téléchargement incrémentiel plus léger.""",
+        "ru": """- Однопроходное потоковое выравнивание и слияние без ожидания для всех семи алгоритмов — единообразно в GUI, очереди, пакетной обработке, папке наблюдения и CLI — вместе с улучшением качества OpenFocus A/B/C и точности выравнивания.
+- Чисто нативная среда C++17 (без Numba/llvmlite в установщиках) с новыми ядрами для OpenFocus A, Guided Filter, DCT, живого предпросмотра, StackMFF-V2 и 11 ядрами ARM64 NEON для Apple Silicon, а также облегчением дистрибутивов более чем на 16 МБ.
+- Холодный запуск ускорен ~в 2 раза, выход занимает ~60 мс; добавлено декодирование JPEG-миниатюр за одно открытие, ускорены выравнивание, выравнивание экспозиции, экспорт PNG, загрузка на GPU без копий и снижен пик ОЗУ в 8K-предпросмотре.
+- Полностью переработан единый CLI (`openfocus` и `python -m core.cli`) без входа в аккаунт, добавлены ползунки параметров со сбросом для нового стека, упрощена панель выравнивания и сокращены имена выходных файлов по умолчанию.
+- Совместимые установки OpenFocus 2.1.5–2.1.9 на Windows x64, macOS Apple Silicon и Linux x86-64 (а также 2.1.7–2.1.9 на macOS Intel) можно обновить в приложении с помощью меньшего инкрементального пакета.""",
+        "ko": """- 7가지 모든 융합 방식에 대기 없는 단일 패스 스트리밍 정합·융합을 통합(GUI·렌더 큐·배치·감시 폴더·CLI 공통)하고 OpenFocus A/B/C 화질과 정합 안정성을 한층 높였습니다.
+- 설치 패키지에서 Numba/llvmlite를 제거한 순수 C++17 네이티브 런타임으로 전환하며 OpenFocus A, Guided Filter, DCT, 실시간 미리보기, StackMFF-V2 네이티브 커널 및 Apple Silicon ARM64 NEON 커널 11종을 추가하고 설치 용량을 16 MB 이상 줄였습니다.
+- 콜드 스타트 ~2배 단축과 즉시 종료(~60 ms), 단일 오픈 축소 DCT JPEG 미리보기, 빠른 그레이스케일 정합·노출 보정 및 PNG 내보내기, GPU 제로카피 입력과 8K 실시간 미리보기 메모리 절감을 구현했습니다.
+- 로그인 없이 실행되는 통합 CLI(`openfocus`, `python -m core.cli`)를 전면 개편하고, 슬라이더 파라미터 제어와 스택별 초기화, 간소화된 정합 패널 및 더 짧은 기본 출력 파일명을 도입했습니다.
+- Windows x64, macOS Apple Silicon, Linux x86-64의 지원되는 OpenFocus 2.1.5–2.1.9 설치(macOS Intel은 2.1.7–2.1.9)에서는 앱 안에서 더 작은 증분 패키지로 업데이트할 수 있습니다.""",
+        "pt": """- Alinhamento e fusão em streaming de passagem única sem espera nos sete métodos—unificados em GUI, fila, lote, pasta monitorada e CLI—além de qualidade aprimorada no OpenFocus A/B/C e alinhamento mais estável.
+- Runtime 100% nativo em C++17 (removendo Numba/llvmlite dos instaladores) com novos núcleos para OpenFocus A, Guided Filter, DCT, Prévia ao Vivo, StackMFF-V2 e 11 núcleos ARM64 NEON no Apple Silicon, deixando os instaladores >16 MB menores.
+- Inicialização a frio ~2× mais rápida e encerramento instantâneo (~60 ms), prévias JPEG DCT em abertura única, alinhamento/exposição em tons de cinza e exportação PNG mais rápidos, ingestão GPU sem cópia e menor pico de RAM na Prévia 8K.
+- CLI unificada redesenhada (`openfocus` e `python -m core.cli`) sem necessidade de login, controles deslizantes com redefinição por pilha, painel de registro simplificado e nomes de saída padrão mais curtos.
+- Instalações compatíveis do OpenFocus 2.1.5–2.1.9 no Windows x64, macOS Apple Silicon e Linux x86-64 (e 2.1.7–2.1.9 no macOS Intel) podem atualizar no aplicativo com um download incremental menor.""",
+        "it": """- Allineamento e fusione in streaming a passaggio singolo senza attesa su tutti e sette i metodi—unificati tra GUI, coda di rendering, batch, cartella monitorata e CLI—con qualità OpenFocus A/B/C migliorata e allineamento più stabile.
+- Runtime nativo puro in C++17 (senza Numba/llvmlite nei pacchetti) con nuovi kernel per OpenFocus A, Guided Filter, DCT, Anteprima dal vivo, StackMFF-V2 e 11 kernel ARM64 NEON per Apple Silicon, riducendo gli installer di oltre 16 MB.
+- Avvio a freddo ~2× più veloce e chiusura istantanea (~60 ms), anteprime JPEG DCT a singola apertura, allineamento/esposizione in scala di grigi ed export PNG più rapidi, acquisizione GPU zero-copy e RAM più contenuta nell’Anteprima 8K.
+- CLI unificata ridisegnata (`openfocus` e `python -m core.cli`) senza login, cursori per i parametri con ripristino per stack, pannello di registrazione semplificato e nomi file predefiniti più compatti.
+- Le installazioni compatibili di OpenFocus 2.1.5–2.1.9 su Windows x64, macOS Apple Silicon e Linux x86-64 (e 2.1.7–2.1.9 su macOS Intel) possono aggiornarsi dall’app con un download incrementale più piccolo.""",
+        "nl": """- Enkelvoudige streaming-uitlijning en fusie zonder wachttijd voor alle zeven methoden—uniform over GUI, renderwachtrij, batch, mapbewaking en CLI—met hogere OpenFocus A/B/C-kwaliteit en stabielere uitlijning.
+- Volledig native C++17-runtime (zonder Numba/llvmlite in installers) met nieuwe kernels voor OpenFocus A, Guided Filter, DCT, Live Preview, StackMFF-V2 en 11 Apple Silicon ARM64 NEON-kernels, plus ruim 16 MB kleinere pakketten.
+- ~2× snellere koude start en direct afsluiten (~60 ms), JPEG-DCT-voorvertoningen in één bestandsopening, snellere grijswaardenuitlijning/-belichting en PNG-export, zero-copy GPU-invoer en strakker 8K Live Preview-geheugengebruik.
+- Vernieuwde uniforme CLI (`openfocus` en `python -m core.cli`) zonder inloggen, schuifregelaars met reset per stack, opgeruimd uitlijnpaneel en kortere standaard bestandsnamen.
+- Geschikte installaties van OpenFocus 2.1.5–2.1.9 op Windows x64, macOS Apple Silicon en Linux x86-64 (en 2.1.7–2.1.9 op macOS Intel) kunnen in de app bijwerken met een kleinere incrementele download.""",
+        "pl": """- Jednoprzebiegowe strumieniowe wyrównywanie i fuzja bez czekania dla wszystkich siedmiu metod — spójne w GUI, kolejce, przetwarzaniu wsadowym, folderze obserwowanym i CLI — wraz z wyższą jakością OpenFocus A/B/C i stabilniejszym wyrównaniem.
+- Czysto natywne środowisko C++17 (bez Numba/llvmlite w instalatorach) z nowymi jądrami dla OpenFocus A, Guided Filter, DCT, Podglądu na żywo, StackMFF-V2 i 11 jądrami Apple Silicon ARM64 NEON oraz instalatorami lżejszymi o ponad 16 MB.
+- ~2× szybszy zimny start i natychmiastowe zamykanie (~60 ms), podglądy JPEG DCT przy jednym otwarciu pliku, szybsze wyrównywanie w skali szarości, dopasowanie ekspozycji i eksport PNG, zero-copy GPU oraz niższy szczyt RAM w Podglądzie 8K.
+- Przebudowane ujednolicone CLI (`openfocus` i `python -m core.cli`) bez logowania, suwaki parametrów z resetem dla nowego stosu, uproszczony panel wyrównywania i krótsze domyślne nazwy plików.
+- Zgodne instalacje OpenFocus 2.1.5–2.1.9 w systemach Windows x64, macOS Apple Silicon i Linux x86-64 (oraz 2.1.7–2.1.9 na macOS Intel) mogą aktualizować się z aplikacji za pomocą mniejszej paczki przyrostowej.""",
+    },
+    "2.1.9": {
+        "en": """- Bounded-memory 8K and 300-frame fusion with new native C++17 kernels across Guided Filter, GFG-FGF, DTCWT, and OpenFocus B, plus faster OpenFocus A CPU fusion and parallel JPEG loading.
+- Fixed OpenFocus A dark-background rendering with real smoothing on CPU, GPU, and Live Preview, streamlined OpenFocus A/B/C parameter controls, and added compact parameter tags to default output filenames.
+- Fixed the Live Preview Large-mode resolution cap and image-preparation bottleneck, normalized render progress to total frame count across all fusion methods, and fixed nine desktop and export reliability bugs.
+- Added Command Palette (Ctrl+K) and searchable Advanced Settings, and refined preview and status layout across dialogs.
+- Eligible OpenFocus 2.1.4–2.1.8 installations on Windows x64, macOS Apple silicon, and Linux x86-64 (and 2.1.7–2.1.8 on macOS Intel) can update in the app with a smaller incremental download.""",
+        "zh": """- Guided Filter、GFG-FGF、DTCWT 与 OpenFocus B 全面实现 8K/300 帧有界内存融合并新增原生 C++17 加速内核，同时大幅提升 OpenFocus A CPU 融合与并行 JPEG 加载速度。
+- 修复 OpenFocus A 暗部发灰斑块并在 CPU、GPU 与实时预览中接入真实平滑参数，统一 OpenFocus A/B/C 参数面板，默认导出文件名新增简明参数标签。
+- 修复实时预览“大”尺寸分辨率异常偏小与图像准备缓慢问题，统一全部融合算法左下角进度分母为总张数，并修复九项桌面端与导出稳定性问题。
+- 新增命令面板（Ctrl+K）与可搜索的高级设置，优化多个对话框的预览与状态布局。
+- Windows x64、Apple 芯片 Mac 与 Linux x86-64 上符合条件的 OpenFocus 2.1.4–2.1.8（以及 Intel Mac 上的 2.1.7–2.1.8）均可在应用内下载更小的增量更新包。""",
+        "ja": """- Guided Filter、GFG-FGF、DTCWT、OpenFocus B で 8K・300 枚スタックの有界メモリ処理とネイティブ C++17 カーネルを導入し、OpenFocus A の CPU 融合と並列 JPEG 読み込みも高速化しました。
+- OpenFocus A の暗部アーティファクトを修正して CPU・GPU・ライブプレビューで平滑化を有効化し、OpenFocus A/B/C の設定項目を整理するとともに、既定の出力ファイル名にパラメータタグを追加しました。
+- ライブプレビュー「大」サイズの解像度低下と準備遅延を修正し、すべての融合方式で進捗表示の分母を総枚数に統一したほか、デスクトップと書き出しの 9 件の不具合を修正しました。
+- コマンドパレット（Ctrl+K）と検索可能な詳細設定を追加し、各ダイアログのプレビューとステータス表示を改善しました。
+- 対応する Windows x64、Apple シリコン Mac、Linux x86-64 の OpenFocus 2.1.4–2.1.8（Intel Mac は 2.1.7–2.1.8）では、アプリ内から小さい差分更新を利用できます。""",
+        "es": """- Fusión con memoria acotada para pilas 8K de 300 fotogramas y nuevos núcleos nativos C++17 en Guided Filter, GFG-FGF, DTCWT y OpenFocus B, además de fusión CPU más rápida en OpenFocus A y carga JPEG en paralelo.
+- Corregido el renderizado de fondos oscuros en OpenFocus A con suavizado real en CPU, GPU y Vista previa en vivo, controles simplificados en OpenFocus A/B/C y etiquetas compactas de parámetros en los nombres de salida predeterminados.
+- Corregido el límite de resolución en el modo Grande de Vista previa en vivo y el cuello de botella al preparar imágenes, unificado el denominador de progreso al total de fotogramas en todos los métodos y resueltos nueve fallos de escritorio y exportación.
+- Añadida la paleta de comandos (Ctrl+K) y búsqueda en Ajustes avanzados, con diseño mejorado de vistas previas y estado en los diálogos.
+- Las instalaciones compatibles de OpenFocus 2.1.4–2.1.8 en Windows x64, macOS Apple Silicon y Linux x86-64 (y 2.1.7–2.1.8 en macOS Intel) pueden actualizarse desde la aplicación con una descarga incremental más pequeña.""",
+        "de": """- Begrenzter Speicherverbrauch bei 8K- und 300-Bilder-Stapeln mit neuen nativen C++17-Kernen für Guided Filter, GFG-FGF, DTCWT und OpenFocus B sowie schnellerer OpenFocus-A-CPU-Fusion und parallelem JPEG-Laden.
+- Fehlerhafte dunkle Hintergründe in OpenFocus A behoben und echte Glättung auf CPU, GPU und Live-Vorschau aktiviert, Parameter von OpenFocus A/B/C vereinheitlicht und kompakte Parameter-Tags zu den Standard-Dateinamen hinzugefügt.
+- Auflösungslimit im Modus „Groß“ der Live-Vorschau und Engpass bei der Bildvorbereitung behoben, den Fortschrittsnenner über alle Verfahren auf die Gesamtbildzahl vereinheitlicht und neun Desktop- sowie Exportfehler beseitigt.
+- Befehlspalette (Strg+K) und durchsuchbare Erweiterte Einstellungen hinzugefügt sowie Vorschau- und Statuslayout in Dialogen verfeinert.
+- Geeignete OpenFocus-Installationen 2.1.4–2.1.8 unter Windows x64, macOS Apple Silicon und Linux x86-64 (sowie 2.1.7–2.1.8 unter macOS Intel) können sich in der App mit einem kleineren inkrementellen Download aktualisieren.""",
+        "fr": """- Fusion à mémoire bornée pour les piles 8K de 300 images avec nouveaux noyaux C++17 natifs pour Guided Filter, GFG-FGF, DTCWT et OpenFocus B, ainsi qu’une fusion CPU OpenFocus A et un chargement JPEG parallèle plus rapides.
+- Correction des zones sombres délavées dans OpenFocus A avec lissage réel sur CPU, GPU et Aperçu en direct, contrôles unifiés pour OpenFocus A/B/C et ajout de balises compactes de paramètres dans les noms de fichiers par défaut.
+- Correction du plafond de résolution en mode Grand de l’Aperçu en direct et du ralentissement de préparation d’images, normalisation du dénominateur de progression au nombre total d’images pour toutes les méthodes et correction de neuf bogues bureau et export.
+- Ajout de la palette de commandes (Ctrl+K), de la recherche dans les Paramètres avancés et d’une mise en page affinée des boîtes de dialogue.
+- Les installations compatibles d’OpenFocus 2.1.4–2.1.8 sous Windows x64, macOS Apple Silicon et Linux x86-64 (et 2.1.7–2.1.8 sur macOS Intel) peuvent se mettre à jour depuis l’application avec un téléchargement incrémentiel plus léger.""",
+        "ru": """- Ограниченное потребление памяти на 8K-стеках из 300 кадров и новые нативные ядра C++17 для Guided Filter, GFG-FGF, DTCWT и OpenFocus B, а также ускорение CPU-слияния OpenFocus A и параллельной загрузки JPEG.
+- Исправлены светлые пятна на тёмном фоне в OpenFocus A с реальным сглаживанием на CPU, GPU и в живом предпросмотре, упорядочены параметры OpenFocus A/B/C и добавлены компактные теги параметров в имена выходных файлов по умолчанию.
+- Исправлено заниженное разрешение режима «Большой» в живом предпросмотре и замедление подготовки изображений, знаменатель прогресса приведён к общему числу кадров во всех алгоритмах, а также исправлено девять ошибок интерфейса и экспорта.
+- Добавлены палитра команд (Ctrl+K) и поиск в расширенных настройках, улучшена компоновка предпросмотра и статусов в диалогах.
+- Совместимые установки OpenFocus 2.1.4–2.1.8 на Windows x64, macOS Apple Silicon и Linux x86-64 (а также 2.1.7–2.1.8 на macOS Intel) можно обновить в приложении с помощью меньшего инкрементального пакета.""",
+        "ko": """- Guided Filter, GFG-FGF, DTCWT, OpenFocus B에 8K·300프레임 제한 메모리 융합과 네이티브 C++17 커널을 도입했으며 OpenFocus A CPU 융합과 병렬 JPEG 로딩도 빨라졌습니다.
+- OpenFocus A 어두운 배경 번짐 현상을 수정해 CPU·GPU·실시간 미리보기에 실제 스무딩을 적용하고, OpenFocus A/B/C 파라미터 구성을 정리했으며 기본 출력 파일명에 간결한 파라미터 태그를 추가했습니다.
+- 실시간 미리보기 ‘크게’ 모드의 해상도 저하와 이미지 준비 병목을 해결하고, 모든 융합 방식의 진행률 분모를 전체 프레임 수로 통일했으며 데스크톱 및 내보내기 오류 9건을 수정했습니다.
+- 명령 팔레트(Ctrl+K)와 검색 가능한 고급 설정을 추가하고 대화상자의 미리보기 및 상태 배치를 개선했습니다.
+- Windows x64, macOS Apple Silicon, Linux x86-64의 지원되는 OpenFocus 2.1.4–2.1.8 설치(macOS Intel은 2.1.7–2.1.8)에서는 앱 안에서 더 작은 증분 패키지로 업데이트할 수 있습니다.""",
+        "pt": """- Fusão com memória limitada para pilhas 8K de 300 quadros com novos núcleos nativos C++17 em Guided Filter, GFG-FGF, DTCWT e OpenFocus B, além de fusão CPU mais rápida no OpenFocus A e carregamento JPEG paralelo.
+- Corrigidos artefatos em fundos escuros no OpenFocus A com suavização real em CPU, GPU e Prévia ao Vivo, controles simplificados em OpenFocus A/B/C e rótulos compactos de parâmetros nos nomes de arquivo padrão.
+- Corrigido o limite de resolução no modo Grande da Prévia ao Vivo e o gargalo na preparação de imagens, padronizado o denominador de progresso para o total de quadros em todos os métodos e corrigidos nove erros de desktop e exportação.
+- Adicionadas a Paleta de Comandos (Ctrl+K) e busca nas Configurações Avançadas, com melhorias de prévia e status nos diálogos.
+- Instalações compatíveis do OpenFocus 2.1.4–2.1.8 no Windows x64, macOS Apple Silicon e Linux x86-64 (e 2.1.7–2.1.8 no macOS Intel) podem atualizar no aplicativo com um download incremental menor.""",
+        "it": """- Fusione a memoria limitata per stack 8K da 300 fotogrammi con nuovi kernel nativi C++17 per Guided Filter, GFG-FGF, DTCWT e OpenFocus B, oltre a fusione CPU più rapida per OpenFocus A e caricamento JPEG parallelo.
+- Risolte le macchie sugli sfondi scuri in OpenFocus A con levigatura reale su CPU, GPU e Anteprima dal vivo, semplificati i controlli di OpenFocus A/B/C e aggiunti tag compatti dei parametri nei nomi file predefiniti.
+- Risolti il limite di risoluzione in modalità Grande dell’Anteprima dal vivo e il collo di bottiglia nella preparazione immagini, uniformato il denominatore di avanzamento al numero totale di fotogrammi per tutti i metodi e corretti nove bug desktop ed export.
+- Aggiunta la tavolozza comandi (Ctrl+K) e la ricerca nelle Impostazioni avanzate, con anteprime e stati più chiari nei dialoghi.
+- Le installazioni compatibili di OpenFocus 2.1.4–2.1.8 su Windows x64, macOS Apple Silicon e Linux x86-64 (e 2.1.7–2.1.8 su macOS Intel) possono aggiornarsi dall’app con un download incrementale più piccolo.""",
+        "nl": """- Begrensd geheugengebruik voor 8K- en 300-beelds stacks met nieuwe native C++17-kernels voor Guided Filter, GFG-FGF, DTCWT en OpenFocus B, plus snellere OpenFocus A CPU-fusie en parallel JPEG-laden.
+- Melkachtige donkere achtergronden in OpenFocus A verholpen met echte verzachting op CPU, GPU en Live Preview, OpenFocus A/B/C-parameters vereenvoudigd en compacte parametertags toegevoegd aan standaard bestandsnamen.
+- De resolutiebeperking in de modus Groot van Live Preview en vertraging bij beeldvoorbereiding opgelost, de voortgangsnoemer over alle methoden gelijkgesteld aan het totaal aantal frames en negen desktop- en exportbugs verholpen.
+- Opdrachtenpalet (Ctrl+K) en doorzoekbare Geavanceerde instellingen toegevoegd, met verbeterde voorbeelden en statusweergave in dialoogvensters.
+- Geschikte installaties van OpenFocus 2.1.4–2.1.8 op Windows x64, macOS Apple Silicon en Linux x86-64 (en 2.1.7–2.1.8 op macOS Intel) kunnen in de app bijwerken met een kleinere incrementele download.""",
+        "pl": """- Fuzja z ograniczonym zużyciem pamięci dla stosów 8K po 300 klatek oraz nowe natywne jądra C++17 dla Guided Filter, GFG-FGF, DTCWT i OpenFocus B, a także szybsza fuzja CPU OpenFocus A i równoległe wczytywanie JPEG.
+- Naprawiono rozjaśnione plamy na ciemnym tle w OpenFocus A z rzeczywistym wygładzaniem na CPU, GPU i w Podglądzie na żywo, uproszczono parametry OpenFocus A/B/C oraz dodano zwięzłe znaczniki parametrów do domyślnych nazw plików.
+- Naprawiono zaniżoną rozdzielczość trybu Duży w Podglądzie na żywo oraz spowolnienie przygotowania obrazów, ujednolicono mianownik postępu do całkowitej liczby klatek we wszystkich metodach i usunięto dziewięć błędów interfejsu oraz eksportu.
+- Dodano paletę poleceń (Ctrl+K) i wyszukiwanie w Ustawieniach zaawansowanych oraz dopracowano układ podglądu i statusu w oknach dialogowych.
+- Zgodne instalacje OpenFocus 2.1.4–2.1.8 w systemach Windows x64, macOS Apple Silicon i Linux x86-64 (oraz 2.1.7–2.1.8 na macOS Intel) mogą aktualizować się z aplikacji za pomocą mniejszej paczki przyrostowej.""",
+    },
+    "2.1.8": {
+        "en": """- OpenFocus alignment is now the desktop default with refined accuracy and streaming memory efficiency, keeping ECC and archived Homography options available.
+- Major speed and memory reductions across OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT, and StackMFF V4 on 8K and multi-hundred-frame stacks, plus native ARM64 NEON SIMD on Apple silicon and Linux aarch64.
+- Live Preview now supports all classical methods, progressive render previews update on the canvas while fusing, and Sensor Cleanup moves to Render Settings with single-frame post-fusion denoising.
+- Faster RAW previews and broader camera support, cancellable streaming large-image exports, bounded output history RAM, and fewer false memory rejections on 16 GB+ machines.
+- Eligible OpenFocus 2.1.7 installations on Windows x64, macOS (Apple silicon and Intel), and Linux x86-64 can update in the app with a smaller download.""",
+        "zh": """- OpenFocus 配准成为新的桌面端默认配准方式，精修精度更高、流式内存占用更低，同时继续保留 ECC 及归档的单应性配准选项。
+- OpenFocus A/B/C、Guided Filter、GFG-FGF、DCT、DTCWT 与 StackMFF V4 在 8K 与数百帧大栈上全面提速并大幅降低峰值内存，并在 Apple 芯片 Mac 与 Linux ARM64 上新增原生 NEON SIMD 加速。
+- 实时预览现已覆盖全部经典算法，融合过程支持主画布渐进式实时预览；传感器清理移至渲染设置，传感器降噪改为对融合结果单帧去噪。
+- 全面升级 RAW 预览提取与相机格式支持，修复大尺寸结果导出卡死问题并支持随时取消，限制输出历史内存占用，减少 16 GB 以上机型的内存误拒。
+- Windows x64、macOS（Apple 芯片与 Intel）及 Linux x86-64 上符合条件的 OpenFocus 2.1.7 均可在应用内下载体积更小的增量更新包。""",
+        "ja": """- OpenFocus 位置合わせがデスクトップ版の新しいデフォルトとなり、精度と省メモリ性が向上しました。ECC やアーカイブ済みのホモグラフィ方式も引き続き利用できます。
+- OpenFocus A/B/C、Guided Filter、GFG-FGF、DCT、DTCWT、StackMFF V4 の 8K・数百枚スタック処理が大幅に高速化・省メモリ化され、Apple シリコンおよび Linux ARM64 向けのネイティブ NEON SIMD にも対応しました。
+- ライブプレビューがすべての従来方式に対応し、融合中の段階的なプレビュー表示を追加しました。センサークリーニングはレンダリング設定へ移動し、融合後の単一フレームに対してノイズ除去を行います。
+- RAW プレビュー抽出と対応カメラを拡充し、大容量画像書き出しのフリーズ解消とキャンセル対応、出力履歴メモリの制限、16 GB 以上環境でのメモリ誤判定を改善しました。
+- 対応する Windows x64、macOS（Apple シリコンおよび Intel）、Linux x86-64 の OpenFocus 2.1.7 では、アプリ内から容量の小さい差分更新を利用できます。""",
+        "es": """- La alineación OpenFocus pasa a ser la opción predeterminada de escritorio con mayor precisión y uso de memoria en streaming, manteniendo disponibles ECC y las opciones archivadas de homografía.
+- Grandes mejoras de velocidad y consumo de memoria en OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT y StackMFF V4 para pilas 8K y de cientos de fotogramas, además de SIMD NEON nativo en Apple Silicon y Linux ARM64.
+- La vista previa en vivo ahora admite todos los métodos clásicos, el lienzo muestra avances progresivos durante la fusión y la limpieza del sensor pasa a los ajustes de renderizado con reducción de ruido posterior en un solo fotograma.
+- Vistas previas RAW más rápidas y mayor compatibilidad de cámaras, exportación en streaming cancelable para imágenes grandes, historial de resultados con límite de RAM y menos rechazos falsos de memoria en equipos de 16 GB o más.
+- Las instalaciones compatibles de OpenFocus 2.1.7 en Windows x64, macOS (Apple Silicon e Intel) y Linux x86-64 pueden actualizarse desde la aplicación con una descarga más pequeña.""",
+        "de": """- Die OpenFocus-Ausrichtung ist jetzt die neue Desktop-Standardeinstellung mit verbesserter Genauigkeit und sparsamem Streaming-Speicher; ECC und archivierte Homografie-Optionen bleiben verfügbar.
+- Deutlich höhere Geschwindigkeit und geringerer Spitzen-RAM bei OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT und StackMFF V4 auf 8K- und großen Bildstapeln sowie natives ARM64-NEON-SIMD auf Apple Silicon und Linux ARM64.
+- Die Live-Vorschau unterstützt jetzt alle klassischen Verfahren, während der Fusion erscheinen progressive Vorschauen direkt auf der Arbeitsfläche, und die Sensorreinigung wandert in die Rendereinstellungen mit Entrauschung des fertigen Bildes.
+- Schnellere RAW-Vorschauen und breitere Kameraunterstützung, abbrechbare Streaming-Exporte für große Dateien, begrenzter RAM für den Ausgabeverlauf und weniger unnötige Speicherablehnungen auf Systemen ab 16 GB RAM.
+- Geeignete OpenFocus-2.1.7-Installationen unter Windows x64, macOS (Apple Silicon und Intel) sowie Linux x86-64 können sich in der App mit einem kleineren Download aktualisieren.""",
+        "fr": """- L’alignement OpenFocus devient le mode par défaut sur ordinateur avec une précision affinée et une empreinte mémoire réduite en flux continu, tout en conservant ECC et les options d’homographie archivées.
+- Gains majeurs de vitesse et de mémoire vive pour OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT et StackMFF V4 sur les piles 8K et de plusieurs centaines d’images, avec accélération native ARM64 NEON sur Apple Silicon et Linux ARM64.
+- L’aperçu en direct prend désormais en charge toutes les méthodes classiques, un aperçu progressif s’affiche pendant la fusion et le nettoyage du capteur rejoint les réglages de rendu avec débruitage sur l’image finale.
+- Aperçus RAW plus rapides et prise en charge élargie des boîtiers, exports en flux annulables pour les très grandes images, historique de sortie borné en RAM et moins de refus mémoire injustifiés dès 16 Go de RAM.
+- Les installations compatibles d’OpenFocus 2.1.7 sous Windows x64, macOS (Apple Silicon et Intel) et Linux x86-64 peuvent se mettre à jour depuis l’application avec un téléchargement plus léger.""",
+        "ru": """- Выравнивание OpenFocus стало методом по умолчанию в настольном приложении с повышенной точностью и потоковым расходом памяти; ECC и архивные методы гомографии остаются доступны.
+- Значительно ускорены и оптимизированы по памяти OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT и StackMFF V4 на стеках 8K и в сотни кадров, а для Apple Silicon и Linux ARM64 добавлено нативное ускорение NEON SIMD.
+- Живой предпросмотр теперь поддерживает все классические алгоритмы, во время слияния отображается прогрессивный предпросмотр на холсте, а очистка матрицы перенесена в настройки рендеринга с шумоподавлением готового кадра.
+- Ускорен просмотр RAW и расширена поддержка камер, экспорт больших изображений стал потоковым и отменяемым, ограничена память истории результатов и сокращены ложные отказы по памяти на системах от 16 ГБ ОЗУ.
+- Совместимые установки OpenFocus 2.1.7 на Windows x64, macOS (Apple Silicon и Intel) и Linux x86-64 можно обновить из приложения с меньшим объёмом загрузки.""",
+        "ko": """- OpenFocus 정합이 향상된 정밀도와 스트리밍 메모리 효율을 갖춘 새 데스크톱 기본값이 되었으며, ECC 및 보관된 호모그래피 옵션도 계속 사용할 수 있습니다.
+- 8K 및 수백 프레임 대용량 스택에서 OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT, StackMFF V4의 속도와 최대 메모리 사용량을 크게 개선했고, Apple Silicon 및 Linux ARM64용 네이티브 NEON SIMD를 추가했습니다.
+- 실시간 미리보기가 모든 클래식 방식을 지원하며 융합 중 점진적 미리보기를 캔버스에 표시합니다. 센서 정리는 렌더링 설정으로 이동해 융합 결과 단일 프레임에 노이즈 제거를 적용합니다.
+- 더 빠른 RAW 미리보기와 확장된 카메라 지원, 중단 가능한 대용량 스트리밍 내보내기, 출력 기록 메모리 상한 적용 및 16 GB 이상 환경의 메모리 오탐 감소를 제공합니다.
+- Windows x64, macOS(Apple Silicon 및 Intel), Linux x86-64의 지원되는 OpenFocus 2.1.7 설치에서는 앱 안에서 더 작은 파일을 내려받아 업데이트할 수 있습니다.""",
+        "pt": """- O alinhamento OpenFocus agora é o padrão no desktop, com precisão refinada e uso eficiente de memória em streaming, mantendo ECC e as opções arquivadas de homografia disponíveis.
+- Grandes ganhos de velocidade e redução no pico de RAM em OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT e StackMFF V4 em pilhas 8K e com centenas de quadros, além de SIMD NEON nativo no Apple Silicon e Linux ARM64.
+- A Prévia ao Vivo agora suporta todos os métodos clássicos, prévias progressivas aparecem na tela durante a fusão e a Limpeza de Sensor passou para os Ajustes de Renderização com redução de ruído no quadro final.
+- Prévias RAW mais rápidas e suporte ampliado a câmeras, exportação em streaming cancelável para imagens grandes, limite de RAM no histórico de saídas e menos recusas indevidas de memória em máquinas com 16 GB ou mais.
+- As instalações compatíveis do OpenFocus 2.1.7 no Windows x64, macOS (Apple Silicon e Intel) e Linux x86-64 podem ser atualizadas pelo aplicativo com um download menor.""",
+        "it": """- L’allineamento OpenFocus è ora l’impostazione predefinita su desktop con precisione migliorata e gestione della memoria in streaming, mantenendo disponibili ECC e le opzioni di omografia archiviate.
+- Notevoli miglioramenti di velocità e picco di RAM per OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT e StackMFF V4 su stack 8K e da centinaia di fotogrammi, oltre a SIMD NEON nativo su Apple Silicon e Linux ARM64.
+- L’anteprima dal vivo supporta ora tutti i metodi classici, la tela mostra anteprime progressive durante la fusione e la Pulizia sensore si sposta nelle Impostazioni di rendering con denoising sul fotogramma finale.
+- Anteprime RAW più rapide e maggiore compatibilità fotocamere, esportazioni in streaming annullabili per immagini grandi, cronologia risultati con limite di RAM e meno rifiuti di memoria su sistemi da 16 GB o più.
+- Le installazioni compatibili di OpenFocus 2.1.7 su Windows x64, macOS (Apple Silicon e Intel) e Linux x86-64 possono aggiornarsi dall’app con un download più piccolo.""",
+        "nl": """- OpenFocus-uitlijning is nu de nieuwe desktopstandaard met verfijnde nauwkeurigheid en zuinig streaming-geheugengebruik; ECC en gearchiveerde homografie-opties blijven beschikbaar.
+- Grote snelheidswinst en lager piekgeheugen bij OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT en StackMFF V4 op 8K- en grote stacks, plus native ARM64 NEON SIMD op Apple Silicon en Linux ARM64.
+- Live Preview ondersteunt nu alle klassieke methoden, tijdens het fuseren verschijnen progressieve voorbeelden op het canvas en Sensorreiniging verhuist naar Renderinstellingen met ruisonderdrukking op het eindbeeld.
+- Snellere RAW-voorbeelden en bredere camera-ondersteuning, annuleerbare streaming-exports voor grote bestanden, begrensd geheugen voor uitvoergeschiedenis en minder onterechte geheugenweigeringen vanaf 16 GB RAM.
+- Geschikte installaties van OpenFocus 2.1.7 op Windows x64, macOS (Apple Silicon en Intel) en Linux x86-64 kunnen vanuit de app bijwerken met een kleinere download.""",
+        "pl": """- Wyrównywanie OpenFocus jest teraz nowym ustawieniem domyślnym w wersji desktopowej z wyższą precyzją i strumieniowym zarządzaniem pamięcią, przy zachowaniu ECC oraz archiwalnych opcji homografii.
+- Duże przyspieszenie i niższe szczytowe zużycie RAM w OpenFocus A/B/C, Guided Filter, GFG-FGF, DCT, DTCWT i StackMFF V4 na stosach 8K i kilkusetklatkowych oraz natywne ARM64 NEON SIMD na Apple Silicon i Linux ARM64.
+- Podgląd na żywo obsługuje teraz wszystkie metody klasyczne, podczas fuzji wyświetlany jest progresywny podgląd na płótnie, a Czyszczenie matrycy przeniesiono do Ustawień renderowania z odszumianiem gotowej klatki.
+- Szybsze podglądy RAW i szersza obsługa aparatów, strumieniowy eksport dużych obrazów z możliwością anulowania, ograniczenie RAM dla historii wyników oraz mniej fałszywych odmów pamięci na komputerach z 16 GB RAM i więcej.
+- Zgodne instalacje OpenFocus 2.1.7 w systemach Windows x64, macOS (Apple Silicon i Intel) oraz Linux x86-64 można zaktualizować z aplikacji, pobierając mniejszy pakiet.""",
+    },
+    "2.1.7": {
+        "en": """- Method Compare opens with a large preview you can resize by dragging the splitter; the settings stay in their own scrolling area. Zooming out on the main canvas now keeps your panned position.
+- Rendering and registration are faster. Precision is bit-exact by default; pass `--precision fast` to enable approximate computing.
+- Native macOS Intel (x86-64) builds are available for the first time as full downloads.
+- Eligible OpenFocus 2.1.6 installations on Windows x64, macOS with Apple silicon, and Linux x86-64 can update in the app with a smaller download. Intel Macs use the full package in this release.""",
+        "zh": """- 方法对比默认显示大面积预览，可拖动分隔条调整设置区高度；设置区独立滚动。主画布缩小后不再弹回中心，保留平移位置。
+- 渲染与配准速度更快。默认采用 bit-exact 精度；使用 `--precision fast` 可显式启用近似计算。
+- macOS Intel（x86-64）首次提供完整安装包与便携包下载。
+- Windows x64、Apple 芯片 Mac 和 Linux x86-64 上符合条件的 OpenFocus 2.1.6 可在应用内下载体积更小的增量包。Intel Mac 本次使用完整包更新。""",
+        "ja": """- 方法比較は大きいプレビューで開き、区切りバーをドラッグして高さを調整できます。設定は独立してスクロールします。メインキャンバスを縮小しても、移動した位置が中心に戻らなくなります。
+- レンダリングと位置合わせが高速化しました。精度はデフォルトで bit-exact です。近似計算を使う場合は `--precision fast` を明示してください。
+- macOS Intel（x86-64）版が初めて完全パッケージとして提供されます。
+- 対応する Windows x64、Apple シリコン搭載 Mac、Linux x86-64 の OpenFocus 2.1.6 では、アプリ内から容量の小さい差分更新を利用できます。Intel Mac では完全パッケージで更新します。""",
+        "es": """- La comparación de métodos se abre con una vista previa grande que puedes redimensionar arrastrando el divisor; los ajustes se desplazan en su propia área. Al reducir el zoom en el lienzo principal, la posición desplazada se conserva.
+- La renderización y el registro son más rápidos. La precisión es bit-exact por defecto; pasa `--precision fast` para activar los cálculos aproximados.
+- Las compilaciones nativas para macOS Intel (x86-64) están disponibles por primera vez como paquetes completos.
+- Las instalaciones compatibles de OpenFocus 2.1.6 en Windows x64, macOS con Apple Silicon y Linux x86-64 pueden actualizarse desde la aplicación con una descarga más pequeña. En esta versión, los Mac Intel usan el paquete completo.""",
+        "de": """- Der Methodenvergleich öffnet mit einer großen Vorschau, deren Höhe sich per Trennleiste anpassen lässt; die Einstellungen scrollen in ihrem eigenen Bereich. Beim Herauszoomen bleibt die verschobene Ansicht auf der Hauptfläche erhalten.
+- Rendern und Ausrichtung sind schneller. Die Standardpräzision ist bit-exact; mit `--precision fast` aktivierst du explizit die angenäherten Berechnungen.
+- Native macOS-Intel-Builds (x86-64) sind erstmals als vollständige Downloads verfügbar.
+- Geeignete OpenFocus-2.1.6-Installationen unter Windows x64, macOS mit Apple-Chip und Linux x86-64 können sich in der App mit einem kleineren Download aktualisieren. Intel-Macs verwenden in dieser Version das vollständige Paket.""",
+        "fr": """- La comparaison des méthodes s’ouvre sur un grand aperçu redimensionnable en faisant glisser le séparateur ; les réglages défilent dans leur propre zone. En zoomant arrière sur le canevas principal, la position déplacée est conservée.
+- Le rendu et l’alignement sont plus rapides. La précision par défaut est bit-exact ; passe `--precision fast` pour activer explicitement les calculs approximatifs.
+- Les builds natifs macOS Intel (x86-64) sont disponibles pour la première fois en téléchargements complets.
+- Les installations compatibles d’OpenFocus 2.1.6 sous Windows x64, macOS avec puce Apple et Linux x86-64 peuvent se mettre à jour depuis l’application avec un téléchargement plus léger. Cette version utilise le paquet complet sur Mac Intel.""",
+        "ru": """- Сравнение методов открывается с большой областью предпросмотра, высоту которой можно менять перетаскиванием разделителя; настройки прокручиваются в своей области. При уменьшении масштаба на главном холсте смещённое положение сохраняется.
+- Рендеринг и выравнивание стали быстрее. Точность по умолчанию — bit-exact; передайте `--precision fast`, чтобы явно включить приближённые вычисления.
+- Нативные сборки для macOS Intel (x86-64) впервые доступны в виде полных пакетов.
+- Совместимые установки OpenFocus 2.1.6 на Windows x64, macOS с чипом Apple и Linux x86-64 можно обновить из приложения с меньшим объёмом загрузки. В этой версии Mac Intel обновляются полным пакетом.""",
+        "ko": """- 방법 비교는 큰 미리보기로 열리며 구분선을 끌어 높이를 조절할 수 있습니다. 설정은 별도 영역에서 스크롤됩니다. 메인 캔버스에서 축소해도 이동한 위치가 유지됩니다.
+- 렌더링과 정합 속도가 빨라졌습니다. 기본 정밀도는 bit-exact이며, 근사 계산을 쓰려면 `--precision fast`를 명시하세요.
+- macOS Intel(x86-64)용 네이티브 빌드가 완전 패키지로 처음 제공됩니다.
+- Windows x64, Apple Silicon Mac, Linux x86-64의 지원되는 OpenFocus 2.1.6 설치에서는 앱 안에서 더 작은 파일을 내려받아 업데이트할 수 있습니다. 이번 버전에서 Intel Mac은 전체 패키지를 사용합니다.""",
+        "pt": """- A comparação de métodos abre com uma prévia grande que você pode redimensionar arrastando o divisor; os ajustes rolam em sua própria área. Ao reduzir o zoom na tela principal, a posição deslocada é mantida.
+- A renderização e o alinhamento estão mais rápidos. A precisão padrão é bit-exact; passe `--precision fast` para ativar explicitamente os cálculos aproximados.
+- Compilações nativas para macOS Intel (x86-64) estão disponíveis pela primeira vez como downloads completos.
+- As instalações compatíveis do OpenFocus 2.1.6 no Windows x64, macOS com Apple Silicon e Linux x86-64 podem ser atualizadas pelo aplicativo com um download menor. Nesta versão, Macs Intel usam o pacote completo.""",
+        "it": """- Il confronto tra metodi si apre con un'anteprima grande ridimensionabile trascinando il divisore; le impostazioni scorrono nella propria area. Riducendo lo zoom sulla tela principale, la posizione spostata viene mantenuta.
+- Rendering e allineamento sono più veloci. La precisione predefinita è bit-exact; passa `--precision fast` per attivare esplicitamente i calcoli approssimativi.
+- Le build native per macOS Intel (x86-64) sono disponibili per la prima volta come download completi.
+- Le installazioni compatibili di OpenFocus 2.1.6 su Windows x64, macOS con chip Apple e Linux x86-64 possono aggiornarsi dall’app con un download più piccolo. In questa versione i Mac Intel usano il pacchetto completo.""",
+        "nl": """- Methodevergelijking opent met een grote preview die je kunt aanpassen door de scheidingsbalk te slepen; instellingen scrollen in hun eigen gebied. Bij uitzoomen op het hoofdcanvas blijft de verschoven positie behouden.
+- Renderen en uitlijnen zijn sneller. De standaardprecisie is bit-exact; geef `--precision fast` op om de benaderende berekeningen expliciet in te schakelen.
+- Native macOS Intel-builds (x86-64) zijn voor het eerst beschikbaar als volledige downloads.
+- Geschikte installaties van OpenFocus 2.1.6 op Windows x64, macOS met Apple silicon en Linux x86-64 kunnen vanuit de app bijwerken met een kleinere download. Intel-Macs gebruiken in deze versie het volledige pakket.""",
+        "pl": """- Porównanie metod otwiera się z dużym podglądem, którego wysokość można regulować, przeciągając rozdzielacz; ustawienia przewijają się we własnym obszarze. Przy oddalaniu na głównym płótnie zachowana zostaje przesunięta pozycja.
+- Renderowanie i wyrównywanie są szybsze. Domyślna precyzja to bit-exact; przekaż `--precision fast`, aby jawnie włączyć obliczenia przybliżone.
+- Natywne kompilacje macOS Intel (x86-64) są po raz pierwszy dostępne jako pełne pakiety do pobrania.
+- Zgodne instalacje OpenFocus 2.1.6 w systemach Windows x64, macOS z układem Apple i Linux x86-64 można zaktualizować z aplikacji, pobierając mniejszy pakiet. W tej wersji komputery Mac Intel korzystają z pełnego pakietu.""",
+    },
     "2.1.6": {
         "en": """- Drag the source or result image to pan. Hold still to open the magnifier. On supported touchpads, scroll with two fingers to pan the main canvases, Wipe, and Method Compare. Hold Ctrl while scrolling to zoom.
 - The downsampling preview shows the resized image inside the original frame. Confirmation dialogs use a consistent button order and highlight the affirmative action.

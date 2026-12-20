@@ -7,9 +7,12 @@ from typing import Callable, Optional, Sequence
 import cv2
 import numpy as np
 
-from constants import TILE_BLOCK_SIZE, TILE_OVERLAP
+from constants import TILE_BLOCK_SIZE, TILE_OVERLAP, RESOURCE_PREFERENCE_DEFAULT
 from core.algorithms import get_fusion, resolve_fusion_parameters, resolve_runner
 from core.frame_storage import create_frame, scratch_directory, store_frame
+from utils.logging_setup import get_logger
+
+logger = get_logger(__name__)
 
 _U8_NORM_LUT = np.arange(256, dtype=np.float32) / np.float32(255.0)
 _NEURAL_WHOLE_FRAME_PIXELS = 80 * 1024 * 1024
@@ -62,7 +65,7 @@ def _tick(progress: Optional[Callable], i: int, n: int,
         try:
             progress(i, n)
         except Exception:
-            pass
+            logger.debug("Depth-map progress callback failed", exc_info=True)
 
 
 def _worker_count(thread_count, count):
@@ -148,7 +151,7 @@ def _ordered_frame_map(count, max_workers, worker_fn, consume_fn, progress, shou
 
 
 def _measure_dct(images, progress, should_cancel, kernel_size=7, block_size=8, thread_count=None):
-    from scipy.ndimage import median_filter
+    from utils.ndimage import median_filter_nearest
     from fusion_methods import dct as dct_mod
 
     if kernel_size % 2 == 0:
@@ -196,8 +199,7 @@ def _measure_dct(images, progress, should_cancel, kernel_size=7, block_size=8, t
             best[mask] = idx
 
     _ordered_frame_map(n, max_workers, worker_fn, consume_fn, progress, should_cancel)
-    best = median_filter(median_filter(best, size=kernel_size, mode="nearest"),
-                         size=kernel_size, mode="nearest")
+    best = median_filter_nearest(median_filter_nearest(best, kernel_size), kernel_size)
     out = create_frame((h, w), np.int32)
     col_idx = np.arange(w, dtype=np.intp) // block_size
     for y0 in range(0, h, 128):
@@ -340,7 +342,7 @@ def _plan_stackmffv2_depth(images, model_path, use_gpu, thread_count, resource_p
 
 
 def _measure_stackmffv2(images, progress, should_cancel, model_path=None, use_gpu=True,
-                        execution_plan=None, thread_count=None, resource_preference='balanced'):
+                        execution_plan=None, thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT):
     """Sampled focal layer from the V2 network."""
     from fusion_methods.stackmff_v2 import DEFAULT_WEIGHTS, depth_positions
     from utils.weights import weights_path
@@ -414,7 +416,7 @@ def _measure_stackmffv3(images, progress, should_cancel, model_path=None, use_gp
 def compute_focus_index(images: Sequence[np.ndarray], method: str, parameters=None, *,
                         model_path=None, use_gpu=True, progress_callback=None,
                         should_cancel=None, thread_count=None,
-                        resource_preference='balanced', **legacy_parameters):
+                        resource_preference=RESOURCE_PREFERENCE_DEFAULT, **legacy_parameters):
     """Return normalized focus positions using the descriptor's depth runner."""
     from contextlib import nullcontext
     from core.registration import RegistrationCancelled
@@ -474,14 +476,15 @@ def compute_focus_index(images: Sequence[np.ndarray], method: str, parameters=No
             _tick(None, 0, n, should_cancel)
             if not spec.depth.streaming_sources and not spec.neural:
                 if any(image.dtype == np.uint16 for image in images):
-                    normalized = []
-                    for image in images:
+                    images = list(images)
+                    for idx in range(len(images)):
                         _tick(None, 0, n, should_cancel)
+                        image = images[idx]
                         converted = normalize_fuse_input([image])[0][0]
                         if converted.dtype != np.float32:
                             converted = converted.astype(np.float32)
-                        normalized.append(image if converted is image else store_frame(converted))
-                    images = normalized
+                        images[idx] = image if converted is image else store_frame(converted)
+                        del image, converted
             runtime = {'progress_callback': progress_callback, 'should_cancel': should_cancel,
                        'thread_count': runner_threads, 'use_gpu': use_gpu,
                        'model_path': model_path, 'execution_plan': plan}
@@ -502,8 +505,8 @@ def smooth_index_map(index01: np.ndarray, strength: int = 0) -> np.ndarray:
     if strength <= 0:
         return m
     k = min(2 * int(strength) + 1, 15)
-    from scipy.ndimage import median_filter
-    m = median_filter(m, size=k, mode="nearest")
+    from utils.ndimage import median_filter_nearest
+    m = median_filter_nearest(m, k)
     if strength >= 3:
         m = cv2.bilateralFilter(m, 9, 0.15, 9)
     return np.clip(m, 0.0, 1.0)

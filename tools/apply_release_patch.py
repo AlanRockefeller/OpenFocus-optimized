@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,10 +24,10 @@ def _running():
     try:
         result = subprocess.run(["pgrep", "-ix", "OpenFocus"], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, timeout=15, check=False)
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         proc = Path("/proc")
         if not proc.is_dir():
-            raise ValueError("Could not check whether OpenFocus is running")
+            raise ValueError("Could not check whether OpenFocus is running") from exc
         for entry in proc.iterdir():
             if not entry.name.isdigit():
                 continue

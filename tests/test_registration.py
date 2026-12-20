@@ -315,6 +315,24 @@ def test_shift_limit_and_alignment_reports(tmp_path, monkeypatch):
         assert rep[-1]['status'] == 'failed' and rep[-1]['frame_index'] == 1 and 'transform' not in rep[-1] and not dest.exists()
 
 
+def test_create_sift_caps_features_and_honors_monkeypatch(monkeypatch):
+    real_create = registration._ORIGINAL_SIFT_CREATE
+
+    def spy_create(**kwargs):
+        spy_create.kwargs = kwargs
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(cv2, 'SIFT_create', spy_create)
+    monkeypatch.setattr(registration, '_ORIGINAL_SIFT_CREATE', spy_create)
+    sift = registration._create_sift()
+    assert spy_create.kwargs == {'nfeatures': 4000} and hasattr(sift, 'detectAndCompute')
+
+    sentinel = object()
+    monkeypatch.setattr(cv2, 'SIFT_create', lambda: sentinel)
+    monkeypatch.setattr(registration, '_ORIGINAL_SIFT_CREATE', real_create)
+    assert registration._create_sift() is sentinel
+
+
 def test_homography_flann_fallback_and_cancel_variants(monkeypatch):
     frames, _ = _shifted_stack(dx=4, dy=2, size=(120, 160))
     n_des = 20_001
@@ -598,6 +616,8 @@ def test_scheduler_cancellation_lease_budget_and_failure_isolation(monkeypatch, 
 @pytest.mark.parametrize('method', ['homography', 'ecc', 'openfocus'])
 def test_cancel_after_final_native_warp_and_failure_never_publish(method, monkeypatch, tmp_path):
     cancelled = Event()
+    from core import _lanczos_warp
+    monkeypatch.setattr(_lanczos_warp, 'warp', lambda *a, **k: None)
     target, fn = (oa, 'apply_alignment') if method == 'openfocus' else (cv2, 'warpPerspective')
     orig = getattr(target, fn)
     frames, _ = _shifted_stack(size=(96, 128), n=2)
@@ -628,6 +648,8 @@ def test_cancel_after_final_native_warp_and_failure_never_publish(method, monkey
 
 
 def test_direct_registration_holds_lease_until_native_work_finishes(monkeypatch):
+    from core import _lanczos_warp
+    monkeypatch.setattr(_lanczos_warp, 'warp', lambda *a, **k: None)
     frames, _ = _shifted_stack(size=(96, 128), n=2)
     entered, release, cancelled, s_started, s_acquired = Event(), Event(), Event(), Event(), Event()
     original, results, errors, lock, first_call = cv2.warpPerspective, [], [], Lock(), [True]
@@ -671,10 +693,12 @@ def _run_catch(fn, errors):
 
 
 def test_memory_admission_guards(tmp_path, monkeypatch):
-    from core import image_loader
+    from core import image_loader, source_frames
 
-    snap = resource_policy.probe_resources()
-    monkeypatch.setattr(resource_policy, 'probe_resources', lambda *a, **k: replace(snap, available_ram=1, total_ram=16 * 1024**3))
+    monkeypatch.setattr(source_frames, "SOURCE_CACHE", source_frames.FrameCache())
+    snapshot = replace(resource_policy.probe_resources(), available_ram=1, total_ram=16 * 1024**3)
+    monkeypatch.setattr(resource_policy, 'probe_resources', lambda *a, **k: snapshot)
+    monkeypatch.setattr(resource_policy, 'probe_memory', lambda *a, **k: snapshot)
     with pytest.raises(resource_policy.ResourceLimitError):
         ImageRegistration('ecc').process(_shifted_stack(size=(96, 128), n=4)[0], thread_count=4)
 
@@ -686,8 +710,7 @@ def test_memory_admission_guards(tmp_path, monkeypatch):
     assert not decoded
 
     img = np.zeros((32, 1024, 3), dtype=np.uint16)[..., ::-1]
-    monkeypatch.setattr(resource_policy, 'probe_resources', lambda: resource_policy.ResourceSnapshot(
-        available_ram=3 * 1024**3, total_ram=4 * 1024**3, commit_headroom=160 * 1024))
+    snapshot = resource_policy.ResourceSnapshot(available_ram=3 * 1024**3, total_ram=4 * 1024**3, commit_headroom=160 * 1024)
     with pytest.raises(resource_policy.ResourceLimitError) as exc:
         ImageRegistration('ecc', downscale_width=64, defer_warps=True).process([img, img], thread_count=1)
     assert exc.value.admission['required_bytes'] >= img.nbytes
@@ -1027,3 +1050,15 @@ def test_ecc_registration_direct_rgb16_tiff_and_callable_threads(tmp_path, accel
             np.testing.assert_array_equal(actual, cv2.warpPerspective(np.ascontiguousarray(bgr_rev), cmat, (620, 540), flags=cv2.INTER_LANCZOS4))
         with deferred_warp_threads(lambda: (_ for _ in ()).throw(RuntimeError("boom"))):
             assert oa._alignment_workers(1_000_000) == 1
+
+
+def test_openfocus_registration_forwards_progress_callback():
+    frames = [_textured_rgb(48, 48, seed=s) for s in (1, 2, 3)]
+    seen = []
+    ImageRegistration(method='openfocus').process(
+        frames, progress_callback=lambda done, total: seen.append((done, total)))
+    assert seen
+    assert all(done <= total for done, total in seen)
+    dones = [done for done, _ in seen]
+    assert all(b >= a for a, b in zip(dones, dones[1:]))
+    assert seen[-1] == (3, 3)

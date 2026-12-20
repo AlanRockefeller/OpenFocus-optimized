@@ -23,12 +23,21 @@
 #include "bayer_ahd.hpp"
 #include "simd_dispatch.hpp"
 #include "thread_pool.hpp"
+#include "sensor_cleanup.hpp"
+#include "misc_kernels.hpp"
+#include "dtcwt_kernels.hpp"
+#include "gfg_kernels.hpp"
+#include "gff_kernels.hpp"
+#include "io_kernels.hpp"
+#include "live_preview_kernels.hpp"
+#include "openfocus_a_weber.hpp"
+#include "fused_saliency_simd.hpp"
 
 namespace nb = nanobind;
 
 namespace {
 
-constexpr int kAbiVersion = 1;
+constexpr int kAbiVersion = 2;
 
 std::string compiler_info() {
 #if defined(_MSC_VER)
@@ -180,6 +189,53 @@ std::tuple<bool, double, nb::ndarray<nb::numpy, float, nb::shape<3, 3>>> ecc_ref
     return {ok, cc, out_arr};
 }
 
+std::tuple<bool, double, nb::ndarray<nb::numpy, float, nb::shape<3, 3>>> ecc_refine_pyramids_fast_py(
+    const std::vector<ConstFloat2D>& tpl_pyr,
+    const std::vector<ConstFloat2D>& src_pyr,
+    ConstDouble2D W_init,
+    double rho_ident_full,
+    int max_iter,
+    double eps,
+    int num_threads
+) {
+    if (W_init.shape(0) != 3 || W_init.shape(1) != 3) {
+        throw std::invalid_argument("W_init must have shape (3, 3)");
+    }
+    if (tpl_pyr.size() != src_pyr.size() || tpl_pyr.empty()) {
+        throw std::invalid_argument("Pyramid level lists must be non-empty and equal length");
+    }
+    std::vector<openfocus::GrayView> tv_pyr;
+    std::vector<openfocus::GrayView> sv_pyr;
+    tv_pyr.reserve(tpl_pyr.size());
+    sv_pyr.reserve(src_pyr.size());
+    for (size_t i = 0; i < tpl_pyr.size(); ++i) {
+        const auto& t = tpl_pyr[i];
+        const auto& s = src_pyr[i];
+        if (t.shape(0) != s.shape(0) || t.shape(1) != s.shape(1) || t.shape(0) <= 0 || t.shape(1) <= 0) {
+            throw std::invalid_argument("Pyramid level shapes must match");
+        }
+        tv_pyr.push_back({t.data(), static_cast<int>(t.shape(0)), static_cast<int>(t.shape(1))});
+        sv_pyr.push_back({s.data(), static_cast<int>(s.shape(0)), static_cast<int>(s.shape(1))});
+    }
+    double W_copy[9];
+    std::memcpy(W_copy, W_init.data(), sizeof(double) * 9);
+
+    bool ok = false;
+    double cc = -2.0;
+    std::vector<float> mat_vec;
+    {
+        nb::gil_scoped_release release;
+        std::tie(ok, cc, mat_vec) = openfocus::ecc_refine_pyramids_fast_cpp(
+            tv_pyr, sv_pyr, W_copy, rho_ident_full, max_iter, eps, num_threads);
+    }
+
+    float* heap_buf = new float[9];
+    std::memcpy(heap_buf, mat_vec.data(), sizeof(float) * 9);
+    nb::capsule owner(heap_buf, [](void* p) noexcept { delete[] static_cast<float*>(p); });
+    nb::ndarray<nb::numpy, float, nb::shape<3, 3>> out_arr(heap_buf, {3, 3}, owner);
+    return {ok, cc, out_arr};
+}
+
 template <typename NDArray>
 openfocus::ArrayView make_array_view(const NDArray& arr) {
     openfocus::ArrayView view{};
@@ -208,6 +264,10 @@ openfocus::ArrayView make_array_view(const NDArray& arr) {
     } else if (dt == nb::dtype<uint32_t>()) {
         view.itemsize = 4;
         view.is_signed = false;
+        view.is_float = false;
+    } else if (dt == nb::dtype<int64_t>()) {
+        view.itemsize = 8;
+        view.is_signed = true;
         view.is_float = false;
     } else if (dt == nb::dtype<float>()) {
         view.itemsize = 4;
@@ -502,6 +562,7 @@ void of_a_process_frame_py(
     AnyCpuArray laplacians,
     nb::ndarray<int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> coarse_scratch,
     int levels,
+    int last_weight,
     AnyCpuArray best,
     AnyCpuArray output,
     AnyCpuArray background,
@@ -520,7 +581,7 @@ void of_a_process_frame_py(
     const int64_t n_slots = static_cast<int64_t>(band_state.shape(0));
     nb::gil_scoped_release release;
     openfocus::of_a_process_frame_cpp(
-        iv, hgv, lv, coarse_scratch.data(), levels,
+        iv, hgv, lv, coarse_scratch.data(), levels, last_weight,
         bv, ov, bgv, band_state.data(), n_slots, band, scale, first, num_threads);
 }
 
@@ -867,7 +928,7 @@ void of_pyr_level0_merge_from_raw_py(ConstAnyCpuArray coarse, ConstAnyCpuArray s
                                      ConstU16_2D weight, AnyCpuArray accumulator, U16_2D best,
                                      nb::object winner_obj, AnyCpuArray scratch,
                                      float factor, bool first, uint16_t index,
-                                     int64_t start, int64_t stop) {
+                                     int64_t start, int64_t stop, int noise_floor = 0) {
     if (weight.stride(1) != 1 || best.stride(1) != 1) {
         throw std::invalid_argument("weight and best must have unit x-stride");
     }
@@ -889,7 +950,7 @@ void of_pyr_level0_merge_from_raw_py(ConstAnyCpuArray coarse, ConstAnyCpuArray s
     const auto scv = make_array_view(scratch);
     nb::gil_scoped_release release;
     openfocus::of_pyr_level0_merge_from_raw_cpp(
-        cv, sv, wv, av, bv, win_ptr, win_sy, scv, factor, first, index, start, stop);
+        cv, sv, wv, av, bv, win_ptr, win_sy, scv, factor, first, index, start, stop, noise_floor);
 }
 
 void of_pyr_detail_weight_f32_py(ConstAnyCpuArray coarse, AnyCpuArray target,
@@ -908,7 +969,7 @@ void of_pyr_detail_weight_f32_py(ConstAnyCpuArray coarse, AnyCpuArray target,
 
 void of_pyr_merge_f32_py(ConstAnyCpuArray detail, ConstU16_2D weight, AnyCpuArray accumulator,
                          U16_2D best, nb::object winner_obj, bool first, uint16_t index,
-                         int64_t start, int64_t stop) {
+                         int64_t start, int64_t stop, int noise_floor = 0) {
     if (weight.stride(1) != 1 || best.stride(1) != 1) {
         throw std::invalid_argument("weight and best must have unit x-stride");
     }
@@ -927,7 +988,20 @@ void of_pyr_merge_f32_py(ConstAnyCpuArray detail, ConstU16_2D weight, AnyCpuArra
     const auto av = make_array_view(accumulator);
     const auto bv = make_array_view(best);
     nb::gil_scoped_release release;
-    openfocus::of_pyr_merge_f32_cpp(dv, wv, av, bv, win_ptr, win_sy, first, index, start, stop);
+    openfocus::of_pyr_merge_f32_cpp(dv, wv, av, bv, win_ptr, win_sy, first, index, start, stop, noise_floor);
+}
+
+void of_pyr_merge_soft_f32_py(ConstAnyCpuArray detail, ConstU16_2D weight, AnyCpuArray accumulator,
+                              AnyCpuArray wsum, bool first, int64_t start, int64_t stop) {
+    if (weight.stride(1) != 1 || wsum.ndim() != 2 || wsum.stride(1) != 1) {
+        throw std::invalid_argument("weight and wsum must be 2D with unit x-stride");
+    }
+    const auto dv = make_array_view(detail);
+    const auto wv = make_array_view(weight);
+    const auto av = make_array_view(accumulator);
+    const auto wsv = make_array_view(wsum);
+    nb::gil_scoped_release release;
+    openfocus::of_pyr_merge_soft_f32_cpp(dv, wv, av, wsv, first, start, stop);
 }
 
 void of_pyr_reconstruct_f32_py(ConstAnyCpuArray coarse, AnyCpuArray target, AnyCpuArray scratch,
@@ -994,7 +1068,8 @@ void of_pyr_process_level0_raw_py(
     uint32_t q,
     uint32_t t,
     int64_t filter_count,
-    int num_threads
+    int num_threads,
+    int noise_floor = 0
 ) {
     if (best0.stride(1) != 1) {
         throw std::invalid_argument("best0 must have unit x-stride");
@@ -1031,7 +1106,7 @@ void of_pyr_process_level0_raw_py(
     nb::gil_scoped_release release;
     openfocus::of_pyr_process_level0_raw_cpp(
         sv, cv, av, bv, wv_ptr, win_ptr, win_sy, sp_ptr, sp_stride,
-        factor, first, index, q, t, filter_count, num_threads);
+        factor, first, index, q, t, filter_count, num_threads, noise_floor);
 }
 
 void of_pyr_process_level_f32_py(
@@ -1047,7 +1122,8 @@ void of_pyr_process_level_f32_py(
     uint32_t q,
     uint32_t t,
     int64_t filter_count,
-    int num_threads
+    int num_threads,
+    int noise_floor = 0
 ) {
     if (best.stride(1) != 1) {
         throw std::invalid_argument("best must have unit x-stride");
@@ -1084,7 +1160,7 @@ void of_pyr_process_level_f32_py(
     nb::gil_scoped_release release;
     openfocus::of_pyr_process_level_f32_cpp(
         fv, cv, av, bv, wv_ptr, win_ptr, win_sy, sp_ptr, sp_stride,
-        first, index, q, t, filter_count, num_threads);
+        first, index, q, t, filter_count, num_threads, noise_floor);
 }
 
 void of_pyr_reconstruct_level_f32_py(
@@ -1234,6 +1310,7 @@ using ConstI64_1D = nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::de
 using I64_1D = nb::ndarray<int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using F32_1D = nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using ConstF64_2D = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+using F64_2D = nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 
 void of_align_swap_rgb_to_bgr_rows_py(ConstAnyCpuArray src, AnyCpuArray dst,
                                       int64_t y_start, int64_t y_stop) {
@@ -1265,6 +1342,27 @@ void of_align_down_half_rows_py(ConstAnyCpuArray src, AnyCpuArray out,
     openfocus::of_align_down_half_rows_cpp(sv, ov, oy_start, oy_stop);
 }
 
+void of_align_blur5_py(ConstU16_2D src, U16_2D dst) {
+    if (src.shape(0) < 5 || src.shape(1) < 5 ||
+        src.shape(0) != dst.shape(0) || src.shape(1) != dst.shape(1)) {
+        throw std::invalid_argument("Expected matching images of at least 5 by 5 pixels");
+    }
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::of_align_blur5_cpp(sv, dv);
+}
+
+void of_align_sample_gradient_py(ConstU16_2D image, ConstF32_1D u, ConstF32_1D v, F64_2D out) {
+    if (image.shape(0) < 2 || image.shape(1) < 2 || u.shape(0) != v.shape(0) ||
+        out.shape(0) != 3 || out.shape(1) != u.shape(0)) {
+        throw std::invalid_argument("Expected a 2D image, paired coordinates and a 3 by N result");
+    }
+    const auto iv = make_array_view(image);
+    nb::gil_scoped_release release;
+    openfocus::of_align_sample_gradient_cpp(iv, u.data(), v.data(), u.shape(0), out.data());
+}
+
 void of_align_fast_downsize_u16_rows_py(ConstAnyCpuArray img, AnyCpuArray out,
                                         int64_t oy_start, int64_t oy_stop) {
     const auto iv = make_array_view(img);
@@ -1282,26 +1380,39 @@ void of_align_warp_int_rows_py(ConstAnyCpuArray image, AnyCpuArray out,
     openfocus::of_align_warp_int_rows_cpp(iv, ov, dx, dy, y_start, y_stop, bgr_rev);
 }
 
-void of_lanczos4_warp_u16_rows_py(ConstAnyCpuArray src, AnyCpuArray dst,
-                                  ConstAnyCpuArray minv, ConstAnyCpuArray wtab,
-                                  int64_t row_start, int64_t row_stop, bool allow_simd) {
+void of_lanczos4_warp_rows_py(ConstAnyCpuArray src, AnyCpuArray dst,
+                             ConstAnyCpuArray minv, ConstAnyCpuArray wtab,
+                             int64_t row_start, int64_t row_stop, bool allow_simd,
+                             nb::ndarray<const uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> tiles,
+                             int64_t tile_size) {
     if (minv.dtype() != nb::dtype<double>() || minv.size() != 9 || minv.ndim() != 1 || minv.stride(0) != 1) {
         throw std::invalid_argument("lanczos4 warp: minv must be 9 contiguous float64 values");
     }
-    if (wtab.dtype() != nb::dtype<float>() || wtab.ndim() != 2 || wtab.shape(0) != 1024 || wtab.shape(1) != 64
-            || wtab.stride(1) != 1 || wtab.stride(0) != 64) {
-        throw std::invalid_argument("lanczos4 warp: wtab must be a contiguous 1024x64 float32 table");
+    const bool u8 = src.dtype() == nb::dtype<uint8_t>();
+    if ((!u8 && src.dtype() != nb::dtype<uint16_t>()) || dst.dtype() != src.dtype()) {
+        throw std::invalid_argument("lanczos4 warp: matching uint8 or uint16 images required");
     }
-    if (!naturally_aligned<uint16_t>(src.data()) || !naturally_aligned<uint16_t>(dst.data())
-            || !naturally_aligned<double>(minv.data()) || !naturally_aligned<float>(wtab.data())) {
+    if (wtab.dtype() != (u8 ? nb::dtype<int16_t>() : nb::dtype<float>()) || wtab.ndim() != 2
+            || wtab.shape(0) != 1024 || wtab.shape(1) != 64 || wtab.stride(1) != 1 || wtab.stride(0) != 64) {
+        throw std::invalid_argument("lanczos4 warp: a matching contiguous 1024x64 weight table is required");
+    }
+    if ((!u8 && (!naturally_aligned<uint16_t>(src.data()) || !naturally_aligned<uint16_t>(dst.data())))
+            || !naturally_aligned<double>(minv.data())
+            || !(u8 ? naturally_aligned<int16_t>(wtab.data()) : naturally_aligned<float>(wtab.data()))) {
         throw std::invalid_argument("lanczos4 warp: arrays must be aligned to their element size");
     }
     const auto sv = make_array_view(src);
     const auto dv = make_array_view(dst);
     const auto* m = static_cast<const double*>(minv.data());
-    const auto* w = static_cast<const float*>(wtab.data());
+    const auto* w = wtab.data();
+    const auto* mask = tiles.is_valid() ? tiles.data() : nullptr;
+    if (tiles.is_valid() && (!mask || dv.shape[0] < 16 || dv.shape[1] < 1 || tile_size <= 0 || tile_size % 64
+            || tiles.shape(0) != static_cast<size_t>(1 + (dv.shape[0] - 1) / tile_size)
+            || tiles.shape(1) != static_cast<size_t>(1 + (dv.shape[1] - 1) / tile_size))) {
+        throw std::invalid_argument("lanczos4 warp: tile mask must cover the output in whole 64-column blocks");
+    }
     nb::gil_scoped_release release;
-    openfocus::of_lanczos4_warp_u16_rows_cpp(sv, dv, m, w, row_start, row_stop, allow_simd);
+    openfocus::of_lanczos4_warp_rows_cpp(sv, dv, m, w, row_start, row_stop, allow_simd, mask, tile_size);
 }
 
 void of_align_warp_alignment_int_rows_py(
@@ -1414,6 +1525,35 @@ void of_align_score_grid_4d_slice_py(
     openfocus::of_align_score_grid_4d_slice_cpp(
         rv, bv, xs_p, nxx, ys_p, nyy, tx0, ty0, cx_p, cy_p, p08v, p18v,
         n0, n1, n2, n3, k_start, k_stop, bk_p, bsc_p, slot);
+}
+
+nb::tuple of_align_score_grid_4d_parallel_py(
+    ConstU16_2D ref, ConstU16_2D img_b,
+    ConstF32_1D xs, ConstF32_1D ys,
+    float tx0, float ty0,
+    ConstF32_1D cx_tab, ConstF32_1D cy_tab,
+    ConstAnyCpuArray p08_tab, ConstAnyCpuArray p18_tab,
+    int64_t n0, int64_t n1, int64_t n2, int64_t n3,
+    int64_t k_start, int64_t k_stop, int num_threads
+) {
+    const auto rv = make_array_view(ref);
+    const auto bv = make_array_view(img_b);
+    const auto p08v = make_array_view(p08_tab);
+    const auto p18v = make_array_view(p18_tab);
+    const float* xs_p = xs.data();
+    const float* ys_p = ys.data();
+    const float* cx_p = cx_tab.data();
+    const float* cy_p = cy_tab.data();
+    const int64_t nxx = static_cast<int64_t>(xs.shape(0));
+    const int64_t nyy = static_cast<int64_t>(ys.shape(0));
+    std::pair<int64_t, float> res;
+    {
+        nb::gil_scoped_release release;
+        res = openfocus::of_align_score_grid_4d_parallel_cpp(
+            rv, bv, xs_p, nxx, ys_p, nyy, tx0, ty0, cx_p, cy_p, p08v, p18v,
+            n0, n1, n2, n3, k_start, k_stop, num_threads);
+    }
+    return nb::make_tuple(res.first, res.second);
 }
 
 bool of_align_perspective_has_rounding_edge_py(
@@ -1624,6 +1764,410 @@ void background_area4_py(
                                 threads);
 }
 
+// --------------------------------------------------------------------------
+// Sensor-coordinate defect scan, component split and repair
+// --------------------------------------------------------------------------
+template <typename T>
+nb::ndarray<nb::numpy, T, nb::ndim<1>> numpy_1d(std::vector<T>&& values) {
+    const int64_t count = static_cast<int64_t>(values.size());
+    T* buffer = new T[count == 0 ? 1 : static_cast<size_t>(count)];
+    if (count != 0) {
+        std::memcpy(buffer, values.data(), values.size() * sizeof(T));
+    }
+    nb::capsule owner(buffer, [](void* p) noexcept { delete[] static_cast<T*>(p); });
+    return nb::ndarray<nb::numpy, T, nb::ndim<1>>(buffer, {static_cast<size_t>(count)}, owner);
+}
+
+nb::ndarray<nb::numpy, uint8_t, nb::ndim<2>> numpy_u8_2d(std::vector<uint8_t>&& values,
+                                                        int64_t rows, int64_t cols) {
+    uint8_t* buffer = new uint8_t[values.empty() ? 1 : values.size()];
+    if (!values.empty()) {
+        std::memcpy(buffer, values.data(), values.size());
+    }
+    nb::capsule owner(buffer, [](void* p) noexcept { delete[] static_cast<uint8_t*>(p); });
+    return nb::ndarray<nb::numpy, uint8_t, nb::ndim<2>>(buffer, {static_cast<size_t>(rows), static_cast<size_t>(cols)}, owner);
+}
+
+template <typename Arr>
+bool packed_strides(const Arr& arr) {
+    int64_t expected = 1;
+    for (int axis = static_cast<int>(arr.ndim()) - 1; axis >= 0; --axis) {
+        const int64_t shape = static_cast<int64_t>(arr.shape(axis));
+        if (shape > 1) {
+            if (arr.stride(axis) != expected) {
+                return false;
+            }
+            expected *= shape;
+        }
+    }
+    return true;
+}
+
+template <typename Arr>
+void require_cpu_3d(const Arr& arr, const char* what) {
+    if (arr.ndim() != 3) {
+        throw std::invalid_argument(std::string(what) + " must be (height, width, channels)");
+    }
+    if (!packed_strides(arr)) {
+        throw std::invalid_argument(std::string(what) + " must be C-contiguous");
+    }
+}
+
+template <typename Arr>
+bool cpu_array_is_u16(const Arr& arr, const char* what) {
+    if (arr.dtype() == nb::dtype<uint8_t>()) {
+        return false;
+    }
+    if (arr.dtype() == nb::dtype<uint16_t>()) {
+        return true;
+    }
+    throw std::invalid_argument(std::string(what) + " must be uint8 or uint16");
+}
+
+nb::ndarray<nb::numpy, uint8_t, nb::ndim<2>> sensor_scan_tile_py(
+    ConstAnyCpuArray tile, int64_t row_start, int64_t row_stop,
+    int64_t col_start, int64_t col_stop, int64_t channels,
+    int64_t color_channels, bool use_median7, int64_t num_threads) {
+    require_cpu_3d(tile, "sensor tile");
+    const int64_t th = static_cast<int64_t>(tile.shape(0));
+    const int64_t tw = static_cast<int64_t>(tile.shape(1));
+    const int64_t pc = static_cast<int64_t>(tile.shape(2));
+    if (row_start < 0 || row_stop > th || row_stop <= row_start
+            || col_start < 0 || col_stop > tw || col_stop <= col_start) {
+        throw std::invalid_argument("sensor tile window is out of bounds");
+    }
+    if (channels < 1 || channels > pc || channels > 3) {
+        throw std::invalid_argument("sensor tile channel count must be 1..min(3, pixel channels)");
+    }
+    const bool is_u16 = cpu_array_is_u16(tile, "sensor tile");
+    std::vector<uint8_t> flags(static_cast<size_t>((row_stop - row_start) * (col_stop - col_start)));
+    {
+        nb::gil_scoped_release release;
+        openfocus::sensor_scan_tile(
+            tile.data(), th, tw, row_start, row_stop, col_start, col_stop,
+            static_cast<int>(channels), static_cast<int>(pc), static_cast<int>(color_channels),
+            is_u16, use_median7, static_cast<int>(num_threads), flags.data());
+    }
+    return numpy_u8_2d(std::move(flags), row_stop - row_start, col_stop - col_start);
+}
+
+nb::ndarray<nb::numpy, uint8_t, nb::ndim<1>> sensor_eval_sites_py(
+    ConstAnyCpuArray image,
+    nb::ndarray<const int64_t, nb::ro, nb::ndim<1>, nb::c_contig, nb::device::cpu> sites,
+    int64_t channels, int64_t color_channels, bool use_median7,
+    bool high_byte_diff, int64_t num_threads) {
+    require_cpu_3d(image, "sensor image");
+    const int64_t h = static_cast<int64_t>(image.shape(0));
+    const int64_t w = static_cast<int64_t>(image.shape(1));
+    const int64_t pc = static_cast<int64_t>(image.shape(2));
+    if (channels < 1 || channels > pc || channels > 3) {
+        throw std::invalid_argument("sensor image channel count must be 1..min(3, pixel channels)");
+    }
+    const bool is_u16 = cpu_array_is_u16(image, "sensor image");
+    std::vector<uint8_t> flags(static_cast<size_t>(sites.shape(0)));
+    {
+        nb::gil_scoped_release release;
+        openfocus::sensor_eval_sites(
+            image.data(), h, w, sites.data(), static_cast<int64_t>(sites.shape(0)),
+            static_cast<int>(channels), static_cast<int>(pc), static_cast<int>(color_channels),
+            is_u16, use_median7, high_byte_diff, static_cast<int>(num_threads), flags.data());
+    }
+    return numpy_1d(std::move(flags));
+}
+
+std::tuple<nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>,
+           nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>,
+           nb::ndarray<nb::numpy, int32_t, nb::ndim<1>>,
+           nb::ndarray<nb::numpy, int32_t, nb::ndim<1>>,
+           nb::ndarray<nb::numpy, int32_t, nb::ndim<1>>,
+           nb::ndarray<nb::numpy, int32_t, nb::ndim<1>>>
+sensor_filter_components_py(
+    nb::ndarray<const int64_t, nb::ro, nb::ndim<1>, nb::c_contig, nb::device::cpu> sites,
+    int64_t height, int64_t width) {
+    openfocus::SensorComponents comps;
+    {
+        nb::gil_scoped_release release;
+        comps = openfocus::sensor_filter_components(
+            sites.data(), static_cast<int64_t>(sites.shape(0)), height, width);
+    }
+    return {numpy_1d(std::move(comps.offsets)), numpy_1d(std::move(comps.indices)),
+            numpy_1d(std::move(comps.min_r)), numpy_1d(std::move(comps.max_r)),
+            numpy_1d(std::move(comps.min_c)), numpy_1d(std::move(comps.max_c))};
+}
+
+void sensor_repair_frame_py(
+    ConstAnyCpuArray src, AnyCpuArray dst,
+    nb::ndarray<const int64_t, nb::ro, nb::ndim<1>, nb::c_contig, nb::device::cpu> isolated,
+    nb::ndarray<const int64_t, nb::ro, nb::ndim<1>, nb::c_contig, nb::device::cpu> clusters,
+    nb::ndarray<nb::ro, nb::device::cpu> cluster_mask,
+    int64_t radius, int64_t num_threads,
+    nb::ndarray<nb::ro, nb::device::cpu> isolated_mask) {
+    require_cpu_3d(src, "sensor source");
+    require_cpu_3d(dst, "sensor output");
+    if (src.shape(0) != dst.shape(0) || src.shape(1) != dst.shape(1)
+            || src.shape(2) != dst.shape(2)) {
+        throw std::invalid_argument("sensor source and output shapes must match");
+    }
+    const int64_t h = static_cast<int64_t>(src.shape(0));
+    const int64_t w = static_cast<int64_t>(src.shape(1));
+    const int64_t pc = static_cast<int64_t>(src.shape(2));
+    if (pc < 1 || pc > 4) {
+        throw std::invalid_argument("sensor source channel count must be between 1 and 4");
+    }
+    const bool is_u16 = cpu_array_is_u16(src, "sensor source");
+    if (cpu_array_is_u16(dst, "sensor output") != is_u16) {
+        throw std::invalid_argument("sensor source and output dtypes must match");
+    }
+    const int channels = (pc == 1 || pc == 2) ? 1 : 3;
+    const int64_t* isolated_ptr = isolated.is_valid() ? isolated.data() : nullptr;
+    const int64_t isolated_count = isolated.is_valid() ? static_cast<int64_t>(isolated.shape(0)) : 0;
+    const int64_t* clusters_ptr = clusters.is_valid() ? clusters.data() : nullptr;
+    const int64_t cluster_count = clusters.is_valid() ? static_cast<int64_t>(clusters.shape(0)) : 0;
+    const void* cluster_mask_ptr = nullptr;
+    bool cluster_mask_u16 = false;
+    if (cluster_mask.is_valid()) {
+        if (cluster_mask.ndim() != 2 || !packed_strides(cluster_mask)) {
+            throw std::invalid_argument("cluster mask must be a C-contiguous 2-D array");
+        }
+        if (cluster_mask.shape(0) != h || cluster_mask.shape(1) != w) {
+            throw std::invalid_argument("cluster mask shape must match sensor source height and width");
+        }
+        cluster_mask_u16 = cpu_array_is_u16(cluster_mask, "cluster mask");
+        cluster_mask_ptr = cluster_mask.data();
+    }
+    const void* isolated_mask_ptr = nullptr;
+    bool isolated_mask_u16 = false;
+    if (isolated_mask.is_valid()) {
+        if (isolated_mask.ndim() != 2 || !packed_strides(isolated_mask)) {
+            throw std::invalid_argument("isolated mask must be a C-contiguous 2-D array");
+        }
+        if (isolated_mask.shape(0) != h || isolated_mask.shape(1) != w) {
+            throw std::invalid_argument("isolated mask shape must match sensor source height and width");
+        }
+        isolated_mask_u16 = cpu_array_is_u16(isolated_mask, "isolated mask");
+        isolated_mask_ptr = isolated_mask.data();
+    }
+    {
+        nb::gil_scoped_release release;
+        openfocus::sensor_repair_frame(
+            src.data(), dst.data(), h, w, static_cast<int>(pc), channels, is_u16,
+            isolated_ptr, isolated_count, clusters_ptr, cluster_count,
+            cluster_mask_ptr, cluster_mask_u16, isolated_mask_ptr, isolated_mask_u16,
+            static_cast<int>(radius), static_cast<int>(num_threads));
+    }
+}
+
+std::tuple<nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>,
+           nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>>
+sensor_verify_candidates_py(
+    nb::list frames,
+    nb::ndarray<const int64_t, nb::ro, nb::ndim<1>, nb::c_contig, nb::device::cpu> sites,
+    int64_t channels, int64_t color_channels, bool use_median7,
+    int64_t min_votes, int64_t num_threads) {
+    std::vector<openfocus::SensorFrameView> views;
+    views.reserve(static_cast<size_t>(frames.size()));
+    for (nb::handle item : frames) {
+        ConstAnyCpuArray frame = nb::cast<ConstAnyCpuArray>(item);
+        if (frame.ndim() < 2 || frame.ndim() > 3) {
+            throw std::invalid_argument("sensor frame must be 2-D or 3-D");
+        }
+        if (!packed_strides(frame)) {
+            throw std::invalid_argument("sensor frame must be C-contiguous");
+        }
+        openfocus::SensorFrameView view;
+        view.data = frame.data();
+        view.height = static_cast<int64_t>(frame.shape(0));
+        view.width = static_cast<int64_t>(frame.shape(1));
+        view.pixel_channels = frame.ndim() == 3 ? static_cast<int>(frame.shape(2)) : 1;
+        view.is_u16 = cpu_array_is_u16(frame, "sensor frame");
+        views.push_back(view);
+    }
+    openfocus::SensorVerifyResult result;
+    {
+        nb::gil_scoped_release release;
+        result = openfocus::sensor_verify_candidates(
+            views, sites.data(), static_cast<int64_t>(sites.shape(0)),
+            static_cast<int>(channels), static_cast<int>(color_channels), use_median7,
+            static_cast<int>(min_votes), static_cast<int>(num_threads));
+    }
+    return {numpy_1d(std::move(result.isolated)), numpy_1d(std::move(result.cluster))};
+}
+
+void of_block_variance_u8_band_py(ConstAnyCpuArray src, int64_t orig_h, int64_t orig_w,
+                                  int64_t block_size, AnyCpuArray out_var,
+                                  int64_t by_start, int64_t by_stop, bool bgr) {
+    const auto sv = make_array_view(src);
+    const auto ov = make_array_view(out_var);
+    nb::gil_scoped_release release;
+    openfocus::misc::block_variance_u8_band(sv, orig_h, orig_w, block_size, ov, by_start, by_stop, bgr);
+}
+
+void of_block_variance_f32_py(ConstAnyCpuArray gray, int64_t orig_h, int64_t orig_w,
+                              int64_t block_size, AnyCpuArray out_var) {
+    const auto gv = make_array_view(gray);
+    const auto ov = make_array_view(out_var);
+    nb::gil_scoped_release release;
+    openfocus::misc::block_variance_f32(gv, orig_h, orig_w, block_size, ov);
+}
+
+void of_dct_argmax_update_blocks_py(ConstAnyCpuArray var_map, ConstAnyCpuArray max_var,
+                                    AnyCpuArray best_idx, int64_t frame_idx) {
+    const auto vv = make_array_view(var_map);
+    const auto mv = make_array_view(max_var);
+    const auto bv = make_array_view(best_idx);
+    nb::gil_scoped_release release;
+    openfocus::misc::dct_argmax_update_blocks(vv, mv, bv, frame_idx);
+}
+
+void of_dct_median_filter_i32_band_py(ConstAnyCpuArray src, AnyCpuArray dst, int64_t ksize,
+                                      int64_t y_start, int64_t y_stop) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::dct_median_filter_i32_band(sv, dv, ksize, y_start, y_stop);
+}
+
+void of_median_filter_2d_nearest_py(ConstAnyCpuArray src, AnyCpuArray dst, int64_t ksize,
+                                    int num_threads) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::median_filter_2d_nearest(sv, dv, ksize, num_threads);
+}
+
+void of_maximum_filter_3x3_reflect_py(ConstAnyCpuArray src, AnyCpuArray dst, int num_threads) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::maximum_filter_3x3_reflect(sv, dv, num_threads);
+}
+
+void of_dct_copy_selected_blocks_py(ConstAnyCpuArray src, ConstAnyCpuArray final_idx,
+                                    AnyCpuArray dst, int64_t orig_h, int64_t orig_w,
+                                    int64_t block_size, int64_t frame_idx, bool is_u16) {
+    const auto sv = make_array_view(src);
+    const auto iv = make_array_view(final_idx);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::dct_copy_selected_blocks(sv, iv, dv, orig_h, orig_w, block_size,
+                                              frame_idx, is_u16);
+}
+
+void of_smf_pack_rgb_window_py(ConstAnyCpuArray src, int64_t y0, int64_t x0, int64_t h, int64_t w,
+                               AnyCpuArray dst, double gain, bool is_u16, bool to_f32) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::smf_pack_rgb_window(sv, y0, x0, h, w, dv, gain, is_u16, to_f32);
+}
+
+void of_smf_pack_rgb_indexed_py(ConstAnyCpuArray src, ConstAnyCpuArray rows, ConstAnyCpuArray cols,
+                                AnyCpuArray dst, double gain, bool is_u16, bool to_f32) {
+    const auto sv = make_array_view(src);
+    const auto rv = make_array_view(rows);
+    const auto cv = make_array_view(cols);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::smf_pack_rgb_indexed(sv, rv, cv, dv, gain, is_u16, to_f32);
+}
+
+void of_smf_rgb_u8_to_luma_window_py(ConstAnyCpuArray src, int64_t y0, int64_t x0, int64_t h, int64_t w,
+                                     AnyCpuArray dst) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::smf_rgb_u8_to_luma_window(sv, y0, x0, h, w, dv);
+}
+
+void of_smf_rgb_u8_to_luma_indexed_py(ConstAnyCpuArray src, ConstAnyCpuArray rows, ConstAnyCpuArray cols,
+                                      AnyCpuArray dst) {
+    const auto sv = make_array_view(src);
+    const auto rv = make_array_view(rows);
+    const auto cv = make_array_view(cols);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::smf_rgb_u8_to_luma_indexed(sv, rv, cv, dv);
+}
+
+void of_smf_u8_to_luma_rows_py(ConstAnyCpuArray src, AnyCpuArray dst,
+                               int64_t y_start, int64_t y_stop, bool rgb) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::smf_u8_to_luma_rows(sv, dv, y_start, y_stop, rgb);
+}
+
+void of_smf_pack_rows_f32_py(ConstAnyCpuArray src, int64_t y_start, int64_t y_stop,
+                             AnyCpuArray dst, bool rgb, bool is_u16) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::smf_pack_rows_f32(sv, y_start, y_stop, dv, rgb, is_u16);
+}
+
+void of_v2_weighted_sum_layers_py(ConstAnyCpuArray probs_flat, int64_t p_start, int64_t p_stop,
+                                  AnyCpuArray out_flat) {
+    const auto pv = make_array_view(probs_flat);
+    const auto ov = make_array_view(out_flat);
+    nb::gil_scoped_release release;
+    openfocus::misc::v2_weighted_sum_layers(pv, p_start, p_stop, ov);
+}
+
+void of_v2_scatter_strip_py(ConstAnyCpuArray src, ConstAnyCpuArray idx_strip, int64_t layer,
+                            AnyCpuArray out_strip, bool is_rgb, double gain, double clamp_max) {
+    const auto sv = make_array_view(src);
+    const auto iv = make_array_view(idx_strip);
+    const auto ov = make_array_view(out_strip);
+    nb::gil_scoped_release release;
+    openfocus::misc::v2_scatter_strip(sv, iv, layer, ov, is_rgb, gain, clamp_max);
+}
+
+double of_sum_u16_2d_norm_f64_py(ConstAnyCpuArray arr, int64_t start, int64_t stop) {
+    const auto av = make_array_view(arr);
+    nb::gil_scoped_release release;
+    return openfocus::misc::sum_u16_2d_norm_f64(av, start, stop);
+}
+
+double of_sum_u16_3ch_norm_f64_py(ConstAnyCpuArray arr, int64_t start, int64_t stop) {
+    const auto av = make_array_view(arr);
+    nb::gil_scoped_release release;
+    return openfocus::misc::sum_u16_3ch_norm_f64(av, start, stop);
+}
+
+void of_apply_lut_bgr_rev_rows_py(ConstAnyCpuArray src, ConstAnyCpuArray lut, AnyCpuArray dst,
+                                  int64_t start, int64_t stop) {
+    const auto sv = make_array_view(src);
+    const auto lv = make_array_view(lut);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::apply_lut_bgr_rev_rows(sv, lv, dv, start, stop);
+}
+
+void of_apply_lut_exchange_red_blue_rows_py(AnyCpuArray image, ConstAnyCpuArray lut,
+                                            int64_t start, int64_t stop) {
+    const auto iv = make_array_view(image);
+    const auto lv = make_array_view(lut);
+    nb::gil_scoped_release release;
+    openfocus::misc::apply_lut_exchange_red_blue_rows(iv, lv, start, stop);
+}
+
+void of_apply_lut_bgra_rows_py(ConstAnyCpuArray src, ConstAnyCpuArray lut, AnyCpuArray dst,
+                               int64_t start, int64_t stop) {
+    const auto sv = make_array_view(src);
+    const auto lv = make_array_view(lut);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::apply_lut_bgra_rows(sv, lv, dv, start, stop);
+}
+
+void of_u16_bgr_rev_to_display_u8_py(ConstAnyCpuArray src, AnyCpuArray dst,
+                                     int64_t start, int64_t stop) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::u16_bgr_rev_to_display_u8(sv, dv, start, stop);
+}
+
 NB_MODULE(_openfocus_native, m) {
     m.doc() = "OpenFocus C++17 native compute kernels";
     m.def("abi_version", []() { return kAbiVersion; });
@@ -1661,6 +2205,17 @@ NB_MODULE(_openfocus_native, m) {
     m.def(
         "ecc_refine_pyramids",
         &ecc_refine_pyramids_py,
+        nb::arg("tpl_pyr"),
+        nb::arg("src_pyr"),
+        nb::arg("W_init"),
+        nb::arg("rho_ident_full"),
+        nb::arg("max_iter") = 50,
+        nb::arg("eps") = 1e-4,
+        nb::arg("num_threads") = 1
+    );
+    m.def(
+        "ecc_refine_pyramids_fast",
+        &ecc_refine_pyramids_fast_py,
         nb::arg("tpl_pyr"),
         nb::arg("src_pyr"),
         nb::arg("W_init"),
@@ -1728,6 +2283,7 @@ NB_MODULE(_openfocus_native, m) {
     m.def("of_pyr_down_from_raw", &of_pyr_down_from_raw_py);
     m.def("of_pyr_down_f32", &of_pyr_down_f32_py);
     m.def("of_pyr_level0_weights_from_raw", &of_pyr_level0_weights_from_raw_py);
+    m.attr("OF_PYR_HAS_NOISE_FLOOR") = true;
     m.def(
         "of_pyr_level0_merge_from_raw",
         &of_pyr_level0_merge_from_raw_py,
@@ -1742,7 +2298,8 @@ NB_MODULE(_openfocus_native, m) {
         nb::arg("first"),
         nb::arg("index"),
         nb::arg("start"),
-        nb::arg("stop")
+        nb::arg("stop"),
+        nb::arg("noise_floor") = 0
     );
     m.def("of_pyr_detail_weight_f32", &of_pyr_detail_weight_f32_py);
     m.def(
@@ -1755,6 +2312,18 @@ NB_MODULE(_openfocus_native, m) {
         nb::arg("winner").none(),
         nb::arg("first"),
         nb::arg("index"),
+        nb::arg("start"),
+        nb::arg("stop"),
+        nb::arg("noise_floor") = 0
+    );
+    m.def(
+        "of_pyr_merge_soft_f32",
+        &of_pyr_merge_soft_f32_py,
+        nb::arg("detail"),
+        nb::arg("weight"),
+        nb::arg("accumulator"),
+        nb::arg("wsum"),
+        nb::arg("first"),
         nb::arg("start"),
         nb::arg("stop")
     );
@@ -1785,7 +2354,8 @@ NB_MODULE(_openfocus_native, m) {
         nb::arg("q"),
         nb::arg("t"),
         nb::arg("filter_count"),
-        nb::arg("num_threads") = 1
+        nb::arg("num_threads") = 1,
+        nb::arg("noise_floor") = 0
     );
     m.def(
         "of_pyr_process_level_f32",
@@ -1802,7 +2372,8 @@ NB_MODULE(_openfocus_native, m) {
         nb::arg("q"),
         nb::arg("t"),
         nb::arg("filter_count"),
-        nb::arg("num_threads") = 1
+        nb::arg("num_threads") = 1,
+        nb::arg("noise_floor") = 0
     );
     m.def(
         "of_pyr_reconstruct_level_f32",
@@ -1886,15 +2457,21 @@ NB_MODULE(_openfocus_native, m) {
     m.def("of_align_swap_bgr_inplace_rows", &of_align_swap_bgr_inplace_rows_py);
     m.def("of_align_gray16_rows", &of_align_gray16_rows_py);
     m.def("of_align_down_half_rows", &of_align_down_half_rows_py);
+    m.def("of_align_blur5", &of_align_blur5_py);
+    m.def("of_align_sample_gradient", &of_align_sample_gradient_py);
     m.def("of_align_fast_downsize_u16_rows", &of_align_fast_downsize_u16_rows_py);
     m.def("of_align_warp_int_rows", &of_align_warp_int_rows_py);
     m.def("of_align_warp_alignment_int_rows", &of_align_warp_alignment_int_rows_py);
-    m.def("of_lanczos4_warp_u16_rows", &of_lanczos4_warp_u16_rows_py);
+    m.def("of_lanczos4_warp_rows", &of_lanczos4_warp_rows_py,
+          nb::arg("src").noconvert(), nb::arg("dst").noconvert(), nb::arg("minv").noconvert(),
+          nb::arg("wtab").noconvert(), nb::arg("row_start"), nb::arg("row_stop"), nb::arg("allow_simd"),
+          nb::arg("tiles").none().noconvert() = nb::none(), nb::arg("tile_size") = 0);
     m.def("of_align_warp_alignment_float_rows", &of_align_warp_alignment_float_rows_py);
     m.def("of_align_valid_mask_rows", &of_align_valid_mask_rows_py);
     m.def("of_align_refine_level", &of_align_refine_level_py);
     m.def("of_align_score_chunk_u16_slice", &of_align_score_chunk_u16_slice_py);
     m.def("of_align_score_grid_4d_slice", &of_align_score_grid_4d_slice_py);
+    m.def("of_align_score_grid_4d_parallel", &of_align_score_grid_4d_parallel_py);
     m.def("of_align_perspective_has_rounding_edge", &of_align_perspective_has_rounding_edge_py);
     m.def("of_align_warp_alignment_region_int_rows", &of_align_warp_alignment_region_int_rows_py);
     m.def("of_align_warp_alignment_region_float_rows", &of_align_warp_alignment_region_float_rows_py);
@@ -1913,6 +2490,53 @@ NB_MODULE(_openfocus_native, m) {
           nb::arg("src"), nb::arg("dst"), nb::arg("lut"),
           nb::arg("y_start") = 0, nb::arg("y_stop") = -1,
           nb::arg("num_threads") = 4);
+    m.def("sensor_scan_seed_votes_cpp", &sensor_scan_tile_py,
+          nb::arg("tile"), nb::arg("row_start"), nb::arg("row_stop"),
+          nb::arg("col_start"), nb::arg("col_stop"), nb::arg("channels"),
+          nb::arg("color_channels"), nb::arg("use_median7"), nb::arg("num_threads"));
+    m.def("sensor_eval_sites_flags_cpp", &sensor_eval_sites_py,
+          nb::arg("image"), nb::arg("sites"), nb::arg("channels"), nb::arg("color_channels"),
+          nb::arg("use_median7"), nb::arg("high_byte_diff"), nb::arg("num_threads"));
+    m.def("sensor_filter_components_cpp", &sensor_filter_components_py,
+          nb::arg("sites"), nb::arg("height"), nb::arg("width"));
+    m.def("sensor_repair_frame_cpp", &sensor_repair_frame_py,
+          nb::arg("src"), nb::arg("dst"), nb::arg("isolated_rc").none(),
+          nb::arg("cluster_rc").none(), nb::arg("bad_mask").none(),
+          nb::arg("radius"), nb::arg("num_threads"), nb::arg("isolated_mask").none());
+    m.def("sensor_verify_candidates_cpp", &sensor_verify_candidates_py,
+          nb::arg("frames"), nb::arg("candidate_sites"), nb::arg("channels"),
+          nb::arg("color_channels"), nb::arg("use_median7"), nb::arg("min_votes"),
+          nb::arg("num_threads"));
+    m.def("of_block_variance_u8_band", &of_block_variance_u8_band_py);
+    m.def("of_block_variance_f32", &of_block_variance_f32_py);
+    m.def("of_dct_argmax_update_blocks", &of_dct_argmax_update_blocks_py);
+    m.def("of_dct_median_filter_i32_band", &of_dct_median_filter_i32_band_py);
+    m.def("of_median_filter_2d_nearest", &of_median_filter_2d_nearest_py,
+          nb::arg("src"), nb::arg("dst"), nb::arg("ksize"), nb::arg("num_threads") = 0);
+    m.def("of_maximum_filter_3x3_reflect", &of_maximum_filter_3x3_reflect_py,
+          nb::arg("src"), nb::arg("dst"), nb::arg("num_threads") = 0);
+    m.def("of_dct_copy_selected_blocks", &of_dct_copy_selected_blocks_py);
+    m.def("of_smf_pack_rgb_window", &of_smf_pack_rgb_window_py);
+    m.def("of_smf_pack_rgb_indexed", &of_smf_pack_rgb_indexed_py);
+    m.def("of_smf_rgb_u8_to_luma_window", &of_smf_rgb_u8_to_luma_window_py);
+    m.def("of_smf_rgb_u8_to_luma_indexed", &of_smf_rgb_u8_to_luma_indexed_py);
+    m.def("of_smf_u8_to_luma_rows", &of_smf_u8_to_luma_rows_py);
+    m.def("of_smf_pack_rows_f32", &of_smf_pack_rows_f32_py);
+    m.def("of_v2_weighted_sum_layers", &of_v2_weighted_sum_layers_py);
+    m.def("of_v2_scatter_strip", &of_v2_scatter_strip_py);
+    m.def("of_sum_u16_2d_norm_f64", &of_sum_u16_2d_norm_f64_py);
+    m.def("of_sum_u16_3ch_norm_f64", &of_sum_u16_3ch_norm_f64_py);
+    m.def("of_apply_lut_bgr_rev_rows", &of_apply_lut_bgr_rev_rows_py);
+    m.def("of_apply_lut_exchange_red_blue_rows", &of_apply_lut_exchange_red_blue_rows_py);
+    m.def("of_apply_lut_bgra_rows", &of_apply_lut_bgra_rows_py);
+    m.def("of_u16_bgr_rev_to_display_u8", &of_u16_bgr_rev_to_display_u8_py);
+    openfocus::register_dtcwt_kernels(m);
+    openfocus::register_gfg_kernels(m);
+    openfocus::register_gff_kernels(m);
+    openfocus::register_io_kernels(m);
+    openfocus::register_live_preview_kernels(m);
+    openfocus::register_fused_saliency_kernels(m);
+    openfocus::register_openfocus_a_weber(m);
     m.def("_shutdown_thread_pool", &openfocus::shutdown_thread_pool);
     try {
         nb::module_::import_("atexit").attr("register")(m.attr("_shutdown_thread_pool"));

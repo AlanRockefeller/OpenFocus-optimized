@@ -109,7 +109,13 @@ def packbits_encode(data: bytes | bytearray | memoryview | np.ndarray) -> bytes:
     return _IMAGECODECS_PACKBITS_ENCODE(mv) if _IMAGECODECS_PACKBITS_ENCODE is not None else _packbits_encode_numpy(mv)
 
 def packbits_decode(data: bytes | bytearray | memoryview, expected_length: Optional[int] = None) -> bytes:
-    """Decode a PackBits RLE scanline (independent pure-Python decoder for verification)."""
+    """Decode a PackBits RLE scanline (native C++17 when available, pure Python fallback)."""
+    if expected_length is not None and expected_length >= 0:
+        from core._native import load_native
+        if (native_pb := getattr(load_native(), "of_io_packbits_decode", None)) is not None:
+            dst = np.empty(int(expected_length), dtype=np.uint8)
+            got = int(native_pb(np.frombuffer(data, dtype=np.uint8), dst))
+            return dst[:got].tobytes()
     buf, n, out, i = memoryview(data), len(data), bytearray(), 0
     while i < n:
         header = buf[i]
@@ -136,19 +142,21 @@ def _encode_rle_strip(strip: np.ndarray, cancelled=None, *, count_dtype: str = "
     return counts.tobytes(), b"".join(chunks)
 
 def _encode_rle_plane(plane: np.ndarray, *, executor: Optional[ThreadPoolExecutor] = None,
-                      cancelled=None, count_dtype: str = ">u2") -> Tuple[bytes, bytes]:
+                      cancelled=None, count_dtype: str = ">u2") -> Tuple[bytes, Tuple[bytes, ...]]:
+    """Encode one plane as RLE counts plus the ordered packed strips (never joined into one blob)."""
     arr = np.ascontiguousarray(plane, dtype=np.uint8)
     if (height := arr.shape[0]) == 0:
-        return b"", b""
+        return b"", ()
     if executor is None or height < _RLE_STRIP_ROWS * 2:
-        return _encode_rle_strip(arr, cancelled=cancelled, count_dtype=count_dtype)
+        counts, packed = _encode_rle_strip(arr, cancelled=cancelled, count_dtype=count_dtype)
+        return counts, (packed,)
     futures = [executor.submit(_encode_rle_strip, arr[y:y + _RLE_STRIP_ROWS], cancelled, count_dtype=count_dtype)
                for y in range(0, height, _RLE_STRIP_ROWS)]
     parts = []
     for fut in futures:
         _check_cancelled(cancelled)
         parts.append(fut.result())
-    return b"".join(c for c, _ in parts), b"".join(p for _, p in parts)
+    return b"".join(c for c, _ in parts), tuple(p for _, p in parts)
 
 def _to_color_uint8(image: np.ndarray, *, rgb: bool) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     disp = to_display_uint8(np.asarray(image))
@@ -468,9 +476,10 @@ def _finish_section(stream, start_pos: int, large_format: bool) -> Tuple[int, in
     if (end_pos - start_pos) % 2:
         stream.write(b"\x00")
         end_pos += 1
-    if not large_format and (length := end_pos - start_pos) > _PSD_V1_MAX_U32:
+    length = end_pos - start_pos
+    if not large_format and length > _PSD_V1_MAX_U32:
         raise ValueError("Layered PSD v1 exceeds 4 GiB limit; please save with the .psb extension")
-    return end_pos - start_pos, end_pos
+    return length, end_pos
 
 def _write_psd_stream(
     stream, comp_rgb: np.ndarray, comp_alpha: Optional[np.ndarray],
@@ -531,13 +540,16 @@ def _write_psd_stream(
             layer_ch_lens: list[int] = []
             for plane in planes:
                 _check_cancelled(cancelled)
-                counts, packed = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
-                ch_len = 2 + len(counts) + len(packed)
+                counts, strips = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
+                ch_len = 2 + len(counts) + sum(map(len, strips))
                 if not large_format and ch_len > _PSD_V1_MAX_U32:
                     raise ValueError("Layered PSD v1 exceeds 4 GiB limit; please save with the .psb extension")
-                stream.write(rle_header + counts + packed)
+                stream.write(rle_header)
+                stream.write(counts)
+                for strip in strips:
+                    stream.write(strip)
                 layer_ch_lens.append(ch_len)
-                del counts, packed
+                del counts, strips
             encoded_lengths.append(layer_ch_lens)
             del planes
         layer_info_len, _ = _finish_section(stream, layer_info_start, large_format)
@@ -560,10 +572,11 @@ def _write_psd_stream(
         all_comp_counts = bytearray()
         for plane in comp_planes:
             _check_cancelled(cancelled)
-            counts, packed = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
+            counts, strips = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
             all_comp_counts.extend(counts)
-            stream.write(packed)
-            del counts, packed
+            for strip in strips:
+                stream.write(strip)
+            del counts, strips
         comp_end = stream.tell()
         stream.seek(comp_counts_pos)
         stream.write(all_comp_counts)

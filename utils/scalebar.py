@@ -7,6 +7,10 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from utils.logging_setup import get_logger
+
+_logger = get_logger(__name__)
+
 BAR_FRACTION = 0.12
 _VALID_POSITIONS = ("bottom-right", "bottom-left", "top-right", "top-left", "custom")
 _VALID_COLORS = ("auto", "white", "black")
@@ -95,6 +99,7 @@ def detect_px_size_um(path: str) -> Optional[float]:
     try:
         tags = _read_dng_calibration_tags(path) if ext == ".dng" else _read_tiff_calibration_tags(path)
     except Exception:
+        _logger.debug("Scalebar calibration tags unreadable", exc_info=True)
         return None
     return _calibration_from_tags(*tags)
 
@@ -308,6 +313,10 @@ def _scale_bar_layout(img, px_um, position, font_family, font_size, font_bold,
     shift = max(0, -lower) - max(0, upper - h)
     text_y, bar_y1, bar_y2 = text_y + shift, bar_y1 + shift, bar_y2 + shift
     text_x = max(stroke_w, min(int(text_x), w - text_w - stroke_w))
+    if _info is not None:
+        _info["bounds"] = (min(bar_x1 - stroke, text_x - stroke_w), min(bar_y1 - stroke, text_y - stroke_w),
+                           max(bar_x2 + stroke, text_x + text_w + stroke_w), max(bar_y2 + stroke, text_y + text_h + stroke_w))
+        _info["bar_rect"] = (bar_x1, bar_y1, bar_px, thickness)
     return (font, label, font_size, left, top, text_h, stroke_w, stroke, margin,
             thickness, bar_px, bar_x1, bar_x2, bar_y1, bar_y2, text_x, text_y)
 

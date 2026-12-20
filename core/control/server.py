@@ -4,7 +4,7 @@ Every command runs on the GUI thread, so it uses the same controllers and
 dialogs the UI uses. Long operations return immediately; clients poll state.
 """
 import faulthandler
-import json
+import math
 import os
 import secrets
 import socket
@@ -21,7 +21,7 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (QApplication, QColorDialog, QFileDialog,
                              QLineEdit, QMenu)
 
-from constants import TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD, app_display_version
+from constants import TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD, app_display_version, RESOURCE_PREFERENCE_DEFAULT
 from core.control.color_dialogs import (install_non_native_color_dialogs,
                                         uninstall_non_native_color_dialogs)
 from core.control.protocol import (
@@ -257,18 +257,10 @@ class ControlServer(QObject):
             if max(len(os.fsencode(stage_path)),
                    len(os.fsencode(self.socket_name))) > _UNIX_SOCKET_PATH_MAX:
                 self.socket_name = os.path.join('/tmp', f'ofc-{os.getpid()}')
-        self._buffers = {}
-        self._pending_replies = {}
-        self._dialogs = {}
-        self._load_id = 0
-        self._load_baseline = 0
-        self._load_error = None
-        self._load_finished = True
-        self._render_id = 0
-        self._default_render_preview = False
-        self._tracked_load_bound = None
-        self._tracked_render_bound = None
-        self._dialogs_patched = False
+        self._buffers, self._pending_replies, self._active_reads, self._dialogs = {}, {}, set(), {}
+        self._load_id = self._load_baseline = self._render_id = 0
+        self._load_error, self._load_finished, self._default_render_preview = None, True, False
+        self._tracked_load_bound, self._tracked_render_bound, self._dialogs_patched = None, None, False
         self._closed = False
         self._watchdog_stop = None
         self._unix_stage = None
@@ -409,8 +401,12 @@ class ControlServer(QObject):
         manager = self.window.source_manager
         if getattr(manager, "_load_worker", None) is not None or manager._render_blocks_load():
             return self._original_start_load(*args, **kwargs)
-        load_id = self._begin_load()
-        kwargs["on_finished"] = lambda error: self._finish_load(load_id, error)
+        load_id, caller_on_finished = self._begin_load(), kwargs.get("on_finished")
+        def _on_finished(error):
+            self._finish_load(load_id, error)
+            if caller_on_finished is not None:
+                caller_on_finished(error)
+        kwargs["on_finished"] = _on_finished
         try:
             self._original_start_load(*args, **kwargs)
         except Exception as exc:
@@ -504,15 +500,14 @@ class ControlServer(QObject):
     def _drop(self, connection):
         worker = self._pending_replies.pop(connection, None)
         self._buffers.pop(connection, None)
+        self._active_reads.discard(connection)
         if worker is not None:
             worker.cancel()
         connection.deleteLater()
 
     def _read(self, connection):
         buffer = self._buffers.get(connection)
-        if buffer is None:
-            return
-        if connection in self._pending_replies:
+        if buffer is None or connection in self._pending_replies or connection in self._active_reads:
             return
         while b'\n' in buffer or connection.bytesAvailable():
             if b'\n' not in buffer:
@@ -528,7 +523,11 @@ class ControlServer(QObject):
                 if not line.strip():
                     continue
                 self._buffers[connection] = buffer
-                response = self.handle_line(line, token=self.token)
+                self._active_reads.add(connection)
+                try:
+                    response = self.handle_line(line, token=self.token)
+                finally:
+                    self._active_reads.discard(connection)
                 if connection not in self._buffers:
                     return
                 if isinstance(response, _DeferredResponse):
@@ -737,14 +736,13 @@ class ControlServer(QObject):
 
     _SIMPLE_DIALOGS = {
         "settings": ("dialogs.advanced_settings", "AdvancedSettingsDialog"),
+        "render_settings": ("dialogs.render_settings", "RenderSettingsDialog"),
         "depth": ("dialogs.depthmap", "DepthMapDialog"),
         "feedback": ("dialogs.feedback", "FeedbackDialog"),
         "scalebar": ("dialogs.scalebar", "ScaleBarDialog"),
         "watermark": ("dialogs.watermark", "WatermarkDialog"),
         "converter": ("dialogs.batch_converter", "BatchConverterDialog"),
         "mosaic": ("dialogs.mosaic", "MosaicDialog"),
-        "method_help": ("dialogs.help", "RenderMethodHelpDialog"),
-        "registration_help": ("dialogs.help", "RegistrationHelpDialog"),
         "environment": ("dialogs.about", "EnvironmentInfoDialog"),
         "contact": ("dialogs.about", "ContactInfoDialog"),
     }
@@ -844,7 +842,7 @@ class ControlServer(QObject):
                 "tile_overlap": int(getattr(window, "tile_overlap", TILE_OVERLAP)),
                 "tile_threshold": int(getattr(window, "tile_threshold", TILE_THRESHOLD)),
                 "ai_batch_size": int(getattr(window, "ai_batch_size", 2)),
-                "resource_preference": getattr(window, "resource_preference", "balanced"),
+                "resource_preference": getattr(window, "resource_preference", RESOURCE_PREFERENCE_DEFAULT),
                 "reg_downscale_width": int(getattr(window, "reg_downscale_width", 1024)),
                 "storage_directory": getattr(window, "storage_directory", "") or "",
                 "profile_performance": bool(getattr(window, "profile_performance", False)),
@@ -870,8 +868,8 @@ class ControlServer(QObject):
         files = _path_list(args, "files")
         if not folder and not video and not files:
             raise ControlError("invalid_argument", "Provide folder, video or files")
-        scale = float(args.get("scale", 1.0) or 1.0)
-        if scale <= 0:
+        scale = _number(args, "scale", default=1.0)
+        if not math.isfinite(scale) or scale <= 0:
             raise ControlError("invalid_argument", "scale must be positive")
         append = _boolean(args, "append", default=False)
         linear_raw = _boolean(args, "linear_raw", default=False)
@@ -1266,8 +1264,7 @@ class ControlServer(QObject):
             getattr(dialog, "_pixel_worker", None) is not None or getattr(dialog, "_region_worker", None) is not None
         ):
             return True
-        if getattr(getattr(dialog, "sensor_cleanup", None), "_pending", False):
-            return True
+        if getattr(getattr(dialog, "sensor_cleanup", None), "_pending", False): return True
         return any(
             getattr(getattr(dialog, attr, None), "isRunning", lambda: False)()
             for attr in ("_worker", "worker", "_export_worker")
@@ -1313,7 +1310,7 @@ class ControlServer(QObject):
         dialog.destroyed.connect(forget)
         if name == "batch":
             dialog.accepted.connect(lambda d=dialog: self._start_batch(d))
-        if name in ('settings', 'batch', 'feedback', 'scalebar', 'watermark', 'converter', 'mosaic'):
+        if name in ('settings', 'batch', 'feedback', 'scalebar', 'watermark', 'converter', 'mosaic', 'render_settings', 'welcome'):
             dialog.finished.connect(dialog.deleteLater)
         self._dialogs[name] = dialog
         dialog.show()
