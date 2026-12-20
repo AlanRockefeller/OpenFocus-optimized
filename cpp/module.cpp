@@ -28,6 +28,7 @@
 #include "dtcwt_kernels.hpp"
 #include "gfg_kernels.hpp"
 #include "gff_kernels.hpp"
+#include "io_kernels.hpp"
 #include "live_preview_kernels.hpp"
 #include "openfocus_a_weber.hpp"
 #include "fused_saliency_simd.hpp"
@@ -2026,6 +2027,21 @@ void of_dct_median_filter_i32_band_py(ConstAnyCpuArray src, AnyCpuArray dst, int
     openfocus::misc::dct_median_filter_i32_band(sv, dv, ksize, y_start, y_stop);
 }
 
+void of_median_filter_2d_nearest_py(ConstAnyCpuArray src, AnyCpuArray dst, int64_t ksize,
+                                    int num_threads) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::median_filter_2d_nearest(sv, dv, ksize, num_threads);
+}
+
+void of_maximum_filter_3x3_reflect_py(ConstAnyCpuArray src, AnyCpuArray dst, int num_threads) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::maximum_filter_3x3_reflect(sv, dv, num_threads);
+}
+
 void of_dct_copy_selected_blocks_py(ConstAnyCpuArray src, ConstAnyCpuArray final_idx,
                                     AnyCpuArray dst, int64_t orig_h, int64_t orig_w,
                                     int64_t block_size, int64_t frame_idx, bool is_u16) {
@@ -2495,6 +2511,10 @@ NB_MODULE(_openfocus_native, m) {
     m.def("of_block_variance_f32", &of_block_variance_f32_py);
     m.def("of_dct_argmax_update_blocks", &of_dct_argmax_update_blocks_py);
     m.def("of_dct_median_filter_i32_band", &of_dct_median_filter_i32_band_py);
+    m.def("of_median_filter_2d_nearest", &of_median_filter_2d_nearest_py,
+          nb::arg("src"), nb::arg("dst"), nb::arg("ksize"), nb::arg("num_threads") = 0);
+    m.def("of_maximum_filter_3x3_reflect", &of_maximum_filter_3x3_reflect_py,
+          nb::arg("src"), nb::arg("dst"), nb::arg("num_threads") = 0);
     m.def("of_dct_copy_selected_blocks", &of_dct_copy_selected_blocks_py);
     m.def("of_smf_pack_rgb_window", &of_smf_pack_rgb_window_py);
     m.def("of_smf_pack_rgb_indexed", &of_smf_pack_rgb_indexed_py);
@@ -2513,6 +2533,7 @@ NB_MODULE(_openfocus_native, m) {
     openfocus::register_dtcwt_kernels(m);
     openfocus::register_gfg_kernels(m);
     openfocus::register_gff_kernels(m);
+    openfocus::register_io_kernels(m);
     openfocus::register_live_preview_kernels(m);
     openfocus::register_fused_saliency_kernels(m);
     openfocus::register_openfocus_a_weber(m);

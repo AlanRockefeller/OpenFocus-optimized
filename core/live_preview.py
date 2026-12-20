@@ -23,10 +23,13 @@ import numpy as np
 from constants import ALIGN_DEFAULT
 from core import _live_preview_helpers
 from core._live_preview_helpers import (
-    call_with_fallback, session_get_source_frame, session_proxy_size, session_render, unpack_render_result,
+    session_get_source_frame as session_get_source_frame,
+    session_proxy_size as session_proxy_size,
+    session_render as session_render,
+    unpack_render_result as unpack_render_result,
 )
 from core._live_preview_helpers import (
-    PREVIEW_SIZES, chunk_ranges, lru_get, lru_put, normalize_cached_transforms, normalize_hist_counts,
+    PREVIEW_SIZES, approx_array_bytes, chunk_ranges, lru_get, lru_put, normalize_cached_transforms, normalize_hist_counts,
     LIVE_PREVIEW_CLASSIC_METHODS,
     adaptive_proxy_edge, decode_jpeg_reduced, decode_lane_workers, default_preview_cache_bytes,
     prepare_slot_cost, resolve_target_edge, scale_matrix, transform_to_3x3, translation_3x3,
@@ -40,7 +43,6 @@ __all__ = [
 ]
 
 _logger = get_logger(__name__)
-PREVIEW_SIZES = _live_preview_helpers.PREVIEW_SIZES
 DEFAULT_PREVIEW_SIZE: str = "medium"
 LIVE_PREVIEW_METHODS: tuple[str, ...] = ("openfocus_a", "openfocus_b", "openfocus_c")
 
@@ -73,17 +75,8 @@ _NUMBA_STATE = 0  # 0 untried, 1 compiled, 2 unavailable
 _HAS_NUMBA = False
 
 
-def _opt_njit(fn):
-    from numba import njit as _numba_njit
-    try:
-        return _numba_njit(nogil=True, cache=True, fastmath=False)(fn)
-    except Exception:
-        _logger.debug('Cached numba njit failed; retrying without cache', exc_info=True)
-        return _numba_njit(nogil=True, cache=False, fastmath=False)(fn)
-
-
 def _ensure_numba() -> bool:
-    """Compile the optional preview kernels on first use; numba stays optional."""
+    """Bind the native C++17 preview kernels on first use."""
     global _HAS_NUMBA, _NUMBA_STATE
     if _NUMBA_STATE:
         return _HAS_NUMBA
@@ -91,14 +84,6 @@ def _ensure_numba() -> bool:
         if not _NUMBA_STATE:
             from core import _native
             ok = _bind_native_kernels(_native.load_native())
-            if not ok:
-                try:
-                    scope = globals()
-                    for name in _NUMBA_KERNEL_NAMES:
-                        scope[name] = _opt_njit(scope[name])
-                    ok = True
-                except Exception:
-                    ok = False
             _NUMBA_STATE, _HAS_NUMBA = (1, True) if ok else (2, False)
     return _HAS_NUMBA
 
@@ -733,14 +718,6 @@ def _b_guided_smooth(raw_depth: np.ndarray, guide: np.ndarray, smoothing: float,
     return d
 
 
-
-def lru_put(cache: OrderedDict, key: Any, val: Any, max_entries: int) -> Any:
-    cache[key] = val
-    while len(cache) > max_entries:
-        cache.popitem(last=False)
-    return val
-
-
 class LivePreviewSession:
     """Aligned compact proxy stack + lazy method caches for real-time color preview."""
 
@@ -771,14 +748,15 @@ class LivePreviewSession:
         self._b_smooth_cache: OrderedDict[tuple[int, float, int, int], np.ndarray] = OrderedDict()
         self._c_gauss_levels = self._c_weight_levels = self._c_level_shapes = None
         from core.registration import RegistrationCancelled
-        from core.resource_policy import available_decode_budget, frame_ram_budget, heavy_job, probe_memory
+        from core.resource_policy import frame_ram_budget, heavy_job, probe_memory
         try:
             _check_cancel(cancel_check)
             with heavy_job(cancel_check):
                 snapshot = probe_memory()
                 if max_cache_bytes is None:
                     self._max_cache_bytes = default_preview_cache_bytes(frame_ram_budget(snapshot), _DEFAULT_MAX_CACHE_BYTES)
-                self._max_cache_bytes = min(self._max_cache_bytes, frame_ram_budget(snapshot))
+                if snapshot.ram_known:
+                    self._max_cache_bytes = min(self._max_cache_bytes, frame_ram_budget(snapshot))
                 self._prepare(sources=sources, cached_transforms=cached_transforms, aligned_frames=aligned_frames,
                               cancel_check=cancel_check, progress_cb=progress_cb, snapshot=snapshot)
         except (RegistrationCancelled, InterruptedError) as exc:
@@ -826,24 +804,19 @@ class LivePreviewSession:
     def max_cache_bytes(self) -> int:
         return self._max_cache_bytes
 
+    def _approx_memory_bytes_unlocked(self) -> int:
+        caches = (self._b_detail_top2_cache, self._b_activity_cache, self._b_draft_activity_cache)
+        return approx_array_bytes((
+            self._proxy_bgr, self._draft_bgr, self._pix_indices, self._b_gray_half, self._b_detail_half,
+            *(self._a_burt_levels or ()), *(self._c_gauss_levels or ()), *(self._c_weight_levels or ()),
+            *self._a_bg_mean_cache.values(), *self._b_smooth_cache.values(),
+            *(arr for cache in caches for entry in cache.values() for arr in entry),
+        ))
+
     @property
     def approx_memory_bytes(self) -> int:
-        def _add(arr: Any) -> None:
-            nonlocal total
-            if isinstance(arr, np.ndarray) and id(arr) not in seen:
-                seen.add(id(arr))
-                total += int(arr.nbytes)
         with self._lock:
-            seen, total = set(), 0
-            for item in (self._proxy_bgr, self._draft_bgr, self._pix_indices, self._b_gray_half, self._b_detail_half,
-                         *(self._a_burt_levels or ()), *(self._c_gauss_levels or ()), *(self._c_weight_levels or ()),
-                         *self._a_bg_mean_cache.values(), *self._b_smooth_cache.values()):
-                _add(item)
-            for cache in (self._b_detail_top2_cache, self._b_activity_cache, self._b_draft_activity_cache):
-                for entry in cache.values():
-                    for arr in entry:
-                        _add(arr)
-            return total
+            return self._approx_memory_bytes_unlocked()
 
     def _touch_method_cache(self, method: str) -> None:
         if method in self._method_cache_lru:
@@ -866,20 +839,24 @@ class LivePreviewSession:
     def _enforce_memory_budget(self, incoming_method: str, incoming_bytes: int) -> None:
         # No gc.collect() here: refcounting already frees evicted NumPy arrays;
         # a full GC pass would stall slider scrubbing on every cache trim.
-        while self._method_cache_lru and self.approx_memory_bytes + incoming_bytes > self._max_cache_bytes:
+        while self._method_cache_lru and self._approx_memory_bytes_unlocked() + incoming_bytes > self._max_cache_bytes:
             victim = next((m for m in self._method_cache_lru if m != incoming_method), None)
             if victim is None:
                 break
             self._evict_method_cache(victim)
-        if self._draft_bgr is not None and incoming_method != "openfocus_c" and self.approx_memory_bytes + incoming_bytes > self._max_cache_bytes:
+        if self._draft_bgr is not None and incoming_method != "openfocus_c" and self._approx_memory_bytes_unlocked() + incoming_bytes > self._max_cache_bytes:
             self._draft_bgr = None
 
     def _trim_render_caches(self, method: str) -> None:
         self._enforce_memory_budget(method, 0)
+        current = self._approx_memory_bytes_unlocked()
+        if current <= self._max_cache_bytes:
+            return
         for cache in (self._a_bg_mean_cache, self._b_smooth_cache, self._b_activity_cache,
                       self._b_draft_activity_cache, self._b_detail_top2_cache):
-            while cache and self.approx_memory_bytes > self._max_cache_bytes:
-                cache.popitem(last=False)
+            while cache and current > self._max_cache_bytes:
+                _, evicted = cache.popitem(last=False)
+                current -= int(evicted.nbytes) if isinstance(evicted, np.ndarray) else sum(int(a.nbytes) for a in evicted if isinstance(a, np.ndarray))
 
     def _pool_map(self, fn: Callable[[Any], Any], items: Iterable[Any]) -> Iterator[Any]:
         with self._lock:

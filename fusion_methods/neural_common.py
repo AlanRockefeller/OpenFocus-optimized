@@ -1,4 +1,5 @@
 """Shared staging, cancellation and resource planning for neural fusion."""
+from constants import FUSION_IMAGE_EXTS as _IMAGE_EXTS, RESOURCE_PREFERENCE_DEFAULT
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
@@ -13,7 +14,6 @@ from utils.sorting import natural_sort_key
 
 ATTENTION_PAD_ALIGN = 64
 _U16_TO_F32 = np.float32(255.0 / 65535.0)
-_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.webp', '.tif', '.tiff', '.bmp')
 
 _STACKMFF_KERNELS = None
 _STACKMFF_KERNELS_DISABLED = False
@@ -145,11 +145,12 @@ class _TileCrop(ProcessedFrame):
                     (self.should_cancel is not None and self.should_cancel()))
 
         cancel(cancelled)
-        with _profile().stage('resolve_region'):
-            with borrow_frame_region(self.source, self.region, should_cancel=cancelled) as pixels:
-                if pixels.shape != self.shape:
-                    raise ValueError('All frames must have the same dimensions')
-                crop = self.processor(pixels)
+        with _profile().stage('resolve_region'), borrow_frame_region(
+            self.source, self.region, should_cancel=cancelled
+        ) as pixels:
+            if pixels.shape != self.shape:
+                raise ValueError('All frames must have the same dimensions')
+            crop = self.processor(pixels)
         cancel(cancelled)
         return crop
 
@@ -476,7 +477,7 @@ def attention_inference_bytes(frames, height, width, channels, device, result_co
 
 
 def plan_attention_inference(algorithm, frames, model_path, device, thread_count=None,
-                             resource_preference='balanced', execution_plan=None,
+                             resource_preference=RESOURCE_PREFERENCE_DEFAULT, execution_plan=None,
                              result_count=1, fixed_bytes=0, height=None, width=None):
     """Admit the compact runtime's working set before creating a session."""
     from core.resource_policy import ResourceLimitError, Workload, plan_execution, probe_resources

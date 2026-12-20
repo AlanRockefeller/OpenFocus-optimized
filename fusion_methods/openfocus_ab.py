@@ -1,15 +1,15 @@
 """Shared input preparation and frame-order helpers for OpenFocus fusion."""
+from contextvars import copy_context
 import os
 from typing import List
 
 import cv2
 import numpy as np
-from constants import OPENFOCUS_MAX_IN_FLIGHT_FRAMES
+from constants import (FUSION_IMAGE_EXTS as _IMAGE_EXTS, OPENFOCUS_MAX_IN_FLIGHT_FRAMES,
+                       RESOURCE_PREFERENCE_DEFAULT)
 
 from core.frame_storage import capture_scratch, create_frame, run_with_scratch, store_frame
 from utils.sorting import natural_sort_key
-
-_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.webp', '.tif', '.tiff', '.bmp')
 
 
 def _collect_directory_sources(directory, should_cancel=None):
@@ -111,7 +111,7 @@ def _frame_pass_workers(frames, img_resize, algorithm, thread_count, *, activity
         policy.Workload(algorithm=algorithm, frames=len(frames), height=h, width=w,
                         fixed_bytes=fixed, per_worker_bytes=per_worker,
                         outer_tasks=min(len(frames), OPENFOCUS_MAX_IN_FLIGHT_FRAMES)),
-        preference='maximum' if thread_count is not None else 'balanced',
+        preference=RESOURCE_PREFERENCE_DEFAULT,
         user_threads=thread_count, ram_budget_override=budget)
     return plan.workers
 
@@ -143,7 +143,8 @@ def _ordered_frame_results(count, produce, workers, should_cancel):
             next_index = 0
             try:
                 while next_index < min(workers, count):
-                    window.append(pool.submit(run_with_scratch, scratch, produce, next_index, cancelled))
+                    window.append(pool.submit(
+                        copy_context().run, run_with_scratch, scratch, produce, next_index, cancelled))
                     next_index += 1
                 index = 0
                 while window:
@@ -164,7 +165,8 @@ def _ordered_frame_results(count, produce, workers, should_cancel):
                     index += 1
                     _check_cancel(cancelled)
                     if next_index < count:
-                        window.append(pool.submit(run_with_scratch, scratch, produce, next_index, cancelled))
+                        window.append(pool.submit(
+                            copy_context().run, run_with_scratch, scratch, produce, next_index, cancelled))
                         next_index += 1
             finally:
                 stop.set()

@@ -6,17 +6,17 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import Any, List, Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
-from constants import FRAME_RAM_BUDGET_BYTES, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD
+from constants import FRAME_RAM_BUDGET_BYTES, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD, RESOURCE_PREFERENCE_DEFAULT
 from core import exposure_proxy, frame_resolution_cache as _frc, frame_storage as _fs, image_loader, raw_proxy, resource_policy as policy, source_frames
-from core.algorithm_adapters import _stack_footprint_exceeds
+from core.algorithm_adapters import _stack_footprint_exceeds as _stack_footprint_exceeds
 from core.algorithms import FUSION_DEFAULT, _NEURAL_TILE_RUNNERS, get_fusion, resolve_fusion_parameters, resolve_runner
 from core.execution_backends import plan_classical_device_route
-from core.frame_storage import (capture_scratch, create_frame, create_transient_frame, is_mapped_frame,
-                                run_with_scratch, store_frame)
+from core.precision import is_fast
+from core.frame_storage import capture_scratch, create_frame, create_transient_frame, is_mapped_frame, run_with_scratch, store_frame
 from core.registration import RegistrationCancelled, _check_cancel, carry_warp_accelerator
 from core.render_context import FusionDetails
 from core.render_device import RenderDevice
@@ -24,7 +24,6 @@ from utils import memory
 from utils.image_utils import _exposure_lut, apply_exposure_gain, normalize_fuse_input
 from utils.logging_setup import get_logger, log_action, log_debug
 from utils.performance_profile import current as _profile
-from utils.sorting import natural_sort_key
 
 logger = get_logger(__name__)
 
@@ -138,12 +137,12 @@ def memory_budget_bytes() -> int:
 memory.configure_opencv_memory()
 
 
-from core._fusion_helpers import (_IMAGE_EXTS, _PLANNED_TILE_OVERLAP_FLOOR, _SlidingRawPrefetcher,
+from core._fusion_helpers import (_PLANNED_TILE_OVERLAP_FLOOR as _PLANNED_TILE_OVERLAP_FLOOR, _SlidingRawPrefetcher as _SlidingRawPrefetcher,
                                   _ai_effective_tiling, _crop_dir_frames, _effective_tile_overlap,
-                                  _has_lazy_raw_source, _list_dir_images, _materialize_streaming_stack,
+                                  _list_dir_images, _materialize_streaming_stack,
                                   _normalize_float_frame, _planned_tile_overlap, _prepare_raw_prefetch_sources,
                                   _resolve_model_weights, _reuse_only_ctx, _root_source_frame,
-                                  _tile_axis_starts, _uncached_raw_targets)
+                                  _tile_axis_starts, _wait_next_tiles)
 
 
 class MultiFocusFusion:
@@ -160,7 +159,7 @@ class MultiFocusFusion:
     def __init__(self, algorithm: str = FUSION_DEFAULT, use_gpu: bool = True, tile_enabled: bool = True,
                  tile_block_size: int = TILE_BLOCK_SIZE, tile_overlap: int = TILE_OVERLAP,
                  tile_threshold: int = TILE_THRESHOLD, ai_batch_size: int = 2, base_frame: str = "none",
-                 sort_mode: str = "asc", exposure_match: bool = True, resource_preference: str = "balanced",
+                 sort_mode: str = "asc", exposure_match: bool = True, resource_preference: str = RESOURCE_PREFERENCE_DEFAULT,
                  fusion_parameters=None, *, exposure_reference_index: int | None = None, exposure_match_rgb: bool = False):
         self._ensure_supported_algorithm(algorithm)
         self.algorithm, self.use_gpu = algorithm, bool(use_gpu)
@@ -177,7 +176,7 @@ class MultiFocusFusion:
         self.exposure_match_rgb, self.deferred_alignment_seconds = bool(exposure_match_rgb), 0.0
         self.retain_aligned_pixels = self.retain_preparation = False
         from core.resource_policy import PREFERENCES
-        self.resource_preference = resource_preference if resource_preference in PREFERENCES else "balanced"
+        self.resource_preference = resource_preference if resource_preference in PREFERENCES else RESOURCE_PREFERENCE_DEFAULT
         self._validate_environment()
 
     def _ensure_supported_algorithm(self, algorithm: str) -> None:
@@ -249,7 +248,7 @@ class MultiFocusFusion:
         if frame is None:
             return None
         frame = source_frames.resolve_frame(frame, should_cancel=should_cancel)
-        if deferred_exposure and gain is not None and frame.dtype == np.uint8 and not any(i.dtype == np.uint16 for i in input_source):
+        if deferred_exposure and gain is not None and frame.dtype == np.uint8 and isinstance(input_source, (list, tuple)) and not any(i.dtype == np.uint16 for i in input_source):
             frame, gain = apply_exposure_gain(frame, gain), None
         out, _ = _normalize_float_frame(frame, should_cancel)
         return apply_exposure_gain(out, gain) if gain is not None and (isinstance(input_source, str) or deferred_exposure) else out
@@ -434,12 +433,7 @@ class MultiFocusFusion:
         self._validate_spatial_environment()
 
     def _validate_transform_environment(self) -> None:
-        if importlib.util.find_spec("dtcwt"):
-            importlib.import_module("dtcwt")
-            return
-        raise RuntimeError(
-            "DTCWT fusion requires dtcwt, scipy and six. On Python 3.13+ "
-            "install six, then install dtcwt==0.14.0 with --no-deps; see the user manual for the upstream NumPy constraint.")
+        from fusion_methods import _dtcwt_transform  # noqa: F401
 
     def _validate_spatial_environment(self) -> None:
         if self.use_gpu and not self.descriptor.opencl:
@@ -597,7 +591,7 @@ class MultiFocusFusion:
         if spec.supports_live_preview and live_preview is not None:
             kwargs['live_preview'] = live_preview
         run_input, prefetcher = input_source, None
-        if streaming_sources and self.algorithm in ('openfocus_a', 'openfocus_c') and not mask_regions and req_threads != 1:
+        if streaming_sources and self.algorithm in ('openfocus_a', 'openfocus_c') and not mask_regions and req_threads != 1 and not getattr(kwargs.get('device_ingest'), 'passthrough', False):
             run_input, prefetcher = _prepare_raw_prefetch_sources(
                 input_source, should_cancel, image_shape=(h, w), use_gpu=bool(self.use_gpu), allow_pool=True, requested_thread_count=req_threads)
         with _reuse_only_ctx(reuse_only), _profile().stage('full_frame'):
@@ -681,7 +675,6 @@ class MultiFocusFusion:
             has_disk = (method_b and 32 * 1024 * 1024 <= total_disk <= _frc.NATIVE_PREPARED_FRAME_LIMIT_BYTES
                         and any(isinstance(input_source[i], source_frames.ProcessedFrame) for i in indices)
                         and _fs.assess_scratch(0, total_disk, 0).get('status') == 'ok')
-            from core.precision import is_fast
             proxy_b = can_proxy_b_depth or (method_b and img_resize is None and (
                 (self.use_gpu and is_fast() and ensure_openfocus_gpu_available())
                 or (h >= 256 and w >= 256 and not self.retain_preparation
@@ -1037,10 +1030,9 @@ class MultiFocusFusion:
             exposure_gains=kwargs.get('exposure_gains'), source_all_uint8=kwargs.get('source_all_uint8'),
             focus_callback=kwargs.get('focus_callback'), tile_grid_callback=self._record_tile_grid, **tail)
 
-    
     def set_algorithm(self, algorithm: str):
         self._ensure_supported_algorithm(algorithm)
-        self.algorithm, self._actual_device, self._fallback_reasons = algorithm, None, ()
+        self.algorithm, self._actual_device, self._fallback_reasons, self.fusion_details = algorithm, None, (), None
         self.fusion_parameters = resolve_fusion_parameters(algorithm)
         self._validate_environment()
 
@@ -1376,7 +1368,7 @@ class MultiFocusFusion:
             return x0, y0, fh, fw, fused_tile, self._compute_tile_weights(x0, y0, x1, y1, fw, fh, w, h, overlap), tile_focus, (tile_preview.latest_gray if tile_preview is not None else None)
         from collections import deque
         from core._native import load_native
-        native_tile = load_native()
+        native_tile, fast_unordered = load_native(), is_fast()
         if native_tile is not None and not (hasattr(native_tile, 'of_tile_accumulate') and hasattr(native_tile, 'of_tile_finalize')):
             native_tile = None
         tile_preview_canvas = tile_preview_shape = None
@@ -1407,20 +1399,21 @@ class MultiFocusFusion:
             while next_to_submit < total_tiles or window:
                 _check_cancel(should_cancel)
                 while next_to_submit < total_tiles and len(window) < optimal_threads:
-                    window.append(executor.submit(run_with_scratch, scratch, process_tile, tile_coords[next_to_submit]))
+                    window.append(executor.submit(contextvars.copy_context().run, run_with_scratch, scratch, process_tile, tile_coords[next_to_submit]))
                     next_to_submit += 1
                 with profile.stage('wait_for_tile'):
-                    result = window.popleft().result()
-                _check_cancel(should_cancel)
-                with profile.stage('accumulate'):
-                    _reduce(result)
-                del result
-                completed_tiles += 1
-                if progress_callback is not None:
-                    try:
-                        progress_callback(completed_tiles, total_tiles)
-                    except Exception:
-                        logger.debug('tile progress callback failed', exc_info=True)
+                    ready = _wait_next_tiles(window, fast_unordered)
+                for result in ready:
+                    _check_cancel(should_cancel)
+                    with profile.stage('accumulate'):
+                        _reduce(result)
+                    del result
+                    completed_tiles += 1
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(completed_tiles, total_tiles)
+                        except Exception:
+                            logger.debug('tile progress callback failed', exc_info=True)
                 _check_cancel(should_cancel)
         _check_cancel(should_cancel)
         with profile.stage('normalize'):
@@ -1451,7 +1444,7 @@ class MultiFocusFusion:
             nd = lambda arr: arr if type(arr) is np.ndarray else arr.view(np.ndarray)
             native_tile.of_tile_accumulate(nd(acc), nd(weight), nd(fused_tile), nd(weight2d), int(x0), int(y0), max(1, min(4, threads)))
         else:
-            acc[y0:y1, x0:x1, :channels] += fused_tile.astype(np.float32) * weight2d[:, :, np.newaxis]
+            acc[y0:y1, x0:x1, :channels] += np.multiply(w := fused_tile.astype(np.float32, copy=True), weight2d[:, :, np.newaxis], out=w)
             weight[y0:y1, x0:x1, 0] += weight2d
         if focus is not None and tile_focus is not None:
             if tile_focus.dtype == np.float32:
@@ -1560,9 +1553,9 @@ class MultiFocusFusion:
         return pos
 
     def _stage_borrowed_band_chunks(self, imgs, tile_coords, total, count, tile_plan, normalize_stack,
-                                    exposure_gains, profile, should_cancel, consume_tile, consume_chunk):
+                                    exposure_gains, profile, should_cancel, consume_tile, consume_chunk, start_pos=0):
         from fusion_methods.neural_common import copy_tile_colors
-        pos, band_budget = 0, min(_MAX_NEURAL_CHUNK_BYTES, max(1, tile_plan.ram_budget // 2))
+        pos, band_budget = start_pos, min(_MAX_NEURAL_CHUNK_BYTES, max(1, tile_plan.ram_budget // 2))
         while pos < total:
             _check_cancel(should_cancel)
             band_y0, band_y1, band_end = self._next_tile_band(tile_coords, pos)
@@ -1708,7 +1701,7 @@ class MultiFocusFusion:
         if (pos < total and imgs is not None and total - pos > 1 and _MAX_NEURAL_CHUNK_BYTES > 1
                 and self.algorithm != 'stackmff' and any(not isinstance(f, np.ndarray) for f in imgs)):
             pos = self._stage_borrowed_band_chunks(imgs, tile_coords, total, count, tile_plan, normalize_stack,
-                                                     exposure_gains, profile, should_cancel, _consume_tile, _consume_chunk)
+                                                     exposure_gains, profile, should_cancel, _consume_tile, _consume_chunk, start_pos=pos)
         for index in range(pos, total):
             _check_cancel(should_cancel)
             _consume_tile(index, tile_coords[index])

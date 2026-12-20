@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from constants import RESOURCE_PREFERENCE_DEFAULT
 from core._jpeg_fast_preview import fast_single_scan_jpeg_preview as _fast_single_scan_jpeg_preview
 from core.frame_storage import is_mapped_frame, store_frame
 from core.fusion_color import FusionColorTransform
@@ -41,7 +42,6 @@ _raw_calibration_lock = threading.Lock()
 
 class _UnavailablePreview(np.ndarray):
     """Diagnostic display pixels that must never enter an image algorithm."""
-
 
 class FrameCache:
     """Strong references to decoded pixels, bounded by actual array bytes."""
@@ -1896,7 +1896,7 @@ def _try_resolve_region_direct(frame, x, y, width, height, *, channels=None, sho
                                tile_mask=None):
     from core import frame_resolution_cache as _resolution_cache
     from core import openfocus_alignment as _oa
-    from core.registration import PerspectiveWarp, _ORIGINAL_PERSPECTIVE_CALL, _merge_cancel_callbacks
+    from core.registration import _merge_cancel_callbacks
     if isinstance(frame, ProcessedFrame):
         should_cancel = _merge_cancel_callbacks(should_cancel, frame.should_cancel)
     _check_resolution_cancel(should_cancel)
@@ -2349,7 +2349,7 @@ def _resolve_with_threads(frame, threads, should_cancel, tiff_workers=None):
         return resolve_frame(frame, should_cancel=should_cancel)
 
 
-def resolve_frames_in_order(frames, workers, *, should_cancel=None, thread_count=None, resource_preference='balanced'):
+def resolve_frames_in_order(frames, workers, *, should_cancel=None, thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT):
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor, wait
     from contextvars import copy_context
@@ -2398,7 +2398,7 @@ def resolve_frames_in_order(frames, workers, *, should_cancel=None, thread_count
 
 
 def materialize_frames(frames, should_cancel=None, *, staging_bytes=0, preferred_staging_bytes=0,
-                       thread_count=None, max_in_flight=None, resource_preference='balanced',
+                       thread_count=None, max_in_flight=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT,
                        progress_callback=None, prefer_ram=True, parallel_processed=False):
     from collections.abc import Sequence
     from contextlib import closing
@@ -2480,7 +2480,7 @@ from core._fast_header_scan import (  # noqa: E402,F401
 )
 
 
-def materialize_for_repeated_access(frames, should_cancel=None, *, thread_count=0, resource_preference='balanced',
+def materialize_for_repeated_access(frames, should_cancel=None, *, thread_count=0, resource_preference=RESOURCE_PREFERENCE_DEFAULT,
                                     progress_callback=None, required=False, staging_bytes=0, parallel_processed=False):
     indices = [i for i, f in enumerate(frames) if isinstance(f, (SourceFrame, ProcessedFrame))
                and not isinstance(f, (RetainedFrame, PreparedFrame)) and not is_direct_rgb_tiff(f)]
@@ -2614,9 +2614,9 @@ def _validate_tiff_alpha(page, should_cancel=None):
                 raise UnsupportedTransparency('Transparent TIFF pages are unsupported')
     except UnsupportedTransparency:
         raise
-    except (ImportError, ValueError):
+    except (ImportError, ValueError) as exc:
         if samples == 2 or separate:
-            raise UnsupportedTransparency('TIFF alpha cannot be validated without a TIFF codec')
+            raise UnsupportedTransparency('TIFF alpha cannot be validated without a TIFF codec') from exc
         _check_opencv_lzw_alpha(page, should_cancel)
 
 

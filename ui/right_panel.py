@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, QTimer, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPolygonF, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -137,7 +137,6 @@ class ElidingButton(_ElidingTextMixin, QPushButton):
         self._full_text, self._elided_text, self._explicit_tip = "", "", ""
         self._cached_size_hint = None
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.setStyleSheet("padding-left: 5px; padding-right: 5px;")
         self.setText(text)
 
     def setText(self, text: str) -> None:  # noqa: N802
@@ -317,7 +316,6 @@ class IconActionButton(ElidingButton):
         super().__init__(text, parent)
         self._icon_kind, self._badge_count, self._active_indicator = icon_kind, 0, False
         self.setObjectName("iconActionButton")
-        self.setStyleSheet("")
         self.setFixedSize(34, 34)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
@@ -495,6 +493,7 @@ class RightPanelComponents:
     lbl_status_resolution: QLabel
     lbl_status_gpu: QLabel
     lbl_status_memory: QLabel
+    btn_find_command: Optional[QPushButton] = None
     btn_context_help: Optional[ContextHelpBeacon] = None
     context_help_host: Optional[QWidget] = None
     _last_output_count: int = 0
@@ -623,6 +622,7 @@ def _wrap_list_section(list_widget: QListWidget, *, object_name: str, tooltip_ke
 def create_right_panel(*, window=None) -> RightPanelComponents:
     from ui.algorithm_combo import fill_alignment_combo, fill_fusion_combo
     from ui.context_help import ContextHelpBeacon, register_help_target
+    from ui.utility_pills import CommandFinderButton
 
     right_panel = QFrame()
     right_panel.setObjectName("rightPanel")
@@ -636,9 +636,11 @@ def create_right_panel(*, window=None) -> RightPanelComponents:
     config_layout = make_vbox(config_widget, margins=(10, 6, 10, 8), spacing=6)
 
     context_help_host = QWidget(config_widget)
-    beacon_row = make_hbox(context_help_host, margins=0, spacing=0)
+    beacon_row = make_hbox(context_help_host, margins=0, spacing=6)
     beacon_row.addStretch(1)
+    btn_find_command = CommandFinderButton(context_help_host)
     btn_context_help = ContextHelpBeacon(context_help_host)
+    beacon_row.addWidget(btn_find_command)
     beacon_row.addWidget(btn_context_help)
     config_layout.addWidget(context_help_host)
 
@@ -801,7 +803,7 @@ def create_right_panel(*, window=None) -> RightPanelComponents:
         output_label=output_label, output_list=output_list,
         lbl_status_loaded=lbl_status_loaded, lbl_status_resolution=lbl_status_resolution,
         lbl_status_gpu=lbl_status_gpu, lbl_status_memory=lbl_status_memory,
-        btn_context_help=btn_context_help, context_help_host=context_help_host,
+        btn_find_command=btn_find_command, btn_context_help=btn_context_help, context_help_host=context_help_host,
         btn_render_more=btn_render_more,
         **chks,
     )
@@ -854,6 +856,16 @@ def bind_right_panel(window, components: RightPanelComponents) -> None:
         (components.output_list.currentRowChanged, window.output_manager.sync_output_slider_from_list),
         (components.output_list.currentRowChanged, window.output_manager.display_current_output_row),
     ]
+    def _open_command_finder():
+        action = getattr(window, "ui_objs", {}).get("action_find_command")
+        if action is not None:
+            action.trigger()
+        else:
+            from dialogs.command_finder import CommandFinder
+            CommandFinder(window).exec()
+
+    if components.btn_find_command is not None:
+        connections.append((components.btn_find_command.clicked, _open_command_finder))
     if components.btn_reg_align_area is not None and hasattr(window, "toggle_alignment_area_mode"):
         connections.append((components.btn_reg_align_area.toggled, window.toggle_alignment_area_mode))
     if components.btn_reg_clear_align_area is not None and hasattr(window, "clear_alignment_roi"):

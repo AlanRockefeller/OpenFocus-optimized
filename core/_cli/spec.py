@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from typing import Any, Iterable, Sequence
 
-from constants import ALIGN_DEFAULT, LANGUAGE_PACK_ORDER, TILE_BLOCK_SIZE, TILE_OVERLAP
+from constants import ALIGN_DEFAULT, LANGUAGE_PACK_ORDER, TILE_BLOCK_SIZE, TILE_OVERLAP, RESOURCE_PREFERENCE_DEFAULT
 from core.algorithms import FUSION_DEFAULT, fusion_algorithms, registration_algorithms
 from core.cli_i18n import CliArgumentParser, LANGUAGE_OPTION, text
 from core._cli.runtime import EXIT_USAGE, emit_json_error
@@ -142,7 +142,7 @@ _PERF_OPTIONS = (
     (("--cpu",), {"action": "store_true", "help": "Disable GPU acceleration for registration and fusion"}),
     (("--precision",), {"default": None, "choices": ["fast", "bit-exact"],
                         "help": "'fast' (default) enables approximate shortcuts; 'bit-exact' keeps 0-LSB paths"}),
-    (("--resource-preference",), {"default": "balanced", "choices": ["balanced", "responsive", "maximum"],
+    (("--resource-preference",), {"default": RESOURCE_PREFERENCE_DEFAULT, "choices": ["balanced", "responsive", "maximum"],
                                   "help": "Resource scheduling preference (default: balanced)"}),
     (("--batch-size",), {"type": int, "default": 2, "help": "AI tile batch size (default: 2)"}),
     (("--downscale",), {"type": int, "default": None, "help": "Registration feature-detection downscale width"}),
@@ -182,11 +182,6 @@ _PARSER_OPTIONS = (
                                  "help": "Report JSON suggestions for adjacent duplicate files in input order"}),
     (("--output", "-o"), {"default": None, "help": _help_spec("output_help")}),
     (("--output-dir", "-d"), {"default": None, "help": _help_spec("output_dir_help")}),
-)
-
-_POST_VIDEO_OPTIONS = (
-    *_RAW_OPTIONS, *_FUSION_OPTIONS, *_PIPELINE_OPTIONS,
-    *_PERF_OPTIONS, *_EXPORT_OPTIONS, *_MACHINE_OPTIONS,
 )
 
 # Batch --config per-folder override allowlist (derived from the single source of truth).

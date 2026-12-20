@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from constants import FUSION_IMAGE_EXTS as _IMAGE_EXTS
 from core import frame_resolution_cache as _frc, image_loader, raw_proxy, resource_policy as policy, source_frames
 from core.frame_storage import (ScratchSpaceError, capture_scratch, create_frame, run_with_scratch,
                                 store_frame)
@@ -18,7 +19,6 @@ from utils.image_utils import apply_exposure_gain
 from utils.logging_setup import log_debug
 from utils.sorting import natural_sort_key
 
-_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.webp', '.tif', '.tiff', '.bmp')
 _PLANNED_TILE_OVERLAP_FLOOR = 128
 
 
@@ -201,7 +201,8 @@ def _materialize_streaming_stack(frames, should_cancel):
                     result[idx] = work_fn(idx)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = {idx: pool.submit(run_with_scratch, scratch, work_fn, idx) for idx in pending}
+                    from contextvars import copy_context
+                    futures = {idx: pool.submit(copy_context().run, run_with_scratch, scratch, work_fn, idx) for idx in pending}
                     try:
                         for idx in pending:
                             _check_cancel(should_cancel)
@@ -265,3 +266,13 @@ def _crop_dir_frames(img_dir, files, coords, ram_budget, should_cancel, exposure
         del full
         crops.append(apply_exposure_gain(crop, exposure_gains[idx]) if exposure_gains is not None else crop)
     return crops
+
+
+def _wait_next_tiles(window, fast_unordered: bool):
+    """Pop completed tile futures: unordered in FAST mode, strict FIFO in BIT_EXACT."""
+    if not fast_unordered:
+        return [window.popleft().result()]
+    done, rest = concurrent.futures.wait(window, return_when=concurrent.futures.FIRST_COMPLETED)
+    window.clear()
+    window.extend(rest)
+    return [fut.result() for fut in done]

@@ -4,47 +4,28 @@ Extracted from dialogs/retouch.py; every symbol is re-exported there for compati
 """
 from __future__ import annotations
 
-import os
-import re
-from collections import OrderedDict
 from functools import lru_cache, partial
-from math import ceil
-from typing import Optional
-import weakref
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import (QEasingCurve, QEvent, QPointF, QPropertyAnimation,
-                          QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal)
-from PyQt6.QtGui import (QBrush, QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap,
-                         QPolygonF)
+from PyQt6.QtCore import (Qt, QThread, QTimer, pyqtSignal)
+from PyQt6.QtGui import (QPixmap)
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-    QFrame, QGridLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
-    QSlider, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionButton,
-    QStyleOptionViewItem, QStylePainter, QToolTip, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QDialog,
+    QFrame, QLabel, QMessageBox, QProgressBar, QRadioButton, QScrollArea, QSplitter, QStyle, QWidget,
 )
 
-from constants import (RETOUCH_UNDO_DEFAULT_MIB, RETOUCH_UNDO_DEFAULT_STROKES,
-                       RETOUCH_UNDO_MAX_MIB, RETOUCH_UNDO_MAX_STROKES)
-from core.source_frames import PREVIEW_EDGE, display_image
-from dialogs.render_settings import _OptionLabel
+from constants import (RESOURCE_PREFERENCE_DEFAULT)
+from core.source_frames import display_image
 from locales import trans
 from ui._qt_builders import (button_bar, make_button, make_card, make_hbox, make_vbox)
-from ui.context_help import ContextHelpBeacon, ContextHelpManager, register_help_target
-from ui.styles import tokens
-from utils import memory
-from utils.colormap import get_lut, lut_preview_bgr
-from utils.design_tokens import SPACE, palette
-from utils.file_dialogs import FileDialog
-from utils.frame_pixels import is_qobject_alive, run_pixel_worker, safe_disconnect
-from utils.image_utils import thumbnail_bgr, to_display_uint8
-from utils.path_identity import same_path
+from ui.context_help import register_help_target
+from utils.colormap import get_lut
+from utils.design_tokens import SPACE
+from utils.image_utils import to_display_uint8
 from utils.platform_utils import configure_native_worker_stack
-from utils.retouch import (RetouchDocument, _STRIP_EDGE, adjust_tones,
-                           prepare_retouch_document, retouch_filmstrip_preview)
-from utils.ui_utils import ask_confirmation, style_message_box
+from utils.retouch import (RetouchDocument, adjust_tones,
+                           retouch_filmstrip_preview)
 from widgets.wipe_compare import WipeCompareWidget
 
 def _bind_dialog_symbols():
@@ -729,7 +710,7 @@ class _AutoBackgroundWorker(QThread):
     resource_notice = pyqtSignal(str)
 
     def __init__(self, doc, preset, clean, keep_soft_parts, use_gpu, thread_count=1,
-                 *, resource_preference="balanced"):
+                 *, resource_preference=RESOURCE_PREFERENCE_DEFAULT):
         super().__init__()
         configure_native_worker_stack(self)
         self.doc, self.preset, self.clean = doc, preset, clean
@@ -911,7 +892,7 @@ class _AutoBackgroundDialog(_WorkerDialogMixin, QDialog):
         raw_threads = (window.thread_count if hasattr(window, "thread_count")
                        else settings.value("rendering/thread_count", 0, type=int))
         resource_preference = (window.resource_preference if hasattr(window, "resource_preference")
-                               else settings.value("rendering/resource_preference", "balanced", type=str))
+                               else settings.value("rendering/resource_preference", RESOURCE_PREFERENCE_DEFAULT, type=str))
         self.worker = _AutoBackgroundWorker(
             self.doc, preset, clean, soft_parts, use_gpu, max(0, int(raw_threads or 0)),
             resource_preference=resource_preference)
