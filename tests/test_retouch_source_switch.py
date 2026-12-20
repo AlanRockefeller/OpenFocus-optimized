@@ -261,6 +261,10 @@ def test_unreplayable_source_chain_is_rejected_before_preview_decode(tmp_path, m
     processor = sources._ExposureGain(None, 40., None) if unavailable_gain else forbidden
     processed = sources.process_frame(frame, processor)
     context = build_render_context([processed], pixels)
+    # Import before patching: these modules bind ensure_preview at import,
+    # and binding the stand-in would break later tests.
+    import core.aligned_previews  # noqa: F401
+    import core.source_previews  # noqa: F401
     monkeypatch.setattr(sources, 'ensure_preview', forbidden)
     monkeypatch.setattr(sources, '_decode_raw_preview', forbidden)
     worker = dialog_module._SourceWorker(context.frames[0], 0, 1, None, None, navigation_edge=40)
@@ -411,3 +415,164 @@ def test_dialog_keeps_bounded_displays_within_the_navigation_budget(qapp, monkey
     finally:
         dialog._allow_close = True
         dialog.reject()
+
+
+def _lazy_png_stack(tmp_path, count, shape):
+    import cv2
+    from core import source_frames as sources
+
+    frames, pixels = [], []
+    for index in range(count):
+        image = np.full(shape, 40 + 30 * index, np.uint8)
+        image[:, : shape[1] // 2] = 200 - 30 * index
+        path = tmp_path / f"f{index}.png"
+        assert cv2.imwrite(str(path), image)
+        source = sources.scan_source(str(path))[0]
+        frames.append(sources.crop_frame(source, 0, 0, shape[1], shape[0]))
+        pixels.append(image)
+    context = build_render_context(frames, pixels[0], filenames=[f"f{i}.png" for i in range(count)])
+    return context, pixels
+
+
+def test_decode_ahead_warms_selected_source_and_neighbours_within_cache(tmp_path, monkeypatch):
+    """The first stroke on a frame finds its source decoded when decode-ahead ran."""
+    from core import image_loader, source_frames as sources
+    from dialogs._retouch_workers import decode_ahead_sources
+    from utils.retouch import RetouchDocument
+
+    context, pixels = _lazy_png_stack(tmp_path, 4, (40, 60, 3))
+    frame_bytes = pixels[0].nbytes
+    doc = RetouchDocument(pixels[0].copy(), context)
+
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(2 * frame_bytes))
+    assert [i for i, _ in decode_ahead_sources(doc, 1)] == [1]
+
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(3 * frame_bytes))
+    jobs = decode_ahead_sources(doc, 1)
+    assert [i for i, _ in jobs] == [1, 2, 0]
+    for _index, source in jobs:
+        source.full_resolution()
+    assert decode_ahead_sources(doc, 1) == []
+
+    with monkeypatch.context() as m:
+        m.setattr(image_loader, "decode_image", lambda *_a, **_kw: pytest.fail("decoded during the stroke"))
+        for index in (0, 1, 2):
+            region = doc._source_reader(index)[(slice(5, 25), slice(10, 50))]
+            np.testing.assert_array_equal(region, pixels[index][5:25, 10:50])
+    assert [i for i, _ in decode_ahead_sources(doc, 3)] == [3]
+
+
+def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, tmp_path, monkeypatch):
+    """Selecting a large lazy frame decodes its source in the background, once."""
+    import time
+    from controllers.output_manager import OutputRecord
+    from core import source_frames as sources
+    from dialogs import _retouch_workers as retouch_workers
+    from dialogs.retouch import RetouchDialog
+
+    # Taller than 2048 px, so selection loads only a display proxy.
+    context, pixels = _lazy_png_stack(tmp_path, 3, (2100, 8, 3))
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 30))
+    started, interrupted = [], []
+    worker_class = retouch_workers._SourceDecodeAheadWorker
+    original_start, original_interrupt = worker_class.start, worker_class.requestInterruption
+    original_full_resolution = sources.SourceFrame.full_resolution
+
+    def start(worker):
+        started.append([i for i, _ in worker.jobs])
+        original_start(worker)
+
+    def request_interruption(worker):
+        interrupted.append([i for i, _ in worker.jobs])
+        original_interrupt(worker)
+
+    def slow_full_resolution(source, *args, **kwargs):
+        # Decode slowly, as a camera RAW would, so selections land mid-job.
+        time.sleep(0.2)
+        return original_full_resolution(source, *args, **kwargs)
+
+    monkeypatch.setattr(worker_class, "start", start)
+    monkeypatch.setattr(worker_class, "requestInterruption", request_interruption)
+    monkeypatch.setattr(sources.SourceFrame, "full_resolution", slow_full_resolution)
+
+    record = OutputRecord.create(pixels[0].copy(), "result.png", context=context)
+    dlg = RetouchDialog(None, record=record, apply_callback=lambda *_: (True, ""))
+    try:
+        def settle(predicate):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                qapp.processEvents()
+                if predicate():
+                    return True
+                time.sleep(0.01)
+            return False
+
+        def cached(index):
+            return sources._original_source(context.frames[index].image).cached_pixels()
+
+        idle = lambda: (dlg._source_ready and dlg._source_worker is None and dlg._decode_ahead.worker is None
+                        and not dlg._decode_ahead.timer.isActive())
+        # Opening shows frame 0 and decodes it, then its neighbour, in one job.
+        assert settle(lambda: dlg._decode_ahead.worker is not None)
+        assert started == [[0, 1]]
+        # Stepping to the neighbour that job is decoding keeps it running.
+        dlg._select_frame(1)
+        assert settle(idle)
+        assert interrupted == []
+        # Once it ends, the new selection's other neighbour is decoded.
+        assert started == [[0, 1], [2]]
+        for index in range(3):
+            np.testing.assert_array_equal(cached(index), pixels[index])
+
+        # Stepping quickly starts nothing until a selection stays on screen.
+        sources.SOURCE_CACHE.clear()
+        started.clear()
+        for index in (0, 2, 1):
+            dlg._select_frame(index)
+            assert settle(lambda: dlg._source_ready)
+            assert dlg._decode_ahead.timer.isActive() and started == []
+        assert settle(idle)
+        assert started == [[1, 2, 0]]
+
+        # A selection the job does not cover stops it after its current file.
+        sources.SOURCE_CACHE.clear()
+        started.clear()
+        dlg._select_frame(0)
+        assert settle(lambda: dlg._decode_ahead.worker is not None)
+        dlg._select_frame(2)
+        assert settle(idle)
+        assert interrupted and started[-1][0] == 2
+        np.testing.assert_array_equal(cached(2), pixels[2])
+
+        # Closing Retouch gives back what it decoded ahead.
+        dlg._allow_close = True
+        dlg.close()
+        assert all(cached(index) is None for index in range(3))
+        assert sources.SOURCE_CACHE.bytes == 0
+    finally:
+        dlg._allow_close = True
+        dlg.close()
+
+
+def test_source_cache_discard_and_capacity_restore():
+    from dataclasses import replace as dc_replace
+    from core.resource_policy import probe_memory
+
+    cache = sources.FrameCache()
+    small = cache.max_bytes
+    cache.put("a", np.zeros(1000, np.uint8))
+    cache.put("b", np.zeros(1000, np.uint8))
+    cache.discard("a")
+    cache.discard("missing")
+    assert cache.get("a") is None and cache.get("b") is not None and cache.bytes == 1000
+
+    plenty = dc_replace(probe_memory(), available_ram=64 << 30, total_ram=64 << 30,
+                        commit_headroom=None, process_commit_headroom=None)
+    grown = cache.adapt_to_memory(plenty)
+    assert grown > small
+    cache.restore_capacity(small)
+    assert cache.max_bytes == small and cache.adapt_to_memory(plenty) == grown
+
+    pinned = sources.FrameCache(4096)
+    pinned.restore_capacity(10)
+    assert pinned.max_bytes == 4096

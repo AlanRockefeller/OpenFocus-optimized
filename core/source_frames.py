@@ -24,6 +24,7 @@ from PIL import Image
 
 from constants import RESOURCE_PREFERENCE_DEFAULT
 from core._jpeg_fast_preview import fast_single_scan_jpeg_preview as _fast_single_scan_jpeg_preview
+from core.frame_cache import FrameCache
 from core.frame_storage import is_mapped_frame, store_frame
 from core.fusion_color import FusionColorTransform
 from utils.image_utils import read_image_exif
@@ -42,66 +43,6 @@ _raw_calibration_lock = threading.Lock()
 
 class _UnavailablePreview(np.ndarray):
     """Diagnostic display pixels that must never enter an image algorithm."""
-
-class FrameCache:
-    """Strong references to decoded pixels, bounded by actual array bytes."""
-
-    def __init__(self, max_bytes=None):
-        self.max_bytes = 256 * 1024 ** 2 if max_bytes is None else max(0, int(max_bytes))
-        self._last_adapted_max = self.max_bytes if max_bytes is None else None
-        self.bytes, self._items, self._lock = 0, OrderedDict(), threading.RLock()
-
-    def adapt_to_memory(self, snapshot=None) -> int:
-        """Scale cache capacity to free RAM unless externally pinned."""
-        if self._last_adapted_max != self.max_bytes:
-            return self.max_bytes
-        try:
-            from core import resource_policy as policy
-            snap = snapshot or policy.probe_memory()
-            if not getattr(snap, 'ram_known', False):
-                return self.max_bytes
-            budget = policy.ram_budget(snap)
-        except Exception:
-            logger.debug('cache budget adaptation failed', exc_info=True)
-            return self.max_bytes
-        target = min(1024 * 1024 ** 2, max(min(64 * 1024 ** 2, budget // 2), budget // 5))
-        with self._lock:
-            if self._last_adapted_max == self.max_bytes:
-                self.max_bytes = self._last_adapted_max = target
-                self.make_room(0)
-            return self.max_bytes
-
-    def get(self, key):
-        with self._lock:
-            if (image := self._items.pop(key, None)) is not None:
-                self._items[key] = image
-                logger.debug('source cache hit bytes=%d entries=%d', self.bytes, len(self._items))
-            return image
-
-    def make_room(self, size):
-        """Drop old cache owners before allocation; live consumers keep their views."""
-        with self._lock:
-            while self._items and self.bytes + size > self.max_bytes:
-                _, removed = self._items.popitem(last=False)
-                self.bytes -= removed.nbytes
-                logger.debug('source cache eviction bytes=%d released=%d', self.bytes, removed.nbytes)
-
-    def put(self, key, image, *, should_cancel=None):
-        with self._lock:
-            _check_resolution_cancel(should_cancel)
-            if (previous := self._items.pop(key, None)) is not None:
-                self.bytes -= previous.nbytes
-            self.make_room(image.nbytes)
-            if image.nbytes <= self.max_bytes:
-                self._items[key] = image
-                self.bytes += image.nbytes
-            logger.debug('source cache fill bytes=%d budget=%d', self.bytes, self.max_bytes)
-
-    def clear(self):
-        with self._lock:
-            self._items.clear()
-            self.bytes = 0
-
 
 SOURCE_CACHE = FrameCache()
 PREVIEW_CACHE = FrameCache(64 * 1024 * 1024)
@@ -199,6 +140,8 @@ def without_source_cache_growth():
 def without_storing_resolved_frames(): return _contextvar_scope(_store_resolved_frame, False)
 
 
+# Decodes in progress that will fill SOURCE_CACHE, by cache key.
+_source_decodes_lock, _source_decodes = threading.Lock(), {}
 _decode_condition = threading.Condition()
 _active_decodes = 0
 _decode_draining = False
@@ -1370,10 +1313,31 @@ class SourceFrame(_FrameViewMixin):
             return cached
         store_result = _store_resolved_frame.get()
         key = self._source_cache_key() if (_retain_decoded_sources.get() and store_result and not getattr(cache, 'read_only', False)) else None
-        if key is not None:
+        if key is None:
+            with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
+                return self._decode(key, cache if store_result else None, should_cancel)
+        # Another thread already decoding this file will cache it: wait for
+        # that instead of decoding it a second time alongside.
+        with _source_decodes_lock:
+            decoding = _source_decodes.get(key)
+            if owner := decoding is None:
+                decoding = _source_decodes[key] = threading.Event()
+        if not owner:
+            while not decoding.wait(0.05):
+                _check_resolution_cancel(should_cancel)
+            if (cached := self._lookup_cached(cache, should_cancel)) is not None:
+                _check_resolution_cancel(should_cancel)
+                return cached
+        # Decode here: no other reader was, or its decode failed or did not fit in the cache.
+        try:
             SOURCE_CACHE.make_room(self.nbytes)
-        with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
-            return self._decode(key, cache if store_result else None, should_cancel)
+            with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
+                return self._decode(key, cache if store_result else None, should_cancel)
+        finally:
+            if owner:
+                with _source_decodes_lock:
+                    _source_decodes.pop(key, None)
+                decoding.set()
 
     def _mapped_jpeg_pixels(self, should_cancel):
         from core import frame_resolution_cache

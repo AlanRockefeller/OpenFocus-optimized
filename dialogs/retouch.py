@@ -139,7 +139,7 @@ from dialogs._retouch_widgets import (
 )
 from dialogs._retouch_workers import (
     _AutoBackgroundDialog, _CheckpointDialog, _DepthMapWorker, _RetouchProgressDialog, _RetouchProjectWorker,
-    _SharpnessWorker, _SourceWorker, _ToneDialog,
+    _DecodeAhead, _SharpnessWorker, _SourceWorker, _ToneDialog,
     _release_dialog_buffers,
     RetouchProjectLoadDialog as RetouchProjectLoadDialog,
     StandaloneRetouchLoadDialog as StandaloneRetouchLoadDialog,
@@ -156,8 +156,7 @@ class RetouchDialog(QDialog):
         self._applied = self._applying = self._allow_close = self._closing = False
         self._confirm_box = self._confirm_apply_button = None
         self._syncing_frames = self._syncing_tools = False
-        self._source_ready = self._source_loading = False
-        self._source_request = 0
+        self._source_ready, self._source_loading, self._source_request = False, False, 0
         self._source_published = self._source_worker = None
         self._display_previews, self._display_preview_bytes = {}, 0
         self._display_proxy_cache, self._display_proxy_cache_bytes = OrderedDict(), 0
@@ -168,19 +167,18 @@ class RetouchDialog(QDialog):
         self._sharpness_maps, self._sharpness_worker = {}, None
         self._sharpness_started, self._sharpness_request = False, 0
         self._depth_overlay_levels = self._depth_overlay_valid = None
-        self._depth_overlay_bounds = self._depth_overlay_pixmap = None
-        self._depth_overlay_palette = "turbo"
+        self._depth_overlay_bounds, self._depth_overlay_pixmap, self._depth_overlay_palette = None, None, "turbo"
         self._depth_map_worker, self._depth_map_started, self._depth_map_request = None, False, 0
         self._picking_clone_origin = self._eviction_announced = self._was_maximized = self._ui_ready = False
         self._last_tolerance_rgb = self._f9_scroll_anim = self._f9_flash_row = self._normal_geometry = None
-        self._checkpoint_dialog = self._edit_dialog = None
-        self._notice, self._stroke_lock_widgets = "", []
+        self._checkpoint_dialog, self._edit_dialog, self._notice, self._stroke_lock_widgets = None, None, "", []
         super().__init__(parent or window_main)
 
         self._source_timer = self._make_timer(self._finish_source_request)
         self._notice_timer = self._make_timer(self._clear_notice)
         self._f9_flash_timer = self._make_timer(self._clear_f9_frame_highlight)
         self._depth_style_timer = self._make_timer(self._render_depth_overlay, 35)
+        self._decode_ahead = _DecodeAhead(self)
 
         self.window_main, self.record, self.apply_callback = window_main, record, apply_callback
         self.input_paths, self._resumable_project_path = tuple(input_paths), project_path
@@ -801,6 +799,7 @@ class RetouchDialog(QDialog):
         self._set_source_header(index, loading=False)
         self._update_controls()
         self._update_status()
+        self._decode_ahead.schedule()
 
     def _select_frame(self, index: int, initial: bool = False) -> None:
         if not initial and (self.doc.stroke_active or (index == self.doc.frame_index and self._source_ready)):
@@ -2221,6 +2220,7 @@ class RetouchDialog(QDialog):
         self.space_down = False
         if self._source_worker is not None:
             self._source_worker.requestInterruption()
+        self._decode_ahead.close()
         self._source_ready, self._source_published = False, None
         safe_disconnect(self._focus_signal, self._on_focus_changed)
         for worker_attr, req_attr, ready_slot, cb_attr in (

@@ -1697,3 +1697,61 @@ def test_jpeg_preview_falls_back_when_imagecodecs_cannot_scale(tmp_path, monkeyp
     assert calls == []
     assert preview.shape[:2] == (edge * 3 // 4, edge)
     assert preview.dtype == np.uint8
+
+
+def test_concurrent_requests_for_one_source_decode_it_once(tmp_path, monkeypatch):
+    """A second reader waits for the decode in progress instead of decoding alongside it."""
+    import threading
+    import time
+
+    import cv2
+    from core import image_loader, source_frames as sources
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    decodes, entered, failures = [], threading.Event(), []
+    real_decode = image_loader.decode_image
+
+    def slow_decode(*args, **kwargs):
+        decodes.append(threading.get_ident())
+        entered.set()
+        time.sleep(0.2)
+        if failures:
+            raise OSError(failures.pop())
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(image_loader, "decode_image", slow_decode)
+
+    def run_pair():
+        results = [None, None]
+
+        def read(slot):
+            frame = sources.scan_source(str(path))[0]
+            try:
+                results[slot] = frame.full_resolution()
+            except OSError as exc:
+                results[slot] = exc
+
+        first = threading.Thread(target=read, args=(0,))
+        first.start()
+        assert entered.wait(5)
+        read(1)
+        first.join(5)
+        return results
+
+    results = run_pair()
+    assert len(decodes) == 1
+    for image in results:
+        np.testing.assert_array_equal(image, pixels)
+
+    # If the decode in progress fails, the waiting reader decodes for itself.
+    sources.SOURCE_CACHE.clear()
+    decodes.clear()
+    entered.clear()
+    failures.append("first decode failed")
+    results = run_pair()
+    assert isinstance(results[0], OSError) and len(decodes) == 2
+    np.testing.assert_array_equal(results[1], pixels)
+    assert not sources._source_decodes
