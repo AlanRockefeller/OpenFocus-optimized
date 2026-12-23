@@ -3,7 +3,6 @@
 Only explicit pixel consumers call resolve_frame. Metadata and display_image
 never cause a full-resolution decode; transforms retain that separation.
 """
-from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
