@@ -15,8 +15,8 @@ from PyQt6.QtCore import QSettings
 
 from controllers.render_manager import RenderManager
 from core.image_loader import ImageStackLoader
-from core.render_process import RenderProcessWorker
-from core.workers import BatchImportWorker, BatchWorker, RenderWorker, StackLoadWorker
+from ui.workers.render_process import RenderProcessWorker
+from ui.workers import BatchImportWorker, BatchWorker, RenderWorker, StackLoadWorker
 from ui import report_retry
 from utils import logging_setup
 from utils.image_utils import imwrite_auto
@@ -187,6 +187,33 @@ def test_stack_loader_exception_submits_one_report_retaining_sanitized_exception
     )
 
 
+def test_linear_raw_mismatch_failure_report_carries_sanitized_diagnostics(tmp_path, monkeypatch, auto_report_harness):
+    from core import source_frames
+    from utils.linear_dng import LinearDNGMetadata
+
+    def inspect(path, scale, *, linear, header_only, should_cancel=None):
+        model = 'Camera' if 'frame_a' in path else 'Different'
+        return [SimpleNamespace(linear_metadata=LinearDNGMetadata(
+            ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.5, 1.0, 0.7), 'Maker', model))]
+    monkeypatch.setattr(source_frames, 'scan_source', inspect)
+
+    finished = _run_stack_load(ImageStackLoader(), filepaths=[
+        str(tmp_path / 'private_frame_a.cr3'), str(tmp_path / 'private_frame_b.cr3')],
+        thread_count=1, linear_raw=True)
+    assert len(finished) == 1 and finished[0][0] is False
+
+    _, bundle, params = _assert_report(
+        auto_report_harness, kind='StackLoadError', outcome='linear_raw_mismatch',
+        failed_event='stack_load.failed', secret='private_frame')
+    assert params['mismatch_fields'] == 'camera_model'
+    assert params['matched_frames'] == 1
+    assert params['total_frames'] == 2
+    assert params['file_index'] == 1
+    assert params['file_ext'] == '.cr3'
+    failed = [event for event in bundle['events.json'] if event['event'] == 'stack_load.failed']
+    assert failed and failed[-1]['parameters']['mismatch_fields'] == 'camera_model'
+
+
 def _run_process_failure(manager, monkeypatch, frames, *, algorithm, alignment, evidence, message):
     worker = RenderProcessWorker(frames, algorithm=algorithm, alignment=alignment, use_gpu=False)
     manager.worker = worker
@@ -331,16 +358,16 @@ def test_stack_loader_nested_operation_exception_submits_one_report(
     _assert_report(auto_report_harness, secret="private_frame.png")
 
 
-def test_batch_import_unsuccessful_outcome_submits_one_report(tmp_path, auto_report_harness):
+def test_batch_import_empty_folder_selection_suppresses_automatic_report(tmp_path, auto_report_harness):
     empty_folder = tmp_path / "private_batch_empty"
     empty_folder.mkdir()
-    BatchImportWorker("stack", folder_path=str(empty_folder), thread_count=1).run()
+    worker = BatchImportWorker("stack", folder_path=str(empty_folder), thread_count=1)
+    loaded = []
+    worker.stack_loaded.connect(lambda folder, entries, message: loaded.append((folder, entries, message)))
+    worker.run()
 
-    _, _, params = _assert_report(
-        auto_report_harness, kind="StackLoadError", outcome="no_supported_files",
-        failed_event="batch_import.failed", secret="private_batch_empty",
-    )
-    assert params["load_outcome"] == "no_supported_files"
+    assert loaded == [(str(empty_folder), [], "No supported image files found in the folder")]
+    assert auto_report_harness.pending() == []
 
 
 def test_missing_batch_thumbnail_folder_reports_once_with_original_exception(tmp_path, auto_report_harness):
@@ -384,7 +411,7 @@ def test_unreadable_batch_thumbnail_reports_only_when_folder_fails(
         assert "message" not in bundle["error.json"]
 
 
-def test_empty_folder_thumbnail_import_reports_no_supported_files_with_counts(tmp_path, auto_report_harness):
+def test_empty_folder_thumbnail_import_suppresses_automatic_report(tmp_path, auto_report_harness):
     folder = tmp_path / "private_batch_empty_thumbs"
     folder.mkdir()
     worker = BatchImportWorker("thumbnails", folder_paths=[str(folder)], thread_count=1)
@@ -393,12 +420,29 @@ def test_empty_folder_thumbnail_import_reports_no_supported_files_with_counts(tm
     worker.run()
 
     assert results == [(str(folder), None)]
-    _, _, params = _assert_report(
-        auto_report_harness, kind="StackLoadError", outcome="no_supported_files",
-        failed_event="batch_import.failed", secret=folder.name)
-    assert params["load_outcome"] == "no_supported_files"
-    assert params["file_count"] == 0
-    assert params["failed_count"] == 1
+    assert auto_report_harness.pending() == []
+
+
+def test_empty_folder_batch_selection_fails_the_task_without_automatic_reports(tmp_path, auto_report_harness):
+    folder = tmp_path / "private_batch_empty_run"
+    folder.mkdir()
+    worker = BatchWorker([str(folder)], "custom", str(tmp_path / "out"),
+                         {"format": "png", "fusion_method": "none", "reg_methods": []},
+                         use_gpu=False, thread_count=1)
+    results = []
+    worker.finished.connect(results.append)
+    worker.run()
+
+    task, = results[0]["tasks"]
+    assert task["status"] == "failed"
+    assert task["error"] == "No supported image files found in the folder"
+    assert results[0]["failed"] == [f"{folder.name}: {task['error']}"]
+    failed = [record for record in auto_report_harness.records
+              if getattr(record, "event", None) == "batch_folder.failed"]
+    assert len(failed) == 1
+    assert failed[0].exc_info[0] is ValueError
+    assert failed[0].report_event_details["load_outcome"] == "no_supported_files"
+    assert auto_report_harness.pending() == []
 
 
 def test_batch_folder_load_failure_report_retains_message_and_outcome(tmp_path, auto_report_harness):

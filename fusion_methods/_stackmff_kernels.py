@@ -2,14 +2,13 @@
 
 Packing, luma, and StackMFF-V2 reconstruction kernels dispatch to the C++17
 ``core._openfocus_native`` misc kernels when built, with pure-NumPy fallbacks
-for every operation and zero Numba/JIT dependency.
+for every operation.
 """
 import numpy as np
 
 from core import _native
 from fusion_methods.neural_common import StackMFFKernelUnavailable
 
-_HAS_NUMBA = False
 _SCALE_U16 = np.float32(255.0 / 65535.0)
 
 
@@ -29,14 +28,6 @@ def _src_to_bgr_f32(band, *, is_rgb=False, is_u16=False, is_f32=False):
     if is_u16:
         return band.astype(np.float32) * _SCALE_U16
     return band.astype(np.float32)
-
-
-def _apply_gain_clamp(arr, gain, clamp_max):
-    if gain == 1.0:
-        return arr
-    scaled = arr * np.float32(gain)
-    zero, top = np.float32(0.0), np.float32(clamp_max)
-    return np.where(np.isnan(scaled), scaled, np.clip(scaled, zero, top))
 
 
 def _make_pack_rgb_to_bgr(name, *, is_u16=False, to_f32=True, indexed=False):
@@ -126,7 +117,7 @@ def precompute_antialias_taps(old, scale):
 @_optional_kernel
 def resize_antialias_range(planes, b, n_start, n_stop, vy_first, vy_cnt, vy_w,
                            hx_first, hx_cnt, hx_w, out, row_start, row_stop, row):
-    """Unavailable without JIT; callers fall back to OpenCV/NumPy resize."""
+    """Unavailable in the reference tier; callers fall back to OpenCV/NumPy resize."""
     raise StackMFFKernelUnavailable()
 
 
@@ -155,18 +146,6 @@ v1_update_nearest_u16_rows = _make_v1_nearest_rows('v1_update_nearest_u16_rows',
 v1_update_nearest_u8_rows = _make_v1_nearest_rows('v1_update_nearest_u8_rows')
 v1_update_nearest_rgb_u16_rows = _make_v1_nearest_rows('v1_update_nearest_rgb_u16_rows', is_rgb=True, is_u16=True)
 v1_update_nearest_rgb_u8_rows = _make_v1_nearest_rows('v1_update_nearest_rgb_u8_rows', is_rgb=True)
-
-
-def v1_update_nearest_f32(src_bgr, target, best, cb, cr, is_first):
-    v1_update_nearest_f32_rows(src_bgr, target, best, cb, cr, is_first, 0, target.shape[0])
-
-
-def v1_update_nearest_u16(src_bgr, target, best, cb, cr, is_first):
-    v1_update_nearest_u16_rows(src_bgr, target, best, cb, cr, is_first, 0, target.shape[0])
-
-
-def v1_update_nearest_u8(src_bgr, target, best, cb, cr, is_first):
-    v1_update_nearest_u8_rows(src_bgr, target, best, cb, cr, is_first, 0, target.shape[0])
 
 
 def v1_weighted_luma_rows(probs, planes, out_luma, y_start, y_stop):

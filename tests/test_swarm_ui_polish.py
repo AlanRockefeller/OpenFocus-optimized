@@ -67,20 +67,20 @@ def test_panel_headers_info_labels_and_wipe_bar_geometry(qapp):
         qapp.processEvents()
 
         assert src.info_label.width() >= src.info_label.fontMetrics().horizontalAdvance("100 / 100")
-        assert res.chk_wipe_follow_left.y() < res.chk_wipe_follow_right.y()
+        assert res.combo_wipe_left.y() < res.combo_wipe_right.y()
         assert res.chk_wipe_follow_left.width() >= res.chk_wipe_follow_left.sizeHint().width()
-        assert res.chk_wipe_follow_right.width() >= res.chk_wipe_follow_right.sizeHint().width()
+        assert res.combo_wipe_right.height() <= res.chk_wipe_follow_left.height() + 4
 
         qapp.setStyleSheet(get_theme_style("light", font_size=19))
-        follow = res.chk_wipe_follow_right
-        follow.setText("Neuestes Ergebnis automatisch auswählen")
-        badge = res.lbl_wipe_right_index
+        follow = res.chk_wipe_follow_left
+        follow.setText("Quellbild automatisch der Quellliste folgen lassen")
+        badge = res.lbl_wipe_left_index
         full_title = "Ausrichtungsergebnis aus gespeichertem Stapel"
         badge.setText(full_title)
         res.widget.resize(245, 360)
         qapp.processEvents()
         assert res.widget.width() == 245
-        assert res.slider_wipe_right.width() >= 60
+        assert res.slider_wipe_left.width() >= 60
         assert follow.width() < follow.sizeHint().width()
         assert follow.toolTip() == follow.text()
         assert badge.text().endswith("…") and badge.toolTip() == full_title
@@ -236,7 +236,7 @@ def test_styled_confirmation_order_and_safe_default(qapp, positive, negative):
     from PyQt6.QtWidgets import QMessageBox
     from tests._support import wait_until
     from ui.styles import tokens
-    from utils.ui_utils import style_message_box
+    from ui.ui_utils import style_message_box
 
     yes = getattr(QMessageBox.StandardButton, positive)
     cancel = getattr(QMessageBox.StandardButton, negative)

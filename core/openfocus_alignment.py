@@ -28,7 +28,8 @@ from core._alignment_refine import (
 )
 from core._alignment_fingerprint import (
     SourceFingerprint, _alignment_memory, _alignment_pyramid_bytes as _alignment_pyramid_bytes,
-    _alignment_spill_bytes as _alignment_spill_bytes, _build_descriptor_source_fingerprint, _build_file_source_fingerprint,
+    _alignment_spill_bytes as _alignment_spill_bytes, _alignment_stack_geometry as _alignment_stack_geometry,
+    _build_descriptor_source_fingerprint, _build_file_source_fingerprint,
     _build_source_fingerprint, _direct_tiff_alignment_den, _plan_alignment_workers,
     _prepare_direct_tiff_proxy_source, _try_prepare_direct_tiff_gray, estimate_alignment_bytes as estimate_alignment_bytes,
 )
@@ -295,6 +296,12 @@ def _source_file_identity(frame):
         frame = frame.source
     return (os.fspath(getattr(frame, 'path', '')), int(getattr(frame, 'page', 0)),
             tuple(getattr(frame, 'fingerprint', ())))
+
+
+def _source_file_name(frame):
+    """File name of the file behind a source, following processing wrappers."""
+    path = _source_file_identity(frame)[0]
+    return os.path.basename(path) if path else None
 
 
 def _file_digest(path, should_cancel):
@@ -787,13 +794,13 @@ def _validate_direct_rgb_source(fingerprint, source_frame, should_cancel):
     fingerprint.validate_pixels(pixels, should_cancel, source=source_frame)
 
 
-def _prepare_region_request(source_or_image, transform, expected_type, x, y, width, height, should_cancel):
+def _prepare_region_request(source_or_image, transform, expected_type, x, y, width, height, should_cancel, *, canvas_shape=None):
     from core.source_frames import is_direct_rgb_tiff
 
     _check_cancel(should_cancel)
     if not isinstance(transform, expected_type):
         raise TypeError(f'transform must be a {expected_type.__name__}')
-    src_h, src_w = transform.source.shape[:2]
+    src_h, src_w = transform.source.shape[:2] if canvas_shape is None else canvas_shape
     if x < 0 or y < 0 or width < 0 or height < 0 or x + width > src_w or y + height > src_h:
         raise ValueError('Requested region does not fit the frame')
     direct_tiff = is_direct_rgb_tiff(source_or_image)
@@ -908,7 +915,7 @@ def _apply_translation_region_resolved(source_or_image, image, direct_tiff, tran
     )
     if height == 0 or width == 0:
         return np.empty(out_shape, dtype=src_dtype)
-    if transform.is_identity:
+    if transform.is_identity and x + width <= src_w and y + height <= src_h:
         return _identity_region_crop(source_or_image, image, direct_tiff, x, y, width, height, channels, should_cancel)
 
     if _sample_plane is not _ORIGINAL_SAMPLE_PLANE and not direct_tiff:
@@ -1461,16 +1468,6 @@ def alignment_resolution_bytes(frame):
     return _resolution_bytes(frame, _alignment_geometry)
 
 
-def _alignment_stack_geometry(sources):
-    if not sources:
-        raise ValueError('Alignment requires at least one source')
-    h, w = _alignment_geometry(sources[0])[0][:2]
-    for source in sources:
-        if _alignment_geometry(source)[0][:2] != (h, w):
-            raise ValueError('Alignment sources must have equal shapes in both spatial axes')
-    return h, w
-
-
 def _warp_alignment(image, f8, should_cancel, *, spillable: bool = False, out=None):
     tx, ty, cx, cy, rotation, mx, my, _ = f8
     _check_cancel(should_cancel)
@@ -1687,10 +1684,10 @@ def _warp_alignment_region_np(band, x, y, width, height, src_h, src_w, src_y0, f
 
 
 def apply_alignment_region(source_or_image, transform, x, y, width, height, *,
-                           channels=None, should_cancel=None, interpolation=None, tile_mask=None):
+                           channels=None, should_cancel=None, interpolation=None, tile_mask=None, canvas_shape=None):
     """Warp a crop. With a tile mask, only marked output tiles are defined."""
     direct_tiff, image = _prepare_region_request(
-        source_or_image, transform, AlignmentTransform, x, y, width, height, should_cancel,
+        source_or_image, transform, AlignmentTransform, x, y, width, height, should_cancel, canvas_shape=canvas_shape,
     )
     with _measure_deferred_alignment():
         return _apply_alignment_region_resolved(
@@ -1709,7 +1706,7 @@ def _apply_alignment_region_resolved(source_or_image, image, direct_tiff, transf
     )
     if height == 0 or width == 0:
         return np.empty(out_shape, dtype=src_dtype)
-    if transform.is_identity:
+    if transform.is_identity and x + width <= src_w and y + height <= src_h:
         return _identity_region_crop(source_or_image, image, direct_tiff, x, y, width, height, channels, should_cancel)
 
     if _bilinear_points is not _ORIGINAL_BILINEAR_POINTS and not direct_tiff:
@@ -1862,12 +1859,11 @@ def _jpeg_alignment_dct_scale(sources, w, h):
     50% still reaches 1/4 DCT alignment; a stack whose frames disagree falls
     back to full resolution.
     """
-    from core import precision
     from core.image_loader import is_scaled_jpeg
     from core.source_frames import SourceFrame
     ref = sources[0]
     ref_native = tuple(ref.native_shape[:2]) if getattr(ref, 'native_shape', None) else tuple(ref.shape[:2])
-    fast_mode, scale = precision.is_fast(), 1.0
+    scale = 1.0
     for den in (2, 4, 8):
         dct = 1.0 / den
         qualifies = True
@@ -1884,7 +1880,7 @@ def _jpeg_alignment_dct_scale(sources, w, h):
                 qualifies = False
                 break
             ph, pw = _jpeg_dct_proxy_dims(f, den)
-            min_long = _REFINE_LEVEL_CAP if (den == 2 or f.scale < 0.5) else (1920 if fast_mode else 2560)
+            min_long = _REFINE_LEVEL_CAP if (den == 2 or f.scale < 0.5) else 1920
             if not (max(ph, pw) >= min_long and min(ph, pw) >= 512):
                 qualifies = False
                 break

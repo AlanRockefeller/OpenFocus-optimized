@@ -1,4 +1,5 @@
 """Bounded streaming, row execution, GPU parity, admission, and producer lifecycle tests."""
+from ui import workers as _ui_workers
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -242,7 +243,8 @@ def test_native_fusion_rejects_pre_materialization_and_preserves_sources(tmp_pat
 
 def test_cli_gui_compare_and_roi_lazy_contracts(qapp, tmp_path, monkeypatch):
     from PyQt6.QtCore import QRect
-    from core import cli, compare_worker, image_loader, workers
+    from core import cli, image_loader, workers
+    from ui import compare_worker
 
     first, _ = _source(tmp_path, "命令行1.png", 33, np.uint8)
     last, _ = _source(tmp_path, "命令行2.png", 37001)
@@ -258,7 +260,7 @@ def test_cli_gui_compare_and_roi_lazy_contracts(qapp, tmp_path, monkeypatch):
         patch.setattr(workers, "materialize_frames", forbid)
         patch.setattr(source_frames, "materialize_frames", forbid)
         patch.setattr(compare_worker, "materialize_frames", forbid)
-        worker = workers.RenderWorker([g1, g2], algorithm="openfocus_a", alignment="none", tile_enabled=False, thread_count=1, sensor_denoise=True)
+        worker = _ui_workers.RenderWorker([g1, g2], algorithm="openfocus_a", alignment="none", tile_enabled=False, thread_count=1, sensor_denoise=True)
         published = []
         worker.finished_signal.connect(lambda *args: published.append(args))
         worker._run_admitted()
@@ -272,7 +274,7 @@ def test_cli_gui_compare_and_roi_lazy_contracts(qapp, tmp_path, monkeypatch):
     roi_src, roi_px = _source(tmp_path, "ROI原图.png", 7101)
     decode = image_loader.decode_image
     monkeypatch.setattr(image_loader, "decode_image", _forbidden("ROI decoded pixels"))
-    roi_w = workers.RenderWorker([roi_src], algorithm="openfocus_a", roi_rect=QRect(3, 2, 10, 8))
+    roi_w = _ui_workers.RenderWorker([roi_src], algorithm="openfocus_a", roi_rect=QRect(3, 2, 10, 8))
     cropped, base, bounds = roi_w._apply_roi_cropping([roi_src])
     assert base is None and bounds == (3, 2, 10, 8) and cropped[0].source is roi_src and cropped[0].dtype == np.uint16
     monkeypatch.setattr(image_loader, "decode_image", decode)
@@ -294,7 +296,7 @@ def test_gui_openfocus_plan_cache_cold_warm_keeps_originals(qapp, tmp_path, monk
         monkeypatch.setattr(mod, attr, forbid)
 
     def render():
-        w = workers.RenderWorker(frames, algorithm=method, alignment="openfocus", disk_cache=request, tile_enabled=False, thread_count=1)
+        w = _ui_workers.RenderWorker(frames, algorithm=method, alignment="openfocus", disk_cache=request, tile_enabled=False, thread_count=1)
         pub = []
         w.finished_signal.connect(lambda *args: pub.append(args))
         w._run_admitted()
@@ -321,18 +323,18 @@ def test_gui_plan_cache_invalidation_corruption_and_alignment_only(qapp, tmp_pat
     first, original = _source(tmp_path, "cache-first.png", 17001)
     last, _ = _source(tmp_path, "cache-last.png", 17001)
     req = dict(mode="load", save=True, folder=str(tmp_path), filenames=["cache-first.png", "cache-last.png"])
-    workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=req, tile_enabled=False, thread_count=1)._run_admitted()
-    assert workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", registration_parameters={"reference_frame": 2}, disk_cache=req)._load_cached_alignment() is None
-    assert workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=dict(req, identity={"source_revision": 7}))._load_cached_alignment() is None
+    _ui_workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=req, tile_enabled=False, thread_count=1)._run_admitted()
+    assert _ui_workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", registration_parameters={"reference_frame": 2}, disk_cache=req)._load_cached_alignment() is None
+    assert _ui_workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=dict(req, identity={"source_revision": 7}))._load_cached_alignment() is None
     for path in Path(align_cache.cache_dir()).rglob("*.json"):
         path.write_text("{invalid-json", encoding="utf-8")
-    retry = workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=req, tile_enabled=False, thread_count=1)
+    retry = _ui_workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=req, tile_enabled=False, thread_count=1)
     retry._run_admitted()
     assert retry.alignment_computed and not retry.alignment_reused
 
     with open(first.path, "ab") as stream:
         stream.write(b"changed-source")
-    assert workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=req)._load_cached_alignment() is None
+    assert _ui_workers.RenderWorker([first, last], algorithm="openfocus_a", alignment="openfocus", disk_cache=req)._load_cached_alignment() is None
     with pytest.raises(OSError, match="Source changed"):
         source_frames.resolve_frame(first)
 
@@ -341,7 +343,7 @@ def test_gui_plan_cache_invalidation_corruption_and_alignment_only(qapp, tmp_pat
     forbid = _forbidden("staged the source stack")
     monkeypatch.setattr(workers, "materialize_frames", forbid)
     monkeypatch.setattr(source_frames, "materialize_frames", forbid)
-    w_only = workers.RenderWorker([a1, a2], algorithm=None, need_fusion=False, alignment="openfocus", thread_count=1)
+    w_only = _ui_workers.RenderWorker([a1, a2], algorithm=None, need_fusion=False, alignment="openfocus", thread_count=1)
     pub = []
     w_only.finished_signal.connect(lambda *args: pub.append(args))
     w_only._run_admitted()
@@ -370,7 +372,8 @@ def test_cli_openfocus_registration_keeps_descriptors_through_depth(tmp_path, mo
 
 def test_comparison_batch_cleanup_and_lifetime_contracts(qapp, tmp_path, monkeypatch):
     from PyQt6 import sip
-    from core import compare_worker, workers
+    from core import workers
+    from ui import compare_worker
     from utils import align_cache
 
     c1, c1_orig = _source(tmp_path, "compare-aligned-first.png", 18001)
@@ -397,7 +400,7 @@ def test_comparison_batch_cleanup_and_lifetime_contracts(qapp, tmp_path, monkeyp
     for mod, attr in [(workers, "materialize_frames"), (source_frames, "materialize_frames"),
                       (align_cache, "load_aligned"), (align_cache, "save_aligned")]:
         monkeypatch.setattr(mod, attr, forbid)
-    rw = workers.RenderWorker(
+    rw = _ui_workers.RenderWorker(
         [c1, c2], algorithm="openfocus_a", alignment="openfocus", sensor_denoise=True, tile_enabled=False,
         thread_count=1, disk_cache=dict(mode="load", save=True, folder=str(tmp_path), filenames=["compare-aligned-first.png", "compare-aligned-last.png"]),
     )
@@ -416,7 +419,7 @@ def test_batch_openfocus_registration_exports_without_staging(qapp, tmp_path, mo
     output.mkdir()
     first, original = _source(folder, "first.png", 19001)
     last, _ = _source(folder, "last.png", 19001)
-    worker = workers.BatchWorker(
+    worker = _ui_workers.BatchWorker(
         [], "custom", str(output), {"format": "png", "fusion_method": method, "alignment": "openfocus", "save_aligned": True},
         thread_count=1, tile_enabled=True, tile_threshold=8, use_gpu=False,
     )
@@ -822,9 +825,8 @@ def test_c_parallel_matches_serial_and_flat_ties(resources, dtype):
         tie_frames = [np.full((513, 515, 3), v, np.uint8) for v in (17, 201, 88)]
         for method, runner in [("a", openfocus_a.openfocus_a_impl), ("b", openfocus_bc.openfocus_b_impl), ("c", openfocus_c_impl)]:
             fwd, rev = runner(tie_frames, thread_count=4), runner(tie_frames[::-1], thread_count=4)
-            if method in ("a", "c"):
-                # Tied flat responses carry equal weights in A and in C's
-                # detail-weighted coarsest accumulation, yielding the mean.
+            if method == "a":
+                # Tied flat responses carry equal weights in A, yielding the mean.
                 ef = er = np.rint(np.asarray(tie_frames, np.float32).mean(axis=0)).astype(np.uint8)
             else:
                 ef, er = tie_frames[0], tie_frames[-1]
@@ -910,8 +912,6 @@ def test_native_workers_join_before_cancel_or_error_escapes(resources, monkeypat
                 active -= 1
                 finished += 1
 
-    if phase == "iir":
-        native.signatures, native.compile = orig.signatures, orig.compile
     monkeypatch.setattr(mod, name, native)
     cancelled = stop.is_set if failure == "cancel" else lambda: False
     with pytest.raises(RegistrationCancelled if failure == "cancel" else RuntimeError):
@@ -1363,9 +1363,9 @@ def test_iter_prefetched_order_context_serial_and_cancel():
 
 @pytest.mark.parametrize("free_mib,max_alloc,error", [
     (5681, 2_146_304_000, None),
-    (4300, 2_146_304_000, r"need 3,230,603,728 bytes, limit .*verified free VRAM"),
+    (4300, 2_146_304_000, r"need 3,408,678,352 bytes, limit .*verified free VRAM"),
     (5681, 1_221_083_135, r"needs a 1,221,083,136-byte buffer.*1,221,083,135 bytes"),
-    (None, 2_146_304_000, r"free memory is unknown.*need 3,230,603,728 bytes"),
+    (None, 2_146_304_000, r"free memory is unknown.*need 3,408,678,352 bytes"),
 ])
 def test_gpu_c_full_resolution_admission(monkeypatch, free_mib, max_alloc, error):
     class AllocationReached(Exception):

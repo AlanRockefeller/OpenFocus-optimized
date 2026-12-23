@@ -22,21 +22,20 @@ from controllers._manager_common import (
     record_feature, refresh_wipe, slice_by_indices, track_worker_completion,
 )
 from controllers.export_manager import _elapsed_ms, _window_unavailable, get_imwrite_params, image_write_error_text
-from core.algorithms import CROP_ONLY_ALIGNMENT, get_fusion, get_registration
-from core.display_profiles import display_profile_for
+from core.algorithms import ALIGN_CROP_ALIGNMENT, CROP_ONLY_ALIGNMENT, STACK_CROP_ALIGNMENTS, get_fusion, get_registration
+from ui.display_profiles import display_profile_for
 from locales import trans
 from ui.progress import show_waiting
-from utils import settings_store, show_error_box, show_message_box, show_success_box, show_warning_box  # noqa: F401
+from utils import settings_store
+from ui.ui_utils import show_error_box, show_message_box, show_warning_box
 from utils.export_paths import unique_path
-from utils.file_dialogs import FileDialog
-from utils.file_manager import select_in_file_manager
-from utils.frame_pixels import PixelProgress, is_qobject_alive, preview_pixels as source_display_image, run_pixel_worker, safe_disconnect
-from utils.image_utils import (
-    _Deferred, ImageWriteError, composite_transparent_for_display, cv2_to_pixmap, imwrite_auto,
-    srgb_icc_profile, thumbnail_bgr, to_display_uint8,
-)
+from ui.file_dialogs import FileDialog
+from ui.file_manager import select_in_file_manager
+from ui.frame_pixels import PixelProgress, is_qobject_alive, preview_pixels as source_display_image, run_pixel_worker, safe_disconnect
+from utils.image_utils import _Deferred, ImageWriteError, composite_transparent_for_display, imwrite_auto, srgb_icc_profile, thumbnail_bgr, to_display_uint8
+from ui.qt_image_utils import cv2_to_pixmap
 from utils.logging_setup import get_logger
-from utils.output_share import (
+from ui.output_share import (
     encode_jpeg_preview, file_urls_mime_data, jpeg_mime_data, notify_saved_path,
     report_export_cancelled, report_export_saved, set_clipboard_payload,
 )
@@ -45,7 +44,7 @@ from utils.settings_store import (
     get_drag_export_format, get_last_dialog_dir, image_save_default, image_save_filter,
     remember_image_save, set_drag_export_format, set_last_dialog_dir,
 )
-from utils.ui_utils import style_message_box
+from ui.ui_utils import style_message_box
 
 # Heavy stacks (numpy, cv2, PIL, rawpy) resolve on first attribute use so `import main` stays light.
 cv2, np = _Deferred("cv2"), _Deferred("numpy")
@@ -719,14 +718,6 @@ class OutputManager:
         moved = results[first : last + 1]
         del results[first : last + 1]
         results[start:start] = moved
-        slider = getattr(self.window, "slider_wipe_right", None)
-        if slider is None:
-            return
-        row = slider.value()
-        new_row = (start + row - first) if first <= row <= last else ((row - count if row > last else row) + (count if (row - count if row > last else row) >= start else 0))
-        if new_row != row:
-            with QSignalBlocker(slider):
-                slider.setValue(new_row)
 
     def refresh_reordered_output_comparison(self) -> None:
         refresh_wipe(self.window)
@@ -756,6 +747,8 @@ class OutputManager:
                 for m in record.aligned_methods:
                     if m == CROP_ONLY_ALIGNMENT:
                         names.append(trans.t("action_center_crop_stack"))
+                    elif m == ALIGN_CROP_ALIGNMENT:
+                        names.append(trans.t("action_align_crop_stack"))
                     else:
                         try:
                             names.append(trans.t(get_registration(m).label_key))
@@ -924,7 +917,7 @@ class OutputManager:
                     valid_paths.append(path)
             except OSError: continue
         if not valid_paths: return 0
-        from utils.frame_pixels import PixelProgress, invoke_pixel_worker
+        from ui.frame_pixels import PixelProgress, invoke_pixel_worker
 
         progress = PixelProgress() if len(valid_paths) > 1 else None
 
@@ -1126,7 +1119,7 @@ class OutputManager:
         folder = FileDialog.getExistingDirectory(window, trans.t("action_save"), get_last_dialog_dir(), FileDialog.Option.ShowDirsOnly)
         if not folder or _window_unavailable(window):
             return False
-        from utils.frame_pixels import PixelProgress, invoke_pixel_worker
+        from ui.frame_pixels import PixelProgress, invoke_pixel_worker
 
         set_last_dialog_dir(folder)
         started, written, failed, prepared_images, aligned_entries = monotonic(), [], [], [], []
@@ -2009,7 +2002,7 @@ class OutputManager:
         if record is None or record.kind != "aligned":
             return
         frames = window.registration_results
-        indices = range(max(0, window.current_result_index - 1), min(len(frames), window.current_result_index + 2)) if record.aligned_methods == (CROP_ONLY_ALIGNMENT,) else range(len(frames))
+        indices = range(max(0, window.current_result_index - 1), min(len(frames), window.current_result_index + 2)) if len(record.aligned_methods) == 1 and record.aligned_methods[0] in STACK_CROP_ALIGNMENTS else range(len(frames))
         for index in indices:
             frame = frames[index]
             key = self._registration_cache_key(index, frame, record)
@@ -2138,7 +2131,7 @@ class OutputManager:
             else:
                 self.__dict__.setdefault("_registration_region_pending", {})[request[0]] = (key, request)
             return
-        from core.source_previews import SourceRegionWorker
+        from ui.source_preview_workers import SourceRegionWorker
 
         if key[0] == "output":
             if (target_info := getattr(self, "_result_region_target", None)) is None:
@@ -2194,28 +2187,27 @@ class OutputManager:
         worker.submit(request)
         worker.start()
 
-    def center_crop_stack(self, stack=None, *, restored=None) -> Optional[OutputRecord]:
-        window = self.window
+    def center_crop_stack(self, stack=None, *, restored=None, aligned_frames=None, alignment_code=CROP_ONLY_ALIGNMENT) -> Optional[OutputRecord]:
+        window, is_align = self.window, alignment_code == ALIGN_CROP_ALIGNMENT
         frames, names, indices = window.effective_stack() if stack is None else stack
         if not frames:
-            show_warning_box(window, trans.t("action_center_crop_stack"), trans.t("center_crop_stack_empty"))
+            show_warning_box(window, trans.t("action_align_crop_stack" if is_align else "action_center_crop_stack"), trans.t("center_crop_stack_empty"))
             return None
-        height, width = min(f.shape[0] for f in frames), min(f.shape[1] for f in frames)
-        cropped = [f if f.shape[:2] == (height, width) else _source_frames.crop_frame(f, (f.shape[1] - width) // 2, (f.shape[0] - height) // 2, width, height) for f in frames]
-        n_raw = len(window.raw_images)
+        from core.stack_align_crop import center_crop_frames
+        cropped = center_crop_frames(frames) if aligned_frames is None else list(aligned_frames)
+        height, width = cropped[0].shape[:2]
+        n_raw, label_key = len(window.raw_images), ("output_align_crop_stack" if is_align else "output_center_crop_stack")
         exifs = restored.exifs if restored is not None else slice_by_indices(window.image_source_exifs, indices, n_raw)
         profiles = restored.profiles if restored is not None else slice_by_indices(window.image_icc_profiles, indices, n_raw)
         record = publish_aligned_stack(
-            window, cropped, filenames=names,
-            label=trans.t("output_center_crop_stack").format(n=len(cropped), width=width, height=height),
+            window, cropped, filenames=names, label=trans.t(label_key).format(n=len(cropped), width=width, height=height),
             frame_ids=() if restored is not None else slice_by_indices(window.label_manager.frame_ids("input"), indices, n_raw),
             icc_profile=_image_loader.common_profile_values(profiles) if restored is not None else _image_loader.stack_icc_profile(window, indices),
             linear_dng_metadata=restored.linear_metadata if restored is not None else window.linear_dng_metadata,
-            alignment_options=(CROP_ONLY_ALIGNMENT,), source_frames=frames, source_indices=indices,
+            alignment_options=(alignment_code,), source_frames=frames, source_indices=indices,
             source_revision=-1 if restored is not None else window.source_revision,
             source_paths=restored.paths if restored is not None else slice_by_indices(window.image_source_paths, indices, n_raw),
-            source_exif=(exifs[0] or b"") if exifs else b"", frame_exif=exifs, frame_icc_profiles=profiles,
-            detached_source=restored is not None,
+            source_exif=(exifs[0] or b"") if exifs else b"", frame_exif=exifs, frame_icc_profiles=profiles, detached_source=restored is not None,
         )
         refresh_wipe(window)
         return record

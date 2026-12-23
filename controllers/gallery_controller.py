@@ -28,18 +28,13 @@ from core.gallery_cache import (
     set_gallery_cache_dir,
     set_gallery_download_dir,
 )
-from core.gallery_state import (
-    DEFAULT_POLL_INTERVAL_SEC,
-    GalleryComment,
-    GalleryConfig,
-    GalleryStateStore,
-    GalleryWork,
-)
+from core.gallery_state import DEFAULT_POLL_INTERVAL_SEC, GalleryComment, GalleryConfig, GalleryWork
+from ui.gallery_state_store import GalleryStateStore
 from locales import trans
 from locales.gallery_i18n import current_ui_language, translate_error
 from utils.export_paths import publish_unique
-from utils.file_manager import select_in_file_manager
-from utils.frame_pixels import is_qobject_alive, safe_disconnect
+from ui.file_manager import select_in_file_manager
+from ui.frame_pixels import is_qobject_alive, safe_disconnect
 from utils.gallery_client import (
     DEFAULT_TIMEOUT_SEC,
     GalleryClient,
@@ -148,10 +143,6 @@ def read_cache_max_mb(settings: Any = None) -> int:
 
 
 def load_auto_show_during_fusion(settings: Any = None) -> bool:
-    return True
-
-
-def persist_auto_show_during_fusion(enabled: bool, settings: Any = None) -> bool:
     return True
 
 
@@ -474,7 +465,7 @@ class GalleryController(QObject):
             return
         self._started = True
         self._active_account_key = _account_identity(getattr(self.window, "_account_client", None))
-        if is_qobject_alive(self._showcase):
+        if is_qobject_alive(self._showcase) and not self._showcase.works:
             self._set_showcase_works(self.state_store.effective_showcase_works())
         self.update_unread_indicators()
         if fetch_remote:

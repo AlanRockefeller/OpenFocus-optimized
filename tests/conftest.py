@@ -112,6 +112,26 @@ def laplacian_sharpness(bgr_img):
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
+@pytest.fixture(autouse=True)
+def _flush_deferred_qt_deletes(request):
+    """Delete widgets a GUI test closed or scheduled for deletion before the next test runs.
+
+    A dialog left pending deletion survives the test's own stylesheet changes and
+    is destroyed inside a later test's event processing; Qt then crashes in the
+    next QApplication.setStyleSheet/setPalette (seen in main.py
+    _apply_application_appearance).
+    """
+    yield
+    if "qapp" not in request.fixturenames:
+        return
+    import gc as _gc
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtWidgets import QApplication
+    if QApplication.instance() is not None:
+        _gc.collect()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 @pytest.fixture(scope="session")
 def qapp(request):
     """Session-lifetime QApplication.
@@ -129,6 +149,8 @@ def qapp(request):
 def _session_qapplication(tmp_path_factory):
     from PyQt6.QtCore import QSettings
     from PyQt6.QtWidgets import QApplication
+    from ui.qt_runtime import install_qt_bridges
+    install_qt_bridges()
     # 必须在第一个 QSettings 单例诞生前配置沙箱路径：晚了单例会指向
     # 真实用户设置，后续断言读到用户机器上的实际值（机器相关、还会
     # 污染用户配置）
@@ -180,7 +202,7 @@ def isolated_process_env(tmp_path, monkeypatch):
 @pytest.fixture
 def isolated_render_workers(tmp_path, monkeypatch):
     """Keep child diagnostics private until every started worker has joined."""
-    from core.render_process import RenderProcessWorker
+    from ui.workers.render_process import RenderProcessWorker
 
     outside = tmp_path / "inherited-diagnostics"
     outside.mkdir()

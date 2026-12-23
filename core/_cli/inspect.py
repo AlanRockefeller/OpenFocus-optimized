@@ -59,7 +59,9 @@ def _inspect_payload(args: argparse.Namespace) -> dict[str, Any]:
     from core.image_loader import ImageStackLoader, RAW_FORMATS
     from core.source_frames import scan_source
     from core.storage_preflight import render_storage_estimate
-    from core.video_import import is_video_file
+    from types import SimpleNamespace
+    import numpy as np
+    from core.video_import import is_video_file, probe_video_metadata
 
     loader = ImageStackLoader()
     raw_inputs = [os.path.abspath(p) for p in args.inputs]
@@ -89,7 +91,17 @@ def _inspect_payload(args: argparse.Namespace) -> dict[str, Any]:
     if not paths:
         raise ValueError("No supported images found in input")
 
-    frames = [frame for p in paths for frame in scan_source(p, header_only=True)]
+    if input_kind == "video":
+        meta = probe_video_metadata(paths[0], min_count_probe=2)
+        dt = np.dtype(meta["dtype"])
+        shape = (meta["height"], meta["width"], meta["channels"]) if meta["channels"] > 1 else (meta["height"], meta["width"])
+        nbytes = meta["height"] * meta["width"] * meta["channels"] * dt.itemsize
+        frames = [
+            SimpleNamespace(shape=shape, dtype=dt, nbytes=nbytes, path=paths[0], page=idx)
+            for idx in range(meta["frame_count"])
+        ]
+    else:
+        frames = [frame for p in paths for frame in scan_source(p, header_only=True)]
     if not frames:
         raise ValueError("No readable frames found in input")
 
@@ -126,11 +138,11 @@ def _inspect_payload(args: argparse.Namespace) -> dict[str, Any]:
 
     recommendations: dict[str, Any] = {
         "method": args.method,
-        "align": "none" if has_alpha else (args.align if uniform_size else "center_crop"),
+        "align": "none" if has_alpha else (args.align if uniform_size else "align_crop"),
         "notes": [],
     }
     if not uniform_size:
-        recommendations["notes"].append("Mixed frame dimensions detected; use --align openfocus or center_crop.")
+        recommendations["notes"].append("Mixed frame dimensions detected; use --align align_crop (or center_crop) with rendered video export.")
     if has_alpha:
         recommendations["notes"].append("Alpha channel present; alignment must be none for transparent stacks.")
     if len(frames) >= 50 or max(first_h, first_w) >= 4000:

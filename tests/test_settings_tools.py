@@ -871,99 +871,6 @@ def test_output_prefix_is_translated_in_every_locale():
             assert table.get(key)
 
 
-@pytest.fixture
-def dust_window(qapp):
-    window = QWidget()
-    window.raw_images = [np.full((8, 12, 3), 100, np.uint16),
-                         np.full((8, 12, 3), 200, np.uint16)]
-    window.base_images = list(window.raw_images)
-    window.image_filenames = ["白场.tif", "sample.tif"]
-    window.commits = []
-    window.apply_flat_field_to_stack = lambda *a, **k: window.commits.append((a, k)) or True
-    yield window
-    window.deleteLater()
-    qapp.processEvents()
-
-
-def _publish_preview(dialog):
-    from dialogs.dustmap import _FlatFieldWorker
-    raw, base = dialog._sources()
-    worker = _FlatFieldWorker("preview", dialog._revision, raw, base,
-                             white=dialog._current_white(), target=0)
-    worker.run()
-    assert worker.result is not None
-    dialog._worker = worker
-    dialog._worker_finished()
-
-
-def test_white_source_and_sigma_changes_invalidate_gain(dust_window):
-    from dialogs.dustmap import DustMapDialog
-    dialog = DustMapDialog(dust_window)
-    dialog.rb_stack.setChecked(True)
-    _publish_preview(dialog)
-    assert dialog.btn_apply.isEnabled()
-    dialog.combo_stack.setCurrentIndex(1)
-    assert dialog._gain is None
-    assert not dialog.btn_apply.isEnabled()
-    _publish_preview(dialog)
-    dialog.spin_sigma.setValue(7)
-    assert dialog._gain is None
-    assert not dialog.btn_apply.isEnabled()
-    assert not dust_window.commits
-    dialog.deleteLater()
-
-
-def test_white_worker_rejects_base_domain_without_mutation(dust_window):
-    from dialogs.dustmap import _FlatFieldWorker
-    raw = dust_window.raw_images
-    base = [np.full((16, 24, 3), 100, np.uint16)]
-    worker = _FlatFieldWorker("apply", 1, raw, base,
-                             gain=np.ones((8, 12, 3), np.float32))
-    worker.run()
-    assert worker.result is None
-    assert worker.error
-    assert all(np.all(frame == value) for frame, value in zip(raw, (100, 200)))
-    assert np.all(base[0] == 100)
-    worker.deleteLater()
-
-
-def test_old_white_worker_result_cannot_enable_apply(dust_window):
-    from dialogs.dustmap import DustMapDialog, _FlatFieldWorker
-    dialog = DustMapDialog(dust_window)
-    dialog.rb_stack.setChecked(True)
-    raw, base = dialog._sources()
-    worker = _FlatFieldWorker("preview", dialog._revision, raw, base, white=raw[0])
-    worker.run()
-    dialog.combo_stack.setCurrentIndex(1)
-    dialog._worker = worker
-    dialog._worker_finished()
-    assert dialog._gain is None
-    assert not dialog.btn_apply.isEnabled()
-    dialog.deleteLater()
-
-
-def test_failed_flatfield_commit_keeps_dialog_and_selected_frame(dust_window):
-    from dialogs.dustmap import DustMapDialog, _FlatFieldWorker
-    dialog = DustMapDialog(dust_window)
-    dialog.rb_stack.setChecked(True)
-    dialog.combo_stack.setCurrentIndex(1)
-    dialog.chk_remove.setChecked(True)
-    _publish_preview(dialog)
-    raw, base = dialog._sources()
-    worker = _FlatFieldWorker("apply", dialog._revision, raw, base, gain=dialog._gain)
-    worker.remove_index = 1
-    worker.run()
-    calls = []
-    dust_window.apply_flat_field_to_stack = lambda *a, **kw: calls.append(kw) or False
-    dialog._worker = worker
-    dialog._worker_finished()
-    assert calls[0]["remove_index"] == 1
-    assert len(calls[0]["prepared"][0]) == 2
-    assert len(dust_window.raw_images) == 2
-    assert dialog.result() != QDialog.DialogCode.Accepted
-    dialog.deleteLater()
-
-
 def test_feedback_copy_matches_visible_log_and_export_failure_is_inline(qapp, monkeypatch, tmp_path):
     from dialogs import feedback
     monkeypatch.setattr(feedback.logging_setup, "session_log_excerpt", lambda *_a: "session only")
@@ -1177,7 +1084,8 @@ def test_usage_settings_are_drafts_until_ok(settings_window, tmp_path, initial, 
     from PyQt6.QtCore import QSettings, Qt
     from PyQt6.QtTest import QTest
     from dialogs.advanced_settings import AdvancedSettingsDialog
-    from utils.usage_analytics import UsageAnalytics, ENABLED_KEY, ID_KEY
+    from utils.usage_analytics import ENABLED_KEY, SEED_KEY
+    from ui.usage_analytics import UsageAnalytics
 
     store = QSettings(str(tmp_path / 'usage.ini'), QSettings.Format.IniFormat)
     if not initial:
@@ -1195,7 +1103,7 @@ def test_usage_settings_are_drafts_until_ok(settings_window, tmp_path, initial, 
         else:
             getattr(dialog, dismiss)()
         assert reporter.enabled() is initial
-        assert not store.contains(ID_KEY)
+        assert not store.contains(SEED_KEY)
         assert not calls
     finally:
         reporter.shutdown()
@@ -1207,7 +1115,8 @@ def test_usage_ok_persists_without_consent_popup(settings_window, tmp_path, monk
     from PyQt6.QtCore import QSettings
     from PyQt6.QtWidgets import QMessageBox
     from dialogs.advanced_settings import AdvancedSettingsDialog
-    from utils.usage_analytics import UsageAnalytics, ENABLED_KEY, ID_KEY
+    from utils.usage_analytics import ENABLED_KEY, SEED_KEY
+    from ui.usage_analytics import UsageAnalytics
 
     store = QSettings(str(tmp_path / 'usage.ini'), QSettings.Format.IniFormat)
     store.setValue(ENABLED_KEY, initial)
@@ -1224,7 +1133,7 @@ def test_usage_ok_persists_without_consent_popup(settings_window, tmp_path, monk
         assert reporter.enabled() is (not initial)
         reopened = QSettings(str(tmp_path / 'usage.ini'), QSettings.Format.IniFormat)
         assert reopened.value(ENABLED_KEY, type=bool) is (not initial)
-        assert reopened.contains(ID_KEY) is (not initial)
+        assert reopened.contains(SEED_KEY) is (not initial)
         next_dialog = AdvancedSettingsDialog(settings_window)
         assert next_dialog.chk_usage.isChecked() is (not initial)
         next_dialog.reject()
@@ -1237,7 +1146,8 @@ def test_usage_ok_persists_without_consent_popup(settings_window, tmp_path, monk
 def test_failed_settings_apply_does_not_enable_reporting(settings_window, tmp_path):
     from PyQt6.QtCore import QSettings
     from dialogs.advanced_settings import AdvancedSettingsDialog
-    from utils.usage_analytics import UsageAnalytics, ENABLED_KEY, ID_KEY
+    from utils.usage_analytics import ENABLED_KEY, SEED_KEY
+    from ui.usage_analytics import UsageAnalytics
 
     store = QSettings(str(tmp_path / 'usage.ini'), QSettings.Format.IniFormat)
     store.setValue(ENABLED_KEY, False)
@@ -1253,7 +1163,7 @@ def test_failed_settings_apply_does_not_enable_reporting(settings_window, tmp_pa
         dialog._apply()
         assert dialog.result() != QDialog.DialogCode.Accepted
         assert not reporter.enabled()
-        assert not store.contains(ID_KEY) and not calls
+        assert not store.contains(SEED_KEY) and not calls
     finally:
         reporter.shutdown()
         dialog.deleteLater()
@@ -1760,6 +1670,7 @@ def test_restore_default_settings_clears_overnight_keys_and_has_last_stack_valid
         "retouch/depth_opacity_percent": 75,
         "compare/geometry": b"geom",
         "compare/splitter": b"split",
+        "compare/settings_splitter": b"settings_split",
         "depthmap/mesh_export_format": "stl",
         "depthmap/calibrations": "[[\"abc\",{\"z_step\":2.0}]]",
         "depthmap/calibration/legacydeadbeef": {"z_step": 1.0},

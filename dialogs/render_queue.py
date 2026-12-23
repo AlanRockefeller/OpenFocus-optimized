@@ -9,16 +9,14 @@ from PyQt6.QtWidgets import (
     QScrollArea, QSizePolicy, QWidget,
 )
 
-from core.algorithms import CROP_ONLY_ALIGNMENT, get_registration
-from core.render_queue import (
-    FINISHED_STATUSES, RenderQueueItem, RenderQueueManager,
-    STATUS_CANCELLED, STATUS_COMPLETED, STATUS_FAILED, STATUS_QUEUED, STATUS_RUNNING,
-)
+from core.algorithms import ALIGN_CROP_ALIGNMENT, CROP_ONLY_ALIGNMENT, get_registration
+from core.render_queue import FINISHED_STATUSES, RenderQueueItem, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_FAILED, STATUS_QUEUED, STATUS_RUNNING
+from ui.render_queue_manager import RenderQueueManager
 from locales import trans
 from ui import styles
 from ui._qt_builders import make_button, make_hbox, make_vbox
 from ui.context_help import register_help_target
-from utils import style_message_box
+from ui.ui_utils import style_message_box
 from utils.design_tokens import FONT, RADIUS, SPACE, WEIGHT, palette, ui_font_sizes
 
 _OPTION_FLAGS = (
@@ -63,6 +61,8 @@ def _item_subtitle(item: RenderQueueItem) -> str:
         parts.append(trans.t("render_queue_session_only"))
     if item.align_method == CROP_ONLY_ALIGNMENT:
         align_label = trans.t("action_center_crop_stack")
+    elif item.align_method == ALIGN_CROP_ALIGNMENT:
+        align_label = trans.t("action_align_crop_stack")
     elif item.align_method and item.align_method != "none":
         try:
             align_label = trans.t(get_registration(item.align_method).label_key)

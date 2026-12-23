@@ -5,7 +5,6 @@ import cv2
 import numpy as np
 import pytest
 
-from core.precision import BIT_EXACT, FAST, precision_scope
 from fusion_methods import openfocus_bc as bc
 from fusion_methods import openfocus_depth as od
 
@@ -244,40 +243,36 @@ def test_try_resolve_half_jpeg_gray_contract(tmp_path):
     source = source_frames.scan_source(path, header_only=True)[0]
     source_frames.SOURCE_CACHE.clear()
 
-    with precision_scope(FAST):
-        gray = od._try_resolve_half_jpeg_gray(source, (1200, 1600), None)
-        assert gray is not None and gray.dtype == np.uint16 and gray.shape == (1200, 1600)
-        assert int(gray.max()) <= 65535
-        gain_frame = source_frames.process_frame(
-            source, _ExposureGain(1.2, None, None), shape=source.shape, dtype=source.dtype)
-        assert od._try_resolve_half_jpeg_gray(gain_frame, (1200, 1600), None) is not None
-        passthrough = source_frames.process_frame(
-            source, _ExposureGain(1.0, None, None), shape=source.shape, dtype=source.dtype)
-        assert od._try_resolve_half_jpeg_gray(passthrough, (1200, 1600), None) is not None
+    gray = od._try_resolve_half_jpeg_gray(source, (1200, 1600), None)
+    assert gray is not None and gray.dtype == np.uint16 and gray.shape == (1200, 1600)
+    assert int(gray.max()) <= 65535
+    gain_frame = source_frames.process_frame(
+        source, _ExposureGain(1.2, None, None), shape=source.shape, dtype=source.dtype)
+    assert od._try_resolve_half_jpeg_gray(gain_frame, (1200, 1600), None) is not None
+    passthrough = source_frames.process_frame(
+        source, _ExposureGain(1.0, None, None), shape=source.shape, dtype=source.dtype)
+    assert od._try_resolve_half_jpeg_gray(passthrough, (1200, 1600), None) is not None
 
-        def identity(pixels):
-            return pixels
+    def identity(pixels):
+        return pixels
 
-        altered = source_frames.process_frame(
-            source, identity, shape=source.shape, dtype=source.dtype)
-        assert od._try_resolve_half_jpeg_gray(altered, (1200, 1600), None) is None
+    altered = source_frames.process_frame(
+        source, identity, shape=source.shape, dtype=source.dtype)
+    assert od._try_resolve_half_jpeg_gray(altered, (1200, 1600), None) is None
 
-        source_frames.SOURCE_CACHE.put(source._source_cache_key(), np.zeros(source.shape, np.uint8))
-        try:
-            assert od._try_resolve_half_jpeg_gray(source, (1200, 1600), None) is None
-        finally:
-            source_frames.SOURCE_CACHE.clear()
-
-        small = _write_jpeg(tmp_path / 'small.jpg', rng.integers(0, 256, (768, 1024, 3), np.uint8))
-        small_source = source_frames.scan_source(small, header_only=True)[0]
-        assert od._try_resolve_half_jpeg_gray(small_source, (384, 512), None) is None
-        png = tmp_path / 'plain.png'
-        cv2.imwrite(str(png), image)
-        png_source = source_frames.scan_source(str(png), header_only=True)[0]
-        assert od._try_resolve_half_jpeg_gray(png_source, (1200, 1600), None) is None
-
-    with precision_scope(BIT_EXACT):
+    source_frames.SOURCE_CACHE.put(source._source_cache_key(), np.zeros(source.shape, np.uint8))
+    try:
         assert od._try_resolve_half_jpeg_gray(source, (1200, 1600), None) is None
+    finally:
+        source_frames.SOURCE_CACHE.clear()
+
+    small = _write_jpeg(tmp_path / 'small.jpg', rng.integers(0, 256, (768, 1024, 3), np.uint8))
+    small_source = source_frames.scan_source(small, header_only=True)[0]
+    assert od._try_resolve_half_jpeg_gray(small_source, (384, 512), None) is None
+    png = tmp_path / 'plain.png'
+    cv2.imwrite(str(png), image)
+    png_source = source_frames.scan_source(str(png), header_only=True)[0]
+    assert od._try_resolve_half_jpeg_gray(png_source, (1200, 1600), None) is None
 
 
 def test_half_jpeg_depth_parity_without_full_decode(tmp_path, monkeypatch):
@@ -299,13 +294,14 @@ def test_half_jpeg_depth_parity_without_full_decode(tmp_path, monkeypatch):
 
     monkeypatch.setattr(image_loader, 'decode_image', counting)
     options = dict(thread_count=1, use_gpu=False, half_resolution=True, preserve_detail=False)
-    with precision_scope(BIT_EXACT):
+    with monkeypatch.context() as reference_patch:
+        reference_patch.setattr(od, '_half_jpeg_pass_eligible', lambda frame: False)
+        reference_patch.setattr(od, '_try_resolve_half_jpeg_gray', lambda *a, **k: None)
         exact = od.depth_map(sources, None, 17, 1.44, None, **options)
     assert len(calls) == count
     calls.clear()
-    with precision_scope(FAST):
-        fast = od.depth_map(sources, None, 17, 1.44, None, **options)
-    assert not calls, 'Pass 1 must not run a full-resolution decode in fast mode'
+    fast = od.depth_map(sources, None, 17, 1.44, None, **options)
+    assert not calls, 'Pass 1 must not run a full-resolution decode'
     mae = float(np.mean(np.abs(fast.astype(np.float64) - exact.astype(np.float64)))) / 257.0
     assert mae < 1.5
 
@@ -321,7 +317,9 @@ def test_openfocus_b_impl_half_jpeg_stack_parity(tmp_path, monkeypatch):
     source_frames.SOURCE_CACHE.clear()
     options = dict(thread_count=1, use_gpu=False)
 
-    with precision_scope(BIT_EXACT):
+    with monkeypatch.context() as reference_patch:
+        reference_patch.setattr(od, '_half_jpeg_pass_eligible', lambda frame: False)
+        reference_patch.setattr(od, '_try_resolve_half_jpeg_gray', lambda *a, **k: None)
         exact = bc.openfocus_b_impl(sources, **options)
 
     helper_calls = []
@@ -333,8 +331,7 @@ def test_openfocus_b_impl_half_jpeg_stack_parity(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(od, '_try_resolve_half_jpeg_gray', counted)
-    with precision_scope(FAST):
-        fast = bc.openfocus_b_impl(sources, **options)
+    fast = bc.openfocus_b_impl(sources, **options)
     assert sum(helper_calls) == count, 'Pass 1 must decode every frame at 1/2 DCT scale'
     mae = float(np.mean(np.abs(fast.astype(np.float64) - exact.astype(np.float64))))
     assert mae < 1.5
@@ -361,8 +358,7 @@ def test_half_jpeg_gray_respects_exif_orientation(tmp_path):
     assert source.orientation == 6
     assert source.shape == (width, height, 3)
 
-    with precision_scope(FAST):
-        gray = od._try_resolve_half_jpeg_gray(source, (width // 2, height // 2), None)
+    gray = od._try_resolve_half_jpeg_gray(source, (width // 2, height // 2), None)
     assert gray is not None and gray.shape == (width // 2, height // 2)
 
     full = decode_image(str(path))
@@ -371,3 +367,87 @@ def test_half_jpeg_gray_respects_exif_orientation(tmp_path):
     correlation = np.corrcoef(gray.ravel().astype(np.float64),
                               np.asarray(reference).ravel().astype(np.float64))[0, 1]
     assert correlation > 0.99
+
+
+def _native_spans_reference(depth, step, count):
+    height = int(depth.shape[0])
+    if count < 2 or height <= 0 or depth.shape[1] <= 0 or step < 1:
+        return [(0, height)] * max(0, count)
+    codes = depth.astype(np.int64)
+    quotient, remainder = np.divmod(codes, step)
+    lower = np.minimum(quotient, count - 1)
+    spans = [(0, height)] * count
+    for k in range(1, count):
+        hit = (lower == k) | ((remainder != 0) & (lower + 1 == k))
+        rows = np.flatnonzero(hit.any(axis=1))
+        if rows.size:
+            spans[k] = (int(rows[0]), int(rows[-1]) + 1)
+    return spans
+
+
+@pytest.mark.parametrize('count', [2, 3, 7, 64, 256, 257])
+def test_native_of_b_active_row_spans_exact_parity(count):
+    from core._native import load_native
+
+    native = load_native()
+    if native is None or not hasattr(native, 'of_b_active_row_spans'):
+        pytest.skip('native extension without of_b_active_row_spans')
+    step = 65535 // (count - 1)
+    height, width = 321, 53
+    rng = np.random.default_rng(1000 + count)
+    depth = rng.integers(0, 65536, (height, width), dtype=np.uint16)
+    # Force boundary codes: 0, exact step multiples, step-1, count*step if representable, 65535
+    depth[0, :] = 0
+    depth[5, 0] = min(step, 65535)
+    depth[6, 1] = max(step - 1, 0)
+    depth[7, 2] = 65535
+    if count * step <= 65535:
+        depth[11, 3] = count * step
+    for threads in (1, 4):
+        low = np.zeros(count, dtype=np.int64)
+        high = np.full(count, height, dtype=np.int64)
+        native.of_b_active_row_spans(depth, step, low, high, count, threads)
+        got = list(zip(low.tolist(), high.tolist()))
+        expected = _native_spans_reference(depth, step, count)
+        assert got == expected, f'mismatch for count={count}, threads={threads}'
+
+
+def test_native_of_b_active_row_spans_edge_cases():
+    from core._native import load_native
+
+    native = load_native()
+    if native is None or not hasattr(native, 'of_b_active_row_spans'):
+        pytest.skip('native extension without of_b_active_row_spans')
+    # Single-row hit, multi-row hit, unhit frames, step=1 and step=65535
+    for step, count in ((1, 16), (65535, 2), (255, 257), (500, 128)):
+        height, width = 200, 32
+        depth = np.zeros((height, width), dtype=np.uint16)
+        depth[42, 7] = min(3 * step, 65535)
+        depth[150, 19] = min(3 * step + 1, 65535)
+        depth[199, 31] = 65535
+        low = np.zeros(count, dtype=np.int64)
+        high = np.full(count, height, dtype=np.int64)
+        native.of_b_active_row_spans(depth, step, low, high, count, 4)
+        assert list(zip(low.tolist(), high.tolist())) == _native_spans_reference(depth, step, count)
+
+    # All zeros: frame 0 and unhit frames stay [0, height)
+    depth_zero = np.zeros((100, 20), dtype=np.uint16)
+    low = np.zeros(10, dtype=np.int64)
+    high = np.full(10, 100, dtype=np.int64)
+    native.of_b_active_row_spans(depth_zero, 65535 // 9, low, high, 10, 2)
+    assert list(zip(low.tolist(), high.tolist())) == [(0, 100)] * 10
+
+    # count == 1 stays [0, height)
+    low1 = np.zeros(1, dtype=np.int64)
+    high1 = np.full(1, 100, dtype=np.int64)
+    native.of_b_active_row_spans(depth_zero, 1, low1, high1, 1, 1)
+    assert list(zip(low1.tolist(), high1.tolist())) == [(0, 100)]
+
+    # Multi-thread parity with Python _active_row_spans on large >65536-pixel depth map
+    rng = np.random.default_rng(2026)
+    big_depth = rng.integers(0, 65536, (512, 256), dtype=np.uint16)
+    low_b = np.zeros(32, dtype=np.int64)
+    high_b = np.full(32, 512, dtype=np.int64)
+    native.of_b_active_row_spans(big_depth, 65535 // 31, low_b, high_b, 32, 4)
+    assert list(zip(low_b.tolist(), high_b.tolist())) == _native_spans_reference(big_depth, 65535 // 31, 32)
+    assert bc._active_row_spans(big_depth, 32, None) == list(zip(low_b.tolist(), high_b.tolist()))

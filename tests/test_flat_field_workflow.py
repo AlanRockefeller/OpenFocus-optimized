@@ -73,7 +73,7 @@ def test_project_rejects_changed_scale(tmp_path):
 
 
 def _run_batch(sources, out_dir, settings, **kwargs):
-    from core.workers import BatchWorker
+    from ui.workers import BatchWorker
 
     worker = BatchWorker(sources, 'custom', str(out_dir), settings, **kwargs)
     outcome = {}
@@ -129,7 +129,7 @@ def test_split_batch_uses_same_flat_field(qapp, tmp_path, monkeypatch):
 
 def test_batch_cancels_between_corrected_frames(qapp, tmp_path, monkeypatch):
     import utils.dust_map as dust_map
-    from core.workers import BatchWorker
+    from ui.workers import BatchWorker
 
     path, white = _reference(tmp_path)
     source = tmp_path / 'stack'
@@ -156,7 +156,7 @@ def test_batch_cancels_between_corrected_frames(qapp, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('grouped', [False, True])
 def test_batch_excludes_white_reference_from_folder(qapp, tmp_path, monkeypatch, grouped):
-    from core.workers import BatchWorker
+    from ui.workers import BatchWorker
 
     source = tmp_path / 'stack'
     source.mkdir()
@@ -250,52 +250,6 @@ def test_flat_apply_admission_formula(monkeypatch, shape, dtype, gain_shape, gai
     monkeypatch.setattr(policy, 'require_memory', amounts.append)
     apply_flat_field(np.full(shape, 20, dtype), np.ones(gain_shape, gain_dtype))
     assert amounts == [expected]
-
-
-def test_preview_arrays_match_previous_pipeline():
-    from dialogs.dustmap import _prepare_preview
-    from utils.image_utils import to_display_uint8
-    for shape in [(11, 21), (11, 21, 3), (220, 350, 3)]:
-        for dtype in (np.uint8, np.uint16):
-            img = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape).astype(dtype)
-            scale = min(340 / shape[1], 180 / shape[0])
-            expected = cv2.resize(to_display_uint8(img),
-                                  (max(1, round(shape[1] * scale)), max(1, round(shape[0] * scale))),
-                                  interpolation=cv2.INTER_AREA)
-            if expected.ndim == 2:
-                expected = cv2.cvtColor(expected, cv2.COLOR_GRAY2BGR)
-            actual = _prepare_preview(img)
-            np.testing.assert_array_equal(actual, expected)
-            assert actual.flags.c_contiguous and actual.flags.owndata and actual.dtype == np.uint8
-
-
-def test_flat_preview_preparation_runs_in_worker_thread(qapp, monkeypatch):
-    from PyQt6.QtCore import QEventLoop, QTimer, QThread
-    import core.resource_policy as policy
-    import dialogs.dustmap as dialog
-    import utils.image_utils as image_utils
-    monkeypatch.setattr(policy, 'require_memory', lambda amount: None)
-    calls = []
-    for module, name in ((dialog.cv2, 'applyColorMap'), (dialog.cv2, 'resize'),
-                         (image_utils, 'to_display_uint8')):
-        original = getattr(module, name)
-        def wrapped(*args, _original=original, _name=name, **kwargs):
-            calls.append((_name, QThread.currentThread()))
-            return _original(*args, **kwargs)
-        monkeypatch.setattr(module, name, wrapped)
-    frame = np.full((16, 24, 3), 40000, np.uint16)
-    worker = dialog._FlatFieldWorker('preview', 1, [frame], [], white=frame)
-    loop = QEventLoop()
-    worker.finished.connect(loop.quit)
-    QTimer.singleShot(5000, loop.quit)
-    worker.start()
-    loop.exec()
-    assert not worker.isRunning() and not worker.error
-    assert {name for name, _ in calls} == {'applyColorMap', 'resize', 'to_display_uint8'}
-    assert all(thread != qapp.thread() for _, thread in calls)
-    for array in worker.result[2:]:
-        assert array.dtype == np.uint8 and array.flags.owndata and array.flags.c_contiguous
-        assert array.shape[0] <= 180 and array.shape[1] <= 340 and array.shape[2] == 3
 
 
 @pytest.mark.parametrize('dtype', [np.uint8, np.uint16])

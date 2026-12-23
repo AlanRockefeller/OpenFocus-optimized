@@ -457,7 +457,7 @@ def test_exposure_split_missing_exif_and_bias_fallback(tmp_path):
 
 def test_batch_dialog_and_worker_exposure_split_wiring(qapp, tmp_path):
     from dialogs.batch import BatchProcessingDialog
-    from core.workers import BatchWorker
+    from ui.workers import BatchWorker
 
     entries = []
     for name, exp in [
@@ -523,7 +523,8 @@ def test_batch_dialog_and_worker_exposure_split_wiring(qapp, tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_watch_folder_engine_stabilization_detection_dedup_and_cleanup(qapp, tmp_path):
-    from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
+    from core.watch_folder import WatchFolderConfig
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     watch_dir = tmp_path / "incoming"
     watch_dir.mkdir()
@@ -677,7 +678,8 @@ def test_watch_cancelled_loose_files_are_retryable_after_reopening(qapp, tmp_pat
     from threading import Event
 
     from core.registration import RegistrationCancelled
-    from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
+    from core.watch_folder import WatchFolderConfig
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     watch = tmp_path / 'incoming'
     first = watch / 'first'
@@ -741,7 +743,8 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
     from PyQt6.QtWidgets import QWidget
 
     from core import multi_focus_fusion, registration
-    from core.watch_folder import FolderMonitorEngine, StackCandidate, _default_render_stack
+    from core.watch_folder import StackCandidate, _default_render_stack
+    from ui.watch_folder_engine import FolderMonitorEngine
     from dialogs.watch_folder import WatchFolderDialog
     from utils import output_sharpen, sensor_cleanup
 
@@ -842,7 +845,7 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
         assert seen['fusion'] == {
             'algorithm': 'dct', 'use_gpu': False, 'resource_preference': RESOURCE_PREFERENCE_DEFAULT,
             'fusion_parameters': {'kernel_size': 25}, 'base_frame': 'last', 'sort_mode': 'desc',
-            'exposure_match': True, 'exposure_reference_index': 1, 'exposure_match_rgb': True,
+            'exposure_match': True, 'exposure_reference_index': None, 'exposure_match_rgb': True,
             'tile_enabled': True,
             'tile_block_size': 256, 'tile_overlap': 16, 'tile_threshold': 320, 'ai_batch_size': 3,
         }
@@ -856,7 +859,7 @@ def test_watch_dialog_alignment_only_writes_the_full_stack(qapp, tmp_path):
     from PyQt6.QtTest import QSignalSpy
     from PyQt6.QtWidgets import QWidget
 
-    from core.watch_folder import FolderMonitorEngine
+    from ui.watch_folder_engine import FolderMonitorEngine
     from dialogs.watch_folder import WatchFolderDialog
 
     stack = tmp_path / 'watch' / 'stack'
@@ -931,7 +934,8 @@ def test_watch_exposure_reference_rejects_a_shifted_stack(tmp_path):
 
 @pytest.mark.parametrize('loose', [False, True])
 def test_watch_expected_frames_waits_for_stable_overshoot(qapp, tmp_path, loose):
-    from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
+    from core.watch_folder import WatchFolderConfig
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     watch = tmp_path / 'watch'
     stack = watch if loose else watch / 'stack'
@@ -985,7 +989,9 @@ def test_watch_expected_frames_reloads_without_starting(qapp, tmp_path, monkeypa
     from PyQt6.QtCore import QSettings
 
     from dialogs import watch_folder
-    from locales.watch_templates_i18n import WATCH_TEMPLATES_TRANSLATIONS
+    from locales._catalog import load_feature
+
+    watch_templates_translations = load_feature('watch_templates')
 
     path = str(tmp_path / 'watch.ini')
     monkeypatch.setattr(watch_folder, 'get_settings', lambda: QSettings(path, QSettings.Format.IniFormat))
@@ -1011,7 +1017,7 @@ def test_watch_expected_frames_reloads_without_starting(qapp, tmp_path, monkeypa
         assert not reopened.engine.is_running
         assert reopened.start_monitoring()
         reopened.engine.scan_once(now=reopened.engine._clock() + 10)
-        for language, strings in WATCH_TEMPLATES_TRANSLATIONS.items():
+        for language, strings in watch_templates_translations.items():
             trans.set_language(language)
             reopened.retranslate_ui()
             assert reopened.expected_frames_spin.specialValueText() == strings['watch_folder_expected_frames_off']
@@ -1035,7 +1041,8 @@ def test_watch_expected_frames_retry_keeps_hidden_file_policy(qapp, tmp_path, in
 
     from PyQt6.QtTest import QSignalSpy
 
-    from core.watch_folder import FolderMonitorEngine, WatchFolderConfig
+    from core.watch_folder import WatchFolderConfig
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     watch = tmp_path / 'watch'
     stack = watch / 'capture'
@@ -1088,7 +1095,7 @@ def test_watch_monitor_retries_repaired_inputs(qapp, tmp_path, monkeypatch, loos
     from PyQt6.QtTest import QSignalSpy, QTest
     from PyQt6.QtWidgets import QWidget
 
-    from core.watch_folder import FolderMonitorEngine
+    from ui.watch_folder_engine import FolderMonitorEngine
     from dialogs import watch_folder
     from utils.design_tokens import palette
 
@@ -1256,6 +1263,7 @@ def test_watch_stop_at_repaired_retry_publish(qapp, tmp_path, monkeypatch, stop_
     from PyQt6.QtTest import QSignalSpy
 
     from core import watch_folder
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     watch = tmp_path / 'watch'
     watch.mkdir()
@@ -1269,7 +1277,7 @@ def test_watch_stop_at_repaired_retry_publish(qapp, tmp_path, monkeypatch, stop_
         str(watch), str(output), fusion_method='guided_filter', settle_seconds=0,
         poll_interval_ms=60_000, ledger_path=str(ledger), thread_count=1, use_gpu=False,
     )
-    engine = watch_folder.FolderMonitorEngine()
+    engine = FolderMonitorEngine()
     partial = QSignalSpy(engine.stack_partial)
     completed = QSignalSpy(engine.stack_completed)
     entered, release = Event(), Event()
@@ -1331,6 +1339,7 @@ def test_watch_stop_keeps_publication_and_ledger_consistent(qapp, tmp_path, monk
     from PyQt6.QtTest import QSignalSpy
 
     from core import watch_folder
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     watch = tmp_path / 'watch'
     stack = watch / 'stack'
@@ -1345,7 +1354,7 @@ def test_watch_stop_keeps_publication_and_ledger_consistent(qapp, tmp_path, monk
     config = watch_folder.WatchFolderConfig(str(watch), str(output), fusion_method='none',
                                             settle_seconds=0, poll_interval_ms=60_000,
                                             ledger_path=str(ledger), thread_count=1)
-    engine = watch_folder.FolderMonitorEngine()
+    engine = FolderMonitorEngine()
     completed = QSignalSpy(engine.stack_completed)
     entered, release = Event(), Event()
     publish = watch_folder.publish_unique
@@ -1452,7 +1461,7 @@ def test_watch_alignment_export_rolls_back_incomplete_stack(tmp_path, monkeypatc
 
 def test_watch_folder_dialog_themes_and_menu_wiring(qapp, tmp_path):
     from PyQt6.QtWidgets import QMainWindow
-    from core.watch_folder import FolderMonitorEngine
+    from ui.watch_folder_engine import FolderMonitorEngine
     from dialogs.watch_folder import WatchFolderDialog
     from ui.menus import setup_menus
 
@@ -1617,7 +1626,7 @@ def test_watch_pause_finishes_active_job_and_holds_queue(qapp, tmp_path):
 
     from PyQt6.QtTest import QSignalSpy
 
-    from core.watch_folder import FolderMonitorEngine
+    from ui.watch_folder_engine import FolderMonitorEngine
     from dialogs.watch_folder import WatchFolderDialog
 
     source, destination = tmp_path / 'source', tmp_path / 'destination'
@@ -1794,6 +1803,7 @@ def test_watch_and_mosaic_localization_placeholders_match_across_packs():
 def test_watch_partial_retry_rerenders_after_partial_frame_repair(tmp_path):
     """Repairing some (not all) corrupt frames must re-render instead of returning stale partial output."""
     from core import watch_folder
+    from ui.watch_folder_engine import FolderMonitorEngine
 
     stack_dir = tmp_path / 'stack'
     stack_dir.mkdir()
@@ -1838,3 +1848,22 @@ def test_watch_partial_retry_rerenders_after_partial_frame_repair(tmp_path):
     assert repaired_partial.skipped == 1
     assert repaired_partial.path != first.path
     assert repaired_partial.readable_signature != first.readable_signature
+
+
+def test_watch_folder_dialog_drops_workspace_exposure_reference_index(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from PyQt6.QtWidgets import QWidget
+    from dialogs import watch_folder
+
+    path = str(tmp_path / "watch_exp.ini")
+    monkeypatch.setattr(watch_folder, "get_settings", lambda: QSettings(path, QSettings.Format.IniFormat))
+    parent = QWidget()
+    parent.exposure_reference_index = 2
+    parent.exposure_match = True
+    dialog = watch_folder.WatchFolderDialog(parent)
+    try:
+        assert dialog.build_config().exposure_reference_index is None
+    finally:
+        dialog.close()
+        dialog.engine.shutdown()
+        parent.deleteLater()

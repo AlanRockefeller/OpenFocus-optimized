@@ -66,17 +66,6 @@ dependency revisions and build inputs from the publisher.
   builds retain the distribution metadata, including the original license and
   any bundled OpenCL loader notices.
 
-## Numba and llvmlite — optional CPU depth-filter compilation
-
-- **Upstream**: https://github.com/numba/numba and
-  https://github.com/numba/llvmlite
-- **Versions**: Numba 0.61.2 or later with its compatible llvmlite runtime.
-- **Copyright**: Numba (c) 2012, Anaconda, Inc.; llvmlite (c) 2014, Anaconda Inc.
-- **License**: BSD 2-Clause; used without modification to compile the Q12
-  integer recurrence on the CPU in source checkouts where Numba is
-  importable. Frozen builds exclude `numba` and `llvmlite` entirely and ship
-  the native C++ kernels instead.
-
 ## threadpoolctl — native thread limits
 
 - **Upstream**: https://github.com/joblib/threadpoolctl
@@ -213,7 +202,7 @@ OTHER DEALINGS IN THE SOFTWARE.
   modification, and frozen builds keep their distribution metadata and license
   files.
 - **Reimplemented arithmetic**: `cpp/lanczos_warp.cpp` and the
-  `lanczos4_interior_c3_u16_avx2` kernel in `cpp/simd_avx2.cpp` reproduce the
+  `lanczos4_interior_c3_u16_avx2` kernel in `cpp/simd_avx2_warp_ecc.cpp` reproduce the
   INTER_LANCZOS4 perspective warp in OpenCV's `modules/imgproc/src/imgwarp.cpp`.
   They follow its block-wise source positions, its 1/32-pixel phases, and the
   order in which it sums interior and border taps, so that they return the same

@@ -13,16 +13,8 @@ pytest.importorskip("PyQt6")
 from PyQt6.QtCore import QObject, QPoint, QRectF, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QLabel, QListWidget, QMessageBox, QPushButton
 
-from core.render_queue import (
-    RenderQueueItem,
-    RenderQueueManager,
-    STATUS_CANCELLED,
-    STATUS_COMPLETED,
-    STATUS_FAILED,
-    STATUS_QUEUED,
-    STATUS_RUNNING,
-    format_queue_job_label,
-)
+from core.render_queue import RenderQueueItem, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_FAILED, STATUS_QUEUED, STATUS_RUNNING, format_queue_job_label
+from ui.render_queue_manager import RenderQueueManager
 from dialogs.render_queue import RenderQueueDialog
 from locales import trans
 from tests._support import DummyStatusBar, wait_until as poll_until
@@ -455,6 +447,21 @@ def _png_queue_sources(directory, count):
         frame, = scan_source(path, header_only=True)
         refs.append(FrameReference(frame.path, frame.page, path.name, frame.scale, (), frame.fingerprint))
     return paths, refs
+
+
+def test_queue_store_drops_background_results_once_the_queue_is_deleted(tmp_path, wait_until):
+    """A storage or source-check result that lands after the window destroyed the queue
+    is dropped; raising in the queued slot would abort the application."""
+    from PyQt6 import sip
+    from controllers.render_queue_store import RenderQueueStore
+
+    queue = RenderQueueManager(runner=lambda _item: "started")
+    store = RenderQueueStore(queue, tmp_path / "render-queue.json")
+    assert wait_until(lambda: not queue.restoring)
+    store.restoring = True
+    sip.delete(queue)
+    store._storage_done([], None)
+    store._input_done("gone", False, None, None)
 
 
 def test_pending_queue_restores_order_settings_and_tiff_pages(tmp_path, wait_until):

@@ -37,12 +37,13 @@ resource_admission diagnostic_failure render.state render_dispatch render_dispat
 render_dispatch.admitted render_dispatch.ipc_ready render_dispatch.request_encoded
 render_dispatch.spawn_started render_dispatch.spawn_completed'''.split())
 _NUMBERS = frozenset('''elapsed_ms seconds frame_count frames loaded_frames file_count failed_count partial_count
+matched_frames total_frames
 folder_count count workers preview_threads thread_count native_threads page pages files success total
-index column stack_index scale scale_factor reg_downscale_width duration_sec block_requested
+index file_index column stack_index scale scale_factor reg_downscale_width duration_sec block_requested
 block_after_image_clamp block_after_memory_plan block block_size overlap_requested overlap tiles
 required_bytes goal_bytes available_bytes budget need_ram free_ram need_disk free_disk in_flight
 ram_budget vram_budget rss_bytes peak_rss_bytes available_ram_bytes total_ram_bytes fixed_bytes
-per_worker_bytes inference_bytes ram_ceiling waited_ms exit_code total_bytes radius sigma threshold
+per_worker_bytes inference_bytes ram_ceiling waited_ms exit_code os_errno total_bytes radius sigma threshold
 levels iterations kernel_size strength quality compression downscale width height smoothing feather N
 max_shift_ratio max_shift_x_ratio max_shift_y_ratio max_rotation_deg max_scale_change rotation
 magnification reference_frame exposure_reference_index tile_block_size tile_overlap tile_threshold
@@ -51,6 +52,8 @@ roi_base_index button angle_dx angle_dy pixel_dx pixel_dy'''.split())
 _SHAPES = frozenset(('shape', 'first_shape'))
 _RECT_FIELDS = frozenset(('roi_rect', 'requested_region', 'input_region', 'output_region'))
 _DTYPES = frozenset('uint8 uint16 uint32 int8 int16 int32 float16 float32 float64 bool'.split())
+_LINEAR_RAW_FIELDS = frozenset(('camera_make', 'camera_model', 'profile_tags', 'color_matrix', 'as_shot_neutral'))
+_FILE_EXT = re.compile(r'^\.[a-z0-9]{1,6}$')
 _NESTED = frozenset('settings parameters fusion_parameters registration_parameters'.split())
 _METHODS = frozenset('''stackmffv4 stackmffv3 stackmffv2 stackmff openfocus_a openfocus_b openfocus_c
 guided_filter gfgfgf dct dtcwt none homography ecc openfocus both'''.split())
@@ -66,6 +69,10 @@ LOAD_OUTCOMES = frozenset('''partial_decode invalid_directory no_supported_files
 unsupported_transparency no_images_loaded preview_failed linear_raw_invalid linear_raw_unknown_camera
 linear_raw_mismatch video_not_found unsupported_video_format video_open_failed no_video_frames
 video_decoder_exited video_decode_failed load_failed'''.split())
+# Batch folder picks that found no supported files: a user selection mistake the batch
+# dialog already shows, so it must not auto-report (Issue #812).
+_SELECTION_MISTAKE_EVENTS = frozenset(('batch_import.failed', 'batch_folder.failed'))
+_SELECTION_MISTAKE_OUTCOMES = frozenset(('no_supported_files', 'no_file_paths'))
 _ENUMS = {
     'origin': frozenset(('render', 'batch', 'batch_group', 'cli', 'comparison')),
     'source': frozenset(('folder', 'video', 'files')),
@@ -96,6 +103,9 @@ _STACK_FUNCTIONS = {
     'workers.py': frozenset(('run', '_run_admitted', '_run_admitted_body', '_prepare_render_sources',
                              '_execute_alignment_with_report', '_run_registration', '_align_ordered',
                              '_registration_process', 'process_single_folder')),
+    '_render_runner.py': frozenset(('run', '_run_admitted', '_run_admitted_body', '_prepare_render_sources',
+                                    '_execute_alignment_with_report', '_run_registration')),
+    '_batch_workers.py': frozenset(('run', 'process_single_folder')),
     'registration.py': frozenset(('process', '_process_ecc', '_align_ecc_impl', '_compute_pair_transform',
                                  '_align_homography_impl', 'align', 'register', 'register_images')),
     'algorithm_adapters.py': frozenset(('registration_ecc',)),
@@ -188,6 +198,14 @@ def _finite_num(value):
     return type(value) in (int, float) and abs(value) <= 10**15 and math.isfinite(value)
 
 
+def _safe_mismatch_fields(value):
+    tokens = value.split(',') if isinstance(value, str) else value
+    if isinstance(tokens, (list, tuple)) and 0 < len(tokens) <= len(_LINEAR_RAW_FIELDS) \
+            and all(isinstance(token, str) and token in _LINEAR_RAW_FIELDS for token in tokens):
+        return ','.join(dict.fromkeys(tokens))
+    return None
+
+
 def _numeric_fields(fields, depth=0):
     result = {}
     if not isinstance(fields, dict):
@@ -230,6 +248,10 @@ def _numeric_fields(fields, depth=0):
                 and (value in _CONTROLS or _CONTROL_ID.fullmatch(value)))
                 or (key in _ENUMS and isinstance(value, str) and value in _ENUMS[key])):
             result[key] = value
+        elif key == 'mismatch_fields' and (safe_fields := _safe_mismatch_fields(value)) is not None:
+            result[key] = safe_fields
+        elif key == 'file_ext' and isinstance(value, str) and _FILE_EXT.fullmatch(value):
+            result['file_ext'] = value
         elif key in _NESTED and depth < 2 and (nested := _numeric_fields(value, depth + 1)):
             result[key] = nested
     return result
@@ -491,6 +513,8 @@ def snapshot_failure(record, facts):
     operation = getattr(record, 'event', None)
     failed_event = (operation if isinstance(operation, str) and operation.endswith('.failed')
                     and _known_event(operation) else None)
+    if failed_event in _SELECTION_MISTAKE_EVENTS and outcome in _SELECTION_MISTAKE_OUTCOMES:
+        return None
     if not frames and not (not has_exc and not child and outcome):
         frames = [(record.pathname, record.lineno, record.funcName)]
     if child:

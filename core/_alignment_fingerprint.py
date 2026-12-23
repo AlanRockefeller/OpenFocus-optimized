@@ -12,6 +12,7 @@ from threading import Semaphore
 import numpy as np
 
 from core import resource_policy
+from core.registration_errors import RejectedAlignmentFrame
 
 _DIRECT_TIFF_MMAP_SEM = Semaphore(min(12, max(4, (os.cpu_count() or 4) // 2)))
 
@@ -118,11 +119,10 @@ def _try_prepare_direct_tiff_gray(frame, roi, compute_digest, cancelled):
 
 
 def _direct_tiff_alignment_den(sources, w: int, h: int) -> int:
-    """Largest strided decimation factor for FAST-mode direct-RGB TIFF alignment."""
-    from core import precision
+    """Largest strided decimation factor for direct-RGB TIFF alignment."""
     from core.source_frames import SourceFrame
 
-    if not precision.is_fast() or len(sources) < 2:
+    if len(sources) < 2:
         return 1
     for f in sources:
         if not (type(f) is SourceFrame and not f.transforms and f.scale == 1.0
@@ -280,9 +280,27 @@ def _alignment_spill_bytes(height, width, count, reference_frame):
     return plane + pyramids * _alignment_pyramid_bytes(height, width)
 
 
+def _alignment_stack_geometry(sources):
+    """Shared (h, w) of one stack; a mismatched frame rejects with its identity."""
+    from core.openfocus_alignment import _alignment_geometry, _source_file_name
+    if not sources:
+        raise ValueError('Alignment requires at least one source')
+    h, w = _alignment_geometry(sources[0])[0][:2]
+    for index, source in enumerate(sources):
+        shape_h, shape_w = _alignment_geometry(source)[0][:2]
+        if index and (shape_h, shape_w) != (h, w):
+            failure = RejectedAlignmentFrame(
+                'OpenFocus', index,
+                f'frame dimensions {shape_w}x{shape_h} do not match expected {w}x{h}'
+                ' (equal shapes required)')
+            failure.source_name = _source_file_name(source)
+            raise failure
+    return h, w
+
+
 def estimate_alignment_bytes(sources):
     """Anchor/previous gray, two pyramids, current decode and bounded scoring."""
-    from core.openfocus_alignment import _alignment_stack_geometry, _decode_bytes
+    from core.openfocus_alignment import _decode_bytes
     h, w = _alignment_stack_geometry(sources)
     return _alignment_memory(h, w, max(_decode_bytes(frame) for frame in sources))
 

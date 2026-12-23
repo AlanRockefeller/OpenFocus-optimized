@@ -8,7 +8,7 @@ import threading
 import numpy as np
 
 from core.frame_storage import create_transient_frame as create_frame, frame_region
-from fusion_methods._cpu_common import monotonic_progress, resolve_uncached
+from fusion_methods._cpu_common import monotonic_progress, resolve_uncached, try_gpu_fuse
 from fusion_methods._openfocus_execution import _current, configure_rows, execution_job, run_bands
 from fusion_methods.openfocus_depth import _as_nd, _validate_feather, depth_map
 
@@ -628,8 +628,8 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
             depth_proxies.close()
             del depth_proxies
     else:
-        # When every frame can decode at 1/2 DCT scale (fast precision only), run
-        # the depth pass on those half-resolution planes with the same quality
+        # When every frame can decode at 1/2 DCT scale, run the depth pass on
+        # those half-resolution planes with the same quality
         # contract as the depth-proxy path above instead of full-resolution decodes.
         from fusion_methods.openfocus_depth import _half_jpeg_pass_eligible
         half_jpeg_shortcut = (depth_override is None and img_resize is None
@@ -687,6 +687,11 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
                     and img_resize is None and source.dtype in (np.uint8, np.uint16)):
                 y0, y1 = spans[index]
                 if 0 < y1 - y0 < shape[0] * 0.85:
+                    if _band_frame_resolvable(source):
+                        pixels = source_frames.resolve_region(source, 0, y0, shape[1], y1 - y0,
+                                                              should_cancel=cancelled)
+                        if pixels is not None and pixels.shape[:2] == (y1 - y0, shape[1]):
+                            return pixels, 256 if pixels.dtype == np.uint8 else 1, (y0, y1)
                     pixels = source_frames.resolve_frame(source, should_cancel=cancelled)
                     if pixels.shape == shape:
                         sub = pixels[y0:y1]
@@ -843,7 +848,7 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
             log_fallback(failure)
             gpu = None
     if not resident or failure is not None:
-        can_gpu_band = False
+        can_gpu_band, gpu = False, None  # Resident merge did not fit VRAM; avoid blocking per-band GPU round-trips.
         if getattr(device_ingest, 'is_streaming', False):
             raise GpuError('OpenFocus B streaming device ingest requires GPU-resident merge')
         bands, columns = ((side + _MERGE_TILE - 1) // _MERGE_TILE for side in depth.shape)
@@ -895,29 +900,19 @@ def openfocus_c_impl(input_source, img_resize=None, thread_count: int = None, bl
     progress_callback = monotonic_progress(progress_callback)
     try:
         if use_gpu:
-            from fusion_methods._openfocus_gpu import GpuError
             from fusion_methods._openfocus_gpu_c import GpuC
-            from utils.logging_setup import get_logger
-            gpu = None
-            try:
-                gpu = GpuC()
-                args = (frames, shape, img_resize, smoothing * (5.0 / 3.0), should_cancel, progress_callback, focus_callback)
-                extra = {}
-                if device_ingest is not None:
-                    extra['device_ingest'] = device_ingest
-                if device_epilogue is not None:
-                    extra['device_epilogue'] = device_epilogue
-                result = (gpu.fuse(*args, **extra) if live_preview is None
-                          else gpu.fuse(*args, live_preview=live_preview, **extra))
-            except GpuError as exc:
-                if getattr(device_ingest, 'is_streaming', False):
-                    raise
-                cause = f': {exc.__cause__}' if exc.__cause__ is not None else ''
-                get_logger(__name__).warning('OpenFocus C GPU fallback to CPU for shape=%s device=%s: %s%s',
-                                             shape, getattr(gpu, 'device_name', 'OpenCL'), exc, cause)
-            else:
-                if device_callback is not None:
-                    device_callback(gpu.device_name)
+            extra = {}
+            if device_ingest is not None:
+                extra['device_ingest'] = device_ingest
+            if device_epilogue is not None:
+                extra['device_epilogue'] = device_epilogue
+            if live_preview is not None:
+                extra['live_preview'] = live_preview
+            if (result := try_gpu_fuse(
+                    GpuC, frames, shape, img_resize, smoothing * (5.0 / 3.0),
+                    should_cancel, progress_callback, focus_callback,
+                    device_callback=device_callback, fallback_logger=__name__,
+                    fallback_label='OpenFocus C', fallback_shape=shape, **extra)) is not None:
                 return result
         from fusion_methods._gpu_ingest_helper import require_streaming_device_path
         require_streaming_device_path(device_ingest, False, 'OpenFocus C')

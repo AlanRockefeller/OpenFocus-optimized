@@ -1241,3 +1241,126 @@ def test_of_conc_002_matches_builtin_exception_hierarchy_and_oserror_errno(tmp_p
                 assert any("process.terminate" in v.summary for v in conc2)
             else:
                 assert not conc2
+
+
+def test_of_cpp_001_enforces_pure_openfocus_core_without_python_or_nanobind(tmp_path):
+    _write(
+        tmp_path,
+        "CMakeLists.txt",
+        "add_library(\n"
+        "  openfocus_core\n"
+        "  STATIC\n"
+        "  cpp/pure_ok.cpp\n"
+        "  cpp/bad_src.cpp\n"
+        "  cpp/bad_hdr.cpp\n"
+        "  # cpp/commented_out.cpp\n"
+        ")\n"
+        "nanobind_add_module(\n"
+        "  _openfocus_native\n"
+        "  cpp/pure_ok_py.cpp\n"
+        ")\n",
+    )
+    _write(tmp_path, "cpp/pure_ok.hpp", "#pragma once\nnamespace openfocus { void run(); }\n")
+    _write(
+        tmp_path,
+        "cpp/pure_ok.cpp",
+        '#include "pure_ok.hpp"\n'
+        "// comments mentioning nb::module_ or <nanobind/nanobind.h> are ignored\n"
+        "/* block comment with <Python.h> and nb::arg */\n"
+        "namespace openfocus { void run() {} }\n",
+    )
+    _write(
+        tmp_path,
+        "cpp/pure_ok_py.cpp",
+        "#include <nanobind/nanobind.h>\n"
+        "void bind(nanobind::module_& m) { (void)m; }\n",
+    )
+    _write(
+        tmp_path,
+        "cpp/commented_out.cpp",
+        "#include <Python.h>\n",
+    )
+    _write(
+        tmp_path,
+        "cpp/bad_src.cpp",
+        "#include <nanobind/ndarray.h>\n"
+        "#include <Python.h>\n"
+        "void f() { nb::gil_scoped_release r; }\n",
+    )
+    _write(
+        tmp_path,
+        "cpp/bad_hdr.hpp",
+        '#include "nanobind/nanobind.h"\n'
+        "void bind_it(nb::module_& m);\n",
+    )
+    _write(
+        tmp_path,
+        "cpp/bad_hdr.cpp",
+        '#include "bad_hdr.hpp"\n',
+    )
+
+    _, violations = check_arch.run_check(tmp_path, baseline_path=tmp_path / "missing.json")
+    cpp_v = [v for v in violations if v.rule_id == "OF-CPP-001"]
+    found = [(v.path, v.line) for v in cpp_v]
+    assert found == [
+        ("cpp/bad_hdr.hpp", 1),
+        ("cpp/bad_hdr.hpp", 2),
+        ("cpp/bad_src.cpp", 1),
+        ("cpp/bad_src.cpp", 2),
+        ("cpp/bad_src.cpp", 3),
+    ]
+    assert all("WHY:" in v.format_text() and "FIX:" in v.format_text() for v in cpp_v)
+
+    # Removing offending sources leaves a clean openfocus_core with 0 OF-CPP-001 violations.
+    _write(tmp_path, "cpp/bad_src.cpp", "void f() {}\n")
+    _write(tmp_path, "cpp/bad_hdr.hpp", "#pragma once\nvoid bind_it();\n")
+    _, clean = check_arch.run_check(tmp_path, baseline_path=tmp_path / "missing.json")
+    assert not [v for v in clean if v.rule_id == "OF-CPP-001"]
+
+
+def test_of_cpp_002_enforces_cpp_file_line_budgets_and_ratchet(tmp_path):
+    ceiling = check_arch._CPP_FILE_LINE_BUDGET
+    _write(tmp_path, "cpp/small.cpp", "int a = 1;\n" * 50)
+    _write(tmp_path, "cpp/over_default.cpp", "int b = 2;\n" * (ceiling + 5))
+    _write(tmp_path, "cpp/over_header.hpp", "using T = int;\n" * (ceiling + 1))
+    _write(tmp_path, "cpp/legacy.cpp", "int c = 3;\n" * (ceiling + 500))
+    _write(
+        tmp_path,
+        "tools/arch_baseline.json",
+        json.dumps({"cpp_file_line_budgets": {"cpp/legacy.cpp": ceiling + 500}}),
+    )
+
+    _, violations = check_arch.run_check(tmp_path)
+    cpp2 = [v for v in violations if v.rule_id == "OF-CPP-002"]
+    assert [v.path for v in cpp2] == ["cpp/over_default.cpp", "cpp/over_header.hpp"]
+    assert all("WHY:" in v.format_text() and "FIX:" in v.format_text() for v in cpp2)
+
+    # Growing a baselined legacy file past its anchored budget triggers OF-CPP-002.
+    _write(tmp_path, "cpp/legacy.cpp", "int c = 3;\n" * (ceiling + 501))
+    _, grown = check_arch.run_check(tmp_path)
+    assert any(v.rule_id == "OF-CPP-002" and v.path == "cpp/legacy.cpp" for v in grown)
+
+    # Ratchet checks: shrinking or tightening <= default ceiling passes; growing or seeding > ceiling fails.
+    old_b = tmp_path / "old_baseline.json"
+    new_b = tmp_path / "new_baseline.json"
+    old_b.write_text(json.dumps({"cpp_file_line_budgets": {"cpp/legacy.cpp": ceiling + 500}}), encoding="utf-8")
+
+    new_b.write_text(
+        json.dumps({"cpp_file_line_budgets": {"cpp/legacy.cpp": ceiling + 400, "cpp/tight.cpp": ceiling - 100}}),
+        encoding="utf-8",
+    )
+    assert check_arch.check_baseline_ratchet(old_b, new_b) == []
+
+    new_b.write_text(
+        json.dumps({"cpp_file_line_budgets": {"cpp/legacy.cpp": ceiling + 400, "cpp/loose.cpp": ceiling + 10}}),
+        encoding="utf-8",
+    )
+    seeded = check_arch.check_baseline_ratchet(old_b, new_b)
+    assert any(v.rule_id == "OF-BASELINE-RATCHET" and v.path == "cpp/loose.cpp" for v in seeded)
+
+    new_b.write_text(
+        json.dumps({"cpp_file_line_budgets": {"cpp/legacy.cpp": ceiling + 501}}),
+        encoding="utf-8",
+    )
+    inflated = check_arch.check_baseline_ratchet(old_b, new_b)
+    assert any(v.rule_id == "OF-BASELINE-RATCHET" and v.path == "cpp/legacy.cpp" for v in inflated)
