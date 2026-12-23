@@ -25,8 +25,8 @@ from PyQt6.QtWidgets import (
 
 from core.algorithms import get_fusion, get_fusion_or_none
 from locales import trans
-from utils import show_message_box, show_warning_box
-from utils.file_dialogs import FileDialog
+from ui.ui_utils import show_message_box, show_warning_box
+from ui.file_dialogs import FileDialog
 from utils.logging_setup import get_logger
 
 _logger = get_logger(__name__)
@@ -66,9 +66,9 @@ def open_frames_filters(label: str, formats) -> list:
 
 
 _LAZY_IMPORTS = {
-    'StackLoadWorker': ('core.workers', 'StackLoadWorker'),
+    'StackLoadWorker': ('ui.workers', 'StackLoadWorker'),
     'DownsampleDialog': ('dialogs', 'DownsampleDialog'),
-    'block_signals': ('utils.frame_pixels', 'block_signals'), 'window_unavailable': ('utils.frame_pixels', 'window_unavailable'),
+    'block_signals': ('ui.frame_pixels', 'block_signals'), 'window_unavailable': ('ui.frame_pixels', 'window_unavailable'),
     'MESSAGE_BOX_STYLE': ('ui.styles', 'MESSAGE_BOX_STYLE'),
 }
 
@@ -198,7 +198,7 @@ def _confirm_dialog(
     no_button=QMessageBox.StandardButton.Cancel, yes_text: str | None = None,
     no_text: str | None = None, default_cancel: bool = False, apply_style: bool = False,
 ) -> bool:
-    from utils.ui_utils import style_message_box
+    from ui.ui_utils import style_message_box
 
     box = QMessageBox(window)
     box.setIcon(QMessageBox.Icon.Warning)
@@ -1116,7 +1116,7 @@ class SourceManager(QObject):
             self._load_status_label.setText(trans.t("depth_cancelling"))
 
     def _remember_last_stack(self, folder, video, *, appended) -> None:
-        from core.image_loader import ImageStackLoader
+        from core.video_import import is_video_file
         from utils.settings_store import LAST_STACK_KEY, get_settings
 
         window = self.window
@@ -1124,9 +1124,7 @@ class SourceManager(QObject):
             source = {"kind": "folder" if folder else "video", "path": os.path.abspath(folder or video)}
         else:
             paths = [path for path, _ in groupby(window.image_source_paths)]
-            if not paths or not all(paths) or any(
-                os.path.splitext(p)[1].lower() in ImageStackLoader.SUPPORTED_VIDEO_FORMATS for p in paths
-            ):
+            if not paths or not all(paths) or any(is_video_file(p) for p in paths):
                 return
             source = {"kind": "frames", "paths": paths}
         get_settings().setValue(LAST_STACK_KEY, {
@@ -1212,7 +1210,7 @@ class SourceManager(QObject):
         filtered = drop_companion_jpeg_paths(list(paths)) if paths else []
         if not filtered or not all(is_raw_source(path) for path in filtered):
             return False
-        from utils.ui_utils import style_message_box
+        from ui.ui_utils import style_message_box
         box = QMessageBox(self.window)
         box.setWindowTitle(trans.t("raw_import_mode_title"))
         box.setText(trans.t("raw_import_mode_prompt"))
@@ -1336,7 +1334,7 @@ class SourceManager(QObject):
         tiffs = [p for p in paths if os.path.splitext(p)[1].lower() in OME_TIFF_SUFFIXES]
         if not tiffs:
             return False
-        from utils.frame_pixels import run_pixel_worker
+        from ui.frame_pixels import run_pixel_worker
         ome_paths = run_pixel_worker(self.window, trans.t("batch_ome_reading"), lambda: [
             p for p in tiffs if os.path.splitext(p)[0].lower().endswith(".ome") or is_ome_tiff(p)
         ])
@@ -1410,11 +1408,11 @@ class SourceManager(QObject):
 
     def prompt_and_load_video(self) -> None:
         """Open a file dialog to select a video file and load it as image stack."""
-        from core.image_loader import ImageStackLoader
+        from core.video_import import video_file_dialog_filter
         from utils.settings_store import get_last_dialog_dir, get_settings, set_last_dialog_dir
 
         filters = {
-            "video": _name_filter(trans.t("open_video_files_filter"), sorted(ImageStackLoader.SUPPORTED_VIDEO_FORMATS)),
+            "video": video_file_dialog_filter(trans.t("open_video_files_filter")),
             "all": f"{trans.t('open_all_files_filter')} (*)",
         }
         settings = get_settings()
@@ -1450,12 +1448,16 @@ class SourceManager(QObject):
         if not (urls := event.mimeData().urls()):
             return
         paths = [u.toLocalFile() for u in urls]
-        from core.app import dispatch_project_open
+        from ui.app import dispatch_project_open
         if dispatch_project_open(self.window, paths):
             event.acceptProposedAction()
             return
 
+        from core.video_import import expand_batch_video_folders, is_video_file
         if len(paths) == 1 and os.path.isdir(paths[0]):
+            if (expanded := expand_batch_video_folders(paths)) != paths:
+                self._preload_dropped_batch(expanded, expanded[0], is_video=True, event=event)
+                return
             from dialogs import FolderImportDialog
             dialog = FolderImportDialog(paths[0], self.window)
             if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -1468,19 +1470,15 @@ class SourceManager(QObject):
                 event.ignore()
             return
 
-        from core.video_import import is_video_file
         if len(paths) > 1 and all(os.path.isdir(p) or (os.path.isfile(p) and is_video_file(p)) for p in paths):
             first = paths[0]
             self._preload_dropped_batch(paths, first, is_video=os.path.isfile(first) and is_video_file(first), event=event)
             return
 
-        from core.image_loader import ImageStackLoader
-        if len(paths) == 1 and os.path.isfile(paths[0]):
-            if (os.path.splitext(paths[0])[1].lower() in ImageStackLoader.SUPPORTED_VIDEO_FORMATS
-                    and getattr(self.window, "linear_dng_metadata", None) is None):
-                self.load_video_stack(paths[0], append=True)
-                event.acceptProposedAction()
-                return
+        if len(paths) == 1 and os.path.isfile(paths[0]) and is_video_file(paths[0]) and getattr(self.window, "linear_dng_metadata", None) is None:
+            self.load_video_stack(paths[0], append=True)
+            event.acceptProposedAction()
+            return
 
         filepaths = [p for p in paths if os.path.isfile(p)]
         if not filepaths:
@@ -1488,6 +1486,7 @@ class SourceManager(QObject):
             event.ignore()
             return
 
+        from core.image_loader import ImageStackLoader
         from core.ome_tiff import OME_TIFF_SUFFIXES
         supported = ImageStackLoader.SUPPORTED_FORMATS | OME_TIFF_SUFFIXES
         valid_paths = [p for p in filepaths if os.path.splitext(p)[1].lower() in supported]
@@ -1780,11 +1779,11 @@ class SourceManager(QObject):
             self.window.stack_slider.setValue(bisect_left(rows, row))
 
     def _selected_source_rows(self) -> set[int]:
-        window, file_list = self.window, self.window.file_list
-        count = len(window.raw_images)
-        if (sel_model := file_list.selectionModel() if hasattr(file_list, "selectionModel") else None) is not None:
-            return {row for idx in sel_model.selectedIndexes() if idx.isValid() and 0 <= (row := idx.row()) < count}
-        return {row for item in file_list.selectedItems() if 0 <= (row := file_list.row(item)) < count}
+        file_list, count = self.window.file_list, len(self.window.raw_images)
+        if (sel := file_list.selectionModel() if hasattr(file_list, "selectionModel") else None) is None:
+            return {row for item in file_list.selectedItems() if 0 <= (row := file_list.row(item)) < count}
+        return ({r for rng in sel.selection() for r in range(max(0, rng.top()), min(count, rng.bottom() + 1))} if hasattr(sel, "selection")
+                else {row for idx in sel.selectedIndexes() if idx.isValid() and 0 <= (row := idx.row()) < count})
 
     def _exposure_reference_editable(self) -> bool:
         button = getattr(getattr(self.window, "right_panel_components", None), "btn_render_settings", None)
@@ -1902,7 +1901,7 @@ class SourceManager(QObject):
     def open_source_in_folder(self, row: int) -> bool:
         if not (reveal_target := self._reveal_target_for_path(self._source_file_path_for_row(row))):
             return False
-        from utils.file_manager import select_in_file_manager
+        from ui.file_manager import select_in_file_manager
         select_in_file_manager(reveal_target, parent=self.window, on_finished=lambda _ok: None)
         return True
 
@@ -1934,7 +1933,7 @@ class SourceManager(QObject):
             active_count = len(window.included_indices())
         except Exception:
             active_count = len(getattr(window, "raw_images", ()) or ())
-        crop_only = bool(getattr(window, "is_crop_only_selected", lambda: False)())
+        crop_only = bool((getattr(window, "is_stack_crop_selected", None) or getattr(window, "is_crop_only_selected", lambda: False))())
         add_item(
             "action_render_substacks",
             lambda: getattr(window, "show_render_substacks_dialog", lambda *_a, **_k: None)(),

@@ -1807,7 +1807,7 @@ class FlipReviewViewer(QWidget):
     def export_with_dialog(self) -> None:
         if self.record is None:
             return
-        from utils.file_dialogs import FileDialog
+        from ui.file_dialogs import FileDialog
         stem = os.path.splitext(os.path.basename(self.record_path))[0]
         suggestion = os.path.join(os.path.dirname(self.record_path), f"{stem}-export.json")
         path, _selected = FileDialog.getSaveFileName(self, text("export_title"), suggestion,

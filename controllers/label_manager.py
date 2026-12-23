@@ -32,18 +32,15 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QSpinBox,
-    QTabWidget,
-    QWidget,
+    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTabWidget, QWidget,
 )
 
 from locales import trans
 from ui._qt_builders import button_bar, make_button, make_hbox, make_vbox
+from ui.qt_image_utils import cv2_to_pixmap, pixmap_to_cv2
 from ui.styles import get_add_label_dialog_style, label_color_swatch_qss
-from utils import LabelAdder, build_label_text, cv2_to_pixmap, pixmap_to_cv2, show_success_box as show_success_box, show_warning_box
+from ui.ui_utils import show_success_box as show_success_box, show_warning_box
+from utils import LabelAdder, build_label_text
 from utils.design_tokens import FONT, SPACE
 from utils.fonts import default_annotation_font_size
 from utils.label_model import Label, LabelSet, normalize_target
@@ -326,14 +323,16 @@ class LabelManager:
             return str(getattr(frame, "name", "") or getattr(getattr(frame, "source", None), "path", "") or "")
         return ""
 
-    def frame_ids(self, target: str) -> list[str]:
+    def frame_ids(self, target: str, indices=None) -> list[str]:
         """Stable file/page identities; ordering follows the target stack."""
-        if hasattr(self, "_snapshot_frame_ids"):
-            return self._snapshot_frame_ids.get(target, [])
-        if target == "registered" and (identities := getattr(self.window, "registration_frame_ids", None)) is not None:
-            return list(identities)
-        names = getattr(self.window, "image_filenames", None) or ()
-        return [self._source_frame_id(index, name) for index, name in enumerate(names)]
+        if hasattr(self, "_snapshot_frame_ids") or (target == "registered" and getattr(self.window, "registration_frame_ids", None) is not None):
+            ids = self._snapshot_frame_ids.get(target, []) if hasattr(self, "_snapshot_frame_ids") else list(self.window.registration_frame_ids)
+            return [ids[i] for i in indices if 0 <= i < len(ids)] if indices is not None else ids
+        names, paths = getattr(self.window, "image_filenames", None) or (), getattr(self.window, "image_source_paths", None) or ()
+        folder, n_names, n_paths = getattr(self.window, "current_folder_path", "") or "", len(names), len(paths)
+        normcase, abspath, join = os.path.normcase, os.path.abspath, os.path.join
+        return [normcase(abspath(paths[i] if i < n_paths and paths[i] else join(folder, names[i]))) + "::" + names[i]
+                for i in (range(n_names) if indices is None else (i for i in indices if 0 <= i < n_names))]
 
     def _source_frame_id(self, index: int, name: str) -> str:
         paths = getattr(self.window, "image_source_paths", None) or ()
@@ -459,7 +458,8 @@ class LabelManager:
     def snapshot(self, *, frame_ids_override=None):
         frozen = LabelManager(self.window)
         frozen._labels = self._labels.copy()
-        frozen._snapshot_frame_ids = {t: tuple(self.frame_ids(t)) for t in ("input", "registered")}
+        input_ids = tuple(self.frame_ids("input"))
+        frozen._snapshot_frame_ids = {"input": input_ids, "registered": tuple(self.frame_ids("registered")) if (hasattr(self, "_snapshot_frame_ids") or getattr(self.window, "registration_frame_ids", None) is not None) else input_ids}
         for target, identities in (frame_ids_override or {}).items():
             frozen._snapshot_frame_ids[normalize_target(target)] = tuple(identities or ())
         frozen._snapshot_output_id = (
@@ -628,14 +628,14 @@ class LabelManager:
             if config.frame_ids is not None and wanted != "output":
                 adder.config.range = ""
             if source_rect is not None:
-                from utils.frame_pixels import preview_label_config
+                from ui.frame_pixels import preview_label_config
                 x, y, width, height = source_rect
                 adder.config = copy.copy(adder.config)
                 adder.config.x_location -= x
                 adder.config.y_location -= y
                 adder.config = preview_label_config(adder.config, (height, width), image.shape)
             elif source_shape is not None and source_shape[:2] != image.shape[:2]:
-                from utils.frame_pixels import preview_label_config
+                from ui.frame_pixels import preview_label_config
                 adder.config = preview_label_config(adder.config, source_shape, image.shape)
             extract_fn = bool(getattr(adder.config, "extract_time_from_filename", True))
             if (exif_meta := exif_meta_by_mode.get(extract_fn)) is None:
@@ -665,7 +665,7 @@ class LabelManager:
             image, _ = self._draw_for(image.copy(), "input", index, source_shape=source_shape)
         if scale_cfg:
             from utils import scalebar
-            from utils.frame_pixels import preview_scale_config
+            from ui.frame_pixels import preview_scale_config
             image = scalebar.burn(image, preview_scale_config(scale_cfg, source_shape, image.shape))
         if watermark_cfg:
             from utils import watermark
@@ -699,7 +699,7 @@ class LabelManager:
                           source_shape=None, watermark_cfg=None, watermark_canvas=None,
                           annotations_baked: bool = False):
         """BGR image ready to be shown, copying only when something draws."""
-        from utils.frame_pixels import preview_pixels as display_image, preview_scale_config
+        from ui.frame_pixels import preview_pixels as display_image, preview_scale_config
         source_shape = image.shape if source_shape is None else source_shape
         image = display_image(image)
         scale_cfg = None if annotations_baked else preview_scale_config(scale_cfg, source_shape, image.shape)

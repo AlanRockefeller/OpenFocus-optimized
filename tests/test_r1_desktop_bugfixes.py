@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from PyQt6.QtCore import QThread, pyqtSignal
-from PyQt6.QtWidgets import QLabel, QWidget
+from PyQt6.QtWidgets import QComboBox, QLabel, QWidget
 
 from locales import trans
 from tests.test_batch_export_contract import export_window  # noqa: F401  fixture
@@ -60,7 +60,7 @@ def test_multipage_tiff_export_is_cancellable(qapp, tmp_path, monkeypatch, expor
     """The modal export offers Cancel, and cancelling skips the error box."""
     from PyQt6.QtCore import QTimer
 
-    import utils.frame_pixels as frame_pixels
+    import ui.frame_pixels as frame_pixels
     from controllers import export_manager
 
     window = export_window
@@ -143,7 +143,7 @@ def test_dng_record_export_honors_the_cancel_predicate(tmp_path):
 def test_html_animation_progress_reaches_the_dialog(qapp, tmp_path, monkeypatch):
     """The worker's per-frame progress feeds the dialog instead of the void."""
     from controllers import export_manager
-    from utils import frame_pixels
+    from ui import frame_pixels
 
     window = QWidget()
     window.raw_images = (np.full((8, 8, 3), 100, np.uint8), np.full((8, 8, 3), 150, np.uint8))
@@ -303,7 +303,7 @@ def test_wipe_bar_retranslate_guards_a_deleted_window(qapp):
             calls.append(True)
 
     window = WipeWindow()
-    bar = _WipeBar(QLabel(window), QLabel(window), window, QLabel(window))
+    bar = _WipeBar(QLabel(window), QLabel(window), window, QLabel(window), QComboBox(window), QComboBox(window))
     bar.retranslate()  # schedules the deferred wipe refresh
     errors = []
     previous_hook = sys.excepthook

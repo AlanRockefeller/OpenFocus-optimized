@@ -34,7 +34,7 @@ except ImportError:
 
 from core._jpeg_dct import _decode_jpeg_dct_scaled, decode_jpeg_reduced, is_scaled_jpeg  # noqa: F401 - re-exported
 from core.frame_storage import store_frame
-from utils.image_utils import SourceExifTooLarge, _sanitize_exif, export_exif, read_image_exif, to_display_uint8
+from utils.image_utils import SourceExifTooLarge, _sanitize_exif, export_exif, read_image_exif
 from utils.logging_setup import get_logger
 from utils.sorting import natural_sort_key
 
@@ -1494,43 +1494,42 @@ class ImageStackLoader:
         return True, message, loaded_images, self._set_video_frames(video_path, loaded_images)
 
     def _decode_video(self, video_path, scale_factor, append_frame):
+        from core.video_import import _MAX_STREAM_FRAMES, _open_video_capture, _read_first_frame_with_fallback, _safe_frame_count
         if not os.path.isfile(video_path):
             return False, "Video file does not exist"
         if (ext := os.path.splitext(video_path)[1].lower()) not in self.SUPPORTED_VIDEO_FORMATS:
             return False, f"Unsupported video format: {ext}"
-        cap, frame_index = cv2.VideoCapture(video_path), 0
+        cap, used_ffmpeg = _open_video_capture(video_path)
+        frame_index, total_frames = 0, 0
         try:
             if not cap.isOpened():
                 return False, "Failed to open video file"
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap, ret, frame = _read_first_frame_with_fallback(video_path, cap, used_ffmpeg)
+            if not cap.isOpened():
+                return False, "Failed to open video file"
+            total_frames = _safe_frame_count(cap)
             self._progress(0, total_frames)
-            while True:
-                if self.should_cancel():
-                    return False, 'CANCELLED'
-                ret, frame = cap.read()
-                if not ret:
-                    break
+            while ret and frame is not None and frame.size > 0 and frame_index < _MAX_STREAM_FRAMES:
+                if self.should_cancel(): return False, 'CANCELLED'
                 append_frame(_downscale_page(frame, scale_factor))
                 frame_index += 1
-                self._progress(frame_index, total_frames)
+                self._progress(frame_index, max(total_frames, frame_index) if total_frames > 0 else 0)
+                ret, frame = cap.read()
         finally:
             cap.release()
-        if self.should_cancel():
-            return False, 'CANCELLED'
-        if not frame_index:
-            return False, "No frames could be extracted from the video"
-        return True, f"Loaded {frame_index} frame(s) from video" + (f" (expected: {total_frames})" if 0 < frame_index < total_frames else "")
+        if self.should_cancel(): return False, 'CANCELLED'
+        if not frame_index: return False, "No frames could be extracted from the video"
+        return True, f"Loaded {frame_index} frame(s) from video" + (f" (expected: {total_frames})" if 0 < total_frames and frame_index < total_frames else "")
 
     def _set_video_frames(self, video_path, loaded_images):
-        count = len(loaded_images)
-        video_name = os.path.splitext(os.path.basename(video_path))[0]
+        count, video_name = len(loaded_images), os.path.splitext(os.path.basename(video_path))[0]
         empty = (b"",) * count
         self._commit_stack(loaded_images, [os.path.abspath(video_path)] * count, b"", empty, empty, ())
         self.linear_dng_metadata = None
         return [f"{video_name}_frame_{i:04d}.png" for i in range(count)]
 
     def is_video_file(self, filepath: str) -> bool:
-        return os.path.splitext(filepath)[1].lower() in self.SUPPORTED_VIDEO_FORMATS
+        return os.path.splitext(os.fspath(filepath))[1].lower() in self.SUPPORTED_VIDEO_FORMATS
 
     def load_from_filepaths(self, filepaths: list[str], scale_factor: float = 1.0, *,
                             thread_count: int = 0, resource_preference: str = RESOURCE_PREFERENCE_DEFAULT):
@@ -1609,36 +1608,6 @@ class ImageStackLoader:
             return self._fail(None, 'CANCELLED')
         self._commit_stack(images, paths, exif, exifs, profiles, px_sizes, failed=failed, outcome=("partial_decode" if failed else None))
         return True, f'Loaded {len(images)} image(s)' + (f' (failed: {failed})' if failed else ''), images, names
-    def create_pixmaps(self, images: List[np.ndarray], max_size: Tuple[int, int] = (800, 600)) -> list:
-        return [self._cv_to_pixmap(img, max_size) for img in images]
-
-    def _prepare_display_img(self, img: np.ndarray, max_size: Tuple[int, int]):
-        from core.source_frames import display_image
-        img = display_image(img)
-        if img.ndim == 3 and img.shape[2] == 4:
-            from utils.image_utils import composite_transparent_for_display
-            img = composite_transparent_for_display(img)
-        h, w = img.shape[:2]
-        if h <= 0 or w <= 0:
-            raise ValueError(f"Invalid image dimensions: {w}x{h}")
-        scale = min(max_size[0] / w, max_size[1] / h)
-        return cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else img
-
-    def create_thumbnails(self, images: List[np.ndarray], thumb_size: int = 40) -> list:
-        from core.source_frames import preview_ready
-        thumbnails = []
-        for img in images:
-            if not preview_ready(img):
-                from PyQt6.QtGui import QPixmap
-                thumbnails.append(QPixmap())
-            else:
-                thumbnails.append(self._cv_to_pixmap(to_display_uint8(self._prepare_display_img(img, (thumb_size, thumb_size))), (thumb_size, thumb_size)))
-        return thumbnails
-
-    def _cv_to_pixmap(self, cv_img: np.ndarray, max_size: Optional[Tuple[int, int]] = None):
-        from core.source_frames import display_image
-        from utils.image_utils import cv2_to_pixmap
-        return cv2_to_pixmap(self._prepare_display_img(cv_img, max_size) if max_size is not None else display_image(cv_img))
 
     def get_image_info(self, index: int) -> dict:
         if not self.images or index < 0 or index >= len(self.images):

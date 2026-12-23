@@ -11,7 +11,8 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from constants import DEFAULT_THREAD_COUNT, TILE_BLOCK_MIN, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD
-from core.algorithms import (CROP_ONLY_ALIGNMENT, desktop_registration_parameters, fusion_algorithms,
+from core.algorithms import (ALIGN_CROP_ALIGNMENT, CROP_ONLY_ALIGNMENT, STACK_CROP_ALIGNMENTS,
+                             desktop_registration_parameters, fusion_algorithms,
                              get_fusion, get_registration, migrate_openfocus_parameters,
                              registration_algorithms, resolve_fusion_parameters)
 from utils.file_modes import apply_default_directory_mode, apply_destination_mode
@@ -254,7 +255,7 @@ def apply_template(window, settings):
     """Apply processing settings to the currently loaded sources, untouched."""
     settings = validate_template_settings(settings)
     registrations = settings.setdefault("registration_parameters", {})
-    if (alignment := settings.get("alignment_method", "none")) != CROP_ONLY_ALIGNMENT:
+    if (alignment := settings.get("alignment_method", "none")) not in STACK_CROP_ALIGNMENTS:
         registrations.setdefault(alignment, {})
     settings["registration_parameters"] = {
         name: desktop_registration_parameters(name, values) for name, values in registrations.items()
@@ -322,11 +323,15 @@ def _collect_state(window, *, should_cancel=None) -> Dict[str, Any]:
     from utils.settings_store import brightness_memory_to_json
 
     method, brightness = window.current_fusion_method(), getattr(window, "brightness_option_for", None)
-    crop_only = getattr(window, 'is_crop_only_selected', lambda: False)()
-    alignment = CROP_ONLY_ALIGNMENT if crop_only else window.current_alignment_method()
+    if getattr(window, 'is_align_crop_selected', lambda: False)():
+        alignment, stack_crop = ALIGN_CROP_ALIGNMENT, True
+    elif getattr(window, 'is_crop_only_selected', lambda: False)():
+        alignment, stack_crop = CROP_ONLY_ALIGNMENT, True
+    else:
+        alignment, stack_crop = window.current_alignment_method(), False
     if method != "none":
         get_fusion(method)
-    if not crop_only:
+    if not stack_crop:
         get_registration(alignment)
     settings = {
         "fusion_method": method, "alignment_method": alignment,
@@ -811,7 +816,7 @@ def _normalize_algorithm_settings(settings, *, legacy=True, old_parameters=False
         alignment = ("both" if settings.get("align_homography") and settings.get("align_ecc")
                      else "ecc" if settings.get("align_ecc")
                      else "homography" if settings.get("align_homography") else "none")
-    if alignment != CROP_ONLY_ALIGNMENT:
+    if alignment not in STACK_CROP_ALIGNMENTS:
         get_registration(alignment)
     settings["alignment_method"] = alignment
     parameters, registrations, brightness = (
@@ -905,37 +910,8 @@ def _relocated_sources(state, root, project_dir, *, should_cancel=None):
     return mapped if all(_project_source_exists(p, should_cancel) for p in mapped) else None
 
 
-def validate_project_for_open(window, path):
-    """Offer a relocation map for explicit confirmation before loading pixels."""
-    ok, error, state = validate_project(path, allow_retouch=True)
-    if ok or "source file(s) missing:" not in error:
-        return ok, error, state
-    from PyQt6.QtWidgets import QMessageBox
-    from locales import trans
-    from utils.file_dialogs import FileDialog
-    from utils.ui_utils import style_message_box
-
-    root = FileDialog.getExistingDirectory(window, trans.t("project_relocate_title"),
-                                           os.path.dirname(os.path.abspath(path)))
-    if not root:
-        return False, "", {}
-    ok, error, state = validate_project(path, source_root=root)
-    if not ok:
-        return ok, error, state
-    mapping = list(zip(state["sources"], state["resolved_sources"]))
-    box = QMessageBox(window)
-    box.setWindowTitle(trans.t("project_relocate_title"))
-    box.setText(trans.t("project_relocate_confirm").format(count=len(mapping)))
-    descriptions = [f"{before}\n→ {after}" for before, after in mapping]
-    box.setInformativeText("\n\n".join(descriptions[:5]))
-    box.setDetailedText("\n\n".join(descriptions))
-    accept = box.addButton(trans.t("btn_continue"), QMessageBox.ButtonRole.AcceptRole)
-    cancel = box.addButton(trans.t("btn_cancel_generic"), QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(cancel)
-    style_message_box(box)
-    box.exec()
-    if box.clickedButton() is not accept:
-        return False, "", {}
+def apply_source_relocation(state: Dict[str, Any], mapping: List[tuple]) -> None:
+    """Rewrite label frame identities after confirming a source-folder relocation."""
     replacements = {os.path.normcase(os.path.abspath(b)): os.path.normcase(os.path.abspath(a)) for b, a in mapping}
     for label in state.get("labels", {}).get("labels_v2", []):
         if isinstance(label, dict) and isinstance(label.get("frame_ids"), list):
@@ -945,7 +921,7 @@ def validate_project_for_open(window, path):
                 for origin, sep, name in (identity.rpartition("::"),)
             ]
     state["sources_relocated"] = True
-    return True, "", state
+
 
 
 def apply_project(window, state: Dict[str, Any], on_loaded=None, on_error=None, *,

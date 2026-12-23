@@ -25,7 +25,10 @@ ROOT_PROD_FILES = ("main.py", "constants.py", "build_identity.py")
 DESKTOP_DIRS = frozenset({"ui", "dialogs", "widgets", "controllers"})
 HEADLESS_DIRS = frozenset({"core", "utils", "locales"})
 QT_MODULES = frozenset({"PyQt6", "PySide6", "PyQt5"})
-QFILEDIALOG_ALLOWLIST = frozenset({"utils/file_dialogs.py", "core/control/server.py", "utils/ui_utils.py"})
+QFILEDIALOG_ALLOWLIST = frozenset({
+    "ui/file_dialogs.py", "ui/ui_utils.py",
+    "ui/control/server.py", "ui/control/_ui_handlers.py", "ui/control/_helpers.py",
+})
 ALGO_CONSUMER_DIRS = frozenset({"controllers", "dialogs", "ui", "widgets"})
 ALGO_CONSUMER_FILES = frozenset({"main.py", "core/cli.py"})
 STDLIB_ONLY_FILES = frozenset({"core/algorithms.py", "core/control/protocol.py", "utils/app_paths.py"})
@@ -96,7 +99,16 @@ _RULE_META: dict[str, tuple[str, str, str]] = {
                 "Remove the new violation in code and keep arch_baseline.json <= base commit counts."),
     "new_module_size": ("OF-ARCH-007", "Brand-new modules past 700 lines restart the god-file problem that the line budgets ratchet down.",
                         "Split the new module along a cohesive seam before committing it; only pre-existing files may grow into budgets."),
+    "cpp_core_no_python": ("OF-CPP-001", "openfocus_core is a pure C++17 static library built with -DOPENFOCUS_BUILD_PYTHON=OFF and must stay decoupled from Python and nanobind.",
+                           "Keep pure C++17 algorithms in openfocus_core sources/headers and place nanobind bindings in a separate *_py.cpp / *_py.hpp file linked into _openfocus_native."),
 }
+
+_CPP_CORE_ADD_LIB_RE = re.compile(r"add_library\s*\(\s*openfocus_core\s+STATIC\s+(.*?)\)", re.DOTALL)
+_CPP_CORE_SRC_RE = re.compile(r'["\']?([A-Za-z0-9_./-]+\.(?:cpp|cc|cxx|c))["\']?')
+_CPP_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CPP_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_CPP_PYTHON_INCLUDE_RE = re.compile(r'#\s*include\s*[<"](?:nanobind(?:/[^>"]*)?|Python\.h)[>"]')
+_CPP_NANOBIND_TOKEN_RE = re.compile(r"\b(?:nb::|nanobind::|NB_MODULE\b)")
 
 
 @dataclass(frozen=True)
@@ -284,6 +296,61 @@ def _check_feature_map_paths(root: Path) -> list[Violation]:
     return violations
 
 
+def _strip_cpp_comments(text: str) -> str:
+    """Strip C++ // and /* */ comments while preserving newline counts."""
+    no_block = _CPP_BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    return _CPP_LINE_COMMENT_RE.sub("", no_block)
+
+
+def _check_cpp_core_no_python(root: Path) -> list[Violation]:
+    """OF-CPP-001: openfocus_core sources and paired headers must not use Python/nanobind."""
+    cmake_path = root / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return []
+    cmake_text = cmake_path.read_text(encoding="utf-8", errors="replace")
+    match = _CPP_CORE_ADD_LIB_RE.search(cmake_text)
+    if match is None:
+        return []
+    block_no_comments = re.sub(r"#[^\n]*", "", match.group(1))
+    core_sources = _CPP_CORE_SRC_RE.findall(block_no_comments)
+    seen: set[str] = set()
+    targets: list[str] = []
+    for rel_src in core_sources:
+        norm = Path(rel_src).as_posix()
+        for cand in (
+            norm,
+            Path(norm).with_suffix(".hpp").as_posix(),
+            Path(norm).with_suffix(".h").as_posix(),
+        ):
+            if cand not in seen and (root / cand).is_file():
+                seen.add(cand)
+                targets.append(cand)
+    violations: list[Violation] = []
+    for rel in targets:
+        raw = (root / rel).read_text(encoding="utf-8", errors="replace")
+        cleaned = _strip_cpp_comments(raw)
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if inc := _CPP_PYTHON_INCLUDE_RE.search(line):
+                violations.append(
+                    _err(
+                        "cpp_core_no_python",
+                        rel,
+                        lineno,
+                        f"openfocus_core file includes Python/nanobind header '{inc.group(0).strip()}'.",
+                    )
+                )
+            elif tok := _CPP_NANOBIND_TOKEN_RE.search(line):
+                violations.append(
+                    _err(
+                        "cpp_core_no_python",
+                        rel,
+                        lineno,
+                        f"openfocus_core file references nanobind symbol '{tok.group(0)}'.",
+                    )
+                )
+    return violations
+
+
 def _non_stdlib_imports(imp_node: ast.Import | ast.ImportFrom, base: str) -> list[str]:
     top = base.split(".", 1)[0]
     if isinstance(imp_node, ast.Import) or imp_node.level == 0:
@@ -311,32 +378,50 @@ def _check_control_protocol(root: Path, parsed_trees: dict[str, tuple[str, ast.M
                 commands = _extract_string_constants(val)
                 break
 
-    if (server_tree := _parse_ast(root, "core/control/server.py", parsed_trees)) is not None:
-        handlers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-        class_defs = {s.name: s for s in server_tree.body if isinstance(s, ast.ClassDef)}
+    server_rel = "ui/control/server.py" if (root / "ui/control/server.py").is_file() else "core/control/server.py"
+    if (server_tree := _parse_ast(root, server_rel, parsed_trees)) is not None:
+        handlers: dict[str, tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = {}
 
-        def collect_handlers(cls_name: str, seen: set[str]) -> None:
-            if cls_name in seen or cls_name not in class_defs:
+        def _module_classes(rel: str, tree: ast.Module) -> tuple[dict[str, ast.ClassDef], dict[str, str]]:
+            cdefs = {s.name: s for s in tree.body if isinstance(s, ast.ClassDef)}
+            imported: dict[str, str] = {}
+            for s in tree.body:
+                if isinstance(s, ast.ImportFrom) and s.module and s.level == 0:
+                    mod_rel = s.module.replace(".", "/") + ".py"
+                    for alias in s.names:
+                        imported[alias.asname or alias.name] = f"{mod_rel}:{alias.name}"
+            return cdefs, imported
+
+        def collect_handlers(rel: str, tree: ast.Module, cls_name: str, seen: set[tuple[str, str]]) -> None:
+            key = (rel, cls_name)
+            if key in seen:
                 return
-            seen.add(cls_name)
-            cls_node = class_defs[cls_name]
+            seen.add(key)
+            cdefs, imported = _module_classes(rel, tree)
+            if cls_name not in cdefs:
+                if cls_name in imported:
+                    target_rel, target_cls = imported[cls_name].split(":", 1)
+                    if (target_tree := _parse_ast(root, target_rel, parsed_trees)) is not None:
+                        collect_handlers(target_rel, target_tree, target_cls, seen)
+                return
+            cls_node = cdefs[cls_name]
             for stmt in cls_node.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("_cmd_"):
-                    handlers.setdefault(stmt.name, stmt)
+                    handlers.setdefault(stmt.name, (rel, stmt))
             for base in cls_node.bases:
                 if (bname := _call_target_name(base)):
-                    collect_handlers(bname, seen)
+                    collect_handlers(rel, tree, bname, seen)
 
-        collect_handlers("ControlServer", set())
-        for handler_name, node in handlers.items():
+        collect_handlers(server_rel, server_tree, "ControlServer", set())
+        for handler_name, (h_rel, node) in handlers.items():
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in ("exec", "exec_"):
-                    violations.append(_err("ctrl_exec", "core/control/server.py", sub.lineno,
+                    violations.append(_err("ctrl_exec", h_rel, sub.lineno,
                                            f"control command handler '{handler_name}' calls blocking '.{sub.func.attr}()'."))
         for cmd in commands:
             expected = "_cmd_" + cmd.replace(".", "_")
             if expected not in handlers:
-                violations.append(_err("ctrl_handler", "core/control/server.py", 1,
+                violations.append(_err("ctrl_handler", server_rel, 1,
                                        f"missing handler '{expected}' for protocol command '{cmd}'."))
 
     if commands and (spec_path := root / "docs" / "AGENT_CONTROL_SPEC.md").is_file():
@@ -878,9 +963,28 @@ def _check_context_help_topics(root: Path, parsed_trees: dict[str, tuple[str, as
 
 
 _FILE_LINE_BUDGET = 1500  # default per-file ceiling; baselined files ratchet down only
+_CPP_FILE_LINE_BUDGET = 2000  # default per-file ceiling for cpp/*.cpp & cpp/*.hpp; baselined files ratchet down only
+_CPP_BUDGET_SUFFIXES = frozenset({".cpp", ".hpp", ".h", ".cc", ".cxx"})
+_LINE_BUDGET_CEILINGS = {
+    "file_line_budgets": _FILE_LINE_BUDGET,
+    "cpp_file_line_budgets": _CPP_FILE_LINE_BUDGET,
+}
 _NEW_MODULE_LINE_CAP = 700  # hard ceiling for brand-new Python modules outside tests/ and locales/
 _NEW_MODULE_EXEMPT_DIRS = frozenset({"tests", "locales"})
 _BASE_REF_CANDIDATES = ("origin/main", "origin/master", "main", "master", "HEAD")
+
+
+def _collect_cpp_line_counts(root: Path) -> dict[str, int]:
+    """Return line counts for C++ source and header files under cpp/."""
+    cpp_dir = root / "cpp"
+    if not cpp_dir.is_dir():
+        return {}
+    counts: dict[str, int] = {}
+    for path in sorted(cpp_dir.rglob("*")):
+        if path.is_file() and path.suffix in _CPP_BUDGET_SUFFIXES:
+            rel = path.relative_to(root).as_posix()
+            counts[rel] = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+    return counts
 
 
 def _is_lock_context_expr(expr: ast.AST) -> bool:
@@ -1105,6 +1209,7 @@ def _scan_repo(root: Path):
         violations.append(_err("cycle", scc[0].replace(".", "/") + ".py", 1,
                                f"top-level circular import cycle detected: {' -> '.join(scc)}"))
     violations.extend(_check_feature_map_paths(root))
+    violations.extend(_check_cpp_core_no_python(root))
     violations.extend(_check_control_protocol(root, parsed_trees))
     violations.extend(_check_context_help_topics(root, parsed_trees))
     return (prod_files, {b: dict(sorted(c.items())) for b, c in sorted(counts.items())},
@@ -1139,6 +1244,9 @@ _BUCKET_GUIDANCE = {
     "file_line_budgets": ("OF-ARCH-004", "grows a file past its line budget",
                           "Oversized single files hide cohesive seams from agents and reviewers; each budget ratchets down as monoliths split.",
                           "Split the file along a cohesive seam, then ratchet the budget down to the new size."),
+    "cpp_file_line_budgets": ("OF-CPP-002", "grows a C++ file past its line budget",
+                              "Oversized C++ translation units slow incremental builds and obscure cohesive kernel seams; each budget ratchets down as monoliths split.",
+                              "Split the C++ file along a cohesive domain boundary (e.g. separate *_py.cpp bindings or domain SIMD/kernel TU), then ratchet the budget down."),
 }
 
 
@@ -1170,6 +1278,12 @@ def run_check(root: Path, baseline_path: Path | None = None, *, new_files: set[s
         if lines > (allowed := int(budget_map.get(rel, _FILE_LINE_BUDGET))):
             violations.append(Violation(budget_rule, rel, 1,
                                         f"{budget_prefix} ({lines} lines > budget {allowed}).", budget_why, budget_fix))
+    cpp_budget_map = working.get("cpp_file_line_budgets", {})
+    cpp_rule, cpp_prefix, cpp_why, cpp_fix = _BUCKET_GUIDANCE["cpp_file_line_budgets"]
+    for rel, lines in _collect_cpp_line_counts(root).items():
+        if lines > (allowed := int(cpp_budget_map.get(rel, _CPP_FILE_LINE_BUDGET))):
+            violations.append(Violation(cpp_rule, rel, 1,
+                                        f"{cpp_prefix} ({lines} lines > budget {allowed}).", cpp_why, cpp_fix))
     violations.extend(_new_module_size_violations(root, new_files))
     violations.sort(key=lambda v: (v.rule_id, v.path, v.line))
     return len(prod_files), violations
@@ -1181,7 +1295,7 @@ def check_baseline_ratchet(old_baseline_path: Path, new_baseline_path: Path) -> 
     A file absent from the old baseline may appear when the bucket total stays
     put, so counts can migrate between files during a split. A bucket absent
     from the old baseline seeds once (first introduction of a rule) and is
-    ratcheted from then on. The line-budget bucket seeds per file instead:
+    ratcheted from then on. The line-budget buckets seed per file instead:
     existing budgets only ratchet down, and a fresh anchor may only sit at or
     below the default ceiling (tightening only).
     """
@@ -1195,11 +1309,12 @@ def check_baseline_ratchet(old_baseline_path: Path, new_baseline_path: Path) -> 
             if (old_count := old_map.get(rel)) is not None and int(new_count) > int(old_count):
                 violations.append(_err("ratchet", rel, 0, f"baseline '{bucket}' inflated from {old_count} to {new_count}."))
         fresh = sorted(rel for rel in new_map if rel not in old_map)
-        if bucket == "file_line_budgets":
-            loose = [rel for rel in fresh if int(new_map[rel]) > _FILE_LINE_BUDGET]
+        if bucket in _LINE_BUDGET_CEILINGS:
+            ceiling = _LINE_BUDGET_CEILINGS[bucket]
+            loose = [rel for rel in fresh if int(new_map[rel]) > ceiling]
             if loose:
                 violations.append(_err("ratchet", loose[0], 0,
-                                       f"baseline 'file_line_budgets' anchored {len(loose)} new files above the {_FILE_LINE_BUDGET}-line default ceiling."))
+                                       f"baseline '{bucket}' anchored {len(loose)} new files above the {ceiling}-line default ceiling."))
         elif fresh and sum(int(c) for c in new_map.values()) > sum(int(c) for c in old_map.values()):
             violations.append(_err("ratchet", fresh[0], 0,
                                    f"baseline '{bucket}' grew through {len(fresh)} new file entries beyond the old total."))
@@ -1231,11 +1346,18 @@ def main(argv: list[str] | None = None) -> int:
     bpath = args.baseline.resolve() if args.baseline else (root / "tools" / "arch_baseline.json")
     if args.write_baseline:
         prod_files, current, _, line_counts, violations = _scan_repo(root)
-        existing = _load_json_dict(bpath).get("file_line_budgets", {})
+        existing_all = _load_json_dict(bpath)
+        existing = existing_all.get("file_line_budgets", {})
         budgets = {rel: lines for rel, lines in sorted(line_counts.items())
                    if lines > _FILE_LINE_BUDGET or rel in existing}
         if budgets:
             current = {**current, "file_line_budgets": budgets}
+        existing_cpp = existing_all.get("cpp_file_line_budgets", {})
+        cpp_counts = _collect_cpp_line_counts(root)
+        cpp_budgets = {rel: lines for rel, lines in sorted(cpp_counts.items())
+                       if lines > _CPP_FILE_LINE_BUDGET or rel in existing_cpp}
+        if cpp_budgets:
+            current = {**current, "cpp_file_line_budgets": cpp_budgets}
         bpath.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Wrote baseline to {bpath} ({len(prod_files)} prod files scanned; {len(violations)} zero-tolerance violations).")
         return 1 if violations else 0

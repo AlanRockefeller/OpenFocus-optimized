@@ -300,6 +300,8 @@ def _release_dialog_buffers(dialog_ref):
                  "_sharpness_maps", "_depth_overlay_levels", "_depth_overlay_valid",
                  "_depth_overlay_pixmap", "_depth_overlay_bounds"):
         setattr(dialog, name, None)
+    if (canvas := getattr(dialog, "result_canvas", None)) is not None and hasattr(canvas, "release_pyramid"):
+        canvas.release_pyramid()
     dialog._display_previews = {}
     dialog._display_preview_bytes = 0
     if hasattr(dialog, "_display_proxy_cache") and isinstance(dialog._display_proxy_cache, dict):
@@ -614,7 +616,7 @@ class _ToneDialog(_WorkerDialogMixin, QDialog):
             (trans.t("btn_ok"), self._apply, {"object_name": "primaryButton", "auto_default": False}),
         ))
         layout.addLayout(buttons)
-        from utils.ui_utils import size_dialog_to_content
+        from ui.ui_utils import size_dialog_to_content
         size_dialog_to_content(self, self.controls, preferred_width=1080)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
@@ -896,7 +898,7 @@ class _AutoBackgroundDialog(_WorkerDialogMixin, QDialog):
         group.checkedButton().setFocus()
 
     def _fit_options(self):
-        from utils.ui_utils import size_dialog_to_content
+        from ui.ui_utils import size_dialog_to_content
         size_dialog_to_content(self, self.options_scroll, preferred_width=500)
 
     def _run(self):
