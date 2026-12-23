@@ -22,7 +22,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   of 1.1 s, with identical pixels. A stroke made at once takes as long as
   before (about 1 s), and waits for a decode already in progress instead of
   decoding the file a second time. Stepping quickly through frames starts no
-  decoding and previews still appear in about 0.04 s.- Retouch brushes read source pixels from the aligned frames the window still
+  decoding and previews still appear in about 0.04 s.
+- Retouch brushes read source pixels from the aligned frames the window still
   holds after a render, instead of decoding and warping the frame again. On an
   8-frame 20-megapixel ORF stack aligned with ECC, the first stroke on each
   source frame took 0.002 s instead of 1.0 s, and later strokes 0.001 s instead
