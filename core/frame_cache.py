@@ -82,4 +82,3 @@ class FrameCache:
             if self._last_adapted_max == self.max_bytes:
                 self.max_bytes = self._last_adapted_max = max(0, int(max_bytes))
                 self.make_room(0)
-
