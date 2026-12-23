@@ -17,25 +17,26 @@ from core.algorithms import (
     fusion_algorithms, get_fusion, get_fusion_or_none, registration_parameter_specs,
     resolve_fusion_parameters,
 )
-from core.compare_worker import AlignmentWorker, DisplayWorker, PreviewWorker
+from ui.compare_worker import AlignmentWorker, DisplayWorker, PreviewWorker
 from core.experimental import alignment_is_locked
 from core.source_frames import (
     PREVIEW_EDGE, ProcessedFrame, SourceFrame, display_image, preview_ready, validate_frame_source,
 )
-from core.source_previews import DISPLAY_REGION_MAX_SIDE, SourcePreviewWorker, SourceRegionWorker
+from core.source_previews import DISPLAY_REGION_MAX_SIDE
+from ui.source_preview_workers import SourcePreviewWorker, SourceRegionWorker
 from dialogs.compare_controls import ActionFlowPanel, FittingRow, MethodFlowPanel, add_combo_setting, make_preview_size_controls
 from locales import trans
 from ui._qt_builders import make_button, make_hbox, make_vbox
 from ui.algorithm_combo import (
     desktop_alignment_lock_reason, fill_alignment_combo, fusion_label, fusion_lock_reason,
-    fusion_method_groups, selected_item_enabled, visible_fusion_algorithms,
-)
+    fusion_method_groups, selected_item_enabled, visible_fusion_algorithms)
 from ui.algorithm_parameters import AlgorithmParameterPanel
 from ui.context_help import register_help_target
-from utils.frame_pixels import PREVIEW_MAX_SIDE, BoundedPreviewWorker
-from utils.image_utils import cv2_to_pixmap
+from ui.frame_pixels import PREVIEW_MAX_SIDE, BoundedPreviewWorker
+from ui.qt_image_utils import cv2_to_pixmap
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH
 from utils.settings_store import get_settings
+from widgets._canvas_pyramid import compare_array_pyramid, compare_dialog_entry_pyramid
 from widgets.compare_canvas import DEFAULT_DETAIL_SIZE, DetailCanvas, SourceCanvas
 from widgets.flow_layout import FlowPanel
 
@@ -794,7 +795,7 @@ class CompareDialog(QDialog):
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
-        from core.display_profiles import watch_display_profile
+        from ui.display_profiles import watch_display_profile
 
         watch_display_profile(self, self._screen_profile_changed)
 
@@ -814,17 +815,16 @@ class CompareDialog(QDialog):
         if image is not None and metadata is not None and not is_display:
             from utils.linear_dng import develop_linear
             image = develop_linear(image, metadata)
-        from core.display_profiles import display_profile_for
+        from ui.display_profiles import display_profile_for
 
+        icc, disp = self._reference_profile() if metadata is None else b"", display_profile_for(self)
+        apply_icc = getattr(self.window_main, "enable_ui_icc_preview", True)
+        pyr = compare_array_pyramid(frame, metadata=metadata, icc_profile=icc, display_profile=disp, apply_icc=apply_icc)
+        pix = cv2_to_pixmap(image, icc_profile=icc, display_profile=disp, apply_icc=apply_icc) if image is not None else None
         with QSignalBlocker(self.ref_canvas):
             self.ref_canvas.set_pixmap(
-                cv2_to_pixmap(
-                    image, icc_profile=self._reference_profile() if metadata is None else b"",
-                    display_profile=display_profile_for(self),
-                    apply_icc=getattr(self.window_main, "enable_ui_icc_preview", True),
-                ) if image is not None else None,
-                source_size=(frame.shape[1], frame.shape[0]),
-                preview_only=isinstance(frame, (SourceFrame, ProcessedFrame)), preserve_tiles=True,
+                pix, source_size=(frame.shape[1], frame.shape[0]),
+                preview_only=isinstance(frame, (SourceFrame, ProcessedFrame)), preserve_tiles=True, pyramid=pyr,
             )
         self._refresh_reference_viewport()
 
@@ -886,7 +886,7 @@ class CompareDialog(QDialog):
             return
         worker = self._reference_worker
         if worker is None:
-            from core.display_profiles import display_profile_for
+            from ui.display_profiles import display_profile_for
 
             metadata = self._calibration["linear_dng_metadata"]
             managed = getattr(self.window_main, "enable_ui_icc_preview", True)
@@ -1289,7 +1289,9 @@ class CompareDialog(QDialog):
                 worker.cancel()
             cache = entry.get("display") if same_fusion else None
             if cache is not None:
-                canvas.set_result(cache[1], cache[2], full=cache[3], pending=pending)
+                pyr = compare_dialog_entry_pyramid(self, entry, priority=method == self._selected_method)
+                canvas.set_result(
+                    cache[1], cache[2], full=cache[3], pending=pending, pyramid=pyr, pyramid_bounds=entry["bounds"])
             else:
                 canvas.set_result(None, None)
             canvas.set_status(
@@ -1313,28 +1315,26 @@ class CompareDialog(QDialog):
         self._sync_inspection()
 
     def _sync_inspection(self):
-        method = self._selected_method
-        selected = self._selected_methods()
+        method, selected = self._selected_method, self._selected_methods()
         available = method and method in selected
         if self._inspected_method and (not available or self._inspected_method != method):
-            self._close_inspection()
-            return
+            return self._close_inspection()
         if not self._inspected_method:
             self.result_views.setCurrentWidget(self.result_scroll if selected else self.empty_results)
         pixels = self._canvases[method].displayed_pixels() if available else None
         self.inspect_button.setEnabled(self._inspected_method != "" or pixels is not None)
-        self.inspect_button.setText(trans.t(
-            "compare_back_to_results" if self._inspected_method else "compare_inspect_result"))
+        self.inspect_button.setText(trans.t("compare_back_to_results" if self._inspected_method else "compare_inspect_result"))
         if not self._inspected_method or pixels == self._inspected_pixels:
             return
         previous, self._inspected_pixels = self._inspected_pixels, pixels
         if pixels is None:
-            self.result_detail.set_pixmap(None)
-            return
+            return self.result_detail.set_pixmap(None)
         pixmap, source, bounds, whole = pixels
-        reset = previous is None or (bounds, whole) != previous[2:]
+        entry = self._results.get(method)
+        pyr = compare_dialog_entry_pyramid(self, entry, priority=True) if (whole and entry and entry.get("bounds") == bounds) else None
         self.result_detail.set_pixmap(
-            pixmap, reset=reset, source_size=bounds[2:], pixmap_rect=source, preserve_tiles=True)
+            pixmap, reset=(previous is None or (bounds, whole) != previous[2:]),
+            source_size=bounds[2:], pixmap_rect=source, preserve_tiles=True, pyramid=pyr)
 
     def _request_display(self, method, entry, region):
         canvas = self._canvases[method]
@@ -1342,7 +1342,7 @@ class CompareDialog(QDialog):
         if not full and not _contains(entry["bounds"], region):
             return False, ""
         size = max(1, round(canvas.width() * canvas.devicePixelRatioF()))
-        from core.display_profiles import display_profile_for
+        from ui.display_profiles import display_profile_for
 
         managed = getattr(self.window_main, "enable_ui_icc_preview", True)
         display_profile = display_profile_for(self) if managed else b""

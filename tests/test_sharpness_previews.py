@@ -17,7 +17,7 @@ from core.frame_storage import scratch_directory
 from core.source_frames import SourceFrame, store_preview
 from tests.test_control_channel import control_window as control_window
 from tests.test_stack_review_gui import _window
-from utils.file_dialogs import FileDialog
+from ui.file_dialogs import FileDialog
 from widgets.sharpness_curve import SharpnessCurveWidget
 
 
@@ -49,7 +49,8 @@ def preview_workers(monkeypatch):
         def isRunning(self):
             return False
 
-    monkeypatch.setattr(core.source_previews, "SourcePreviewWorker", Worker)
+    import ui.source_preview_workers
+    monkeypatch.setattr(ui.source_preview_workers, "SourcePreviewWorker", Worker)
     return workers
 
 
@@ -340,7 +341,7 @@ def test_stack_refresh_reuses_scores_until_preview_pixels_change(
 
 
 def test_source_checkbox_navigation_preserves_rows_and_selection(control_window, qapp, monkeypatch):
-    from core.control.server import _view_state
+    from ui.control._helpers import _view_state
 
     window = control_window
     view = window.file_list
@@ -625,3 +626,53 @@ def test_failed_curve_export_preserves_previous_csv_and_removes_stage(qapp, monk
         assert list(tmp_path.iterdir()) == [path]
     finally:
         curve.close()
+
+
+def test_sharpness_curve_evicted_previews_never_collide_on_reused_array_ids(qapp, monkeypatch, tmp_path):
+    """Evicting PreviewPixels during scoring must not reuse stale scores via freed id(img)."""
+    from types import SimpleNamespace
+    import cv2
+    from core.source_frames import PREVIEW_CACHE, SourceFrame, store_preview
+    from core.frame_storage import scratch_directory
+    from controllers.transform_manager import TransformManager
+
+    recorded = {}
+
+    class SpyCurve:
+        def clear(self):
+            recorded.clear()
+
+        def set_data(self, values, rows=None, sources=None):
+            recorded['values'] = list(values)
+
+        def set_current(self, index):
+            recorded['current'] = index
+
+    expected = []
+    frames = []
+    with scratch_directory(explicit_directory=tmp_path):
+        for i in range(12):
+            img = np.zeros((32, 32, 3), dtype=np.uint8)
+            img[::2, ::2] = min(255, 10 + i * 20)
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            dev = cv2.meanStdDev(cv2.Laplacian(gray, cv2.CV_64F))[1].item()
+            expected.append(dev * dev)
+            preview = store_preview(img)
+            # Force _update_sharpness_curve through preview.get() instead of PreviewPixels.sharpness.
+            preview._sharpness = None
+            frames.append(SourceFrame(f'f_{i}.png', 0, img.shape, img.dtype, preview, ()))
+
+        PREVIEW_CACHE.clear()
+        monkeypatch.setattr(PREVIEW_CACHE, 'max_bytes', frames[0].preview.nbytes * 2)
+        window = SimpleNamespace(
+            sharpness_curve=SpyCurve(),
+            raw_images=frames,
+            image_filenames=[f'f_{i}.png' for i in range(len(frames))],
+            current_display_index=0,
+            included_indices=lambda: list(range(len(frames))),
+        )
+        TransformManager._update_sharpness_curve(window)
+
+    assert len(recorded.get('values', ())) == len(expected)
+    for got, want in zip(recorded['values'], expected):
+        assert got == pytest.approx(want)

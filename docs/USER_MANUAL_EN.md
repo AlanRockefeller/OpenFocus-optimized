@@ -28,7 +28,7 @@ You do not need to read this whole manual first. Start with this section; look u
 
 **What does OpenFocus do?** You take many photos of the same subject, and each photo is sharp in only one small part. OpenFocus finds the sharp part of every photo and combines them into one photo that is sharp everywhere.
 
-Put at least two photos of the same subject in one folder, each focused at a different distance. Open OpenFocus and, if prompted, choose **Start 3-day trial** or sign in. On the welcome screen, choose **Open workspace**.
+Put at least two photos of the same subject in one folder, each focused at a different distance. Open OpenFocus. On the welcome screen, choose **Open workspace**.
 
 **Making your first result takes 5 steps:**
 
@@ -154,10 +154,10 @@ After installation, launch OpenFocus by:
 4. **Python Source**: Run `pip install -r requirements.txt`, then
    `python main.py` in your activated environment
 
-On the first launch, select **Start 3-day trial** to use the desktop workspace
-offline for 72 hours. The trial continues while OpenFocus is closed. When it
-ends, create an account or sign in to continue. If OpenFocus is still open,
-signing in returns you to the same workspace.
+The desktop workspace opens for everyone on the first launch, without an
+account or a trial. Signing in is optional and only unlocks account and
+community features. Open **Help → Sign in to OpenFocus** at any time to sign
+in or manage the session.
 
 You can sign in online using email, GitHub or Google. Review and accept the
 service terms and privacy policy to sign in. A saved local session permits
@@ -199,7 +199,7 @@ again to retry. The previous desktop sign-in attempt is canceled.
 
 This is the same set of steps as "Start here" at the top, repeated here so you can follow it in place:
 
-Put at least two photos of the same subject in one folder, each focused at a different distance. Open OpenFocus and, if prompted, choose **Start 3-day trial** or sign in. On the welcome screen, choose **Open workspace**.
+Put at least two photos of the same subject in one folder, each focused at a different distance. Open OpenFocus. On the welcome screen, choose **Open workspace**.
 
 1. **Add your photos.** Drag the folder into the workspace, select **Single Image Stack (load as one stack)**, and click **OK**. In **Downsample Settings**, keep the default loading scale and click **OK**.
 2. **Pick a method**: choose a fusion method on the right. For a first try, keep the default, OpenFocus B.
@@ -879,17 +879,19 @@ The Wipe view overlays two images in a single frame with a draggable vertical di
 
 ### Reading the View
 
-- **Side A (left of the divider)**: a source frame — by default it follows the source panel slider
-- **Side B (right of the divider)**: the most recent render
+- **Side A (left of the divider)**: a source frame — by default it follows the source panel slider — or any output
+- **Side B (right of the divider)**: the output selected in the Output list — a new render selects itself — or any output
 - **White divider + round handle**: drag horizontally to move the split
 - Dragging edges that jump across the divider reveals registration errors that are hard to see in side-by-side panels
 
 ### Choosing What to Compare
 
-The bar at the bottom of the compare view has one group per side:
+The bar at the bottom of the compare view has one row per side, each starting with a list:
 
-- **Side A** — check **Follow source** (default) to track the source panel slider, or uncheck it to lock side A to any frame with its own slider
-- **Side B** — check **Latest result** (default) to always show the newest render, or uncheck it to scrub through your output history with its slider
+- **Side A** — **Source frame** (default) shows a source frame of B's output: check **Follow source** to track the source panel slider, or uncheck it to lock side A to any frame with its own slider. Or pick any output by name, for example to compare two fusion methods.
+- **Side B** — **Selected output** (default) shows the output selected in the Output list. Or pick any output by name; it stays on B when new renders arrive.
+
+When both sides show outputs of the same size, they share one geometry. Outputs of different sizes are fitted separately, and Wipe says so.
 
 Both sides update live: new renders, source-slider moves, and frame deletions are reflected immediately.
 
@@ -908,6 +910,7 @@ The compare view shares one transform for both images:
 - **Zoom** with the mouse wheel or `Ctrl` + touchpad scroll, around the cursor.
 - **Pan** with a two-finger scroll or by dragging anywhere outside the divider.
 - **Reset**: double-click
+- **Flip**: hold **Space** with the pointer over the view. The side the pointer is not over fills the whole view at the same zoom and pan; release to return to the split. Flipping the same pixels in place makes small shifts, halos and noise changes easy to see.
 
 Wipe mode and ROI mode share the result panel, so entering one exits the other. Clearing the stack also exits wipe mode.
 
@@ -2087,7 +2090,7 @@ Cancellation or a failed write leaves an existing destination file intact.
 
 > **What this chapter does:** lets the computer process photos from typed commands instead of clicks. **Read it when:** you write scripts or want unattended batches. First-time users can skip this chapter.
 
-Installing with `pip install openfocus` includes the AI model and weights, HEIC and camera-RAW decoding. On Python 3.13+, upstream `dtcwt` is omitted because its metadata requires NumPy < 2. To enable DTCWT after installing OpenFocus, run `python -m pip install --no-deps dtcwt==0.14.0`. OpenFocus installs its prerequisites (NumPy, SciPy and six) and supplies the NumPy 2 compatibility adapter. Upstream's declared constraint remains unsatisfied, so `pip check` reports it; future upstream releases may resolve this conflict.
+Installing with `pip install openfocus` includes the AI model and weights, HEIC and camera-RAW decoding, and the built-in 2D DTCWT transform with native Python 3.13+ support — no extra `dtcwt`, SciPy, or `six` packages are required.
 
 OpenFocus can run without the GUI — useful for scripted pipelines and CI. The
 `openfocus` console script (installed by `pip install openfocus`) and

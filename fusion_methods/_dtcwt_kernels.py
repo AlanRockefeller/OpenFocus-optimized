@@ -1,6 +1,4 @@
 """Stack-size-independent 3x3 majority voting and native DTCWT helpers."""
-from functools import lru_cache
-
 import numpy as np
 
 
@@ -44,36 +42,9 @@ def _native_vote():
     return getattr(mod, "of_dtcwt_vote_rows", None) if mod is not None else None
 
 
-@lru_cache(maxsize=1)
-def _compiled_vote():
-    from fusion_methods._depth_kernel import njit
-    return njit(nogil=True)(_vote)
-
-
 def consistent_vote():
-    """Return the exact vote: C++17 native first, Numba when available, NumPy last."""
-    from core.resource_policy import ResourceLimitError
-    if (native := _native_vote()) is not None:
-        return native
-    try:
-        return _compiled_vote()
-    except (ImportError, ResourceLimitError):
-        return _vote
-
-
-def plan_dtcwt_shapes(height: int, width: int, nlevels: int):
-    """Return ``((r0, c0), hp_shapes, lp_shape)`` matching ``Transform2d.forward``."""
-    height, width, nlevels = max(1, int(height)), max(1, int(width)), int(nlevels)
-    r, c = height + (height & 1), width + (width & 1)
-    r0, c0 = r, c
-    if nlevels <= 0:
-        return (r0, c0), (), (r0, c0)
-    hp_shapes = [(r >> 1, c >> 1)]
-    for _ in range(1, nlevels):
-        r = (r + (2 if r % 4 else 0)) >> 1
-        c = (c + (2 if c % 4 else 0)) >> 1
-        hp_shapes.append((r >> 1, c >> 1))
-    return (r0, c0), tuple(hp_shapes), (r, c)
+    """Return the exact vote: C++17 native first, plain Python last."""
+    return _native_vote() or _vote
 
 
 def _reflect_idx_scalar(idx: int, length: int) -> int:

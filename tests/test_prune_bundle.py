@@ -44,12 +44,13 @@ KEPT_BINDINGS = ("QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtSvg", "QtTest")
 KEPT_QM = ("qtbase_en.qm", "qtbase_de.qm", "qtbase_fr.qm", "qtbase_es.qm",
            "qtbase_it.qm", "qtbase_ja.qm", "qtbase_ko.qm", "qtbase_nl.qm",
            "qtbase_pl.qm", "qtbase_ru.qm", "qtbase_zh_CN.qm", "qtbase_zh_TW.qm",
-           "qtbase_pt_BR.qm", "qt_de.qm", "qt_zh.qm", "qt_pt_PT.qm",
-           "qt_help_zh_TW.qm", "qtwebsockets_zh_CN.qm")
+           "qtbase_pt_BR.qm", "qt_de.qm", "qt_zh.qm", "qt_pt_PT.qm")
 PRUNED_QM = ("qtbase_sv.qm", "qtbase_tr.qm", "qtbase_ar.qm", "qtbase_ca.qm",
-             "qtbase_fi.qm", "qt_help_sv.qm", "qtwebsockets_sv.qm")
+             "qtbase_fi.qm", "qt_help_sv.qm", "qtwebsockets_sv.qm",
+             "qt_help_zh_TW.qm", "qtwebsockets_zh_CN.qm",
+             "qtdeclarative_en.qm", "qtmultimedia_zh_CN.qm")
 STRAY_FILES = ("libfoo.a", "foo.pdb", "bar.lib", "api.hpp", "mod.pyx",
-               "mod.pxd", "src/impl.c", "src/impl.cpp")
+               "mod.pxd", "mod.pyi", "src/impl.c", "src/impl.cpp")
 SHIPPED_RESOURCES = ("LICENSE", "NOTICE", "COPYING", "weights/stackmff_final.onnx",
                      "weights/stackmff_final.pth", "certifi/cacert.pem",
                      "docs/USER_MANUAL_EN.md", "locales/catalog/base/en.json",
@@ -101,12 +102,15 @@ def _build_bundle(tmp_path: Path, platform: str):
     if platform == "linux":
         _write(lib_dir / "libQt6DBus.so.6")  # the portal folder picker needs it
     elif platform == "macos":
-        _write(lib_dir / "Qt6DBus.dylib")  # removal is a Windows-only rule
+        _write(lib_dir / "QtDBus.framework" / "Versions" / "A" / "QtDBus")  # linked by QtGui.framework
         _write(lib_dir / "libQt6Sensors.1.dylib")  # lib+version naming variant
     else:
         _write(lib_dir / "Qt6DBus.dll")
         _write(lib_dir / "opengl32sw.dll")
-        _write(lib_dir / "Qt6WebSockets.dll")  # not one of the nine pruned families
+        _write(lib_dir / "Qt6Concurrent.dll")  # not one of the pruned families
+        _write(lib_dir / "Qt6WebSockets.dll")
+        _write(lib_dir / "Qt6Bluetooth.dll")
+        _write(lib_dir / "Qt6Xml.dll")
 
     platforms_dir = plugins / "platforms"
     if platform == "windows":
@@ -130,10 +134,16 @@ def _build_bundle(tmp_path: Path, platform: str):
             _write(image / f"{name}.dylib")
     if platform == "windows":
         _write(image / "qicns.dll")  # removed on Windows only
+        for unused in ("qpdf.dll", "qtga.dll", "qwbmp.dll", "qgif.dll"):
+            _write(image / unused)
     elif platform == "linux":
-        _write(image / "libqicns.so")  # stays: the removal list is Windows-only
+        _write(image / "libqicns.so")  # removed on non-macOS
+        for unused in ("libqpdf.so", "libqtga.so", "libqwbmp.so", "libqgif.so"):
+            _write(image / unused)
     else:
-        _write(image / "qicns.dylib")
+        _write(image / "qicns.dylib")  # kept on macOS
+        for unused in ("qpdf.dylib", "qtga.dylib", "qwbmp.dylib", "qgif.dylib"):
+            _write(image / unused)
 
     icon = "qsvgicon.dll" if platform == "windows" else (
         "libqsvgicon.so" if platform == "linux" else "qsvgicon.dylib")
@@ -150,7 +160,10 @@ def _build_bundle(tmp_path: Path, platform: str):
     _write(plugins / "styles" / style)
     if platform == "windows":
         _write(plugins / "generic" / "qtuiotouchplugin.dll")
-    for category in ("multimedia", "position", "sensors", "sqldrivers", "qmllint"):
+    for category in ("multimedia", "position", "sensors", "sqldrivers", "qmllint",
+                     "sceneparsers", "assetimporters", "renderers", "texttospeech",
+                     "geometryloaders", "webview", "scxmldatamodel", "help",
+                     "canbus", "designer"):
         _write(plugins / category / "someplugin.dat")
 
     bindings = payload / "PyQt6"
@@ -226,8 +239,10 @@ def test_windows_only_removals(tmp_path):
     # The core stack, the offscreen CI platform and qminimal (not on the
     # removal list) all survive.
     for name in ("Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll",
-                 "Qt6Svg.dll", "Qt6Test.dll", "Qt6WebSockets.dll"):
+                 "Qt6Svg.dll", "Qt6Test.dll", "Qt6Concurrent.dll"):
         assert (qt_bin / name).exists(), name
+    for name in ("Qt6WebSockets.dll", "Qt6Bluetooth.dll", "Qt6Xml.dll"):
+        assert not (qt_bin / name).exists(), name
     platforms = payload / "PyQt6" / "Qt6" / "plugins" / "platforms"
     assert (platforms / "qoffscreen.dll").exists()
     assert (platforms / "qwindows.dll").exists()
@@ -260,7 +275,10 @@ def test_qt_unused_modules_pruned_everywhere(tmp_path, platform):
     bindings = payload / "PyQt6"
     for module in UNUSED_BINDINGS:
         assert not list(bindings.glob(f"{module}.*")), module
-    for category in ("multimedia", "position", "sensors", "sqldrivers", "qmllint"):
+    for category in ("multimedia", "position", "sensors", "sqldrivers", "qmllint",
+                     "sceneparsers", "assetimporters", "renderers", "texttospeech",
+                     "geometryloaders", "webview", "scxmldatamodel", "help",
+                     "canbus", "designer"):
         assert not (qt / "plugins" / category).exists(), category
     # Kept libraries, bindings and every protected plugin.
     for module in KEPT_QT_MODULES:
@@ -271,6 +289,12 @@ def test_qt_unused_modules_pruned_everywhere(tmp_path, platform):
     image = plugins / "imageformats"
     for name in ("qjpeg", "qtiff", "qwebp", "qico"):
         assert list(image.glob(f"*{name}.*")), name
+    for name in ("qpdf", "qtga", "qwbmp", "qgif"):
+        assert not list(image.glob(f"*{name}.*")), name
+    if platform == "macos":
+        assert (image / "qicns.dylib").exists()
+    else:
+        assert not list(image.glob("*qicns.*"))
     icon = {"windows": "qsvgicon.dll", "linux": "libqsvgicon.so",
             "macos": "qsvgicon.dylib"}[platform]
     assert (plugins / "iconengines" / icon).exists()
@@ -285,19 +309,19 @@ def test_qt_unused_modules_pruned_everywhere(tmp_path, platform):
     assert (plugins / "platforms" / offscreen).exists()
 
 
-def test_qtdbus_removal_is_windows_only(tmp_path):
+def test_qtdbus_removal_keeps_linux_and_macos_framework(tmp_path):
     root, payload = _build_bundle(tmp_path, "windows")
     prune(root, "windows")
     assert not (payload / "PyQt6" / "Qt6" / "bin" / "Qt6DBus.dll").exists()
     assert not (payload / "PyQt6" / "QtDBus.pyd").exists()
-    for platform, library, binding in (
-            ("linux", "libQt6DBus.so.6", "QtDBus.cpython-312-x86_64-linux-gnu.so"),
-            ("macos", "Qt6DBus.dylib", "QtDBus.so")):
-        root, payload = _build_bundle(tmp_path / platform, platform)
-        prune(root, platform)
-        lib_dir = payload / "PyQt6" / "Qt6" / "lib"
-        assert (lib_dir / library).exists(), platform
-        assert (payload / "PyQt6" / binding).exists(), platform
+    root, payload = _build_bundle(tmp_path / "linux", "linux")
+    prune(root, "linux")
+    assert (payload / "PyQt6" / "Qt6" / "lib" / "libQt6DBus.so.6").exists()
+    assert (payload / "PyQt6" / "QtDBus.cpython-312-x86_64-linux-gnu.so").exists()
+    root, payload = _build_bundle(tmp_path / "macos", "macos")
+    prune(root, "macos")
+    lib_dir = payload / "PyQt6" / "Qt6" / "lib"
+    assert (lib_dir / "QtDBus.framework" / "Versions" / "A" / "QtDBus").exists()
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
@@ -363,11 +387,28 @@ def test_qt_ffmpeg_and_shadertools_pruned_only_inside_qt(tmp_path, platform):
     assert keeper.exists()
 
 
-def test_imagecodecs_unused_codecs_pruned_while_tiff_jpeg_png_cms_survive(tmp_path):
+def test_onnxruntime_unused_dll_pruned_on_windows(tmp_path):
+    root, payload = _build_bundle(tmp_path, "windows")
+    capi = payload / "onnxruntime" / "capi"
+    unused = _write(capi / "onnxruntime.dll")
+    kept = (
+        _write(capi / "onnxruntime_pybind11_state.pyd"),
+        _write(capi / "onnxruntime_providers_shared.dll"),
+        _write(capi / "DirectML.dll"),
+    )
+    summary = prune(root, "windows")
+    assert not unused.exists()
+    for path in kept:
+        assert path.exists(), path.name
+    assert summary["windows-only"][0] > 0
+
+
+def test_imagecodecs_unused_codecs_pruned_while_required_codecs_survive(tmp_path):
     root, payload = _build_bundle(tmp_path, "windows")
     codecs = payload / "imagecodecs"
-    pruned = ("_avif.pyd", "_jpegxl.pyd", "_blosc2.pyd", "_exr.pyd")
-    kept = ("_jpeg8.pyd", "_spng.pyd", "_png.pyd", "_tiff.pyd", "_lzw.pyd",
+    pruned = ("_avif.pyd", "_jpegxl.pyd", "_blosc2.pyd", "_exr.pyd",
+              "_bcn.pyd", "_tiff.pyd")
+    kept = ("_jpeg8.pyd", "_spng.pyd", "_png.pyd", "_lzw.pyd",
             "_deflate.pyd", "_cms.pyd", "_packbits.pyd", "_zstd.pyd", "_imcd.pyd")
     for name in pruned + kept:
         _write(codecs / name)
@@ -503,12 +544,24 @@ def test_dead_scipy_subpackages_are_excluded_and_the_highs_chain_is_not():
 
 def test_runtime_imported_modules_are_never_excluded():
     excluded = _excluded_modules()
-    # dtcwt.numpy.transform3d imports pdb; scipy._lib._docscrape imports
-    # pydoc; scipy.ndimage's array-API path pulls numpy.testing -> unittest.
-    assert not {"pdb", "pydoc", "unittest"} & excluded
     # The widget stack plus QTest (ui/control_surface.py) must stay bundled.
     assert not {"PyQt6.QtCore", "PyQt6.QtGui", "PyQt6.QtWidgets", "PyQt6.QtNetwork",
                 "PyQt6.QtSvg", "PyQt6.QtTest"} & excluded
+    # pytools.persistent_dict (used by pyopencl) references attrs; never exclude it.
+    assert not {"attr", "attrs"} & excluded
+
+
+def test_newly_unlocked_dev_and_unused_modules_are_excluded_everywhere():
+    newly_excluded = {
+        "unittest", "pydoc", "pydoc_data", "pdb",
+        "numpy.f2py", "numpy.testing", "numpy.polynomial", "numpy.matlib",
+        "pyreadline3", "readline", "yaml", "PIL.ImageTk",
+        "onnxruntime.transformers",
+        "code", "codeop", "fileinput", "difflib", "ftplib", "smtplib", "netrc",
+    }
+    for command in _pyinstaller_commands():
+        for mod in newly_excluded:
+            assert f"--exclude-module {mod}" in command, (mod, command[:120])
 
 
 def test_qtdbus_is_excluded_on_windows_and_macos_only():

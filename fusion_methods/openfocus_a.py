@@ -448,6 +448,34 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17, threa
         progress_callback(0, len(frames))
     _check_cancel(should_cancel)
 
+    soft, feather, _soft_gamma = blend_mode == 'soft', blend_mode == 'feather', float(soft_gamma)
+    native = _weber_native(frames) if hard else None
+    if (hard and not feather and not soft and native is not None
+            and hasattr(native, 'of_fuse_openfocus_a_tiff_ring')
+            and live_preview is None and img_resize is None):
+        from core.source_frames import SOURCE_CACHE
+        from fusion_methods._openfocus_execution import _current
+        from fusion_methods._cpp_tiff_ring import extract_tiff_ring_plan, run_tiff_ring
+        ring_plan = extract_tiff_ring_plan(frames, frames[0].shape)
+        if ring_plan is not None:
+            output = create_frame((ring_plan.out_h, ring_plan.out_w, 3),
+                                  np.uint8 if ring_plan.dtype == np.uint8 else np.float32)
+            job = _current.get()
+            n_threads = job.workers if (job is not None and job.row_mode) else 1
+            _check_cancel(should_cancel)
+            if run_tiff_ring(
+                native, 'of_fuse_openfocus_a_tiff_ring', ring_plan, output, n_threads,
+                int(radius), float(blend_smoothing),
+                progress_callback=progress_callback, should_cancel=should_cancel,
+            ):
+                _check_cancel(should_cancel)
+                _writeback_selection(output)
+                SOURCE_CACHE.clear()
+                if device_callback is not None:
+                    device_callback('CPU')
+                return output
+            del output
+
     def produce_response(index, cancelled):
         source = frames[index]
         with without_source_cache_growth(), without_storing_resolved_frames():
@@ -482,9 +510,7 @@ def openfocus_a_impl(input_source, img_resize=None, kernel_size: int = 17, threa
             frame = cv2.resize(frame, (int(w), int(h)), interpolation=cv2.INTER_AREA)
         return frame, None
 
-    soft, feather, _soft_gamma = blend_mode == 'soft', blend_mode == 'feather', float(soft_gamma)
     total_steps, step, output = len(frames) * (2 if feather else 1), 0, None
-    native = _weber_native(frames) if hard else None
     producer = produce_raw if native is not None else produce_hard if hard else produce if soft else produce_response
     produced = _ordered_frame_results(len(frames), producer, workers, should_cancel)
     weber_ws = native.of_a_weber_workspace() if native is not None and hasattr(native, 'of_a_weber_workspace') else None

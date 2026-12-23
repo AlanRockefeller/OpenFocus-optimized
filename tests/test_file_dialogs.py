@@ -7,8 +7,8 @@ from PyQt6.QtCore import QItemSelectionModel, QTimer, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLineEdit, QTreeView
 
-from utils import file_dialogs
-from utils.file_dialogs import FileDialog, expand_dialog_path
+from ui import file_dialogs
+from ui.file_dialogs import FileDialog, expand_dialog_path
 
 
 def same_path(actual, expected):
@@ -224,6 +224,9 @@ def test_folder_double_click_navigates_then_accepts_child_not_parent(qapp, tmp_p
                         pos=view.visualRect(index).center())
         QTest.mouseDClick(view.viewport(), Qt.MouseButton.LeftButton,
                          pos=view.visualRect(index).center())
+        if dialog.isVisible():
+            QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton,
+                               pos=view.visualRect(index).center())
         qapp.processEvents()
         assert dialog.isVisible()
         assert same_path(dialog.directory().absolutePath(), child)

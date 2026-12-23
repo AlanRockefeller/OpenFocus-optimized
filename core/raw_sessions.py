@@ -45,11 +45,10 @@ def _session_bytes(raw) -> int:
         return 0
 
 
-def _comfortable_ram() -> Optional[int]:
+def _comfortable_ram(snapshot) -> Optional[int]:
     """The planner's comfortable share of RAM right now, or ``None`` if unknown."""
     from core import resource_policy as policy
 
-    snapshot = policy.probe_memory()
     return policy.ram_budget(snapshot) if snapshot.ram_known else None
 
 
@@ -105,7 +104,7 @@ class UnpackedRawSessions:
         with self._lock:
             return self._bytes
 
-    def _fits(self, nbytes: int) -> bool:
+    def _fits(self, nbytes: int, snapshot) -> bool:
         if len(self._entries) >= self._limit:
             return False
         override = os.environ.get(_LIMIT_ENV)
@@ -114,7 +113,7 @@ class UnpackedRawSessions:
                 return self._bytes + nbytes <= int(override)
             except ValueError:
                 return False
-        comfortable = _comfortable_ram()
+        comfortable = _comfortable_ram(snapshot)
         if comfortable is None:
             return False
         if self._cap is None:
@@ -137,9 +136,14 @@ class UnpackedRawSessions:
         if nbytes <= 0 or stamp is None or _file_stamp(path) != stamp:
             return False
         key = os.path.abspath(path)
+        # Probe outside the lock so concurrent prefetch threads do not
+        # serialize on the OS memory probe.
+        from core import resource_policy as policy
+
+        snapshot = policy.probe_memory()
         with self._lock:
             if (self._closed or key in self._entries
-                    or (self._frozen and key not in self._out) or not self._fits(nbytes)):
+                    or (self._frozen and key not in self._out) or not self._fits(nbytes, snapshot)):
                 self.declined += 1
                 return False
             self._out.discard(key)
@@ -179,6 +183,7 @@ class UnpackedRawSessions:
                 return False
             _key, (_raw, closer, _stamp, nbytes) = self._entries.popitem(last=True)
             self._bytes -= nbytes
+            self._out.discard(_key)
             self.released += 1
         closer.close()
         return True
@@ -188,6 +193,7 @@ class UnpackedRawSessions:
             self._closed = True
             entries = list(self._entries.values())
             self._entries.clear()
+            self._out.clear()
             self._bytes = 0
         for _raw, closer, _stamp, _nbytes in entries:
             closer.close()
@@ -341,9 +347,14 @@ def open_unpacked_raw(path: str, cfg, *, rawpy_module, keep_stamp=None,
             raw, taken_closer = taken
             closer.push(taken_closer)
         else:
+            from core.raw_develop import _check_develop_cancel
+            _check_develop_cancel(should_cancel)
             raw = closer.enter_context(rawpy_module.RawPy())
             try:
                 raw.open_file(path)
+                _check_develop_cancel(should_cancel)
+            except InterruptedError:
+                raise
             except Exception:  # noqa: BLE001 - the shared opener reports or converts it
                 raw = None
         if raw is not None:

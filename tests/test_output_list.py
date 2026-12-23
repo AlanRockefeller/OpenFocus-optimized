@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import QAbstractItemView, QLineEdit, QListWidget, QListWidg
 from controllers.output_manager import ALIGNED_DIR_ROLE, OUTPUT_RECORD_ROLE, OutputManager, OutputRecord, workspace_fusions
 from core.render_context import FusionDetails, RenderContext, SourceFrame, new_context_id
 from locales import trans
+from ui import wipe_outputs
 from ui.right_panel import bind_right_panel, create_right_panel
 from utils.image_utils import quantize_fuse_output
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, MAX_SHARPEN_STRENGTH, sharpen_output, validate_sharpen_strength
@@ -193,9 +194,9 @@ def test_output_history_rename_and_move_preserve_record_identity(qapp, tmp_path,
         assert manager.next_retouch_label(parent.label) != derived_label
         parent_item.setSelected(True)
         selection = {derived.output_id, parent.output_id}
-        window.slider_wipe_right.setRange(0, 3)
-        window.chk_wipe_follow_right.setChecked(False)
-        window.slider_wipe_right.setValue(widget.row(aligned_item))
+        wipe_outputs.sync_choices(window)
+        combo = window.combo_wipe_right
+        combo.setCurrentIndex(combo.findData(aligned.output_id))
 
         model, root = widget.model(), QModelIndex()
         assert model.moveRows(root, 2, 2, root, 0)
@@ -205,7 +206,7 @@ def test_output_history_rename_and_move_preserve_record_identity(qapp, tmp_path,
         assert {manager.record_for_item(item).output_id for item in widget.selectedItems()} == selection
         assert widget.currentItem() is derived_item and window.fusion_result is derived.image
         assert manager.stacked_source(derived) is parent and window._wipe_right_image() is frame
-        assert window.slider_wipe_right.value() == widget.row(aligned_item)
+        assert window._wipe_right_index() == widget.row(aligned_item)
         assert aligned_item.data(ALIGNED_DIR_ROLE) == str(tmp_path / "aligned")
         assert [r.output_id for r in workspace_fusions(window)] == [historical.output_id, parent.output_id]
 
@@ -256,7 +257,8 @@ def test_bound_output_selection_ignores_repeated_clicks(qapp):
 
 def test_defect_map_export_follows_clicked_output(qapp, tmp_path, monkeypatch):
     from controllers import export_manager
-    from utils import output_share, settings_store
+    from ui import output_share
+    from utils import settings_store
     from utils.sensor_cleanup import DefectRepairReport
 
     window = QWidget()
@@ -374,8 +376,8 @@ def test_sharpen_cancellation_and_cli_help(capsys, monkeypatch):
 
 def test_cli_render_and_compare_use_same_opt_in_strength(qapp):
     from core.cli import _fuse_stack, build_parser
-    from core.compare_worker import PreviewWorker
-    from core.workers import RenderWorker
+    from ui.compare_worker import PreviewWorker
+    from ui.workers import RenderWorker
 
     parser = build_parser()
     argv = ["-i", "x", "-o", "x.png", "-m", "guided_filter", "--align", "none",
@@ -413,7 +415,7 @@ def test_cli_render_and_compare_use_same_opt_in_strength(qapp):
 
 @pytest.mark.parametrize("group_size", [0, 2])
 def test_batch_sharpening_changes_only_final_fused_output(qapp, tmp_path, monkeypatch, group_size):
-    from core.workers import BatchWorker
+    from ui.workers import BatchWorker
     from utils import output_sharpen
 
     calls = []

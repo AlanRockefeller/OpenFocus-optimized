@@ -23,15 +23,10 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from core.control.protocol import encode
-from core.control.server import ControlServer
+from ui.control.server import ControlServer
 from core.gallery_cache import resolve_gallery_download_dir
-from core.gallery_state import (
-    GalleryComment,
-    GalleryStateStore,
-    GalleryWork,
-    apply_config_snapshot,
-    apply_profile_snapshot,
-)
+from core.gallery_state import GalleryComment, GalleryWork, apply_config_snapshot, apply_profile_snapshot
+from ui.gallery_state_store import GalleryStateStore
 from dialogs.advanced_settings import AdvancedSettingsDialog
 from locales import trans
 from locales.gallery_i18n import t_gallery
@@ -368,6 +363,11 @@ def test_danmaku_composer_pauses_and_resumes_slide_timer_and_screensaver(integra
 
     showcase.open_danmaku_composer()
     qapp.processEvents()
+    # A delayed startup timer firing after the user opened showcase must not reset active slides or close the composer.
+    window._gallery_start_timer.stop()
+    window.gallery_controller.start(fetch_remote=False)
+    qapp.processEvents()
+    assert [w.id for w in showcase.works] == ["w1", "w2"]
     assert showcase.is_slideshow_paused() and "danmaku_compose" in showcase.active_pause_reasons()
     assert not showcase.slide_timer.isActive()
 

@@ -17,12 +17,12 @@ from PIL import Image, ImageCms
 from core.color_management import (
     clear_transform_cache,
     convert_bgr_to_srgb_preview,
-    convert_qimage_to_srgb,
     describe_icc_profile,
     get_srgb_transform,
     is_icc_management_available,
     transform_cache_size,
 )
+from ui.qt_color_management import convert_qimage_to_srgb
 from core.depth_products import compute_contrast_map, export_contrast_map
 from core.exif_macros import (
     expand_exif_macros,
@@ -39,16 +39,8 @@ from core.psd_export import (
     write_psd_bytes,
 )
 from core.render_context import build_render_context
-from utils.image_utils import (
-    ImageWriteError,
-    cv2_to_pixmap,
-    imwrite_auto,
-    imwrite_float32_tiff,
-    jp2_codec_available,
-    pixmap_to_cv2,
-    srgb_icc_profile,
-    to_normalized_float32,
-)
+from utils.image_utils import ImageWriteError, imwrite_auto, imwrite_float32_tiff, jp2_codec_available, srgb_icc_profile, to_normalized_float32
+from ui.qt_image_utils import cv2_to_pixmap, pixmap_to_cv2
 from utils.validators import LabelAdder, build_label_text
 from utils import watermark
 
@@ -889,15 +881,15 @@ def test_contrast_dialog_uses_translated_filter_identity(tmp_path, monkeypatch, 
     from types import SimpleNamespace
     from controllers import export_manager
     from locales import trans
-    from locales.pro_exports_i18n import PRO_EXPORTS_TRANSLATIONS
+    from locales._catalog import load_feature
 
     window = SimpleNamespace(raw_images=[np.indices((32, 48))[1].astype(np.uint8)],
                              image_filenames=['source.tif'])
     manager = export_manager.ExportManager(window)
     monkeypatch.setattr(trans, 'current_lang', locale)
     monkeypatch.setattr(export_manager, 'run_pixel_worker', lambda _window, _title, write: write())
-    monkeypatch.setattr('utils.output_share.notify_saved_path', lambda *a, **kw: None)
-    selected = PRO_EXPORTS_TRANSLATIONS[locale]
+    monkeypatch.setattr('ui.output_share.notify_saved_path', lambda *a, **kw: None)
+    selected = load_feature('pro_exports')[locale]
     for filter_key, suffix, dtype, dimensions in (
         ('contrast_map_filter_png16', '.png', np.uint16, 2),
         ('contrast_map_filter_tiff16', '.tif', np.uint16, 2),

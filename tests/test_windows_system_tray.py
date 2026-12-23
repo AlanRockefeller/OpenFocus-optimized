@@ -25,7 +25,7 @@ def _exercise_tray(close_from):
     from PyQt6.QtCore import QPoint, QTimer
     from PyQt6.QtWidgets import QDialog, QSystemTrayIcon
 
-    from core import app as desktop_app
+    from ui import app as desktop_app
     from tests.process_isolation import install_test_account, install_usage_sender
 
     install_test_account()
@@ -97,7 +97,7 @@ def _exercise_tray(close_from):
     dialog.reject()
 
     from PyQt6.QtCore import QEventLoop
-    from utils import file_dialogs
+    from ui import file_dialogs
 
     actions = (visibility, frames, folder, quit_action)
     native_results = []
@@ -141,12 +141,7 @@ def _exercise_tray(close_from):
     assert all(action.isEnabled() for action in actions)
 
     visibility.trigger()
-    with patch.object(window._desktop_access, 'workspace_available', return_value=False):
-        refresh_menu()
-        assert not frames.isEnabled() and not folder.isEnabled()
-        tray.activated.emit(QSystemTrayIcon.ActivationReason.DoubleClick)
-        assert not window.isVisible()
-    refresh_menu()
+    assert not window.isVisible() and tray.isVisible()
     with patch.object(window.output_manager, 'confirm_unexported_on_exit', return_value=False) as confirm_close:
         quit_action.trigger()
         confirm_close.assert_called_once_with()

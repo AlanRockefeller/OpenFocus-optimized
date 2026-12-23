@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Dict, Iterable
 
-from utils.design_tokens import FONT, PALETTES, RADIUS, SPACE, WEIGHT, palette, rgba, ui_font_sizes
+from utils.design_tokens import FIXED, FONT, PALETTES, RADIUS, SPACE, WEIGHT, palette, rgba, ui_font_sizes
 
 
 def _asset_url(name: str) -> str:
@@ -183,6 +183,7 @@ def build_stylesheet(theme: str = "dark", *, font_size=FONT["body"]) -> str:
         ('QLineEdit[readOnly="true"]', f"background-color: {t['surfaceSunken']};"),
         *_input_rules("QComboBox", t, r["sm"], pad_input, extra=f"padding-right: {s['xl']}px; min-height: 20px;", focus_sel="QComboBox:focus, QComboBox:on", hover=True, disabled_sel="QComboBox:disabled"),
         ("QComboBox QAbstractItemView", f"background-color: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: {r['sm']}px; padding: {s['xs']}px; selection-background-color: {t['accentSoft']}; selection-color: {t['accentSoftText']}; outline: none;"),
+        ("QComboBox#wipeLeftChoice, QComboBox#wipeRightChoice", f"padding: 0px {s['sm']}px; padding-right: {s['xl']}px; min-height: 0px;"),
         *_input_rules("QSpinBox, QDoubleSpinBox", t, r["sm"], f"{s['xs'] + 2}px 4px {s['xs'] + 2}px {s['sm']}px", extra=f"min-height: 20px; selection-background-color: {t['accent']}; selection-color: {t['textOnAccent']};", hover=True, disabled_sel="QSpinBox:disabled, QDoubleSpinBox:disabled"),
         ("QSpinBox QLineEdit, QDoubleSpinBox QLineEdit", "background: transparent; border: none; padding: 0 2px 0 6px; min-height: 0;"),
         (view_sels, f"background-color: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: {r['sm']}px; outline: none; alternate-background-color: {t['surfaceSunken']}; selection-background-color: {t['accentSoft']}; selection-color: {t['accentSoftText']};"),
@@ -364,6 +365,31 @@ def get_add_label_dialog_style(theme: str) -> str:
     if CURRENT_FONT_SIZE != FONT["body"] or theme == "gray":
         return _add_label_dialog_qss(theme, CURRENT_FONT_SIZE)
     return ADD_LABEL_DIALOG_STYLE_LIGHT if theme == "light" else ADD_LABEL_DIALOG_STYLE
+
+
+def environment_report_qss(family: str) -> str:
+    """Monospace font for the environment report text view."""
+    safe = family.replace("\\", "\\\\").replace('"', '\\"')
+    return _rules([("QTextEdit#environmentReport", f'font-family: "{safe}";')])
+
+
+def label_color_swatch_qss(red: int, green: int, blue: int) -> str:
+    """QSS for the add-label dialog's background and font color swatches."""
+    dark_text = (red * 299 + green * 587 + blue * 114) / 1000 > 150
+    text_color = FIXED["contrastDark"] if dark_text else FIXED["contrastLight"]
+    return _rules([("QPushButton#labelColorSwatch:enabled", f"background-color: rgb({red}, {green}, {blue}); color: {text_color};")])
+
+
+def depth_color_swatch_qss(hex_color: str, text_color: str) -> str:
+    """QSS for a custom depth-map color stop swatch."""
+    return _rules([("QPushButton#depthColorSwatch", f"background: {hex_color}; color: {text_color};")])
+
+
+def font_preview_qss(role: str, points: int) -> str:
+    """QSS for a font-size preview line, keyed by dynamic property fontPreview."""
+    size = ui_font_sizes(points)[role]
+    weight = f" font-weight: {WEIGHT['semibold']};" if role == "title" else ""
+    return _rules([(f'QLabel[fontPreview="{role}"]', f"font-size: {size}pt;{weight}")])
 
 
 MESSAGE_BOX_STYLE_DARK = _message_box_qss("dark")

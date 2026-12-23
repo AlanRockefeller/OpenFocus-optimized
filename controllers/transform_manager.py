@@ -5,8 +5,9 @@ from PyQt6.QtGui import QFont, QPixmap
 
 from controllers._manager_common import refresh_wipe
 from locales import trans
-from utils import get_default_font, show_error_box, show_success_box, show_warning_box
-from utils.frame_pixels import block_signals
+from utils import get_default_font
+from ui.ui_utils import show_error_box, show_success_box, show_warning_box
+from ui.frame_pixels import block_signals
 from utils.logging_setup import get_logger
 
 
@@ -236,12 +237,13 @@ class TransformManager:
                 _call_hook(window, "update_loaded_status")
                 return True
 
+            from ui.qt_image_utils import create_thumbnails
             window.stack_images = [None] * len(window.raw_images)
             metadata = getattr(window, "linear_dng_metadata", None)
             if metadata is None:
                 thumbnails = [
                     QPixmap() if self._is_heavy_non_source(img)
-                    else window.image_loader.create_thumbnails([img], thumb_size=40)[0]
+                    else create_thumbnails([img], thumb_size=40)[0]
                     for img in window.raw_images
                 ]
             else:
@@ -251,14 +253,14 @@ class TransformManager:
                     if not _source_frames.preview_ready(img):
                         thumbnails.append(QPixmap())
                     elif getattr(img, 'preview_is_display', False):
-                        thumbnails.extend(window.image_loader.create_thumbnails([img], thumb_size=40))
+                        thumbnails.extend(create_thumbnails([img], thumb_size=40))
                     else:
                         disp = _source_frames.display_image(img)
                         h, w = disp.shape[:2]
                         scale = 40 / max(h, w)
                         small = cv2.resize(disp, (max(1, int(w * scale)), max(1, int(h * scale))),
                                            interpolation=cv2.INTER_AREA)
-                        thumbnails.extend(window.image_loader.create_thumbnails(
+                        thumbnails.extend(create_thumbnails(
                             [develop_linear(small, metadata)], thumb_size=40))
 
             self._update_sharpness_curve(window)
@@ -316,6 +318,7 @@ class TransformManager:
             if scores is None:
                 scores = window._source_preview_sharpness = WeakKeyDictionary()
             values = []
+            seen_arrays: dict[int, float] = {}
             for frame in frames:
                 if TransformManager._is_heavy_non_source(frame):
                     heavy = TransformManager._heavy_cached_score(frame, bounded_scores, bounded_cache)
@@ -334,6 +337,9 @@ class TransformManager:
                         values.append(score)
                         continue
                 img = preview.get() if cacheable else _source_frames.display_image(frame)
+                if img is frame and (cached := seen_arrays.get(id(frame))) is not None:
+                    values.append(cached)
+                    continue
                 h, w = img.shape[:2]
                 scale = 320.0 / max(h, w)
                 small = (cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
@@ -341,14 +347,23 @@ class TransformManager:
                 gray = small if small.ndim == 2 else cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                 deviation = cv2.meanStdDev(cv2.Laplacian(gray, cv2.CV_64F))[1].item()
                 score = deviation * deviation
+                if img is frame:
+                    seen_arrays[id(frame)] = score
                 if cacheable:
                     scores[preview] = score
                 values.append(score)
             names = getattr(window, "image_filenames", ()) or ()
             labels = getattr(window, "label_manager", None)
             get_frame_ids = getattr(labels, "frame_ids", None)
-            frame_ids = get_frame_ids("input") if get_frame_ids is not None else ()
-            sources = [(names[r] if r < len(names) else "", frame_ids[r] if r < len(frame_ids) else "") for r in rows]
+            if get_frame_ids is not None:
+                try:
+                    row_ids = get_frame_ids("input", rows)
+                except TypeError:
+                    all_ids = get_frame_ids("input")
+                    row_ids = [all_ids[r] if r < len(all_ids) else "" for r in rows]
+            else:
+                row_ids = ()
+            sources = [(names[r] if r < len(names) else "", row_ids[i] if i < len(row_ids) else "") for i, r in enumerate(rows)]
             curve.set_data(values, rows=rows, sources=sources)
             curve.set_current(window.current_display_index)
         except Exception as exc:

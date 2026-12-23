@@ -34,7 +34,7 @@ except ImportError:
 
 from core._jpeg_dct import _decode_jpeg_dct_scaled, decode_jpeg_reduced, is_scaled_jpeg  # noqa: F401 - re-exported
 from core.frame_storage import store_frame
-from utils.image_utils import SourceExifTooLarge, _sanitize_exif, export_exif, read_image_exif, to_display_uint8
+from utils.image_utils import SourceExifTooLarge, _sanitize_exif, export_exif, read_image_exif
 from utils.logging_setup import get_logger
 from utils.sorting import natural_sort_key
 
@@ -178,11 +178,26 @@ def admit_image_decode(path, *, user_limit=None):
     require_memory(w * h * 32 + encoded_bytes, user_limit=user_limit)
 
 
+LINEAR_RAW_METADATA_FIELDS = ('camera_make', 'camera_model', 'profile_tags', 'color_matrix', 'as_shot_neutral')
+_LINEAR_RAW_NUMERIC_FIELDS = ('color_matrix', 'as_shot_neutral')
+
+
+def linear_raw_mismatch_fields(first, second):
+    """Names of the linear RAW calibration categories in which two metadata records differ."""
+    differing = []
+    for name in LINEAR_RAW_METADATA_FIELDS:
+        left, right = getattr(first, name), getattr(second, name)
+        if name in _LINEAR_RAW_NUMERIC_FIELDS:
+            same = bool(np.allclose(left, right, rtol=1e-5, atol=1e-7))
+        else:
+            same = left == right
+        if not same:
+            differing.append(name)
+    return tuple(differing)
+
+
 def linear_raw_metadata_matches(first, second):
-    return (first.camera_make == second.camera_make and first.camera_model == second.camera_model
-            and first.profile_tags == second.profile_tags
-            and np.allclose(first.color_matrix, second.color_matrix, rtol=1e-5, atol=1e-7)
-            and np.allclose(first.as_shot_neutral, second.as_shot_neutral, rtol=1e-5, atol=1e-7))
+    return not linear_raw_mismatch_fields(first, second)
 
 
 def _consistent_px_size_um(values):
@@ -405,11 +420,6 @@ def _decode_strips_parallel(page, maxworkers, *, swap_rb=False):
 def _contiguous_strip_runs(handle, offsets, counts, limit):
     from core._tiff_io_native import contiguous_strip_runs
     return contiguous_strip_runs(handle, offsets, counts, limit)
-
-
-def _decode_strip_runs(page, maxworkers, *, swap_rb=False):
-    from core._tiff_io_native import decode_strip_runs
-    return decode_strip_runs(page, maxworkers, swap_rb=swap_rb, fallback_swap=_exchange_red_blue)
 
 
 def _parallel_strip_page(page, size):
@@ -1299,7 +1309,7 @@ class ImageStackLoader:
     def __init__(self):
         self.image_paths, self.images = [], []
         self.thumbnail_size = (600, 400)
-        self.px_size_um = self.progress_callback = self.last_load_outcome = None
+        self.px_size_um = self.progress_callback = self.last_load_outcome = self.last_load_details = None
         self.source_icc_profile = self.source_exif = b""
         self.source_icc_profiles = self.source_exifs = ()
         self.should_cancel = lambda: False
@@ -1351,7 +1361,7 @@ class ImageStackLoader:
         from locales import trans
         from utils.logging_setup import log_operation
         from utils.scalebar import detect_px_size_um
-        self.last_load_outcome = None
+        self.last_load_outcome = self.last_load_details = None
         if not (paths := list(filepaths)):
             return self._fail("linear_raw_invalid", trans.t("linear_raw_invalid"))
         images, px_sizes, exifs, metadata = [], [], [], expected_metadata
@@ -1380,6 +1390,13 @@ class ImageStackLoader:
                 raise InterruptedError('Source manifest cancelled')
             return scanned, (meta_h[0][0] if meta_h else _read_safe_exif(path)), (px_h[0] if px_h else detect_px_size_um(path))
 
+        def failure_details(index, path, mismatch_fields=()):
+            details = {'matched_frames': len(images), 'total_frames': len(paths), 'file_index': index,
+                       'file_ext': os.path.splitext(path)[1].lower()}
+            if mismatch_fields:
+                details['mismatch_fields'] = ','.join(mismatch_fields)
+            return details
+
         def accept(index, path, fetch_fn):
             nonlocal metadata
             try:
@@ -1390,17 +1407,23 @@ class ImageStackLoader:
                 raise
             except Exception as exc:
                 logger.debug('Linear RAW fetch failed', exc_info=True)
-                return self._fail(None, 'CANCELLED') if self.should_cancel() else self._fail(
-                    "linear_raw_invalid", f"{trans.t('linear_raw_invalid')}\n{path}: {exc}")
+                if self.should_cancel():
+                    return self._fail(None, 'CANCELLED')
+                self.last_load_details = failure_details(index, path)
+                return self._fail("linear_raw_invalid", f"{trans.t('linear_raw_invalid')}\n{path}: {exc}")
             if self.should_cancel():
                 return self._fail(None, 'CANCELLED')
             if image is None:
+                self.last_load_details = failure_details(index, path)
                 return self._fail("linear_raw_invalid", trans.t("linear_raw_invalid"))
             profile = image.linear_metadata
             if (expected_metadata is not None or len(paths) > 1) and unknown_camera(profile):
+                self.last_load_details = failure_details(index, path)
                 return self._fail("linear_raw_unknown_camera", f"{trans.t('linear_raw_unknown_camera')}\n{path}")
-            if metadata is not None and not linear_raw_metadata_matches(metadata, profile):
-                return self._fail("linear_raw_mismatch", f"{trans.t('linear_raw_mismatch')}\n{path}")
+            if metadata is not None and (mismatch_fields := linear_raw_mismatch_fields(metadata, profile)):
+                self.last_load_details = failure_details(index, path, mismatch_fields)
+                return self._fail("linear_raw_mismatch", f"{trans.t('linear_raw_mismatch')}\n{path}: "
+                                  f"{', '.join(mismatch_fields)} (matched {len(images)} of {len(paths)} frames)")
             metadata = profile if metadata is None else metadata
             px_sizes.append(px_um)
             exifs.append(exif_bytes)
@@ -1444,7 +1467,7 @@ class ImageStackLoader:
                          thread_count: int = 0, resource_preference: str = RESOURCE_PREFERENCE_DEFAULT,
                          exclude_paths=(), filter_paths=None) -> Tuple[bool, str, List[np.ndarray], List[str]]:
         self.failed_count = self.skipped_derived_count = 0
-        self.last_load_outcome = None
+        self.last_load_outcome = self.last_load_details = None
         if not os.path.isdir(folder_path):
             return self._fail("invalid_directory", "Selected path is not a valid directory")
         image_files = self.folder_image_files(folder_path, exclude_paths)
@@ -1463,7 +1486,7 @@ class ImageStackLoader:
 
     def load_from_video(self, video_path: str, scale_factor: float = 1.0) -> Tuple[bool, str, List[np.ndarray], List[str]]:
         from core.video_import import video_failure_outcome
-        self.last_load_outcome = None
+        self.last_load_outcome = self.last_load_details = None
         loaded_images = []
         ok, message = self._decode_video(video_path, scale_factor, lambda f: loaded_images.append(store_frame(f)))
         if not ok:
@@ -1471,43 +1494,42 @@ class ImageStackLoader:
         return True, message, loaded_images, self._set_video_frames(video_path, loaded_images)
 
     def _decode_video(self, video_path, scale_factor, append_frame):
+        from core.video_import import _MAX_STREAM_FRAMES, _open_video_capture, _read_first_frame_with_fallback, _safe_frame_count
         if not os.path.isfile(video_path):
             return False, "Video file does not exist"
         if (ext := os.path.splitext(video_path)[1].lower()) not in self.SUPPORTED_VIDEO_FORMATS:
             return False, f"Unsupported video format: {ext}"
-        cap, frame_index = cv2.VideoCapture(video_path), 0
+        cap, used_ffmpeg = _open_video_capture(video_path)
+        frame_index, total_frames = 0, 0
         try:
             if not cap.isOpened():
                 return False, "Failed to open video file"
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap, ret, frame = _read_first_frame_with_fallback(video_path, cap, used_ffmpeg)
+            if not cap.isOpened():
+                return False, "Failed to open video file"
+            total_frames = _safe_frame_count(cap)
             self._progress(0, total_frames)
-            while True:
-                if self.should_cancel():
-                    return False, 'CANCELLED'
-                ret, frame = cap.read()
-                if not ret:
-                    break
+            while ret and frame is not None and frame.size > 0 and frame_index < _MAX_STREAM_FRAMES:
+                if self.should_cancel(): return False, 'CANCELLED'
                 append_frame(_downscale_page(frame, scale_factor))
                 frame_index += 1
-                self._progress(frame_index, total_frames)
+                self._progress(frame_index, max(total_frames, frame_index) if total_frames > 0 else 0)
+                ret, frame = cap.read()
         finally:
             cap.release()
-        if self.should_cancel():
-            return False, 'CANCELLED'
-        if not frame_index:
-            return False, "No frames could be extracted from the video"
-        return True, f"Loaded {frame_index} frame(s) from video" + (f" (expected: {total_frames})" if 0 < frame_index < total_frames else "")
+        if self.should_cancel(): return False, 'CANCELLED'
+        if not frame_index: return False, "No frames could be extracted from the video"
+        return True, f"Loaded {frame_index} frame(s) from video" + (f" (expected: {total_frames})" if 0 < total_frames and frame_index < total_frames else "")
 
     def _set_video_frames(self, video_path, loaded_images):
-        count = len(loaded_images)
-        video_name = os.path.splitext(os.path.basename(video_path))[0]
+        count, video_name = len(loaded_images), os.path.splitext(os.path.basename(video_path))[0]
         empty = (b"",) * count
         self._commit_stack(loaded_images, [os.path.abspath(video_path)] * count, b"", empty, empty, ())
         self.linear_dng_metadata = None
         return [f"{video_name}_frame_{i:04d}.png" for i in range(count)]
 
     def is_video_file(self, filepath: str) -> bool:
-        return os.path.splitext(filepath)[1].lower() in self.SUPPORTED_VIDEO_FORMATS
+        return os.path.splitext(os.fspath(filepath))[1].lower() in self.SUPPORTED_VIDEO_FORMATS
 
     def load_from_filepaths(self, filepaths: list[str], scale_factor: float = 1.0, *,
                             thread_count: int = 0, resource_preference: str = RESOURCE_PREFERENCE_DEFAULT):
@@ -1515,7 +1537,7 @@ class ImageStackLoader:
         from core.source_frames import _PREVIEW_WORKING_BYTES, ensure_display_preview, scan_source
         from utils.logging_setup import log_operation
         from utils.scalebar import detect_px_size_um
-        self.last_load_outcome = None
+        self.last_load_outcome = self.last_load_details = None
         if not (sources := _collapse_repeats(filepaths)):
             return self._fail("no_file_paths", "No file paths provided")
         images, names, paths, px_sizes, exifs, profiles, failed, exif = [], [], [], [], [], [], 0, b""
@@ -1586,36 +1608,6 @@ class ImageStackLoader:
             return self._fail(None, 'CANCELLED')
         self._commit_stack(images, paths, exif, exifs, profiles, px_sizes, failed=failed, outcome=("partial_decode" if failed else None))
         return True, f'Loaded {len(images)} image(s)' + (f' (failed: {failed})' if failed else ''), images, names
-    def create_pixmaps(self, images: List[np.ndarray], max_size: Tuple[int, int] = (800, 600)) -> list:
-        return [self._cv_to_pixmap(img, max_size) for img in images]
-
-    def _prepare_display_img(self, img: np.ndarray, max_size: Tuple[int, int]):
-        from core.source_frames import display_image
-        img = display_image(img)
-        if img.ndim == 3 and img.shape[2] == 4:
-            from utils.image_utils import composite_transparent_for_display
-            img = composite_transparent_for_display(img)
-        h, w = img.shape[:2]
-        if h <= 0 or w <= 0:
-            raise ValueError(f"Invalid image dimensions: {w}x{h}")
-        scale = min(max_size[0] / w, max_size[1] / h)
-        return cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else img
-
-    def create_thumbnails(self, images: List[np.ndarray], thumb_size: int = 40) -> list:
-        from core.source_frames import preview_ready
-        thumbnails = []
-        for img in images:
-            if not preview_ready(img):
-                from PyQt6.QtGui import QPixmap
-                thumbnails.append(QPixmap())
-            else:
-                thumbnails.append(self._cv_to_pixmap(to_display_uint8(self._prepare_display_img(img, (thumb_size, thumb_size))), (thumb_size, thumb_size)))
-        return thumbnails
-
-    def _cv_to_pixmap(self, cv_img: np.ndarray, max_size: Optional[Tuple[int, int]] = None):
-        from core.source_frames import display_image
-        from utils.image_utils import cv2_to_pixmap
-        return cv2_to_pixmap(self._prepare_display_img(cv_img, max_size) if max_size is not None else display_image(cv_img))
 
     def get_image_info(self, index: int) -> dict:
         if not self.images or index < 0 or index >= len(self.images):

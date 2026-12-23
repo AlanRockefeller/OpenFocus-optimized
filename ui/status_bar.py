@@ -37,7 +37,10 @@ class SponsorLink(QLabel):
         self._language = self._placement = self._reply = None
         self._credit = self._text = ''
         self._url = QUrl()
-        self._network = QNetworkAccessManager(self)
+        self._network = None
+        self._initial_fetch_timer = QTimer(self, singleShot=True, interval=2000)
+        self._initial_fetch_timer.timeout.connect(self._deferred_fetch)
+        self._initial_fetch_scheduled = False
         self._timer = QTimer(self, interval=5 * 60 * 1000)
         self._timer.timeout.connect(self._fetch)
 
@@ -91,7 +94,13 @@ class SponsorLink(QLabel):
     def showEvent(self, event):
         super().showEvent(event)
         self._timer.start()
-        self._fetch()
+        if not self._initial_fetch_scheduled:
+            self._initial_fetch_scheduled = True
+            self._initial_fetch_timer.start()
+
+    def _deferred_fetch(self):
+        if not sip.isdeleted(self) and self.isVisible():
+            self._fetch()
 
     def hideEvent(self, event):
         self._timer.stop()
@@ -100,6 +109,8 @@ class SponsorLink(QLabel):
     def _fetch(self):
         if self._reply is not None or self._language is None:
             return
+        if self._network is None:
+            self._network = QNetworkAccessManager(self)
         self._request_language = self._language
         request = QNetworkRequest(QUrl(f'{self._endpoint}?lang={self._language}'))
         attr = QNetworkRequest.Attribute
@@ -217,7 +228,7 @@ class WorkspaceStatusBar(QStatusBar):
 
     def _copy_active_paths(self):
         from PyQt6.QtWidgets import QToolTip
-        from utils.output_share import copy_export_paths
+        from ui.output_share import copy_export_paths
 
         if not self._copy_paths:
             return
@@ -254,8 +265,8 @@ class WorkspaceStatusBar(QStatusBar):
     def _reveal_active_path(self) -> None:
         if not (path := self._reveal_path):
             return
-        from utils.file_manager import select_in_file_manager
-        from utils.ui_utils import show_error_box
+        from ui.file_manager import select_in_file_manager
+        from ui.ui_utils import show_error_box
         window = self.window()
 
         def finished(opened, error=None):

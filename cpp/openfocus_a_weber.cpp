@@ -12,21 +12,24 @@
 
 #include "openfocus_a_weber.hpp"
 
-#include <nanobind/nanobind.h>
-#include <nanobind/ndarray.h>
-
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "async_pipeline.hpp"
+#include "lanczos_warp.hpp"
 #include "openfocus_ab.hpp"
+#include "simd_dispatch.hpp"
 #include "thread_pool.hpp"
+#include "weber_avx2.hpp"
 
 // Keep multiply and add separately rounded like the reference kernels;
 // harmless where the build already passes -ffp-contract=off / /fp:strict.
@@ -34,11 +37,6 @@
 
 namespace openfocus::weber {
 namespace {
-
-namespace nb = nanobind;
-
-using ConstAnyCpuArray = nb::ndarray<nb::ro, nb::device::cpu>;
-using AnyCpuArray = nb::ndarray<nb::device::cpu>;
 
 // Row bands for the row-parallel phases, matching the Python run_bands calls;
 // the vertical IIR pass tiles 64 columns per task.
@@ -53,44 +51,6 @@ constexpr float kWeberDenom = 12.0f;
 constexpr float kScoreFloor = static_cast<float>(1e-6);
 constexpr float kWeightFloor = static_cast<float>(1e-12);
 constexpr int kQ11Weight = 2048;
-
-// Same dtype/shape view builder as the module-level GFF kernels.
-template <typename NDArray>
-ArrayView make_view(const NDArray& arr) {
-    ArrayView view{};
-    view.data = const_cast<void*>(static_cast<const void*>(arr.data()));
-    view.ndim = static_cast<int>(arr.ndim());
-    if (view.ndim < 1 || view.ndim > 3) {
-        throw std::invalid_argument("Unsupported array ndim");
-    }
-    for (int i = 0; i < view.ndim; ++i) {
-        view.shape[i] = static_cast<int64_t>(arr.shape(i));
-        view.stride[i] = static_cast<int64_t>(arr.stride(i));
-    }
-    const auto dt = arr.dtype();
-    if (dt == nb::dtype<uint8_t>()) {
-        view.itemsize = 1;
-    } else if (dt == nb::dtype<uint16_t>()) {
-        view.itemsize = 2;
-    } else if (dt == nb::dtype<int32_t>()) {
-        view.itemsize = 4;
-        view.is_signed = true;
-    } else if (dt == nb::dtype<int64_t>()) {
-        view.itemsize = 8;
-        view.is_signed = true;
-    } else if (dt == nb::dtype<float>()) {
-        view.itemsize = 4;
-        view.is_signed = true;
-        view.is_float = true;
-    } else if (dt == nb::dtype<double>()) {
-        view.itemsize = 8;
-        view.is_signed = true;
-        view.is_float = true;
-    } else {
-        throw std::invalid_argument("Unsupported ndarray dtype");
-    }
-    return view;
-}
 
 bool c_contiguous(const ArrayView& v) {
     if (v.ndim == 2) {
@@ -139,14 +99,7 @@ PyramidPlan pyramid_plan(int64_t height, int64_t width, int radius) {
     return plan;
 }
 
-// Center-aligned bilinear source coordinate for one output axis. Maps with a
-// double-precision ratio, clamps the coordinate to the source extent, and
-// keeps the float32 weight from the double remainder.
-struct BilinearAxis {
-    int64_t c0, c1;
-    float f;
-};
-
+// Center-aligned bilinear source coordinate for one output axis.
 BilinearAxis bilinear_axis(int64_t pos, int64_t out_n, int64_t in_n) {
     const double ratio = static_cast<double>(in_n) / static_cast<double>(out_n);
     double s = (static_cast<double>(pos) + 0.5) * ratio - 0.5;
@@ -167,17 +120,53 @@ float bilinear_value(const float* plane, int64_t sw, const BilinearAxis& ay, con
     return (bottom - top) * ay.f + top;
 }
 
+template <typename T>
+int64_t gray_row_avx2(const T* row, int64_t width, int64_t channels, float scale, float* out) {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        return gray_row_u8_avx2(row, width, channels, scale, out);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        return gray_row_u16_avx2(row, width, channels, scale, out);
+    } else {
+        return gray_row_f32_avx2(row, width, channels, scale, out);
+    }
+}
+
+template <typename T>
+int64_t fuse_row_avx2(const T* src, int64_t width, int64_t channels, float scale,
+                      const float* score, float* max_score, float* weight_sum,
+                      float* accum, bool first) {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        return fuse_row_u8_avx2(src, width, channels, scale, score, max_score, weight_sum, accum, first);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        return fuse_row_u16_avx2(src, width, channels, scale, score, max_score, weight_sum, accum, first);
+    } else {
+        return fuse_row_f32_avx2(src, width, channels, scale, score, max_score, weight_sum, accum, first);
+    }
+}
+
+template <typename T>
+int64_t finalize_row_avx2(const float* accum, const float* weight_sum, T* out,
+                          int64_t width, int64_t channels) {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        return finalize_row_u8_avx2(accum, weight_sum, out, width, channels);
+    } else {
+        return finalize_row_f32_avx2(accum, weight_sum, out, width, channels);
+    }
+}
+
 // _a_down2_f32: exact 2x2 box downsample with edge clamping.
 void down2(const std::vector<float>& src, int64_t sh, int64_t sw, std::vector<float>& dst,
            int64_t dh, int64_t dw, int num_threads) {
     const float* base = src.data();
     float* out_base = dst.data();
+    const bool use_avx2 = openfocus::simd::use_avx2() && dw >= 8 && sw >= 16;
     parallel_bands(dh, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
         for (int64_t ry = y0; ry < y1; ++ry) {
             const float* top = base + std::min(2 * ry, sh - 1) * sw;
             const float* bottom = base + std::min(2 * ry + 1, sh - 1) * sw;
             float* out = out_base + ry * dw;
-            for (int64_t rx = 0; rx < dw; ++rx) {
+            int64_t rx = use_avx2 ? down2_row_f32_avx2(top, bottom, sw, dw, out) : 0;
+            for (; rx < dw; ++rx) {
                 const int64_t x0 = std::min(2 * rx, sw - 1), x1 = std::min(2 * rx + 1, sw - 1);
                 out[rx] = (top[x0] + top[x1] + bottom[x0] + bottom[x1]) * 0.25f;
             }
@@ -210,21 +199,69 @@ void expand_rows(const std::vector<float>& src, int64_t sh, int64_t sw, std::vec
 template <typename T>
 void gray_rows(const T* src, int64_t channels, float scale, std::vector<float>& gray,
                int64_t height, int64_t width, int num_threads) {
+    const bool use_avx2 = openfocus::simd::use_avx2() && width >= 8 && (channels == 1 || channels == 3);
     parallel_bands(height, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
         for (int64_t y = y0; y < y1; ++y) {
             float* out = gray.data() + y * width;
             if (channels == 3) {
                 const T* row = src + y * width * 3;
-                for (int64_t x = 0; x < width; ++x) {
+                int64_t x = use_avx2 ? gray_row_avx2(row, width, 3, scale, out) : 0;
+                for (; x < width; ++x) {
                     out[static_cast<size_t>(x)] = ((static_cast<float>(row[3 * x]) * scale
                                                     + static_cast<float>(row[3 * x + 1]) * scale)
                                                     + static_cast<float>(row[3 * x + 2]) * scale) * kThird;
                 }
             } else {
                 const T* row = src + y * width;
-                for (int64_t x = 0; x < width; ++x) {
+                int64_t x = use_avx2 ? gray_row_avx2(row, width, 1, scale, out) : 0;
+                for (; x < width; ++x) {
                     out[static_cast<size_t>(x)] = static_cast<float>(row[x]) * scale;
                 }
+            }
+        }
+    });
+}
+
+// Fused grayscale + Level-0 down2: computes full-resolution rows and the 1/2
+// plane in one pass over the coarse row bands.
+template <typename T>
+void gray_and_down2_rows(const T* src, int64_t channels, float scale,
+                         std::vector<float>& current, std::vector<float>& level1,
+                         int64_t height, int64_t width, int64_t rh0, int64_t rw0,
+                         int num_threads) {
+    const int64_t row_len = width * channels;
+    const bool use_gray_avx2 = openfocus::simd::use_avx2() && width >= 8 && (channels == 1 || channels == 3);
+    const bool use_down_avx2 = openfocus::simd::use_avx2() && rw0 >= 8 && width >= 16;
+    parallel_bands(rh0, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
+        for (int64_t ry = y0; ry < y1; ++ry) {
+            const int64_t y = 2 * ry;
+            const int64_t y1_row = y + 1;
+            for (int64_t yy = y; yy <= (y1_row < height ? y1_row : y); ++yy) {
+                float* out = current.data() + yy * width;
+                if (channels == 3) {
+                    const T* row = src + yy * row_len;
+                    int64_t x = use_gray_avx2 ? gray_row_avx2(row, width, 3, scale, out) : 0;
+                    for (; x < width; ++x) {
+                        out[static_cast<size_t>(x)] = ((static_cast<float>(row[3 * x]) * scale
+                                                        + static_cast<float>(row[3 * x + 1]) * scale)
+                                                        + static_cast<float>(row[3 * x + 2]) * scale) * kThird;
+                    }
+                } else {
+                    const T* row = src + yy * width;
+                    int64_t x = use_gray_avx2 ? gray_row_avx2(row, width, 1, scale, out) : 0;
+                    for (; x < width; ++x) {
+                        out[static_cast<size_t>(x)] = static_cast<float>(row[x]) * scale;
+                    }
+                }
+            }
+            const float* top = current.data() + std::min(y, height - 1) * width;
+            const float* bottom = current.data() + std::min(y1_row, height - 1) * width;
+            float* out = level1.data() + ry * rw0;
+            int64_t rx = use_down_avx2 ? down2_row_f32_avx2(top, bottom, width, rw0, out) : 0;
+            for (; rx < rw0; ++rx) {
+                const int64_t x0 = std::min(2 * rx, width - 1);
+                const int64_t x1 = std::min(2 * rx + 1, width - 1);
+                out[rx] = (top[x0] + top[x1] + bottom[x0] + bottom[x1]) * 0.25f;
             }
         }
     });
@@ -236,10 +273,18 @@ template <typename T>
 void fuse_rows(const T* src, int64_t channels, float scale, const std::vector<float>& score,
                float* max_score, float* weight_sum, float* accum, int64_t height, int64_t width,
                bool first, int num_threads) {
+    const bool use_avx2 = openfocus::simd::use_avx2() && width >= 8 && (channels == 1 || channels == 3);
     parallel_bands(height, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
         for (int64_t y = y0; y < y1; ++y) {
-            for (int64_t x = 0; x < width; ++x) {
-                const int64_t p = y * width + x;
+            const int64_t row_p = y * width;
+            int64_t x = 0;
+            if (use_avx2) {
+                x = fuse_row_avx2(src + row_p * channels, width, channels, scale,
+                                  score.data() + row_p, max_score + row_p,
+                                  weight_sum + row_p, accum + row_p * channels, first);
+            }
+            for (; x < width; ++x) {
+                const int64_t p = row_p + x;
                 const float sc = fmaxf(score[static_cast<size_t>(p)], kScoreFloor);
                 float* acc = accum + p * channels;
                 if (first) {
@@ -261,6 +306,11 @@ void fuse_rows(const T* src, int64_t channels, float scale, const std::vector<fl
                     }
                     cur = sc;
                     max_score[p] = cur;
+                    weight_sum[p] += 1.0f;
+                    for (int64_t c = 0; c < channels; ++c) {
+                        acc[c] += static_cast<float>(src[p * channels + c]) * scale;
+                    }
+                    continue;
                 }
                 const float r = sc / cur;
                 const float r2 = r * r, r4 = r2 * r2, r8 = r4 * r4;
@@ -279,10 +329,17 @@ void fuse_rows(const T* src, int64_t channels, float scale, const std::vector<fl
 template <typename T>
 void finalize_rows(const float* accum, const float* weight_sum, T* out, int64_t channels,
                    int64_t height, int64_t width, int num_threads) {
+    const bool use_avx2 = openfocus::simd::use_avx2() && width >= 8 && (channels == 1 || channels == 3);
     parallel_bands(height, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
         for (int64_t y = y0; y < y1; ++y) {
-            for (int64_t x = 0; x < width; ++x) {
-                const int64_t p = y * width + x;
+            const int64_t row_p = y * width;
+            int64_t x = 0;
+            if (use_avx2) {
+                x = finalize_row_avx2(accum + row_p * channels, weight_sum + row_p,
+                                      out + row_p * channels, width, channels);
+            }
+            for (; x < width; ++x) {
+                const int64_t p = row_p + x;
                 const float denom = fmaxf(weight_sum[p], kWeightFloor);
                 for (int64_t c = 0; c < channels; ++c) {
                     const float val = accum[p * channels + c] / denom;
@@ -298,26 +355,12 @@ void finalize_rows(const float* accum, const float* weight_sum, T* out, int64_t 
     });
 }
 
-// Cross-frame scratch for the pyramid planes: a streaming loop reuses one
-// workspace across calls instead of re-allocating the full-resolution planes
-// (and re-faulting their pages) per frame; release() drops the capacity.
-struct WeberWorkspace {
-    std::vector<float> current, score, reduced, expanded, laplacian;
-    std::vector<BilinearAxis> axis_x;
-    void release() {
-        current.clear(); current.shrink_to_fit();
-        score.clear(); score.shrink_to_fit();
-        reduced.clear(); reduced.shrink_to_fit();
-        expanded.clear(); expanded.shrink_to_fit();
-        laplacian.clear(); laplacian.shrink_to_fit();
-        axis_x.clear(); axis_x.shrink_to_fit();
-    }
-};
+}  // namespace
 
 void process_frame(const ArrayView& frame, const ArrayView& max_score,
                    const ArrayView& weight_sum, const ArrayView& accum, int radius,
                    double blend_smoothing, bool first, int num_threads,
-                   WeberWorkspace* ws = nullptr) {
+                   WeberWorkspace* ws) {
     if (frame.ndim != 2 && (frame.ndim != 3 || (frame.shape[2] != 1 && frame.shape[2] != 3))) {
         throw std::invalid_argument("frame must be 2-D or 3-D with 1 or 3 channels");
     }
@@ -347,15 +390,27 @@ void process_frame(const ArrayView& frame, const ArrayView& max_score,
     std::vector<float>& score = ws->score;
     std::vector<float>& reduced = ws->reduced;
     std::vector<float>& expanded = ws->expanded;
-    std::vector<float>& laplacian = ws->laplacian;
     std::vector<BilinearAxis>& axis_x = ws->axis_x;
-    // Keep the full-resolution buffer in `current` across odd-level pyramids
-    // so `reduced` never grows to full resolution on the next frame.
-    if (reduced.capacity() > current.capacity()) {
-        current.swap(reduced);
-    }
+    std::vector<float>& level1 = ws->level1;
+    std::vector<float>& coarse_cur = ws->coarse_cur;
+    const PyramidPlan plan = pyramid_plan(height, width, radius);
+    const int levels = static_cast<int>(plan.shapes.size()) - 1;
+    const float fraction = static_cast<float>(plan.last_weight) / 2048.0f;
     current.resize(static_cast<size_t>(height) * width);
-    if (frame.itemsize == 1) {
+    if (levels >= 1) {
+        const auto [rh0, rw0] = plan.shapes[1];
+        level1.resize(static_cast<size_t>(rh0) * rw0);
+        if (frame.itemsize == 1) {
+            gray_and_down2_rows(static_cast<const uint8_t*>(frame.data), channels, scale,
+                                current, level1, height, width, rh0, rw0, num_threads);
+        } else if (frame.itemsize == 2) {
+            gray_and_down2_rows(static_cast<const uint16_t*>(frame.data), channels, scale,
+                                current, level1, height, width, rh0, rw0, num_threads);
+        } else {
+            gray_and_down2_rows(static_cast<const float*>(frame.data), channels, scale,
+                                current, level1, height, width, rh0, rw0, num_threads);
+        }
+    } else if (frame.itemsize == 1) {
         gray_rows(static_cast<const uint8_t*>(frame.data), channels, scale, current,
                   height, width, num_threads);
     } else if (frame.itemsize == 2) {
@@ -366,53 +421,26 @@ void process_frame(const ArrayView& frame, const ArrayView& max_score,
                   height, width, num_threads);
     }
 
-    const PyramidPlan plan = pyramid_plan(height, width, radius);
-    const int levels = static_cast<int>(plan.shapes.size()) - 1;
-    const float fraction = static_cast<float>(plan.last_weight) / 2048.0f;
     score.resize(static_cast<size_t>(height) * width);
     if (levels == 0) {
         std::fill(score.begin(), score.end(), 0.0f);
-    }
-    axis_x.resize(static_cast<size_t>(width));
-    for (int level = 0; level < levels; ++level) {
-        const auto [ch, cw] = plan.shapes[static_cast<size_t>(level)];
-        const auto [rh, rw] = plan.shapes[static_cast<size_t>(level) + 1];
-        reduced.resize(static_cast<size_t>(rh) * rw);
-        down2(current, ch, cw, reduced, rh, rw, num_threads);
-        const bool weight_last = level == levels - 1 && plan.last_weight != kQ11Weight;
-        if (level == 0) {
-            // The current plane is already full size: expand on the fly to save
-            // a full-resolution temporary plane (160 MB on 8K). Level 0 seeds
-            // the score plane with a direct write, so it needs no zero-fill.
-            for (int64_t x = 0; x < cw; ++x) {
-                axis_x[static_cast<size_t>(x)] = bilinear_axis(x, cw, rw);
-            }
-            const float* cur_base = current.data();
-            const float* red_base = reduced.data();
-            float* score_base = score.data();
-            parallel_bands(ch, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
-                for (int64_t y = y0; y < y1; ++y) {
-                    const BilinearAxis ay = bilinear_axis(y, ch, rh);
-                    for (int64_t x = 0; x < cw; ++x) {
-                        const int64_t i = y * cw + x;
-                        const float cur_v = cur_base[static_cast<size_t>(i)];
-                        const float exp_v = bilinear_value(red_base, rw, ay, axis_x[static_cast<size_t>(x)]);
-                        float v = fabsf(cur_v - exp_v) / (fmaxf(cur_v, exp_v) + kWeberDenom);
-                        if (weight_last) {
-                            v *= fraction;
-                        }
-                        score_base[static_cast<size_t>(i)] = v;
-                    }
-                }
-            });
-        } else {
-            // Reduced-scale Laplacian, upsampled straight into the score.
+    } else {
+        // Build coarse Laplacians on the small 1/2, 1/4, ... planes first.
+        ws->coarse_laps.resize(static_cast<size_t>(std::max(0, levels - 1)));
+        ws->coarse_axis_x.resize(static_cast<size_t>(std::max(0, levels - 1)));
+        for (int level = 1; level < levels; ++level) {
+            const auto [ch, cw] = plan.shapes[static_cast<size_t>(level)];
+            const auto [rh, rw] = plan.shapes[static_cast<size_t>(level) + 1];
+            const bool weight_last = level == levels - 1 && plan.last_weight != kQ11Weight;
+            reduced.resize(static_cast<size_t>(rh) * rw);
             expanded.resize(static_cast<size_t>(ch) * cw);
-            laplacian.resize(static_cast<size_t>(ch) * cw);
+            ws->coarse_laps[static_cast<size_t>(level - 1)].resize(static_cast<size_t>(ch) * cw);
+            const std::vector<float>& src_cur = (level == 1) ? level1 : coarse_cur;
+            down2(src_cur, ch, cw, reduced, rh, rw, num_threads);
             expand_rows(reduced, rh, rw, expanded, ch, cw, num_threads);
-            const float* cur_base = current.data();
+            const float* cur_base = src_cur.data();
             const float* exp_base = expanded.data();
-            float* lap_base = laplacian.data();
+            float* lap_base = ws->coarse_laps[static_cast<size_t>(level - 1)].data();
             parallel_bands(ch, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
                 for (int64_t y = y0; y < y1; ++y) {
                     for (int64_t x = 0; x < cw; ++x) {
@@ -427,63 +455,91 @@ void process_frame(const ArrayView& frame, const ArrayView& max_score,
                     }
                 }
             });
+            coarse_cur.swap(reduced);
+        }
+        const auto [rh0, rw0] = plan.shapes[1];
+        axis_x.resize(static_cast<size_t>(width));
+        for (int64_t x = 0; x < width; ++x) {
+            axis_x[static_cast<size_t>(x)] = bilinear_axis(x, width, rw0);
+        }
+        for (int level = 1; level < levels; ++level) {
+            const int64_t cw = plan.shapes[static_cast<size_t>(level)].second;
+            auto& caxis = ws->coarse_axis_x[static_cast<size_t>(level - 1)];
+            caxis.resize(static_cast<size_t>(width));
             for (int64_t x = 0; x < width; ++x) {
-                axis_x[static_cast<size_t>(x)] = bilinear_axis(x, width, cw);
+                caxis[static_cast<size_t>(x)] = bilinear_axis(x, width, cw);
             }
-            const float* lap_up = laplacian.data();
-            float* score_base = score.data();
-            parallel_bands(height, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
-                for (int64_t y = y0; y < y1; ++y) {
+        }
+        const bool do_smooth = blend_smoothing > 0.0 && std::min(height, width) >= 4;
+        float a = 0.0f, b = 0.0f;
+        if (do_smooth) {
+            const double smooth_scale =
+                    std::max(1.0, static_cast<double>(std::max(height, width)) / 2000.0);
+            const int requested = static_cast<int>(std::lrint((1.5 + 1.5 * blend_smoothing) * smooth_scale));
+            const int sm_rad = std::max(
+                    1, std::min(requested, static_cast<int>(std::max<int64_t>(1, std::min(height, width) / 4))));
+            a = static_cast<float>(std::exp(-1.0 / static_cast<double>(std::max(1, sm_rad))));
+            b = static_cast<float>(1.0 - static_cast<double>(a));
+        }
+        const float* cur_base = current.data();
+        const float* l1_base = level1.data();
+        const bool weight_last0 = levels == 1 && plan.last_weight != kQ11Weight;
+        parallel_bands(height, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
+            for (int64_t y = y0; y < y1; ++y) {
+                float* row = score.data() + y * width;
+                const BilinearAxis ay0 = bilinear_axis(y, height, rh0);
+                const int64_t yoff = y * width;
+                for (int64_t x = 0; x < width; ++x) {
+                    const float cur_v = cur_base[static_cast<size_t>(yoff + x)];
+                    const float exp_v = bilinear_value(l1_base, rw0, ay0, axis_x[static_cast<size_t>(x)]);
+                    float v = fabsf(cur_v - exp_v) / (fmaxf(cur_v, exp_v) + kWeberDenom);
+                    if (weight_last0) {
+                        v *= fraction;
+                    }
+                    row[static_cast<size_t>(x)] = v;
+                }
+                for (int level = 1; level < levels; ++level) {
+                    const int64_t ch = plan.shapes[static_cast<size_t>(level)].first;
+                    const int64_t cw = plan.shapes[static_cast<size_t>(level)].second;
                     const BilinearAxis ay = bilinear_axis(y, height, ch);
+                    const float* lap = ws->coarse_laps[static_cast<size_t>(level - 1)].data();
+                    const auto& caxis = ws->coarse_axis_x[static_cast<size_t>(level - 1)];
                     for (int64_t x = 0; x < width; ++x) {
-                        score_base[static_cast<size_t>(y * width + x)]
-                                += bilinear_value(lap_up, cw, ay, axis_x[static_cast<size_t>(x)]);
+                        row[static_cast<size_t>(x)]
+                                += bilinear_value(lap, cw, ay, caxis[static_cast<size_t>(x)]);
+                    }
+                }
+                if (do_smooth) {
+                    for (int64_t x = 1; x < width; ++x) {
+                        row[static_cast<size_t>(x)] = b * row[static_cast<size_t>(x)] + a * row[static_cast<size_t>(x) - 1];
+                    }
+                    for (int64_t x = width - 2; x >= 0; --x) {
+                        row[static_cast<size_t>(x)] = b * row[static_cast<size_t>(x)] + a * row[static_cast<size_t>(x) + 1];
+                    }
+                }
+            }
+        });
+        if (do_smooth) {
+            // Vertical pass, in place per 64-column tile with row-major inner loop
+            // so adjacent columns stream contiguously through L1/SIMD (no transpose).
+            parallel_bands(width, kColumnBand, num_threads, [&](int64_t x0, int64_t x1) {
+                float* base = score.data();
+                for (int64_t y = 1; y < height; ++y) {
+                    float* cur = base + y * width;
+                    const float* prev = cur - width;
+                    for (int64_t x = x0; x < x1; ++x) {
+                        cur[x] = b * cur[x] + a * prev[x];
+                    }
+                }
+                for (int64_t y = height - 2; y >= 0; --y) {
+                    float* cur = base + y * width;
+                    const float* next = cur + width;
+                    for (int64_t x = x0; x < x1; ++x) {
+                        cur[x] = b * cur[x] + a * next[x];
                     }
                 }
             });
         }
-        current.swap(reduced);
-    }
-
-    if (blend_smoothing > 0.0 && std::min(height, width) >= 4) {
-        const double smooth_scale =
-                std::max(1.0, static_cast<double>(std::max(height, width)) / 2000.0);
-        const int requested = static_cast<int>(std::lrint((1.5 + 1.5 * blend_smoothing) * smooth_scale));
-        const int sm_rad = std::max(
-                1, std::min(requested, static_cast<int>(std::max<int64_t>(1, std::min(height, width) / 4))));
-        const float a = static_cast<float>(std::exp(-1.0 / static_cast<double>(std::max(1, sm_rad))));
-        const float b = static_cast<float>(1.0 - static_cast<double>(a));
-        // Horizontal pass, in place per row (parallel across rows).
-        parallel_bands(height, kRowBand, num_threads, [&](int64_t y0, int64_t y1) {
-            for (int64_t y = y0; y < y1; ++y) {
-                float* row = score.data() + y * width;
-                for (int64_t x = 1; x < width; ++x) {
-                    row[static_cast<size_t>(x)] = b * row[static_cast<size_t>(x)] + a * row[static_cast<size_t>(x) - 1];
-                }
-                for (int64_t x = width - 2; x >= 0; --x) {
-                    row[static_cast<size_t>(x)] = b * row[static_cast<size_t>(x)] + a * row[static_cast<size_t>(x) + 1];
-                }
-            }
-        });
-        // Vertical pass, in place per 64-column tile with row-major inner loop
-        // so adjacent columns stream contiguously through L1/SIMD (no transpose).
-        parallel_bands(width, kColumnBand, num_threads, [&](int64_t x0, int64_t x1) {
-            float* base = score.data();
-            for (int64_t y = 1; y < height; ++y) {
-                float* cur = base + y * width;
-                const float* prev = cur - width;
-                for (int64_t x = x0; x < x1; ++x) {
-                    cur[x] = b * cur[x] + a * prev[x];
-                }
-            }
-            for (int64_t y = height - 2; y >= 0; --y) {
-                float* cur = base + y * width;
-                const float* next = cur + width;
-                for (int64_t x = x0; x < x1; ++x) {
-                    cur[x] = b * cur[x] + a * next[x];
-                }
-            }
-        });
     }
 
     float* max_base = static_cast<float*>(max_score.data);
@@ -527,49 +583,280 @@ void finalize(const ArrayView& accum, const ArrayView& weight_sum, const ArrayVi
     }
 }
 
-}  // namespace
-
 }  // namespace openfocus::weber
 
 namespace openfocus {
+
 namespace {
 
-namespace nb = nanobind;
+template <typename ProduceFn>
+OpenFocusARingSummary fuse_openfocus_a_ring_impl(
+    int itemsize,
+    size_t num_frames,
+    int64_t height,
+    int64_t width,
+    const double* minv,
+    const float* gains,
+    const void* wtab,
+    uint8_t* output,
+    int64_t out_h,
+    int64_t out_w,
+    int radius,
+    double blend_smoothing,
+    size_t num_slots,
+    int producer_workers,
+    int fuse_threads,
+    bool allow_simd,
+    int64_t cancel_at,
+    ProduceFn&& produce_fn,
+    const std::function<bool(size_t)>& on_frame = {}
+) {
+    if (minv == nullptr || gains == nullptr || wtab == nullptr || output == nullptr) {
+        throw std::invalid_argument("openfocus_a ring: missing matrix, gain, weight or output data");
+    }
+    if (itemsize != 1 && itemsize != 2) {
+        throw std::invalid_argument("openfocus_a ring: uint8 or uint16 RGB frames required");
+    }
+    if (num_frames == 0 || num_frames > 65536u) {
+        throw std::invalid_argument("openfocus_a ring: between 1 and 65536 frames required");
+    }
+    if (height <= 0 || width <= 0 || out_h <= 0 || out_w <= 0) {
+        throw std::invalid_argument("openfocus_a ring: invalid image geometry");
+    }
+    if (num_slots == 0) {
+        throw std::invalid_argument("openfocus_a ring: num_slots must be positive");
+    }
+    if (radius <= 0) {
+        throw std::invalid_argument("openfocus_a ring: radius must be positive");
+    }
+    const bool is_u8 = (itemsize == 1);
+    const int fuse_workers = fuse_threads > 0 ? fuse_threads : 1;
+    const size_t frame_bytes = static_cast<size_t>(height) * static_cast<size_t>(width)
+        * 3u * static_cast<size_t>(itemsize);
+    const size_t slot_bytes = static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
+        * 3u * static_cast<size_t>(itemsize);
 
-using ConstAnyCpuArray = nb::ndarray<nb::ro, nb::device::cpu>;
-using AnyCpuArray = nb::ndarray<nb::device::cpu>;
+    const size_t plane_elems = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
+    std::vector<float> max_score(plane_elems);
+    std::vector<float> weight_sum(plane_elems);
+    std::vector<float> accum(plane_elems * 3u);
 
-void of_a_weber_process_frame_py(ConstAnyCpuArray frame, AnyCpuArray max_score,
-                                 AnyCpuArray weight_sum, AnyCpuArray accum, int radius,
-                                 double blend_smoothing, bool first, int num_threads,
-                                 weber::WeberWorkspace* workspace) {
-    const auto fv = weber::make_view(frame), mv = weber::make_view(max_score),
-                wv = weber::make_view(weight_sum), av = weber::make_view(accum);
-    nb::gil_scoped_release release;
-    openfocus::weber::process_frame(fv, mv, wv, av, radius, blend_smoothing, first, num_threads,
-                                    workspace);
+    auto make_plane_view = [](void* data, int64_t rows, int64_t cols, int ndim, int itemsize,
+                              bool is_signed, bool is_float) {
+        ArrayView view{};
+        view.data = data;
+        view.shape[0] = rows;
+        view.shape[1] = cols;
+        view.shape[2] = ndim == 3 ? 3 : 1;
+        view.stride[0] = cols * (ndim == 3 ? 3 : 1);
+        view.stride[1] = ndim == 3 ? 3 : 1;
+        view.stride[2] = 1;
+        view.ndim = ndim;
+        view.itemsize = itemsize;
+        view.is_signed = is_signed;
+        view.is_float = is_float;
+        return view;
+    };
+
+    const ArrayView max_score_view = make_plane_view(max_score.data(), out_h, out_w, 2, 4, true, true);
+    const ArrayView weight_sum_view = make_plane_view(weight_sum.data(), out_h, out_w, 2, 4, true, true);
+    const ArrayView accum_view = make_plane_view(accum.data(), out_h, out_w, 3, 4, true, true);
+
+    openfocus::weber::WeberWorkspace ws;
+    FrameRingBuffer ring(num_slots, slot_bytes, num_frames);
+    std::atomic<size_t> consumed_atomic{0};
+    std::atomic<bool> user_cancelled{false};
+    bool order_ok = true;
+    bool checksum_ok = true;
+
+    const auto consume_fn = [&](size_t frame, const uint8_t* slot, size_t bytes) {
+        if (frame != consumed_atomic.load(std::memory_order_relaxed)) {
+            order_ok = false;
+        }
+        if (slot == nullptr || bytes != slot_bytes) {
+            checksum_ok = false;
+        }
+        ArrayView frame_view{};
+        frame_view.data = const_cast<uint8_t*>(slot);
+        frame_view.shape[0] = out_h;
+        frame_view.shape[1] = out_w;
+        frame_view.shape[2] = 3;
+        frame_view.stride[0] = out_w * 3;
+        frame_view.stride[1] = 3;
+        frame_view.stride[2] = 1;
+        frame_view.ndim = 3;
+        frame_view.itemsize = itemsize;
+        frame_view.is_signed = false;
+        frame_view.is_float = false;
+        openfocus::weber::process_frame(
+            frame_view, max_score_view, weight_sum_view, accum_view,
+            radius, blend_smoothing, frame == 0, fuse_workers, &ws);
+        consumed_atomic.store(frame + 1, std::memory_order_relaxed);
+        if (on_frame && on_frame(frame + 1)) {
+            user_cancelled.store(true, std::memory_order_relaxed);
+        }
+    };
+
+    const auto cancel_fn = [&](size_t) {
+        return user_cancelled.load(std::memory_order_relaxed)
+            || (cancel_at >= 0
+                && static_cast<size_t>(cancel_at) < num_frames
+                && consumed_atomic.load(std::memory_order_relaxed)
+                    >= static_cast<size_t>(cancel_at));
+    };
+
+    const bool completed = run_ordered_ring_pipeline_with_worker(
+        ring, num_frames, producer_workers, produce_fn, consume_fn, cancel_fn);
+
+    if (completed && !ring.is_cancelled()) {
+        ArrayView output_view{};
+        output_view.data = output;
+        output_view.shape[0] = out_h;
+        output_view.shape[1] = out_w;
+        output_view.shape[2] = 3;
+        output_view.stride[0] = out_w * 3;
+        output_view.stride[1] = 3;
+        output_view.stride[2] = 1;
+        output_view.ndim = 3;
+        output_view.itemsize = is_u8 ? 1 : 4;
+        output_view.is_signed = !is_u8;
+        output_view.is_float = !is_u8;
+        openfocus::weber::finalize(accum_view, weight_sum_view, output_view, fuse_workers);
+    }
+
+    return OpenFocusARingSummary{
+        consumed_atomic.load(std::memory_order_relaxed),
+        ring.total_allocated_bytes(),
+        order_ok,
+        checksum_ok,
+        ring.is_cancelled(),
+    };
 }
-
-void of_a_weber_finalize_py(ConstAnyCpuArray accum, ConstAnyCpuArray weight_sum, AnyCpuArray out,
-                            int num_threads) {
-    const auto av = weber::make_view(accum), wv = weber::make_view(weight_sum),
-              ov = weber::make_view(out);
-    nb::gil_scoped_release release;
-    openfocus::weber::finalize(av, wv, ov, num_threads);
-}
-
 }  // namespace
 
-void register_openfocus_a_weber(nb::module_& m) {
-    nb::class_<weber::WeberWorkspace>(m, "of_a_weber_workspace")
-            .def(nb::init<>())
-            .def("release", &weber::WeberWorkspace::release);
-    m.def("of_a_weber_process_frame", &of_a_weber_process_frame_py,
-          nb::arg("frame"), nb::arg("max_score"), nb::arg("weight_sum"), nb::arg("accum"),
-          nb::arg("radius"), nb::arg("blend_smoothing"), nb::arg("first"),
-          nb::arg("num_threads"), nb::arg("workspace").none() = nb::none());
-    m.def("of_a_weber_finalize", &of_a_weber_finalize_py,
-          nb::arg("accum"), nb::arg("weight_sum"), nb::arg("out"), nb::arg("num_threads"));
+OpenFocusARingSummary of_fuse_openfocus_a_ring_cpp(
+    const uint8_t* frames,
+    int itemsize,
+    size_t num_frames,
+    int64_t height,
+    int64_t width,
+    const double* minv,
+    const float* gains,
+    const void* wtab,
+    uint8_t* output,
+    int64_t out_h,
+    int64_t out_w,
+    int radius,
+    double blend_smoothing,
+    size_t num_slots,
+    int producer_workers,
+    int fuse_threads,
+    bool allow_simd,
+    int64_t cancel_at
+) {
+    if (frames == nullptr || minv == nullptr || gains == nullptr
+            || wtab == nullptr || output == nullptr) {
+        throw std::invalid_argument("openfocus_a ring: missing frame, matrix, gain, weight or output data");
+    }
+    const size_t frame_bytes = static_cast<size_t>(height) * static_cast<size_t>(width)
+        * 3u * static_cast<size_t>(itemsize);
+    const auto produce_fn = [&](size_t frame, uint8_t* slot, size_t bytes, int) {
+        (void)bytes;
+        ArrayView src{};
+        src.data = const_cast<uint8_t*>(frames + frame * frame_bytes);
+        src.shape[0] = height;
+        src.shape[1] = width;
+        src.shape[2] = 3;
+        src.stride[0] = width * 3;
+        src.stride[1] = 3;
+        src.stride[2] = 1;
+        src.ndim = 3;
+        src.itemsize = itemsize;
+        src.is_signed = false;
+        src.is_float = false;
+        ArrayView dst{};
+        dst.data = slot;
+        dst.shape[0] = out_h;
+        dst.shape[1] = out_w;
+        dst.shape[2] = 3;
+        dst.stride[0] = out_w * 3;
+        dst.stride[1] = 3;
+        dst.stride[2] = 1;
+        dst.ndim = 3;
+        dst.itemsize = itemsize;
+        dst.is_signed = false;
+        dst.is_float = false;
+        of_lanczos4_warp_rows_cpp(
+            src, dst, minv + frame * 9u, wtab, 0, out_h, allow_simd,
+            nullptr, 0, gains + frame * 3u);
+    };
+    return fuse_openfocus_a_ring_impl(
+        itemsize, num_frames, height, width, minv, gains, wtab, output,
+        out_h, out_w, radius, blend_smoothing, num_slots, producer_workers,
+        fuse_threads, allow_simd, cancel_at, produce_fn);
 }
+
+OpenFocusARingSummary of_fuse_openfocus_a_tiff_ring_cpp(
+    const TiffFrameSpec* specs,
+    int itemsize,
+    size_t num_frames,
+    int64_t height,
+    int64_t width,
+    const double* minv,
+    const float* gains,
+    const void* wtab,
+    uint8_t* output,
+    int64_t out_h,
+    int64_t out_w,
+    int radius,
+    double blend_smoothing,
+    size_t num_slots,
+    int producer_workers,
+    int fuse_threads,
+    bool allow_simd,
+    int64_t cancel_at,
+    int warp_threads,
+    const std::function<bool(size_t)>& on_frame
+) {
+    if (specs == nullptr || minv == nullptr || gains == nullptr
+            || wtab == nullptr || output == nullptr) {
+        throw std::invalid_argument("openfocus_a tiff ring: missing frame spec, matrix, gain, weight or output data");
+    }
+    if (itemsize != 1 && itemsize != 2) {
+        throw std::invalid_argument("openfocus_a tiff ring: uint8 or uint16 RGB frames required");
+    }
+    if (num_frames == 0 || num_frames > 65536u) {
+        throw std::invalid_argument("openfocus_a tiff ring: between 1 and 65536 frames required");
+    }
+    if (height <= 0 || width <= 0 || out_h <= 0 || out_w <= 0) {
+        throw std::invalid_argument("openfocus_a tiff ring: invalid image geometry");
+    }
+    if (num_slots == 0) {
+        throw std::invalid_argument("openfocus_a tiff ring: num_slots must be positive");
+    }
+    if (radius <= 0) {
+        throw std::invalid_argument("openfocus_a tiff ring: radius must be positive");
+    }
+    const size_t frame_bytes = static_cast<size_t>(height) * static_cast<size_t>(width)
+        * 3u * static_cast<size_t>(itemsize);
+    const int requested = producer_workers <= 0 ? 1 : producer_workers;
+    const size_t worker_count = std::min<size_t>(
+        static_cast<size_t>(requested), num_frames);
+    WorkerScratchBuffers scratch(worker_count, frame_bytes);
+    const auto produce_fn = [&](size_t frame, uint8_t* slot, size_t bytes, int worker) {
+        (void)bytes;
+        produce_tiff_frame_into_slot(
+            specs, frame, slot, scratch.data(static_cast<size_t>(worker)),
+            itemsize, height, width, out_h, out_w,
+            minv + frame * 9u, gains + frame * 3u, wtab, allow_simd, warp_threads);
+    };
+    OpenFocusARingSummary summary = fuse_openfocus_a_ring_impl(
+        itemsize, num_frames, height, width, minv, gains, wtab, output,
+        out_h, out_w, radius, blend_smoothing, num_slots, producer_workers,
+        fuse_threads, allow_simd, cancel_at, produce_fn, on_frame);
+    summary.allocated_bytes += scratch.total_allocated_bytes();
+    return summary;
+}
+
 
 }  // namespace openfocus

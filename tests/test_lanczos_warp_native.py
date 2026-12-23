@@ -100,6 +100,55 @@ def test_source_row_bands_and_column_spans_around_the_kernel_limits(slope, scale
         np.testing.assert_array_equal(lw.native_warp(src, M, dsize, flags), _reference(src, M, dsize, flags))
 
 
+FUSED_GAINS = (
+    0.35,
+    0.83,
+    1.27,
+    2.5,
+    (0.83, 1.0, 1.27),
+    (1.8, 0.65, 2.3),
+    (0.4, 0.7, 1.9),
+)
+FUSED_MATRICES = {
+    'affine': np.array(((0.97, -0.08, 3.4), (0.06, 1.02, -2.1), (0.0, 0.0, 1.0))),
+    'perspective-near': MATRICES['near'],
+    'perspective-strong': MATRICES['rotation'],
+}
+
+
+@native
+@pytest.mark.skipif(not _avx2(), reason='the native path is enabled only with AVX2')
+@pytest.mark.parametrize('dtype', [np.uint8, np.uint16])
+@pytest.mark.parametrize('name', sorted(FUSED_MATRICES))
+@pytest.mark.parametrize('flags', WARP_FLAGS)
+@pytest.mark.parametrize('gain', FUSED_GAINS, ids=lambda value: repr(value))
+def test_fused_simd_exposure_gain_matches_scalar_bit_exact(dtype, name, flags, gain):
+    mod = lw._native()
+    rng = np.random.default_rng(zlib.crc32(repr((dtype.__name__, name, flags, gain)).encode()))
+    src = rng.integers(0, np.iinfo(dtype).max + 1, (97, 83, 3), dtype=dtype)
+    minv = lw._inverse(FUSED_MATRICES[name], flags)
+    assert minv is not None
+    out_h, out_w = 101, 96
+    frames = np.ascontiguousarray(src[None, ...]).copy()
+    matrices = minv.reshape(1, 3, 3)
+    gains = np.asarray(gain if isinstance(gain, tuple) else (gain,) * 3, dtype=np.float32).reshape(1, 3)
+    outputs = {}
+    for allow_simd in (True, False):
+        out = np.empty((1, out_h, out_w, 3), dtype)
+        summary = mod.of_ring_warp_gain_stack_cpp(
+            frames=frames, matrices=matrices, gains=gains,
+            wtab=lw.weight_table(dtype), output=out,
+            out_h=out_h, out_w=out_w, num_slots=2, num_workers=1,
+            allow_simd=allow_simd, cancel_at=-1,
+        )
+        assert summary['consumed'] == 1 and not summary['cancelled']
+        assert summary['order_ok'] and summary['checksum_ok']
+        outputs[allow_simd] = out[0]
+    diff = np.abs(outputs[True].astype(np.int64) - outputs[False].astype(np.int64)).max()
+    assert diff == 0
+    np.testing.assert_array_equal(outputs[True], outputs[False])
+
+
 @native
 @pytest.mark.skipif(not _avx2(), reason='the native path is enabled only with AVX2')
 def test_gate_passes_and_the_native_path_runs(monkeypatch):
@@ -321,3 +370,49 @@ def test_binding_rejects_misaligned_arrays(which):
 def test_declines_rows_shorter_than_one_row():
     src = np.zeros((120, 1, 3), np.uint16).transpose(1, 0, 2)  # shape (1, 120, 3), strides (6, 6, 2)
     assert lw.warp(src, MATRICES['near'], (120, 1), cv2.INTER_LANCZOS4) is None
+
+
+NORMALIZED_GAINS = (
+    pytest.param((0.35, 0.35, 0.35), id='darken'),
+    pytest.param((2.5, 2.5, 2.5), id='brighten'),
+    pytest.param((12.0, 1.0, 12.0), id='saturate'),
+    pytest.param((0.4, 0.7, 1.9), id='mixed-rgb'),
+)
+
+
+@native
+@pytest.mark.skipif(not _avx2(), reason='the native path is enabled only with AVX2')
+@pytest.mark.parametrize('gain', NORMALIZED_GAINS)
+def test_normalized_u16_exposure_gain_simd_matches_scalar_bit_exact(tmp_path, gain):
+    import tifffile
+    from core import _native
+
+    mod = _native.load_native()
+    rng = np.random.default_rng(zlib.crc32(repr(gain).encode()))
+    src = rng.integers(0, 65536, (97, 83, 3), dtype=np.uint16)
+    path = tmp_path / 'normalized_gain.tif'
+    tifffile.imwrite(str(path), src, photometric='rgb', compression=None, metadata=None)
+    with tifffile.TiffFile(str(path)) as tif:
+        page = tif.pages[0]
+        offset = int(page.dataoffsets[0])
+        count = int(page.databytecounts[0])
+        big = tif.byteorder == '>'
+    minv = lw._inverse(FUSED_MATRICES['affine'], cv2.INTER_LANCZOS4)
+    assert minv is not None
+    out_h, out_w = 101, 96
+    gains = np.asarray(gain, dtype=np.float32).reshape(1, 3)
+    outputs = {}
+    for allow_simd in (True, False):
+        output = np.empty((out_h, out_w, 3), dtype=np.float32)
+        summary = mod.of_fuse_openfocus_c_tiff_ring(
+            [str(path)], [offset], [count], [big], [False],
+            97, 83, 2, minv.reshape(1, 3, 3), gains,
+            lw.weight_table(np.uint16), output, out_h, out_w, 2.4,
+            num_slots=2, producer_workers=1, fuse_threads=1,
+            allow_simd=allow_simd, cancel_at=-1,
+            gain_normalize_flags=[True], warp_threads=1,
+        )
+        assert summary['consumed'] == 1 and not summary['cancelled']
+        assert summary['order_ok'] and summary['checksum_ok']
+        outputs[allow_simd] = output
+    np.testing.assert_array_equal(outputs[True], outputs[False])

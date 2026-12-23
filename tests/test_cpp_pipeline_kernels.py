@@ -531,9 +531,7 @@ def test_native_fusion_under_compiler_startup_budget():
         )
 
         from core.multi_focus_fusion import MultiFocusFusion
-        from fusion_methods._depth_warmup import depth_cache_revision
         from fusion_methods._openfocus_axes import half_gray_axes
-        assert depth_cache_revision() is None
         rng = np.random.default_rng(99)
         frames = [rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8) for _ in range(3)]
         assert half_gray_axes(65, 67)[1].indices.shape == (33, 8)
@@ -552,7 +550,6 @@ def test_import_openfocus_kernels_defers_numba_and_depth_kernel():
     result = _run_py_subprocess('''
         import sys
         from fusion_methods import _openfocus_kernels
-        assert _openfocus_kernels._nb_table_rows.signatures == ()
         assert 'numba' not in sys.modules
         assert 'fusion_methods._depth_kernel' not in sys.modules
     ''')

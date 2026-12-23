@@ -11,39 +11,38 @@ bundle on macOS -- the walk is recursive, so the exact location of a package
 inside the bundle does not matter.
 
 Every rule below was verified empirically against the OpenFocus runtime
-surface (``scipy.ndimage``, ``scipy.sparse.linalg`` lsmr/lsqr,
-``scipy.spatial.cKDTree``, ``scipy.optimize.least_squares``, ``dtcwt``,
-OpenCV, imageio, onnxruntime and the PyQt6 widget code paths) before being
-added, so pruning never breaks ``tools/verify_frozen_resources.py`` or
-``tools/frozen_cli_smoke.py``:
+surface (native C++17 kernels, NumPy, OpenCV, imageio, onnxruntime,
+pyopencl, tifffile, rawpy, pillow-heif, and the PyQt6 widget code paths)
+before being added, so pruning never breaks
+``tools/verify_frozen_resources.py`` or ``tools/frozen_cli_smoke.py``:
 
 * OpenFocus is a pure QWidget/QPainter application. No QML, Quick, Sql,
-  OpenGL, Pdf, PrintSupport, Multimedia, Sensors or Positioning module is
-  ever imported, so their Qt libraries, PyQt6 bindings and plugin categories
-  are dead weight. ``PyQt6.QtTest`` IS used by ``ui/control_surface.py`` and
-  ``PyQt6.QtDBus`` by the Linux xdg-desktop-portal folder picker
-  (``utils/file_dialogs.py``), so QtTest is always kept and QtDBus is only
-  removed on Windows.
-* Qt translation catalogs are kept only for the languages OpenFocus ships
-  (its 12 locales plus the regional Qt variants ``zh_CN``/``zh_TW``/
-  ``pt_BR`` and any other ``pt``/``zh`` variant).
-* ``scipy.optimize._highspy`` is deliberately NOT pruned: scipy's
-  ``optimize/__init__.py`` imports it unconditionally for ``linprog``, and
-  OpenFocus calls ``scipy.optimize.least_squares`` in
-  ``core/mosaic_projection.py``.
-* ``pdb``, ``pydoc`` and ``unittest`` are never excluded from the builds
-  either, although they look like dev-only stdlib:
-  ``dtcwt.numpy.transform3d`` imports ``pdb`` at module level,
-  ``scipy._lib._docscrape`` imports ``pydoc``, and ``scipy.ndimage``'s
-  array-API compatibility path pulls in ``numpy.testing`` -> ``unittest``.
+  OpenGL, Pdf, PrintSupport, Multimedia, Sensors, Positioning, Bluetooth,
+  WebSockets, Xml, Help, RemoteObjects, StateMachine, Nfc or SerialPort
+  module is ever imported, so their Qt libraries, PyQt6 bindings and plugin
+  categories are dead weight. ``PyQt6.QtTest`` IS used by
+  ``ui/control_surface.py`` and ``PyQt6.QtDBus`` by the Linux
+  xdg-desktop-portal folder picker (``utils/file_dialogs.py``), so QtTest
+  is always kept, QtDBus is kept on Linux (xdg-desktop-portal) and macOS
+  (linked at load time by ``QtGui.framework`` via ``@rpath/QtDBus``), and
+  pruned on Windows.
+* Qt translation catalogs are kept only for the core/widget catalog prefixes
+  ``qt_*.qm`` and ``qtbase_*.qm`` in the languages OpenFocus ships (its 12
+  locales plus the regional Qt variants ``zh_CN``/``zh_TW``/``pt_BR`` and any
+  other ``pt``/``zh`` variant); catalogs for unused Qt modules
+  (``qt_help_*``, ``qtwebsockets_*``, ``qtdeclarative_*``, ``qtmultimedia_*``,
+  and similar) are always pruned.
+* ``scipy``, ``dtcwt``, ``six``, ``numba``, and ``llvmlite`` are excluded
+  from every PyInstaller build: the runtime surface is pure C++17/NumPy.
+  Any stray package tree or ``.dist-info`` metadata directory that an
+  analysis hook drags back in is pruned as ``scipy-subpackages`` or
+  ``numba-runtime``. With ``scipy`` and ``dtcwt`` removed, ``pdb``,
+  ``pydoc``, ``unittest``, ``numpy.f2py``, ``numpy.testing``, ``yaml``,
+  and ``pyreadline3`` are also excluded at build time.
 * pyopencl's ``.cl`` kernels ``#include`` their ``.h`` headers when the
   OpenCL driver compiles them, stray-source pruning never enters a pyopencl
   directory, and ``packaging/runtime_resources.json`` includes plus
   LICENSE/NOTICE/COPYING files always survive.
-* ``numba`` and ``llvmlite`` are excluded from every PyInstaller build:
-  the runtime surface is pure C++/NumPy. Any stray ``numba``/``llvmlite``
-  package tree or ``numba-*.dist-info``/``llvmlite-*.dist-info`` metadata
-  directory the analysis drags back in is pruned as ``numba-runtime``.
 """
 from __future__ import annotations
 
@@ -79,6 +78,7 @@ WINDOWS_ONLY_REMOVALS = frozenset({
     "qtdbus.pyd",            # PyQt6.QtDBus binding, same reason
     "qicns.dll",             # Apple icon image format plugin
     "qtuiotouchplugin.dll",  # the qwindows platform plugin handles pointer input
+    "onnxruntime.dll",       # unused standalone DLL; pybind11_state embeds/loads DirectML directly
 })
 
 # Lowercased locale codes of the languages OpenFocus ships. A translation
@@ -88,6 +88,11 @@ SUPPORTED_QM_LOCALES = frozenset({
     "en", "zh", "zh_cn", "zh_tw", "de", "fr", "es", "ja", "ko",
     "ru", "pt", "pt_br", "it", "nl", "pl",
 })
+
+# Lowercased catalog prefixes whose Qt translations OpenFocus loads. The app
+# is pure QWidget/QPainter, so only the qt/qtbase core and widget catalogs are
+# used; catalogs such as qt_help_* or qtwebsockets_* are dead weight.
+SUPPORTED_QM_PREFIXES = frozenset({"qt", "qtbase"})
 
 # Lowercased basename prefixes of Qt libraries and PyQt6 bindings for modules
 # OpenFocus never imports. A leading "lib" and any version/extension suffix
@@ -102,6 +107,11 @@ QT_UNUSED_MODULE_PREFIXES = (
     "qt6quick3d", "qtquick3d", "qt6virtualkeyboard", "qtvirtualkeyboard",
     "qt6spatialaudio", "qtspatialaudio", "qt6texttospeech", "qttexttospeech",
     "qt6labs", "qtlabs",
+    "qt6bluetooth", "qtbluetooth", "qt6websockets", "qtwebsockets",
+    "qt6xml", "qtxml", "qt6help", "qthelp",
+    "qt6remoteobjects", "qtremoteobjects", "qt6statemachine", "qtstatemachine",
+    "qt6nfc", "qtnfc", "qt6serialport", "qtserialport",
+    "qt6dbus", "qtdbus",
 )
 
 # Lowercased basename prefixes of the FFmpeg shared libraries that ride along
@@ -113,7 +123,15 @@ QT_UNUSED_FFMPEG_PREFIXES = ("avcodec", "avformat", "avutil", "swresample", "sws
 QT_UNUSED_PLUGIN_CATEGORIES = frozenset({
     "multimedia", "position", "sensors", "sqldrivers",
     "qmllint", "qmlls", "qmltooling",
+    "sceneparsers", "assetimporters", "renderers", "texttospeech",
+    "geometryloaders", "webview", "scxmldatamodel", "help",
+    "canbus", "designer",
 })
+
+# Unused Qt imageformat plugin stems removed everywhere (plus qicns off macOS).
+# GIF/PDF export does not go through Qt imageformats, and OpenFocus never loads
+# TGA/WBMP or foreign icon formats through QImage.
+QT_UNUSED_IMAGEFORMAT_PREFIXES = ("qpdf", "qtga", "qwbmp", "qgif")
 
 # Lowercased basename prefixes that are never pruned: the platform plugins
 # CI smoke tests need (offscreen/xcb/wayland/cocoa/windows), the image
@@ -149,10 +167,14 @@ NUMBA_RUNTIME_DIST_INFO_PREFIXES = ("numba-", "llvmlite-")
 IMAGECODECS_PRUNE_STEMS = frozenset({
     "_avif", "_jpegxl", "_openzl", "_sz3", "_blosc", "_blosc2", "_exr",
     "_ultrahdr", "_pcodec", "_brotli", "_zfp", "_snappy", "_meshopt",
-    "_jetraw", "_lzfse", "_brunsli", "_qoi", "_sperr", "_bcnd", "_apng",
+    "_jetraw", "_lzfse", "_brunsli", "_qoi", "_sperr", "_bcn", "_apng",
     "_gif", "_heif", "_jxr", "_jpegxr", "_lerc", "_lz4", "_lz4h5", "_lzo",
     "_rcomp", "_rgbe", "_zopfli", "_aec", "_dicoms", "_mozjpeg", "_nvjpeg",
     "_nvjpeg2k", "_pixarlog", "_quantize", "_czi",
+    "_tiff", "_htj2k", "_jpegli", "_isal", "_jpegls", "_wavpack", "_lzham",
+    "_zlibng", "_cfitsio", "_bz2", "_szip", "_wic", "_ljpeg", "_pglz",
+    "_bmp", "_tga", "_jpegxs", "_pcx", "_jpegsof3", "_bitshuffle", "_lzf",
+    "_h5checksum",
 })
 
 # Optional Pillow codec extensions guarded by try/except ImportError upstream
@@ -160,7 +182,7 @@ IMAGECODECS_PRUNE_STEMS = frozenset({
 PIL_PRUNE_STEMS = frozenset({"_avif"})
 
 # Source/debug leftovers no runtime code path can load.
-STRAY_DEV_SUFFIXES = (".pdb", ".a", ".lib", ".h", ".hpp", ".pxd", ".pyx", ".c", ".cpp")
+STRAY_DEV_SUFFIXES = (".pdb", ".a", ".lib", ".h", ".hpp", ".pxd", ".pyx", ".c", ".cpp", ".pyi")
 
 # Path components whose trees hold runtime resources, never stray sources.
 PROTECTED_PATH_COMPONENTS = frozenset({"pyopencl"})
@@ -227,9 +249,8 @@ def _library_stem(name: str) -> str:
 
 def _stem_protected(stem: str, platform: str) -> bool:
     prefixes = PROTECTED_NAME_PREFIXES
-    if platform != "windows":
-        # QtDBus powers the Linux xdg-desktop-portal folder picker; on macOS
-        # the binding is dropped at build time and the library stays untouched.
+    if platform in ("linux", "macos"):
+        # Linux needs QtDBus for xdg-desktop-portal; macOS QtGui.framework links @rpath/QtDBus.
         prefixes += ("qt6dbus", "qtdbus")
     return stem.startswith(prefixes)
 
@@ -253,13 +274,24 @@ def _is_numba_runtime_dir(name: str) -> bool:
 
 
 def _qm_locale_supported(name: str) -> bool:
-    """True when a ``*.qm`` catalog belongs to a language OpenFocus ships."""
+    """True when a ``*.qm`` catalog is a shipped qt/qtbase translation."""
     segments = name[:-3].split("_")
     if len(segments) < 2:
         # No locale token at all: cannot classify, keep conservatively.
         return True
-    candidates = {segments[-1].lower(), f"{segments[-2]}_{segments[-1]}".lower()}
-    return bool(candidates & SUPPORTED_QM_LOCALES)
+    for locale_len in (2, 1):
+        if len(segments) <= locale_len:
+            continue
+        prefix = "_".join(segments[:-locale_len]).lower()
+        if prefix not in SUPPORTED_QM_PREFIXES:
+            continue
+        locale_segments = segments[-locale_len:]
+        locale = "_".join(locale_segments).lower()
+        if locale in SUPPORTED_QM_LOCALES:
+            return True
+        if locale_len == 2 and locale_segments[0].lower() in SUPPORTED_QM_LOCALES:
+            return True
+    return False
 
 
 def _is_stray_dev_file(name: str, relative: Path, patterns) -> bool:
@@ -321,8 +353,12 @@ def collect_removals(root: Path, platform: str):
                         and name.split(".", 1)[0].lower() in IMAGECODECS_PRUNE_STEMS) or (current.name == "PIL"
                         and name.split(".", 1)[0].lower() in PIL_PRUNE_STEMS):
                     category = "imagecodecs-unused"
-                elif stem.startswith(QT_UNUSED_MODULE_PREFIXES) and not _stem_protected(stem, platform) or (stem.startswith(QT_UNUSED_FFMPEG_PREFIXES)
-                        and any(p in ("PyQt6", "Qt6") for p in relative.parts[:-1])):
+                elif (stem.startswith(QT_UNUSED_MODULE_PREFIXES) and not _stem_protected(stem, platform)
+                        or (stem.startswith(QT_UNUSED_FFMPEG_PREFIXES)
+                            and any(p in ("PyQt6", "Qt6") for p in relative.parts[:-1]))
+                        or (current.name == "imageformats"
+                            and (stem.startswith(QT_UNUSED_IMAGEFORMAT_PREFIXES)
+                                 or (platform != "macos" and stem.startswith("qicns"))))):
                     category = "qt-unused-modules"
                 elif _is_stray_dev_file(name, relative, patterns):
                     category = "stray-dev-files"

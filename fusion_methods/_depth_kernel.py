@@ -1,23 +1,7 @@
 """CPU Q12 recurrence reference fallback (native C++17 runs in production)."""
 import numpy as np
 
-NUMBA_AVAILABLE = False
 
-
-def njit(*args, **kwargs):
-    """Identity decorator retaining plain reference kernels without Numba."""
-    def decorate(function):
-        if not hasattr(function, "signatures"):
-            function.signatures = ()
-        if not hasattr(function, "compile"):
-            function.compile = lambda *_a, **_kw: function
-        return function
-    if len(args) == 1 and not kwargs and callable(args[0]):
-        return decorate(args[0])
-    return decorate
-
-
-@njit(nogil=True)
 def axis_block(src, guide, first, output, acc, q, t, tm, tl, start, stop, left, right, backward):
     """Advance one column strip, wrapping state in uint32 across row slices."""
     height, cols = src.shape[0], right - left
@@ -71,7 +55,6 @@ def axis_block(src, guide, first, output, acc, q, t, tm, tl, start, stop, left, 
                 o_row[col] = np.uint16((((st + u3) >> u4) + u1 + np.uint32(f_row[col])) >> u1)
 
 
-@njit(nogil=True)
 def _pack_rows_T(orig, dst, left, right):
     rows, width = right - left, orig.shape[1]
     for x0 in range(0, width, 16):
@@ -82,7 +65,6 @@ def _pack_rows_T(orig, dst, left, right):
                 dst[x, col] = orig[y, x]
 
 
-@njit(nogil=True)
 def _unpack_rows_T(src_buf, orig_out, left, right):
     rows, width = right - left, orig_out.shape[1]
     for y0 in range(0, rows, 16):
@@ -98,9 +80,3 @@ def _unpack_rows_T(src_buf, orig_out, left, right):
 _DEFAULT_AXIS_BLOCK = axis_block
 _DEFAULT_PACK_ROWS = _pack_rows_T
 _DEFAULT_UNPACK_ROWS = _unpack_rows_T
-
-
-def prepare_depth_kernel(guided=True, should_cancel=None):
-    """No-op hook retained for callers; depth kernels are precompiled in C++17."""
-    from fusion_methods.openfocus_ab import _check_cancel
-    _check_cancel(should_cancel)
