@@ -98,6 +98,7 @@ class SourcePreviewMixin:
 
     def _start_source_previews(self, selected_index=None):
         from core.source_frames import preview_ready
+        from core.source_previews import needs_preview_recovery
         from ui.source_preview_workers import SourcePreviewWorker
         revision = getattr(self, "source_revision", 0)
         workers = self.__dict__.setdefault("_source_preview_workers", {})
@@ -128,7 +129,7 @@ class SourcePreviewMixin:
             has_score = getattr(self, "_has_bounded_source_score", None)
             indices = [
                 i for i in self.included_indices()
-                if not preview_ready(raw_images[i])
+                if not preview_ready(raw_images[i]) or needs_preview_recovery(raw_images[i])
                 or ((item := file_list.item(i)) is not None and item.icon().isNull())
                 or (is_heavy(raw_images[i]) and not (has_score is not None and has_score(raw_images[i])))
             ]

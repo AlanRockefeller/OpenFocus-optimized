@@ -37,6 +37,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Auto background no longer stops with "partition array is read-only" under
   NumPy 1.x when only a small background area is left for brightness matching
   and the aligned frames are read-only memory maps.
+- Source list and Retouch strip thumbnails now show 16-bit PNG frames larger
+  than about one megapixel and 8-bit PNGs of camera size, whose small preview
+  needs more than the 32 MiB preview decode budget. Such a frame used to show
+  a crossed box. It now gets one full decode in the background when the
+  comfortable share of free RAM allows it, and keeps the crossed box
+  otherwise. Processing still makes its own reduced image of such frames, so
+  renders do not change. On a 15-frame 20-megapixel 16-bit PNG stack each
+  thumbnail took 0.56 s, one at a time, with 244 MiB more peak memory.
 
 ## [2.2.2] - 2026-12-22
 

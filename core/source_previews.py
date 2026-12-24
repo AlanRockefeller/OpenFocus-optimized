@@ -8,6 +8,9 @@ import numpy as np
 
 from core.source_frames import _JPEG_PREVIEW_WORKING_BYTES, _PREVIEW_WORKING_BYTES, ensure_preview
 from utils.image_utils import to_display_uint8
+from utils.logging_setup import get_logger
+
+logger = get_logger(__name__)
 
 _PREVIEW_CONDITION = threading.Condition()
 _PREVIEW_ACTIVE = False
@@ -31,13 +34,17 @@ def _preview_parallelism(working_bytes=_PREVIEW_WORKING_BYTES):
 def _bulk_working_bytes(frames):
     """Admission bytes for one bulk batch: multi-scan JPEGs keep full DCT coefficient
     headroom, while an all-single-scan-JPEG batch decodes at reduced DCT scale cheaply."""
+    from core.source_frames import frame_resolution_bytes
+    recovering = [frame_resolution_bytes(frame, metadata_only=True) for frame in frames if needs_preview_recovery(frame)]
     if any(getattr(frame, '_jpeg_components', 0) and not getattr(frame, '_jpeg_single_scan', False)
            for frame in frames):
-        return _JPEG_PREVIEW_WORKING_BYTES
-    if frames and all(getattr(frame, '_jpeg_single_scan', False)
-                      and getattr(frame, '_jpeg_components', 0) in (1, 3) for frame in frames):
-        return _SINGLE_SCAN_JPEG_WORKING_BYTES
-    return _PREVIEW_WORKING_BYTES
+        working = _JPEG_PREVIEW_WORKING_BYTES
+    elif frames and all(getattr(frame, '_jpeg_single_scan', False)
+                        and getattr(frame, '_jpeg_components', 0) in (1, 3) for frame in frames):
+        working = _SINGLE_SCAN_JPEG_WORKING_BYTES
+    else:
+        working = _PREVIEW_WORKING_BYTES
+    return max([working, *recovering])
 
 
 @contextmanager
@@ -91,7 +98,89 @@ def _develop_thumb(image, frame):
 
 
 def _make_thumbnail(frame, cancelled):
-    return _develop_thumb(ensure_preview(frame, should_cancel=cancelled), frame)
+    preview = ensure_preview(frame, should_cancel=cancelled)
+    if (recovered := recover_preview(frame, cancelled)) is not None:
+        preview = recovered
+    return _develop_thumb(preview, frame)
+
+
+def needs_preview_recovery(frame):
+    """A non-RAW source whose bounded preview was refused and has not tried one full decode yet."""
+    from core.image_loader import is_raw_source
+    from core.source_frames import SourceFrame
+    return (isinstance(frame, SourceFrame) and frame.preview is not None and not frame.preview_is_available
+            and frame.linear_metadata is None and not frame.raw_sensor_shape
+            and not getattr(frame, '_raw_develop_dirty', False)
+            and not frame._preview_recovery_tried and not is_raw_source(frame.path))
+
+
+_RECOVERY_CONDITION = threading.Condition()
+_recovery_bytes = 0
+
+
+@contextmanager
+def _recovery_admission(required, cancelled):
+    """Admit one optional full decode alone within the comfortable RAM share,
+    and beside other recoveries only within the bulk preview cap."""
+    global _recovery_bytes
+    from core.resource_policy import probe_memory, ram_budget, reserve_decode_bytes
+    if required > ram_budget(probe_memory()):
+        yield False
+        return
+    with _RECOVERY_CONDITION:
+        while _recovery_bytes and _recovery_bytes + required > _MAX_PREVIEW_WORKING_BYTES:
+            if cancelled():
+                raise InterruptedError('Source preview cancelled')
+            _RECOVERY_CONDITION.wait(.05)
+        _recovery_bytes += required
+    try:
+        if required > ram_budget(probe_memory()):
+            yield False
+        else:
+            with reserve_decode_bytes(required):
+                yield True
+    finally:
+        with _RECOVERY_CONDITION:
+            _recovery_bytes -= required
+            _RECOVERY_CONDITION.notify_all()
+
+
+def recover_preview(frame, cancelled):
+    """Replace a refused bounded preview with a display preview from one full decode.
+
+    The image is the same reduction processing computes for these frames, but processing keeps
+    computing its own (`processing_preview` skips recovered previews), so transformed or cropped
+    copies of the preview never reach an algorithm. The decode runs only when the comfortable RAM
+    share allows it and stays out of the source caches; each frame tries once. Frames that need
+    no recovery return None at once.
+    """
+    if not needs_preview_recovery(frame):
+        return None
+    from core.registration import RegistrationCancelled
+    from core.source_frames import (_check_preview_cancel, _small, frame_resolution_bytes, resolve_frame,
+                                    store_preview, without_source_cache_growth, without_storing_resolved_frames)
+    cancelled = cancelled or (lambda: False)
+    tried = True
+    try:
+        with _recovery_admission(frame_resolution_bytes(frame), cancelled) as admitted:
+            if not admitted:
+                return None
+            with without_source_cache_growth(), without_storing_resolved_frames():
+                image = _small(resolve_frame(frame, should_cancel=cancelled))
+        _check_preview_cancel(cancelled)
+        stored = store_preview(image)
+    except (InterruptedError, RegistrationCancelled) as exc:
+        tried = False
+        raise InterruptedError('Source preview cancelled') from exc
+    except (OSError, ValueError, MemoryError, cv2.error) as exc:
+        logger.info('Source preview recovery skipped path=%s reason=%s', frame.path, exc)
+        return None
+    finally:
+        if tried:
+            object.__setattr__(frame, '_preview_recovery_tried', True)
+    for attr, value in (('preview', stored), ('preview_is_available', True), ('_preview_recovered', True)):
+        object.__setattr__(frame, attr, value)
+    return image
 
 
 def _make_thumbnail_with_preview(frame, cancelled):

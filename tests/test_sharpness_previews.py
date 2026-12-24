@@ -121,6 +121,38 @@ def test_curve_tracks_completed_previews_and_ignores_replaced_stack(qapp, previe
         panel.widget.close()
 
 
+def test_refused_preview_with_a_drawn_icon_is_queued_for_recovery(qapp, preview_workers):
+    from main import OpenFocus
+    from core.source_frames import _unavailable_preview
+
+    window, manager, panel = _window()
+    window.sharpness_curve = SharpnessCurveWidget()
+    window.current_display_index = -1
+    window.update_source_view = lambda index: None
+    try:
+        frames = [SourceFrame(f'{i}.png', 0, (16, 16, 3), np.dtype('uint8'),
+                              store_preview(np.full((12, 12, 3), 40 * i, np.uint8)), ()) for i in range(3)]
+        refused = SourceFrame('refused.png', 0, (2000, 2000, 3), np.dtype('uint16'),
+                              store_preview(_unavailable_preview(2000, 2000)), (), preview_is_available=False)
+        declined = SourceFrame('declined.png', 0, (2000, 2000, 3), np.dtype('uint16'),
+                               store_preview(_unavailable_preview(2000, 2000)), (), preview_is_available=False,
+                               _preview_recovery_tried=True)
+        window.source_revision = 1
+        window.raw_images = [refused, *frames, declined]
+        window.stack_images = [None] * 5
+        icon = QPixmap(8, 8)
+        icon.fill()
+        manager.update_file_list([f.path for f in window.raw_images], [icon] * 5)
+        workers = preview_workers
+
+        OpenFocus._start_source_previews(window)
+
+        assert workers and workers[-1].indices == (0,)
+    finally:
+        window.sharpness_curve.close()
+        panel.widget.close()
+
+
 @pytest.mark.parametrize("selected,completed_before_change", [
     (None, False), (0, False), (None, True),
 ])
