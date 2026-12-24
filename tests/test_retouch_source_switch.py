@@ -513,13 +513,15 @@ def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, 
     # Taller than 2048 px, so selection loads only a display proxy.
     context, pixels = _lazy_png_stack(tmp_path, 3, (2100, 8, 3))
     monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 30))
-    started, interrupted = [], []
+    started, interrupted, unsettled = [], [], []
     worker_class = retouch_workers._SourceDecodeAheadWorker
     original_start, original_interrupt = worker_class.start, worker_class.requestInterruption
     original_full_resolution = sources.SourceFrame.full_resolution
 
     def start(worker):
         started.append([i for i, _ in worker.jobs])
+        # Every plan starts from a selection that has stayed on screen.
+        unsettled.append(dlg._decode_ahead.timer.isActive() or not dlg._source_ready)
         original_start(worker)
 
     def request_interruption(worker):
@@ -583,6 +585,20 @@ def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, 
         assert settle(idle)
         assert interrupted and started[-1][0] == 2
         np.testing.assert_array_equal(cached(2), pixels[2])
+
+        # A selection made as a job ends waits to settle before its plan starts.
+        assert settle(idle)
+        sources.SOURCE_CACHE.clear()
+        started.clear()
+        interrupted.clear()
+        dlg._select_frame(0)
+        assert settle(lambda: dlg._decode_ahead.worker is not None)
+        dlg._select_frame(2)
+        assert settle(lambda: interrupted)
+        dlg._select_frame(1)
+        assert settle(idle)
+        assert started[0] == [0, 1] and not any(unsettled)
+        assert all(cached(index) is not None for index in range(3))
 
         # Closing Retouch mid-decode gives back everything it decoded ahead.
         source_one = sources._original_source(context.frames[1].image)

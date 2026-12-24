@@ -1172,7 +1172,9 @@ class _DecodeAhead:
             return
         self.worker = None
         again, self._again = self._again, False
-        if again and not closing:
+        # A selection not yet shown, or not yet settled, starts its own plan
+        # once it is.
+        if again and not closing and dialog._source_ready and not self.timer.isActive():
             self._start(dialog, dialog.doc.frame_index)
 
     def _release(self) -> None:
