@@ -5,6 +5,7 @@ Extracted from dialogs/retouch.py; every symbol is re-exported there for compati
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import threading
 import weakref
 
 import cv2
@@ -1074,6 +1075,14 @@ class _SourceDecodeAheadWorker(QThread):
         configure_native_worker_stack(self)
         self.selected, self.jobs = selected, tuple(jobs)
         self.decoded_keys, self.discard_results = [], False
+        self._keys_lock = threading.Lock()
+
+    def take_decoded_keys(self, *, discard_later=False) -> list:
+        """Hand over the keys decoded so far; with ``discard_later``, drop later decodes instead."""
+        with self._keys_lock:
+            self.discard_results = self.discard_results or discard_later
+            keys, self.decoded_keys = self.decoded_keys, []
+        return keys
 
     def run(self):
         from core.source_frames import SOURCE_CACHE
@@ -1089,11 +1098,14 @@ class _SourceDecodeAheadWorker(QThread):
                 _logger.debug("Retouch decode-ahead skipped frame %d", index, exc_info=True)
                 continue
             key = source._source_cache_key()
-            if self.discard_results:
+            # Under the lock, so a key is either handed over or dropped, even
+            # when Retouch closes at this moment.
+            with self._keys_lock:
+                if keep := not self.discard_results:
+                    self.decoded_keys.append(key)
+            if not keep:
                 # Retouch closed while this file was decoding.
                 SOURCE_CACHE.discard(key)
-            else:
-                self.decoded_keys.append(key)
 
 
 class _DecodeAhead:
@@ -1151,8 +1163,7 @@ class _DecodeAhead:
         worker.start()
 
     def _finished(self, worker) -> None:
-        self._keys.extend(worker.decoded_keys)
-        worker.decoded_keys = []
+        self._keys.extend(worker.take_decoded_keys())
         dialog = self._dialog()
         closing = dialog is None or dialog._closing
         if closing:
@@ -1175,8 +1186,6 @@ class _DecodeAhead:
         """Stop decoding ahead and give back what it decoded (the dialog is closing)."""
         self.timer.stop()
         if (worker := self.worker) is not None:
-            worker.discard_results = True
             worker.requestInterruption()
-            self._keys.extend(worker.decoded_keys)
-            worker.decoded_keys = []
+            self._keys.extend(worker.take_decoded_keys(discard_later=True))
         self._release()

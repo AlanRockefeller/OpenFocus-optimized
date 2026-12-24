@@ -584,14 +584,21 @@ def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, 
         assert interrupted and started[-1][0] == 2
         np.testing.assert_array_equal(cached(2), pixels[2])
 
-        # Closing Retouch gives back what it decoded ahead.
+        # Closing Retouch mid-decode gives back everything it decoded ahead.
+        source_one = sources._original_source(context.frames[1].image)
+        sources.SOURCE_CACHE.discard(source_one._source_cache_key())
+        dlg._select_frame(0)
+        assert settle(lambda: dlg._decode_ahead.worker is not None)
         dlg._allow_close = True
         dlg.close()
+        assert settle(lambda: not retouch_workers._DECODE_AHEAD_WORKERS)
         assert all(cached(index) is None for index in range(3))
         assert sources.SOURCE_CACHE.bytes == 0
     finally:
-        dlg._allow_close = True
-        dlg.close()
+        from PyQt6 import sip
+        if not sip.isdeleted(dlg):
+            dlg._allow_close = True
+            dlg.close()
 
 
 def test_source_cache_discard_and_capacity_restore():
