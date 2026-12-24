@@ -1111,6 +1111,16 @@ class _SourceDecodeAheadWorker(QThread):
                     SOURCE_CACHE.discard(key)
 
 
+class _OpenDecodeAhead:
+    """Retouch windows decoding ahead, and the cache capacity from before the first one opened."""
+
+    def __init__(self):
+        self.controllers, self.cache, self.capacity = weakref.WeakSet(), None, None
+
+
+_OPEN_DECODE_AHEAD = _OpenDecodeAhead()
+
+
 class _DecodeAhead:
     """Decode the Retouch selection's source file while the brush is being placed.
 
@@ -1120,15 +1130,17 @@ class _DecodeAhead:
     means stepping quickly through frames starts no decoding, and a frame left
     at once does not slow a stroke on the next one. Decoding ahead may grow the
     shared source cache to suit free RAM; closing Retouch gives back what it
-    decoded and the cache's earlier size, since a render runs in another
-    process and could not reclaim them.
+    decoded and, once no other Retouch window is open, the cache's earlier
+    size, since a render runs in another process and could not reclaim them.
     """
 
     def __init__(self, dialog):
         from core.source_frames import SOURCE_CACHE
         self._dialog = weakref.ref(dialog)
         self.worker, self._again, self._keys = None, False, []
-        self._capacity = SOURCE_CACHE.max_bytes
+        if not (open_now := _OPEN_DECODE_AHEAD).controllers:
+            open_now.cache, open_now.capacity = SOURCE_CACHE, SOURCE_CACHE.max_bytes
+        open_now.controllers.add(self)
         self.timer = dialog._make_timer(self._settled, DECODE_AHEAD_SETTLE_MS)
 
     def schedule(self) -> None:
@@ -1195,7 +1207,6 @@ class _DecodeAhead:
         keys, self._keys = self._keys, []
         for key in keys:
             SOURCE_CACHE.discard(key)
-        SOURCE_CACHE.restore_capacity(self._capacity)
 
     def close(self) -> None:
         """Stop decoding ahead and give back what it decoded (the dialog is closing)."""
@@ -1204,3 +1215,7 @@ class _DecodeAhead:
             worker.requestInterruption()
             self._keys.extend(worker.take_decoded_keys(discard_later=True))
         self._release()
+        if self in (open_now := _OPEN_DECODE_AHEAD).controllers:
+            open_now.controllers.discard(self)
+            if not open_now.controllers:
+                open_now.cache.restore_capacity(open_now.capacity)

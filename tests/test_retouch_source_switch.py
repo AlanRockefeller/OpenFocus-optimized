@@ -515,6 +515,36 @@ def test_decode_ahead_hands_back_only_what_it_decoded(qapp, tmp_path, monkeypatc
     assert worker.take_decoded_keys() == [ahead._source_cache_key()]
 
 
+def test_cache_capacity_returns_once_the_last_retouch_window_closes(monkeypatch):
+    """Two Retouch windows closing in either order leave the cache at its size before both."""
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+    from core import resource_policy
+    from dialogs import _retouch_workers as retouch_workers
+
+    cache = sources.FrameCache()
+    small = cache.max_bytes
+    monkeypatch.setattr(sources, "SOURCE_CACHE", cache)
+    monkeypatch.setattr(retouch_workers, "_OPEN_DECODE_AHEAD", retouch_workers._OpenDecodeAhead())
+    timer = SimpleNamespace(start=lambda: None, stop=lambda: None, isActive=lambda: False)
+
+    class Dialog:
+        def _make_timer(self, *_args):
+            return timer
+
+    dialogs = [Dialog(), Dialog()]
+    first, second = (retouch_workers._DecodeAhead(dialog) for dialog in dialogs)
+    plenty = dc_replace(resource_policy.probe_memory(), available_ram=64 << 30, total_ram=64 << 30,
+                        commit_headroom=None, process_commit_headroom=None)
+    grown = cache.adapt_to_memory(plenty)
+    assert grown > small
+    first.close()
+    assert cache.max_bytes == grown
+    second.close()
+    first.close()
+    assert cache.max_bytes == small
+
+
 def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, tmp_path, monkeypatch):
     """Selecting a large lazy frame decodes its source in the background, once."""
     import time
