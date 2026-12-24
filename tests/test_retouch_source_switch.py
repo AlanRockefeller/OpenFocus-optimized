@@ -502,6 +502,19 @@ def test_decode_ahead_never_evicts_the_selected_source(tmp_path, monkeypatch):
     assert adaptive.max_bytes > frame_bytes
 
 
+def test_decode_ahead_hands_back_only_what_it_decoded(qapp, tmp_path, monkeypatch):
+    """A source another reader cached stays in the cache when Retouch closes."""
+    from dialogs import _retouch_workers as retouch_workers
+
+    context, _pixels = _lazy_png_stack(tmp_path, 2, (40, 60, 3))
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    stroke, ahead = (sources._original_source(context.frames[i].image) for i in range(2))
+    stroke.full_resolution()
+    worker = retouch_workers._SourceDecodeAheadWorker(0, [(0, stroke), (1, ahead)])
+    worker.run()
+    assert worker.take_decoded_keys() == [ahead._source_cache_key()]
+
+
 def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, tmp_path, monkeypatch):
     """Selecting a large lazy frame decodes its source in the background, once."""
     import time

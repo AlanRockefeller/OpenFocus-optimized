@@ -1085,27 +1085,30 @@ class _SourceDecodeAheadWorker(QThread):
         return keys
 
     def run(self):
-        from core.source_frames import SOURCE_CACHE
+        from core.source_frames import SOURCE_CACHE, recording_stored_sources
         for index, source in self.jobs:
             if self.isInterruptionRequested():
                 return
+            # Only what this decode stored: a source another reader cached, or
+            # was decoding, stays in the cache when Retouch closes.
+            stored: list = []
             try:
                 # Not cancellable: a RAW decode cannot stop part-way, and the
                 # decoded source stays useful in the cache once it is done.
-                source.full_resolution()
+                with recording_stored_sources(stored):
+                    source.full_resolution()
             except Exception:
                 # A stroke on this frame decodes it as before and reports any error.
                 _logger.debug("Retouch decode-ahead skipped frame %d", index, exc_info=True)
-                continue
-            key = source._source_cache_key()
             # Under the lock, so a key is either handed over or dropped, even
             # when Retouch closes at this moment.
             with self._keys_lock:
                 if keep := not self.discard_results:
-                    self.decoded_keys.append(key)
+                    self.decoded_keys.extend(stored)
             if not keep:
                 # Retouch closed while this file was decoding.
-                SOURCE_CACHE.discard(key)
+                for key in stored:
+                    SOURCE_CACHE.discard(key)
 
 
 class _DecodeAhead:

@@ -134,6 +134,17 @@ def without_storing_resolved_frames(): return _contextvar_scope(_store_resolved_
 
 # Decodes in progress that will fill SOURCE_CACHE, by cache key.
 _source_decodes_lock, _source_decodes = threading.Lock(), {}
+_stored_sources = ContextVar('stored_sources', default=None)
+
+
+@contextmanager
+def recording_stored_sources(keys: list):
+    """Add to ``keys`` the cache key of each source this thread decodes into SOURCE_CACHE."""
+    token = _stored_sources.set(keys)
+    try:
+        yield keys
+    finally:
+        _stored_sources.reset(token)
 _decode_condition = threading.Condition()
 _active_decodes = 0
 _decode_draining = False
@@ -675,6 +686,8 @@ class SourceFrame(_FrameViewMixin):
                 return stored
             if key is not None and _store_resolved_frame.get():
                 SOURCE_CACHE.put(key, image, should_cancel=should_cancel)
+                if (stored := _stored_sources.get()) is not None:
+                    stored.append(key)
             _check_resolution_cancel(should_cancel)
             return image
 
