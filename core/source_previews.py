@@ -164,6 +164,7 @@ def recover_preview(frame, cancelled):
     try:
         with _recovery_admission(frame_resolution_bytes(frame), cancelled) as admitted:
             if not admitted:
+                _check_preview_cancel(cancelled)
                 return None
             with without_source_cache_growth(), without_storing_resolved_frames():
                 image = _small(resolve_frame(frame, should_cancel=cancelled))
@@ -178,7 +179,8 @@ def recover_preview(frame, cancelled):
     finally:
         if tried:
             object.__setattr__(frame, '_preview_recovery_tried', True)
-    for attr, value in (('preview', stored), ('preview_is_available', True), ('_preview_recovered', True)):
+    # Publish the display-only flag first, so no reader pairs the recovered image with processing.
+    for attr, value in (('_preview_recovered', True), ('preview', stored), ('preview_is_available', True)):
         object.__setattr__(frame, attr, value)
     return image
 

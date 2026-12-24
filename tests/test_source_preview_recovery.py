@@ -182,3 +182,29 @@ def test_live_preview_proxy_ignores_a_recovered_preview(refused_png, target_edge
 
     assert frame.preview_is_available and shape == expected_shape
     assert np.array_equal(proxy, expected)
+
+
+def test_cancelled_refusal_is_tried_again_later(refused_png, monkeypatch):
+    import core.resource_policy
+    frame = _scan(refused_png)
+    monkeypatch.setattr(core.resource_policy, 'ram_budget', lambda snapshot: 1024)
+
+    with pytest.raises(InterruptedError):
+        sp.recover_preview(frame, lambda: True)
+
+    assert not frame._preview_recovery_tried and sp.needs_preview_recovery(frame)
+
+
+def test_transformed_copy_of_a_declined_frame_tries_its_own_recovery(refused_png, monkeypatch):
+    import core.resource_policy
+    frame = _scan(refused_png)
+    with monkeypatch.context() as patch:
+        patch.setattr(core.resource_policy, 'ram_budget', lambda snapshot: 1024)
+        sp.recover_preview(frame, None)
+    assert frame._preview_recovery_tried and not frame.preview_is_available
+
+    flipped = transform_frame(frame, 'flip', code=1)
+
+    assert sp.needs_preview_recovery(flipped)
+    sp.recover_preview(flipped, None)
+    assert flipped.preview_is_available and flipped._preview_recovered

@@ -153,6 +153,39 @@ def test_refused_preview_with_a_drawn_icon_is_queued_for_recovery(qapp, preview_
         panel.widget.close()
 
 
+def test_recovered_preview_replaces_a_cached_crossed_box_pixmap(qapp, preview_workers):
+    from main import OpenFocus
+    from core.source_frames import _unavailable_preview
+
+    window, manager, panel = _window()
+    window.sharpness_curve = SharpnessCurveWidget()
+    shown = []
+    window.update_source_view = shown.append
+    try:
+        refused = SourceFrame('refused.png', 0, (2000, 2000, 3), np.dtype('uint16'),
+                              store_preview(_unavailable_preview(2000, 2000)), (), preview_is_available=False)
+        window.source_revision = 1
+        window.raw_images = [refused]
+        window.stack_images = [QPixmap(8, 8)]
+        window.current_display_index = 0
+        icon = QPixmap(8, 8)
+        icon.fill()
+        manager.update_file_list([refused.path], [icon])
+        OpenFocus._start_source_previews(window)
+        worker = preview_workers[-1]
+        image = np.full((40, 40, 3), 90, np.uint8)
+        for attr, value in (('_preview_recovery_tried', True), ('_preview_recovered', True),
+                            ('preview', store_preview(image)), ('preview_is_available', True)):
+            object.__setattr__(refused, attr, value)
+
+        worker.ready.emit(worker.request, 0, id(refused), image)
+
+        assert window.stack_images[0] is None and shown == [0]
+    finally:
+        window.sharpness_curve.close()
+        panel.widget.close()
+
+
 @pytest.mark.parametrize("selected,completed_before_change", [
     (None, False), (0, False), (None, True),
 ])

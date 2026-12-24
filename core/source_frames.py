@@ -1271,9 +1271,14 @@ def transform_frame(frame, operation, **params):
     else:
         shape = frame.shape
     preview_op = _scale_resize_op({'operation': operation, 'width': shape[1], 'height': shape[0]}) if operation == 'resize' else op
+    # Read the flags before the preview: a recovery publishes its flag before its image, so the copy
+    # never pairs a recovered image with flags that let processing read it.
+    available = frame.preview_is_available
+    recovered = frame._preview_recovered
     preview = store_preview(_small(_operation(display_image(frame), preview_op))) if preview_ready(frame) else None
     return replace(frame, shape=shape, preview=preview, transforms=frame.transforms + (op,),
-                   _rgb_tiff_offset=None, _rgb_tiff_generation=None, _direct_tiff_hint=None)
+                   _rgb_tiff_offset=None, _rgb_tiff_generation=None, _direct_tiff_hint=None,
+                   preview_is_available=available, _preview_recovered=recovered, _preview_recovery_tried=False)
 
 
 

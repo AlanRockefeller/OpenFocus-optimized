@@ -154,6 +154,8 @@ class SourcePreviewMixin:
             item = self.file_list.item(index)
             if item is not None and (getattr(self, "linear_dng_metadata", None) is None or item.icon().isNull()):
                 item.setIcon(QIcon(cv2_to_pixmap(thumb)))
+            if getattr(self.raw_images[index], "_preview_recovered", False) and index < len(self.stack_images):
+                self.stack_images[index] = None  # it may have been drawn from the crossed box
             if (index == getattr(self, "current_display_index", -1) and index not in self.excluded_frames
                     and (selected_index is None or key[3] == getattr(self, "_source_display_key", None))
                     and self.stack_images[index] is None):
