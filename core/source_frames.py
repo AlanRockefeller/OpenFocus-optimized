@@ -588,6 +588,10 @@ class SourceFrame(_FrameViewMixin):
                 return cached
         # Decode here: no other reader was, or its decode failed or did not fit in the cache.
         try:
+            if owner and (cached := self._lookup_cached(cache, should_cancel)) is not None:
+                # The previous decode finished between the lookup above and registering.
+                _check_resolution_cancel(should_cancel)
+                return cached
             SOURCE_CACHE.make_room(self.nbytes)
             with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
                 return self._decode(key, cache if store_result else None, should_cancel)

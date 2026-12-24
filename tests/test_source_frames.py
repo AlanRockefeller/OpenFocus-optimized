@@ -1755,3 +1755,22 @@ def test_concurrent_requests_for_one_source_decode_it_once(tmp_path, monkeypatch
     assert isinstance(results[0], OSError) and len(decodes) == 2
     np.testing.assert_array_equal(results[1], pixels)
     assert not sources._source_decodes
+
+
+def test_reader_that_becomes_owner_after_a_decode_finishes_uses_its_result(tmp_path, monkeypatch):
+    """A reader that missed the cache just before another decode finished does not decode again."""
+    import cv2
+    from core import image_loader, source_frames as sources
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    sources.scan_source(str(path))[0].full_resolution()
+    real_lookup, misses = sources.SourceFrame._lookup_cached, [None]
+    # The first lookup misses, as if the other decode finished right after it.
+    monkeypatch.setattr(sources.SourceFrame, "_lookup_cached",
+                        lambda self, *a: misses.pop() if misses else real_lookup(self, *a))
+    monkeypatch.setattr(image_loader, "decode_image", lambda *_a, **_kw: pytest.fail("decoded a second time"))
+    np.testing.assert_array_equal(sources.scan_source(str(path))[0].full_resolution(), pixels)
+    assert not sources._source_decodes
