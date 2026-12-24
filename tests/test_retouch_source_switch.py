@@ -463,6 +463,45 @@ def test_decode_ahead_warms_selected_source_and_neighbours_within_cache(tmp_path
     assert [i for i, _ in decode_ahead_sources(doc, 3)] == [3]
 
 
+def test_decode_ahead_never_evicts_the_selected_source(tmp_path, monkeypatch):
+    """Neighbours are decoded only beside every source that stays cached, and only what fits."""
+    from dataclasses import replace as dc_replace
+    from core import resource_policy
+    from dialogs._retouch_workers import decode_ahead_sources
+    from utils.retouch import RetouchDocument
+
+    context, pixels = _lazy_png_stack(tmp_path, 4, (40, 60, 3))
+    frame_bytes = pixels[0].nbytes
+    doc = RetouchDocument(pixels[0].copy(), context)
+    cached = lambda i: sources._original_source(context.frames[i].image).cached_pixels()
+
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(2 * frame_bytes))
+    jobs = decode_ahead_sources(doc, 0)
+    assert [i for i, _ in jobs] == [0, 1]
+    for _index, source in jobs:
+        source.full_resolution()
+    # Frame 2 fits beside frame 1, but not beside frames 1 and 0 as well.
+    assert decode_ahead_sources(doc, 1) == []
+    sources._original_source(context.frames[3].image).full_resolution()
+    assert cached(1) is not None and cached(0) is None
+
+    # A source larger than the cache is not decoded ahead: it could not stay.
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(frame_bytes - 1))
+    assert decode_ahead_sources(doc, 3) == []
+
+    # An adaptive cache grows to suit free RAM before a selected-only plan.
+    (tmp_path / "single").mkdir()
+    single, _ = _lazy_png_stack(tmp_path / "single", 1, (40, 60, 3))
+    adaptive = sources.FrameCache()
+    adaptive.max_bytes = adaptive._last_adapted_max = frame_bytes - 1
+    monkeypatch.setattr(sources, "SOURCE_CACHE", adaptive)
+    plenty = dc_replace(resource_policy.probe_memory(), available_ram=64 << 30, total_ram=64 << 30,
+                        commit_headroom=None, process_commit_headroom=None)
+    monkeypatch.setattr(resource_policy, "probe_memory", lambda: plenty)
+    assert [i for i, _ in decode_ahead_sources(RetouchDocument(pixels[0].copy(), single), 0)] == [0]
+    assert adaptive.max_bytes > frame_bytes
+
+
 def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, tmp_path, monkeypatch):
     """Selecting a large lazy frame decodes its source in the background, once."""
     import time

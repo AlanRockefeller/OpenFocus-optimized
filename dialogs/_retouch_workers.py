@@ -1018,17 +1018,19 @@ _DECODE_AHEAD_WORKERS = set()
 def decode_ahead_sources(doc, index: int) -> list:
     """Source files worth decoding before the first stroke on ``index`` needs them.
 
-    Returns ``(frame index, SourceFrame)`` pairs: the selected frame's source,
-    then its neighbours' while the decoded-source cache (sized to free RAM)
-    holds all three, so decoding ahead never evicts the selected frame. Brush
-    strokes warp only the region they touch from a decoded source, so a
-    decoded source is all the first stroke is missing.
+    Returns ``(frame index, SourceFrame)`` pairs: the selected frame's source
+    when the decoded-source cache (sized to free RAM) can keep it, then its
+    neighbours' when the cache can keep all three sources, decoded or not, so
+    decoding ahead never evicts the selected frame. Brush strokes warp only the
+    region they touch from a decoded source, so a decoded source is all the
+    first stroke is missing.
     """
     from core.frame_resolution_cache import borrow_retained_frame
     from core.source_frames import (SOURCE_CACHE, ProcessedFrame, RetainedFrame,
                                     SourceFrame as LazySourceFrame, _original_source)
 
-    def pending(i):
+    def cache_entry(i):
+        """``(i, source, cached)`` when a stroke on frame ``i`` decodes ``source`` into the cache."""
         if not 0 <= i < len(doc.frames):
             return None
         image = doc.frames[i].image
@@ -1043,20 +1045,25 @@ def decode_ahead_sources(doc, index: int) -> list:
         if not isinstance(source, LazySourceFrame) or source._rgb_tiff_offset is not None:
             return None
         try:
-            if source.cached_pixels() is not None:
-                return None
+            return i, source, source.cached_pixels() is not None
         except OSError:
             return None
-        return i, source
 
-    selected = [job for job in (pending(index),) if job is not None]
-    neighbours = [job for job in (pending(index + 1), pending(index - 1)) if job is not None]
-    if not neighbours:
-        return selected
-    source_bytes = int(_original_source(doc.frames[index].image).nbytes)
-    if source_bytes * (1 + len(neighbours)) > SOURCE_CACHE.adapt_to_memory():
-        return selected
-    return selected + neighbours
+    def fits(entries):
+        return sum(int(source.nbytes) for _i, source, _cached in entries) <= capacity
+
+    def jobs(entries):
+        return [(i, source) for i, source, cached in entries if not cached]
+
+    # Adapt first: a smaller cache evicts, which changes what is still cached.
+    capacity = SOURCE_CACHE.adapt_to_memory()
+    # Look up the selected frame last, so its decoded source is the last evicted.
+    neighbours = [entry for entry in (cache_entry(index + 1), cache_entry(index - 1)) if entry is not None]
+    selected = [entry for entry in (cache_entry(index),) if entry is not None]
+    if not fits(selected):
+        # The cache could not keep it, so the first stroke would decode it again.
+        return []
+    return jobs(selected) + (jobs(neighbours) if fits(selected + neighbours) else [])
 
 
 class _SourceDecodeAheadWorker(QThread):
