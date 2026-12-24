@@ -363,6 +363,7 @@ class RetouchDialog(
         self.btn_next.setEnabled(index < self.doc.frame_count - 1)
         self._set_source_header(index, loading=True)
         self._source_ready, self._source_published, self._source_loading = False, None, True
+        self._decode_ahead.selected(index)
         preview = self._navigation_preview(index)
         if preview is not None:
             self._set_source_display(preview, None)

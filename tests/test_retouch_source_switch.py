@@ -518,6 +518,7 @@ def test_decode_ahead_hands_back_only_what_it_decoded(qapp, tmp_path, monkeypatc
 def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, tmp_path, monkeypatch):
     """Selecting a large lazy frame decodes its source in the background, once."""
     import time
+    from PyQt6.QtCore import QThread
     from controllers.output_manager import OutputRecord
     from core import source_frames as sources
     from dialogs import _retouch_workers as retouch_workers
@@ -541,9 +542,14 @@ def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, 
         interrupted.append([i for i, _ in worker.jobs])
         original_interrupt(worker)
 
+    gate = Event()
+    gate.set()
+
     def slow_full_resolution(source, *args, **kwargs):
         # Decode slowly, as a camera RAW would, so selections land mid-job.
         time.sleep(0.2)
+        if isinstance(QThread.currentThread(), worker_class):
+            assert gate.wait(20)
         return original_full_resolution(source, *args, **kwargs)
 
     monkeypatch.setattr(worker_class, "start", start)
@@ -599,16 +605,22 @@ def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, 
         assert interrupted and started[-1][0] == 2
         np.testing.assert_array_equal(cached(2), pixels[2])
 
-        # A selection made as a job ends waits to settle before its plan starts.
+        # Selecting a frame the job is not decoding stops it at once (after its
+        # current file), and a plan queued meanwhile waits for the new
+        # selection to settle before it starts.
         assert settle(idle)
         sources.SOURCE_CACHE.clear()
         started.clear()
         interrupted.clear()
+        gate.clear()
         dlg._select_frame(0)
         assert settle(lambda: dlg._decode_ahead.worker is not None)
-        dlg._select_frame(2)
-        assert settle(lambda: interrupted)
         dlg._select_frame(1)
+        assert settle(lambda: dlg._decode_ahead._again)
+        assert interrupted == []
+        dlg._select_frame(2)
+        assert interrupted == [[0, 1]]
+        gate.set()
         assert settle(idle)
         assert started[0] == [0, 1] and not any(unsettled)
         assert all(cached(index) is not None for index in range(3))
@@ -625,6 +637,7 @@ def test_retouch_dialog_decodes_selected_source_once_its_preview_is_shown(qapp, 
         assert sources.SOURCE_CACHE.bytes == 0
     finally:
         from PyQt6 import sip
+        gate.set()
         if not sip.isdeleted(dlg):
             dlg._allow_close = True
             dlg.close()

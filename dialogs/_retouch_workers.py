@@ -1134,6 +1134,16 @@ class _DecodeAhead:
     def schedule(self) -> None:
         self.timer.start()
 
+    def selected(self, index: int) -> None:
+        """A new frame was selected: stop a job that is not decoding it after its current file."""
+        self.timer.stop()
+        if (worker := self.worker) is not None and not self._covers(worker, index):
+            worker.requestInterruption()
+
+    @staticmethod
+    def _covers(worker, index: int) -> bool:
+        return index == worker.selected or index in (i for i, _source in worker.jobs)
+
     def _settled(self) -> None:
         dialog = self._dialog()
         if dialog is not None and dialog._source_ready and not dialog._closing:
@@ -1145,7 +1155,7 @@ class _DecodeAhead:
             # the job running while it is decoding the frame now selected
             # (stepping to a neighbour); otherwise stop it after its current
             # file, so the new selection goes first.
-            if index != worker.selected and index not in (i for i, _source in worker.jobs):
+            if not self._covers(worker, index):
                 worker.requestInterruption()
             self._again = True
             return
