@@ -567,6 +567,13 @@ class SourceFrame(_FrameViewMixin):
         hit = cache.get(self, should_cancel=should_cancel) if cache is not None else None
         return hit if hit is not None else SOURCE_CACHE.get(self._source_cache_key())
 
+    def _lookup_checked(self, cache, should_cancel):
+        """A cache hit, once the file is checked again: it may have changed since this reader last checked it."""
+        if (cached := self._lookup_cached(cache, should_cancel)) is not None:
+            self.validate_source()
+            _check_resolution_cancel(should_cancel)
+        return cached
+
     def full_resolution(self, *, should_cancel=None):
         _check_resolution_cancel(should_cancel)
         if self._rgb_tiff_offset is not None:
@@ -594,14 +601,12 @@ class SourceFrame(_FrameViewMixin):
         if not owner:
             while not decoding.wait(0.05):
                 _check_resolution_cancel(should_cancel)
-            if (cached := self._lookup_cached(cache, should_cancel)) is not None:
-                _check_resolution_cancel(should_cancel)
+            if (cached := self._lookup_checked(cache, should_cancel)) is not None:
                 return cached
         # Decode here: no other reader was, or its decode failed or did not fit in the cache.
         try:
-            if owner and (cached := self._lookup_cached(cache, should_cancel)) is not None:
+            if owner and (cached := self._lookup_checked(cache, should_cancel)) is not None:
                 # The previous decode finished between the lookup above and registering.
-                _check_resolution_cancel(should_cancel)
                 return cached
             SOURCE_CACHE.make_room(self.nbytes)
             with _admit_source_decode(frame_resolution_bytes(self), should_cancel):

@@ -1774,3 +1774,41 @@ def test_reader_that_becomes_owner_after_a_decode_finishes_uses_its_result(tmp_p
     monkeypatch.setattr(image_loader, "decode_image", lambda *_a, **_kw: pytest.fail("decoded a second time"))
     np.testing.assert_array_equal(sources.scan_source(str(path))[0].full_resolution(), pixels)
     assert not sources._source_decodes
+
+
+def test_reader_that_waited_for_another_decode_checks_the_file_again(tmp_path, monkeypatch):
+    """A file changed after the decode a reader waited for is reported, not served from the cache."""
+    import threading
+    import time
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    cache = sources.FrameCache(1 << 20)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", cache)
+    entered, real_decode, real_put = threading.Event(), image_loader.decode_image, cache.put
+
+    def slow_decode(*args, **kwargs):
+        entered.set()
+        time.sleep(0.2)
+        return real_decode(*args, **kwargs)
+
+    def put_then_change_file(*args, **kwargs):
+        stored = real_put(*args, **kwargs)
+        # After the decoding reader's last check of the file.
+        with open(path, "ab") as stream:
+            stream.write(b"\0")
+        return stored
+
+    monkeypatch.setattr(image_loader, "decode_image", slow_decode)
+    monkeypatch.setattr(cache, "put", put_then_change_file)
+    decoding, waiting = (sources.scan_source(str(path))[0] for _ in range(2))
+    results = []
+    owner = threading.Thread(target=lambda: results.append(decoding.full_resolution()))
+    owner.start()
+    assert entered.wait(5)
+    with pytest.raises(OSError, match="reopen the stack"):
+        waiting.full_resolution()
+    owner.join(5)
+    np.testing.assert_array_equal(results[0], pixels)
+
