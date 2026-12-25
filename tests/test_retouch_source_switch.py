@@ -565,6 +565,45 @@ def test_decode_ahead_fills_the_source_cache_while_a_render_scope_is_open(qapp, 
         assert ahead.cached_pixels() is not None
 
 
+def test_closed_retouch_does_not_decode_a_source_it_was_waiting_for(qapp, tmp_path, monkeypatch):
+    """Decode-ahead waiting for another reader's decode stops there once Retouch closes."""
+    import threading
+    from core import image_loader
+    from dialogs import _retouch_workers as retouch_workers
+
+    context, _pixels = _lazy_png_stack(tmp_path, 1, (40, 60, 3))
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    source = sources._original_source(context.frames[0].image)
+    decodes, real_decode = [], image_loader.decode_image
+    monkeypatch.setattr(image_loader, "decode_image", lambda *a, **kw: decodes.append(a) or real_decode(*a, **kw))
+
+    class OtherDecode(threading.Event):
+        """Another reader decoding the same source, which then leaves nothing in the cache."""
+
+        def __init__(self):
+            super().__init__()
+            self.waited_for = threading.Event()
+
+        def wait(self, timeout=None):
+            self.waited_for.set()
+            return super().wait(timeout)
+
+    key, other = source._source_cache_key(), OtherDecode()
+    sources._source_decodes[key] = other
+    worker = retouch_workers._SourceDecodeAheadWorker(0, [(0, source)])
+    try:
+        worker.start()
+        assert other.waited_for.wait(5)
+        # Retouch closes, as _DecodeAhead.close does.
+        worker.requestInterruption()
+        worker.take_decoded_keys(discard_later=True)
+    finally:
+        sources._source_decodes.pop(key, None)
+        other.set()
+    assert worker.wait(10000)
+    assert decodes == [] and source.cached_pixels() is None
+
+
 def test_cache_capacity_returns_once_the_last_retouch_window_closes(monkeypatch):
     """Two Retouch windows closing in either order leave the cache at its size before both."""
     from dataclasses import replace as dc_replace

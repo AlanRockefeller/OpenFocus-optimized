@@ -1084,6 +1084,10 @@ class _SourceDecodeAheadWorker(QThread):
             keys, self.decoded_keys = self.decoded_keys, []
         return keys
 
+    def _closed(self) -> bool:
+        """Retouch has closed, so nothing decoded from now on is kept."""
+        return self.discard_results
+
     def run(self):
         from core.frame_resolution_cache import outside_render_scopes
         from core.source_frames import SOURCE_CACHE, recording_stored_sources
@@ -1094,12 +1098,14 @@ class _SourceDecodeAheadWorker(QThread):
             # was decoding, stays in the cache when Retouch closes.
             stored: list = []
             try:
-                # Not cancellable: a RAW decode cannot stop part-way, and the
-                # decoded source stays useful in the cache once it is done.
-                # Outside render scopes, so a comparison render running in
-                # this process does not keep the source in its own cache.
+                # Cancelled only once Retouch closes, when nothing decoded is
+                # kept: after a new selection the current file finishes, since
+                # a RAW decode cannot stop part-way and the decoded source
+                # stays useful in the cache. Outside render scopes, so a
+                # comparison render running in this process does not keep the
+                # source in its own cache.
                 with recording_stored_sources(stored), outside_render_scopes():
-                    source.full_resolution()
+                    source.full_resolution(should_cancel=self._closed)
             except Exception:
                 # A stroke on this frame decodes it as before and reports any error.
                 _logger.debug("Retouch decode-ahead skipped frame %d", index, exc_info=True)
