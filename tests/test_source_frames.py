@@ -1862,3 +1862,31 @@ def test_reader_under_a_read_only_render_scope_waits_for_a_decode_under_way(tmp_
         # It decodes for itself, and the render still adds nothing to the cache.
         assert len(decodes) == 2 and cache.get(rendering._source_cache_key()) is None
 
+
+def test_decode_with_replaced_raw_develop_settings_is_not_kept(tmp_path, monkeypatch):
+    """RAW Develop applying new settings mid-decode keeps the old development out of the cache."""
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    frame = sources.scan_source(str(path))[0]
+    settings, developed_with = ["before"], []
+    monkeypatch.setattr(sources, "_active_raw_develop_settings", lambda: settings[0])
+    monkeypatch.setattr(image_loader, "is_raw_source", lambda _path: True)
+
+    def develop(*_args, raw_develop_settings=None, apply_new_settings=True, **_kwargs):
+        developed_with.append(raw_develop_settings)
+        if apply_new_settings:
+            # RAW Develop saves its settings, then clears the cache.
+            settings[0] = "after"
+            sources.SOURCE_CACHE.clear()
+        return pixels.copy()
+
+    monkeypatch.setattr(image_loader, "decode_image", develop)
+    np.testing.assert_array_equal(frame.full_resolution(), pixels)
+    assert developed_with == ["before"] and frame.cached_pixels() is None
+
+    # Settings that stay the same keep the decode.
+    monkeypatch.setattr(image_loader, "decode_image", lambda *a, **kw: develop(*a, apply_new_settings=False, **kw))
+    frame.full_resolution()
+    assert developed_with == ["before", "after"] and frame.cached_pixels() is not None

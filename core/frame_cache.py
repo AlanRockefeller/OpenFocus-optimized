@@ -53,17 +53,26 @@ class FrameCache:
                 self.bytes -= removed.nbytes
                 logger.debug('source cache eviction bytes=%d released=%d', self.bytes, removed.nbytes)
 
-    def put(self, key, image, *, should_cancel=None):
+    def put(self, key, image, *, should_cancel=None, still_valid=None) -> bool:
+        """Keep ``image`` under ``key`` if it fits, and return whether it was kept.
+
+        With ``still_valid``, keep it only if that returns true when checked
+        under the lock, so a ``clear()`` that follows a change it detects
+        cannot come between the check and the store.
+        """
         from core.source_frames import _check_resolution_cancel
         with self._lock:
             _check_resolution_cancel(should_cancel)
+            if still_valid is not None and not still_valid():
+                return False
             if (previous := self._items.pop(key, None)) is not None:
                 self.bytes -= previous.nbytes
             self.make_room(image.nbytes)
-            if image.nbytes <= self.max_bytes:
+            if kept := image.nbytes <= self.max_bytes:
                 self._items[key] = image
                 self.bytes += image.nbytes
             logger.debug('source cache fill bytes=%d budget=%d', self.bytes, self.max_bytes)
+            return kept
 
     def clear(self):
         with self._lock:

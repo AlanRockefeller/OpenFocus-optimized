@@ -651,6 +651,8 @@ class SourceFrame(_FrameViewMixin):
         with log_operation('source_decode', path=self.path, page=self.page, scale=self.scale, cancel_on=(RegistrationCancelled,)), \
                 current_profile().stage('source_decode'):
             scaled_at_decode, started = False, time.perf_counter()
+            # RAW Develop settings in effect, unless the frame has its own.
+            ambient_develop = None
             if self.linear_metadata is not None:
                 from utils.linear_dng import load_linear_raw
                 image, metadata = load_linear_raw(self.path, scale_factor=self.scale)
@@ -658,8 +660,10 @@ class SourceFrame(_FrameViewMixin):
                 if not linear_raw_metadata_matches(metadata, self.linear_metadata):
                     raise ValueError(f'Camera calibration changed: {self.path}')
             elif is_raw_source(self.path):
+                if not (develop := self._raw_develop_override):
+                    develop = ambient_develop = _active_raw_develop_settings()
                 image = decode_image(self.path, allow_transparent_png=True, scale_factor=self.scale,
-                                     raw_develop_settings=(self._raw_develop_override or _active_raw_develop_settings()))
+                                     raw_develop_settings=develop)
                 scaled_at_decode = 0 < self.scale <= 1
             elif os.path.splitext(self.path)[1].lower() in ('.tif', '.tiff'):
                 image = decode_tiff_page(self.path, self.page, preserve_grayscale=self.ndim == 2, maxworkers=_tiff_workers.get())
@@ -694,8 +698,12 @@ class SourceFrame(_FrameViewMixin):
             if (stored := _store_in_resolution_cache(cache, self, image, should_cancel)) is not None:
                 return stored
             if key is not None and _store_resolved_frame.get():
-                SOURCE_CACHE.put(key, image, should_cancel=should_cancel)
-                if (stored := _stored_sources.get()) is not None:
+                # The key holds a frame's own RAW Develop settings, not those in
+                # effect: RAW Develop may apply new ones, and clear the cache,
+                # while this decode runs.
+                current = None if ambient_develop is None else (lambda: _active_raw_develop_settings() == ambient_develop)
+                if (SOURCE_CACHE.put(key, image, should_cancel=should_cancel, still_valid=current)
+                        and (stored := _stored_sources.get()) is not None):
                     # A weak reference: holding the pixels would keep them past eviction.
                     stored.append((key, weakref.ref(image)))
             _check_resolution_cancel(should_cancel)
