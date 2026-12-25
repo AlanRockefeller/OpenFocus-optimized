@@ -514,12 +514,19 @@ class SourceFrame(_FrameViewMixin):
     _raw_kind: str = ""
     _raw_develop_dirty: bool = False
     _raw_develop_override: object = None
+    _preview_recovery_tried: bool = False
+    _preview_recovered: bool = False
 
     def __post_init__(self):
         path = _source_lifetime_key(self.path)
         with _source_lifetime_lock:
             _source_lifetime_counts[path] = _source_lifetime_counts.get(path, 0) + 1
         weakref.finalize(self, _release_source_lifetime, path)
+
+    @property
+    def preview_feeds_processing(self):
+        """Whether processing may read the stored preview; a recovered preview is display-only."""
+        return self.preview_is_available and not self._preview_recovered
 
     def __copy__(self):
         return replace(self)
@@ -986,7 +993,7 @@ def processing_preview(frame):
                 return decoded
         return _small(resolve_frame(frame))
     preview = display_image(frame)
-    return preview if frame.preview_is_available else _small(resolve_frame(frame))
+    return preview if frame.preview_feeds_processing else _small(resolve_frame(frame))
 
 
 def frame_source_cache_bytes(frame):
@@ -1262,9 +1269,14 @@ def transform_frame(frame, operation, **params):
     else:
         shape = frame.shape
     preview_op = _scale_resize_op({'operation': operation, 'width': shape[1], 'height': shape[0]}) if operation == 'resize' else op
+    # Read the flags before the preview: a recovery publishes its flag before its image, so the copy
+    # never pairs a recovered image with flags that let processing read it.
+    available = frame.preview_is_available
+    recovered = frame._preview_recovered
     preview = store_preview(_small(_operation(display_image(frame), preview_op))) if preview_ready(frame) else None
     return replace(frame, shape=shape, preview=preview, transforms=frame.transforms + (op,),
-                   _rgb_tiff_offset=None, _rgb_tiff_generation=None, _direct_tiff_hint=None)
+                   _rgb_tiff_offset=None, _rgb_tiff_generation=None, _direct_tiff_hint=None,
+                   preview_is_available=available, _preview_recovered=recovered, _preview_recovery_tried=False)
 
 
 

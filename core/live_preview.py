@@ -381,7 +381,7 @@ def _load_single_proxy(item: Any, target_edge: int, *, cancel_check: Callable[[]
     if isinstance(item, (str, os.PathLike)):
         item = scan_source(item, page_index=0, should_cancel=cancel_check)[0]
     if isinstance(item, SourceFrame):
-        if item.preview is not None and item.preview_is_available and max(item.preview.shape[:2]) >= target_edge:
+        if item.preview is not None and item.preview_feeds_processing and max(item.preview.shape[:2]) >= target_edge:
             preview = item.preview.get() if isinstance(item.preview, PreviewPixels) else item.preview
             return finalize_proxy(preview, is_display=bool(item.preview_is_display), meta=item.linear_metadata), item.shape[:2]
         if (decoded := decode_jpeg_reduced(item, target_edge)) is not None:
@@ -390,7 +390,7 @@ def _load_single_proxy(item: Any, target_edge: int, *, cancel_check: Callable[[]
         _check_cancel(cancel_check)
         if isinstance(item, SourceFrame):
             preview = ensure_display_preview(item, should_cancel=cancel_check)
-            if item.preview_is_available:
+            if item.preview_feeds_processing:
                 return finalize_proxy(preview, is_display=bool(item.preview_is_display), meta=item.linear_metadata), item.shape[:2]
         with without_source_cache_growth(), source_tiff_workers(1):
             resolved = resolve_frame(item, should_cancel=cancel_check)

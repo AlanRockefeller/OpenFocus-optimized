@@ -85,16 +85,17 @@ def retouch_filmstrip_preview(image, metadata, edge, *, cancelled=None):
     """Use the render's captured pixels for a larger visible strip thumbnail."""
     from core.aligned_previews import registered_preview
     from core.frame_storage import frame_region
+    from core.source_previews import recover_preview
     from utils.image_utils import thumbnail_bgr
 
     lease = frame_region(image) if isinstance(image, np.ndarray) else nullcontext(image)
     with lease as pixels:
+        recover_preview(source := _preview_source(pixels), cancelled)
         preview = registered_preview(pixels, captured_only=True, edge=edge, should_cancel=cancelled)
         captured, is_display = _strip_fallback(pixels, edge) if preview is None else preview
         if captured is None:
             return None
         display = thumbnail_bgr(_display_capture(captured, is_display, metadata), edge)
-        source = _preview_source(pixels)
         if isinstance(source, np.ndarray) and np.shares_memory(display, source):
             display = display.copy()
         return display
