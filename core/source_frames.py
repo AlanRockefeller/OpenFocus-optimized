@@ -139,7 +139,7 @@ _stored_sources = ContextVar('stored_sources', default=None)
 
 @contextmanager
 def recording_stored_sources(keys: list):
-    """Add to ``keys`` the cache key of each source this thread decodes into SOURCE_CACHE."""
+    """Add to ``keys`` ``(cache key, weak reference to the pixels)`` for each source this thread decodes into SOURCE_CACHE."""
     token = _stored_sources.set(keys)
     try:
         yield keys
@@ -687,7 +687,8 @@ class SourceFrame(_FrameViewMixin):
             if key is not None and _store_resolved_frame.get():
                 SOURCE_CACHE.put(key, image, should_cancel=should_cancel)
                 if (stored := _stored_sources.get()) is not None:
-                    stored.append(key)
+                    # A weak reference: holding the pixels would keep them past eviction.
+                    stored.append((key, weakref.ref(image)))
             _check_resolution_cancel(should_cancel)
             return image
 

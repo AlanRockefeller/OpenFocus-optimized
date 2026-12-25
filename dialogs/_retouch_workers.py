@@ -1078,7 +1078,7 @@ class _SourceDecodeAheadWorker(QThread):
         self._keys_lock = threading.Lock()
 
     def take_decoded_keys(self, *, discard_later=False) -> list:
-        """Hand over the keys decoded so far; with ``discard_later``, drop later decodes instead."""
+        """Hand over ``(key, owner)`` for each source decoded so far; with ``discard_later``, drop later decodes instead."""
         with self._keys_lock:
             self.discard_results = self.discard_results or discard_later
             keys, self.decoded_keys = self.decoded_keys, []
@@ -1107,8 +1107,8 @@ class _SourceDecodeAheadWorker(QThread):
                     self.decoded_keys.extend(stored)
             if not keep:
                 # Retouch closed while this file was decoding.
-                for key in stored:
-                    SOURCE_CACHE.discard(key)
+                for key, owner in stored:
+                    SOURCE_CACHE.discard(key, owner)
 
 
 class _OpenDecodeAhead:
@@ -1205,8 +1205,10 @@ class _DecodeAhead:
     def _release(self) -> None:
         from core.source_frames import SOURCE_CACHE
         keys, self._keys = self._keys, []
-        for key in keys:
-            SOURCE_CACHE.discard(key)
+        # Only an entry still holding what decode-ahead stored: another
+        # reader may have decoded the source again since an eviction.
+        for key, owner in keys:
+            SOURCE_CACHE.discard(key, owner)
 
     def close(self) -> None:
         """Stop decoding ahead and give back what it decoded (the dialog is closing)."""

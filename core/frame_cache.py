@@ -70,9 +70,15 @@ class FrameCache:
             self._items.clear()
             self.bytes = 0
 
-    def discard(self, key):
-        """Drop one entry, if present; live consumers keep their views."""
+    def discard(self, key, owner=None):
+        """Drop one entry, if present; live consumers keep their views.
+
+        With ``owner``, a weak reference to the pixels a reader stored, drop the
+        entry only while it still holds those pixels, not a later replacement.
+        """
         with self._lock:
+            if owner is not None and self._items.get(key) is not owner():
+                return
             if (removed := self._items.pop(key, None)) is not None:
                 self.bytes -= removed.nbytes
 

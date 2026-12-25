@@ -512,7 +512,32 @@ def test_decode_ahead_hands_back_only_what_it_decoded(qapp, tmp_path, monkeypatc
     stroke.full_resolution()
     worker = retouch_workers._SourceDecodeAheadWorker(0, [(0, stroke), (1, ahead)])
     worker.run()
-    assert worker.take_decoded_keys() == [ahead._source_cache_key()]
+    assert [key for key, _owner in worker.take_decoded_keys()] == [ahead._source_cache_key()]
+
+
+@pytest.mark.parametrize("between", ["nothing", "a stroke reads it", "evicted and decoded again"])
+def test_decode_ahead_gives_back_only_the_entry_it_stored(qapp, tmp_path, monkeypatch, between):
+    """Closing Retouch drops what decode-ahead stored, but not another reader's later decode of it."""
+    from dialogs import _retouch_workers as retouch_workers
+
+    context, _pixels = _lazy_png_stack(tmp_path, 1, (40, 60, 3))
+    cache = sources.FrameCache(1 << 20)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", cache)
+    source = sources._original_source(context.frames[0].image)
+    key = source._source_cache_key()
+    worker = retouch_workers._SourceDecodeAheadWorker(0, [(0, source)])
+    worker.run()
+    if between == "a stroke reads it":
+        assert source.full_resolution() is cache.get(key)
+    elif between == "evicted and decoded again":
+        cache.discard(key)
+        source.full_resolution()
+    replacement = cache.get(key)
+
+    for stored_key, owner in worker.take_decoded_keys():
+        cache.discard(stored_key, owner)
+
+    assert (cache.get(key) is replacement) == (between == "evicted and decoded again")
 
 
 def test_cache_capacity_returns_once_the_last_retouch_window_closes(monkeypatch):
