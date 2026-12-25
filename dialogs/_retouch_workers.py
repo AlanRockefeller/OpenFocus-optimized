@@ -1085,6 +1085,7 @@ class _SourceDecodeAheadWorker(QThread):
         return keys
 
     def run(self):
+        from core.frame_resolution_cache import outside_render_scopes
         from core.source_frames import SOURCE_CACHE, recording_stored_sources
         for index, source in self.jobs:
             if self.isInterruptionRequested():
@@ -1095,7 +1096,9 @@ class _SourceDecodeAheadWorker(QThread):
             try:
                 # Not cancellable: a RAW decode cannot stop part-way, and the
                 # decoded source stays useful in the cache once it is done.
-                with recording_stored_sources(stored):
+                # Outside render scopes, so a comparison render running in
+                # this process does not keep the source in its own cache.
+                with recording_stored_sources(stored), outside_render_scopes():
                     source.full_resolution()
             except Exception:
                 # A stroke on this frame decodes it as before and reports any error.

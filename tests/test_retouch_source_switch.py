@@ -540,6 +540,31 @@ def test_decode_ahead_gives_back_only_the_entry_it_stored(qapp, tmp_path, monkey
     assert (cache.get(key) is replacement) == (between == "evicted and decoded again")
 
 
+@pytest.mark.parametrize("reuse_only", [False, True])
+def test_decode_ahead_fills_the_source_cache_while_a_render_scope_is_open(qapp, tmp_path, monkeypatch, reuse_only):
+    """A comparison render open in this process neither takes nor keeps decode-ahead's source."""
+    from contextlib import ExitStack
+    from core import frame_resolution_cache, frame_storage
+    from dialogs import _retouch_workers as retouch_workers
+
+    context, _pixels = _lazy_png_stack(tmp_path, 2, (40, 60, 3))
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    rendered, ahead = (sources._original_source(context.frames[i].image) for i in range(2))
+    worker = retouch_workers._SourceDecodeAheadWorker(1, [(1, ahead)])
+    with ExitStack() as stack:
+        scope = stack.enter_context(frame_resolution_cache.render_scope([rendered, ahead], reuse_only=reuse_only))
+        stack.enter_context(frame_storage.scratch_directory())
+        sources.select_frame_scratch([rendered, ahead])
+        rendered.full_resolution()  # the render sets up its own cache
+        assert scope.enabled != reuse_only
+        worker.start()
+        assert worker.wait(10000)
+        assert frame_resolution_cache.current() is scope
+
+        assert [key for key, _owner in worker.take_decoded_keys()] == [ahead._source_cache_key()]
+        assert ahead.cached_pixels() is not None
+
+
 def test_cache_capacity_returns_once_the_last_retouch_window_closes(monkeypatch):
     """Two Retouch windows closing in either order leave the cache at its size before both."""
     from dataclasses import replace as dc_replace
