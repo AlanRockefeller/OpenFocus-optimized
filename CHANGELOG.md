@@ -13,6 +13,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
 
 ### Changed
+- Retouch decodes a selected source frame's file in the background once the
+  frame has been on screen for 0.3 s, and its neighbours too while the decoded-source cache,
+  sized to free RAM, holds all three. Closing Retouch releases them and returns
+  the cache to its earlier size. On a 52-frame 20-megapixel ORF stack aligned
+  with ECC, a first stroke made 3 s after selecting a frame took 0.07 s instead
+  of 1.1 s, and stepping to the next frame and painting at once 0.07 s instead
+  of 1.1 s, with identical pixels. A stroke made at once takes as long as
+  before (about 1 s), and waits for a decode already in progress instead of
+  decoding the file a second time. Stepping quickly through frames starts no
+  decoding and previews still appear in about 0.04 s.
 - Retouch brushes read source pixels from the aligned frames the window still
   holds after a render, instead of decoding and warping the frame again. On an
   8-frame 20-megapixel ORF stack aligned with ECC, the first stroke on each
@@ -31,6 +41,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   90 % limit and darkened the gaps between the blades.
 
 ### Fixed
+- OpenFocus no longer aborts when Python garbage collection deletes a closed
+  dialog with fullscreen controls (F11): Batch Processing, RAW Develop, depth
+  map, scale bar, watermark or labels. The dialog and its fullscreen
+  controller refer to each other, and collecting them could clear the
+  controller first; the dialog's last events then raised an error inside a Qt
+  event filter, which ends the process.
 - OpenFocus no longer fails to start when its saved alignment settings hold
   the single shift limit used before it was split into horizontal and
   vertical limits. The saved limit now restores both.

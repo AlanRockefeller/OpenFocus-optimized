@@ -5,6 +5,8 @@ Extracted from dialogs/retouch.py; every symbol is re-exported there for compati
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import threading
+import weakref
 
 import cv2
 import numpy as np
@@ -24,6 +26,7 @@ from ui.context_help import register_help_target
 from utils.colormap import get_lut
 from utils.design_tokens import SPACE
 from utils.image_utils import to_display_uint8
+from utils.logging_setup import get_logger
 from utils.platform_utils import configure_native_worker_stack
 from utils.retouch import (RetouchDocument, adjust_tones,
                            retouch_filmstrip_preview)
@@ -46,6 +49,7 @@ def _bind_dialog_symbols():
 
 
 _bind_dialog_symbols()
+_logger = get_logger(__name__)
 
 class _WorkerDialogMixin:
     """Shared worker-interruption guard for modal progress/task dialogs."""
@@ -1006,3 +1010,223 @@ class _AutoBackgroundDialog(_WorkerDialogMixin, QDialog):
 
     def closeEvent(self, event):
         self._handle_worker_close(event, self.worker is not None)
+
+# How long a selected source frame stays on screen before its file is decoded.
+DECODE_AHEAD_SETTLE_MS = 300
+_DECODE_AHEAD_WORKERS = set()
+
+
+def decode_ahead_sources(doc, index: int) -> list:
+    """Source files worth decoding before the first stroke on ``index`` needs them.
+
+    Returns ``(frame index, SourceFrame)`` pairs: the selected frame's source
+    when the decoded-source cache (sized to free RAM) can keep it, then its
+    neighbours' when the cache can keep all three sources, decoded or not, so
+    decoding ahead never evicts the selected frame. Brush strokes warp only the
+    region they touch from a decoded source, so a decoded source is all the
+    first stroke is missing.
+    """
+    from core.frame_resolution_cache import borrow_retained_frame
+    from core.source_frames import (SOURCE_CACHE, ProcessedFrame, RetainedFrame,
+                                    SourceFrame as LazySourceFrame, _original_source)
+
+    def cache_entry(i):
+        """``(i, source, cached)`` when a stroke on frame ``i`` decodes ``source`` into the cache."""
+        if not 0 <= i < len(doc.frames):
+            return None
+        image = doc.frames[i].image
+        if (not isinstance(image, (LazySourceFrame, ProcessedFrame)) or isinstance(image, RetainedFrame)
+                or isinstance(borrow_retained_frame(image), RetainedFrame)):
+            return None
+        with doc._source_lock:
+            if i in doc._source_cache:
+                return None
+        source = _original_source(image)
+        # Directly mapped TIFFs read without decoding.
+        if not isinstance(source, LazySourceFrame) or source._rgb_tiff_offset is not None:
+            return None
+        try:
+            return i, source, source.cached_pixels() is not None
+        except OSError:
+            return None
+
+    def fits(entries):
+        return sum(int(source.nbytes) for _i, source, _cached in entries) <= capacity
+
+    def jobs(entries):
+        return [(i, source) for i, source, cached in entries if not cached]
+
+    # Adapt first: a smaller cache evicts, which changes what is still cached.
+    capacity = SOURCE_CACHE.adapt_to_memory()
+    # Look up the selected frame last, so its decoded source is the last evicted.
+    neighbours = [entry for entry in (cache_entry(index + 1), cache_entry(index - 1)) if entry is not None]
+    selected = [entry for entry in (cache_entry(index),) if entry is not None]
+    if not fits(selected):
+        # The cache could not keep it, so the first stroke would decode it again.
+        return []
+    return jobs(selected) + (jobs(neighbours) if fits(selected + neighbours) else [])
+
+
+class _SourceDecodeAheadWorker(QThread):
+    """Decode source files into the shared source cache before a stroke needs them."""
+
+    def __init__(self, selected, jobs):
+        super().__init__()
+        configure_native_worker_stack(self)
+        self.selected, self.jobs = selected, tuple(jobs)
+        self.decoded_keys, self.discard_results = [], False
+        self._keys_lock = threading.Lock()
+
+    def take_decoded_keys(self, *, discard_later=False) -> list:
+        """Hand over ``(key, owner)`` for each source decoded so far; with ``discard_later``, drop later decodes instead."""
+        with self._keys_lock:
+            self.discard_results = self.discard_results or discard_later
+            keys, self.decoded_keys = self.decoded_keys, []
+        return keys
+
+    def _closed(self) -> bool:
+        """Retouch has closed, so nothing decoded from now on is kept."""
+        return self.discard_results
+
+    def run(self):
+        from core.frame_resolution_cache import outside_render_scopes
+        from core.source_frames import SOURCE_CACHE, recording_stored_sources
+        for index, source in self.jobs:
+            if self.isInterruptionRequested():
+                return
+            # Only what this decode stored: a source another reader cached, or
+            # was decoding, stays in the cache when Retouch closes.
+            stored: list = []
+            try:
+                # Cancelled only once Retouch closes, when nothing decoded is
+                # kept: after a new selection the current file finishes, since
+                # a RAW decode cannot stop part-way and the decoded source
+                # stays useful in the cache. Outside render scopes, so a
+                # comparison render running in this process does not keep the
+                # source in its own cache.
+                with recording_stored_sources(stored), outside_render_scopes():
+                    source.full_resolution(should_cancel=self._closed)
+            except Exception:
+                # A stroke on this frame decodes it as before and reports any error.
+                _logger.debug("Retouch decode-ahead skipped frame %d", index, exc_info=True)
+            # Under the lock, so a key is either handed over or dropped, even
+            # when Retouch closes at this moment.
+            with self._keys_lock:
+                if keep := not self.discard_results:
+                    self.decoded_keys.extend(stored)
+            if not keep:
+                # Retouch closed while this file was decoding.
+                for key, owner in stored:
+                    SOURCE_CACHE.discard(key, owner)
+
+
+class _OpenDecodeAhead:
+    """Retouch windows decoding ahead, and the cache capacity from before the first one opened."""
+
+    def __init__(self):
+        self.controllers, self.cache, self.capacity = weakref.WeakSet(), None, None
+
+
+_OPEN_DECODE_AHEAD = _OpenDecodeAhead()
+
+
+class _DecodeAhead:
+    """Decode the Retouch selection's source file while the brush is being placed.
+
+    Once a selection has stayed on screen for DECODE_AHEAD_SETTLE_MS, its
+    source (and its neighbours', when the cache holds all three) is decoded in
+    the background, so the first stroke does not wait for it. Waiting first
+    means stepping quickly through frames starts no decoding, and a frame left
+    at once does not slow a stroke on the next one. Decoding ahead may grow the
+    shared source cache to suit free RAM; closing Retouch gives back what it
+    decoded and, once no other Retouch window is open, the cache's earlier
+    size, since a render runs in another process and could not reclaim them.
+    """
+
+    def __init__(self, dialog):
+        from core.source_frames import SOURCE_CACHE
+        self._dialog = weakref.ref(dialog)
+        self.worker, self._again, self._keys = None, False, []
+        if not (open_now := _OPEN_DECODE_AHEAD).controllers:
+            open_now.cache, open_now.capacity = SOURCE_CACHE, SOURCE_CACHE.max_bytes
+        open_now.controllers.add(self)
+        self.timer = dialog._make_timer(self._settled, DECODE_AHEAD_SETTLE_MS)
+
+    def schedule(self) -> None:
+        self.timer.start()
+
+    def selected(self, index: int) -> None:
+        """A new frame was selected: stop a job that is not decoding it after its current file."""
+        self.timer.stop()
+        if (worker := self.worker) is not None and not self._covers(worker, index):
+            worker.requestInterruption()
+
+    @staticmethod
+    def _covers(worker, index: int) -> bool:
+        return index == worker.selected or index in (i for i, _source in worker.jobs)
+
+    def _settled(self) -> None:
+        dialog = self._dialog()
+        if dialog is not None and dialog._source_ready and not dialog._closing:
+            self._start(dialog, dialog.doc.frame_index)
+
+    def _start(self, dialog, index: int) -> None:
+        if (worker := self.worker) is not None:
+            # Plan again from the newest selection once this job stops. Keep
+            # the job running while it is decoding the frame now selected
+            # (stepping to a neighbour); otherwise stop it after its current
+            # file, so the new selection goes first.
+            if not self._covers(worker, index):
+                worker.requestInterruption()
+            self._again = True
+            return
+        if not (jobs := decode_ahead_sources(dialog.doc, index)):
+            return
+        worker = self.worker = _SourceDecodeAheadWorker(index, jobs)
+        _DECODE_AHEAD_WORKERS.add(worker)
+        controller_ref = weakref.ref(self)
+
+        def finished():
+            _DECODE_AHEAD_WORKERS.discard(worker)
+            worker.jobs = ()
+            worker.deleteLater()
+            if (controller := controller_ref()) is not None:
+                controller._finished(worker)
+
+        worker.finished.connect(finished)
+        worker.start()
+
+    def _finished(self, worker) -> None:
+        self._keys.extend(worker.take_decoded_keys())
+        dialog = self._dialog()
+        closing = dialog is None or dialog._closing
+        if closing:
+            self._release()
+        if self.worker is not worker:
+            return
+        self.worker = None
+        again, self._again = self._again, False
+        # A selection not yet shown, or not yet settled, starts its own plan
+        # once it is.
+        if again and not closing and dialog._source_ready and not self.timer.isActive():
+            self._start(dialog, dialog.doc.frame_index)
+
+    def _release(self) -> None:
+        from core.source_frames import SOURCE_CACHE
+        keys, self._keys = self._keys, []
+        # Only an entry still holding what decode-ahead stored: another
+        # reader may have decoded the source again since an eviction.
+        for key, owner in keys:
+            SOURCE_CACHE.discard(key, owner)
+
+    def close(self) -> None:
+        """Stop decoding ahead and give back what it decoded (the dialog is closing)."""
+        self.timer.stop()
+        if (worker := self.worker) is not None:
+            worker.requestInterruption()
+            self._keys.extend(worker.take_decoded_keys(discard_later=True))
+        self._release()
+        if self in (open_now := _OPEN_DECODE_AHEAD).controllers:
+            open_now.controllers.discard(self)
+            if not open_now.controllers:
+                open_now.cache.restore_capacity(open_now.capacity)
