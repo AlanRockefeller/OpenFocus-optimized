@@ -588,17 +588,20 @@ class SourceFrame(_FrameViewMixin):
             _check_resolution_cancel(should_cancel)
             return cached
         store_result = _store_resolved_frame.get()
-        key = self._source_cache_key() if (_retain_decoded_sources.get() and store_result and not getattr(cache, 'read_only', False)) else None
-        if key is None:
+        if not (_retain_decoded_sources.get() and store_result):
             with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
-                return self._decode(key, cache if store_result else None, should_cancel)
+                return self._decode(None, cache if store_result else None, should_cancel)
+        key = self._source_cache_key()
+        # A read-only render scope adds nothing to the cache, so a decode here
+        # is not kept, and no other reader waits for it.
+        keeps = not getattr(cache, 'read_only', False)
         # Another thread already decoding this file will cache it: wait for
         # that instead of decoding it a second time alongside.
         with _source_decodes_lock:
             decoding = _source_decodes.get(key)
-            if owner := decoding is None:
+            if owner := decoding is None and keeps:
                 decoding = _source_decodes[key] = threading.Event()
-        if not owner:
+        if decoding is not None and not owner:
             while not decoding.wait(0.05):
                 _check_resolution_cancel(should_cancel)
             if (cached := self._lookup_checked(cache, should_cancel)) is not None:
@@ -608,9 +611,10 @@ class SourceFrame(_FrameViewMixin):
             if owner and (cached := self._lookup_checked(cache, should_cancel)) is not None:
                 # The previous decode finished between the lookup above and registering.
                 return cached
-            SOURCE_CACHE.make_room(self.nbytes)
+            if keeps:
+                SOURCE_CACHE.make_room(self.nbytes)
             with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
-                return self._decode(key, cache if store_result else None, should_cancel)
+                return self._decode(key if keeps else None, cache, should_cancel)
         finally:
             if owner:
                 with _source_decodes_lock:

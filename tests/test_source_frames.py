@@ -1812,3 +1812,53 @@ def test_reader_that_waited_for_another_decode_checks_the_file_again(tmp_path, m
     owner.join(5)
     np.testing.assert_array_equal(results[0], pixels)
 
+
+@pytest.mark.parametrize("other_decode", ["succeeds", "fails"])
+def test_reader_under_a_read_only_render_scope_waits_for_a_decode_under_way(tmp_path, monkeypatch, other_decode):
+    """A render that keeps no new frames still uses another reader's decode of the same file."""
+    import threading
+    import time
+
+    from core import frame_resolution_cache
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    cache = sources.FrameCache(1 << 20)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", cache)
+    decodes, entered, real_decode = [], threading.Event(), image_loader.decode_image
+
+    def slow_decode(*args, **kwargs):
+        decodes.append(threading.get_ident())
+        if len(decodes) == 1:
+            entered.set()
+            time.sleep(0.2)
+            if other_decode == "fails":
+                raise OSError("first decode failed")
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(image_loader, "decode_image", slow_decode)
+    decoding, rendering = (sources.scan_source(str(path))[0] for _ in range(2))
+
+    def decode_outside_the_render():
+        with frame_resolution_cache.outside_render_scopes():
+            try:
+                decoding.full_resolution()
+            except OSError:
+                pass
+
+    with frame_resolution_cache.render_scope([rendering], reuse_only=True) as scope:
+        assert scope.read_only
+        owner = threading.Thread(target=decode_outside_the_render)
+        owner.start()
+        assert entered.wait(5)
+        image = rendering.full_resolution()
+        owner.join(5)
+    np.testing.assert_array_equal(image, pixels)
+    assert not sources._source_decodes
+    if other_decode == "succeeds":
+        assert len(decodes) == 1 and image is cache.get(rendering._source_cache_key())
+    else:
+        # It decodes for itself, and the render still adds nothing to the cache.
+        assert len(decodes) == 2 and cache.get(rendering._source_cache_key()) is None
+
