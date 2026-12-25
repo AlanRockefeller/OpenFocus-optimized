@@ -31,6 +31,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   90 % limit and darkened the gaps between the blades.
 
 ### Fixed
+- OpenFocus no longer aborts when Python garbage collection deletes a closed
+  dialog with fullscreen controls (F11): Batch Processing, RAW Develop, depth
+  map, scale bar, watermark or labels. The dialog and its fullscreen
+  controller refer to each other, and collecting them could clear the
+  controller first; the dialog's last events then raised an error inside a Qt
+  event filter, which ends the process.
 - OpenFocus no longer fails to start when its saved alignment settings hold
   the single shift limit used before it was split into horizontal and
   vertical limits. The saved limit now restores both.
