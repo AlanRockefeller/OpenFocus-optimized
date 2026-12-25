@@ -1697,3 +1697,196 @@ def test_jpeg_preview_falls_back_when_imagecodecs_cannot_scale(tmp_path, monkeyp
     assert calls == []
     assert preview.shape[:2] == (edge * 3 // 4, edge)
     assert preview.dtype == np.uint8
+
+
+def test_concurrent_requests_for_one_source_decode_it_once(tmp_path, monkeypatch):
+    """A second reader waits for the decode in progress instead of decoding alongside it."""
+    import threading
+    import time
+
+    import cv2
+    from core import image_loader, source_frames as sources
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    decodes, entered, failures = [], threading.Event(), []
+    real_decode = image_loader.decode_image
+
+    def slow_decode(*args, **kwargs):
+        decodes.append(threading.get_ident())
+        entered.set()
+        time.sleep(0.2)
+        if failures:
+            raise OSError(failures.pop())
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(image_loader, "decode_image", slow_decode)
+
+    def run_pair():
+        results = [None, None]
+
+        def read(slot):
+            frame = sources.scan_source(str(path))[0]
+            try:
+                results[slot] = frame.full_resolution()
+            except OSError as exc:
+                results[slot] = exc
+
+        first = threading.Thread(target=read, args=(0,))
+        first.start()
+        assert entered.wait(5)
+        read(1)
+        first.join(5)
+        return results
+
+    results = run_pair()
+    assert len(decodes) == 1
+    for image in results:
+        np.testing.assert_array_equal(image, pixels)
+
+    # If the decode in progress fails, the waiting reader decodes for itself.
+    sources.SOURCE_CACHE.clear()
+    decodes.clear()
+    entered.clear()
+    failures.append("first decode failed")
+    results = run_pair()
+    assert isinstance(results[0], OSError) and len(decodes) == 2
+    np.testing.assert_array_equal(results[1], pixels)
+    assert not sources._source_decodes
+
+
+def test_reader_that_becomes_owner_after_a_decode_finishes_uses_its_result(tmp_path, monkeypatch):
+    """A reader that missed the cache just before another decode finished does not decode again."""
+    import cv2
+    from core import image_loader, source_frames as sources
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    sources.scan_source(str(path))[0].full_resolution()
+    real_lookup, misses = sources.SourceFrame._lookup_cached, [None]
+    # The first lookup misses, as if the other decode finished right after it.
+    monkeypatch.setattr(sources.SourceFrame, "_lookup_cached",
+                        lambda self, *a: misses.pop() if misses else real_lookup(self, *a))
+    monkeypatch.setattr(image_loader, "decode_image", lambda *_a, **_kw: pytest.fail("decoded a second time"))
+    np.testing.assert_array_equal(sources.scan_source(str(path))[0].full_resolution(), pixels)
+    assert not sources._source_decodes
+
+
+def test_reader_that_waited_for_another_decode_checks_the_file_again(tmp_path, monkeypatch):
+    """A file changed after the decode a reader waited for is reported, not served from the cache."""
+    import threading
+    import time
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    cache = sources.FrameCache(1 << 20)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", cache)
+    entered, real_decode, real_put = threading.Event(), image_loader.decode_image, cache.put
+
+    def slow_decode(*args, **kwargs):
+        entered.set()
+        time.sleep(0.2)
+        return real_decode(*args, **kwargs)
+
+    def put_then_change_file(*args, **kwargs):
+        stored = real_put(*args, **kwargs)
+        # After the decoding reader's last check of the file.
+        with open(path, "ab") as stream:
+            stream.write(b"\0")
+        return stored
+
+    monkeypatch.setattr(image_loader, "decode_image", slow_decode)
+    monkeypatch.setattr(cache, "put", put_then_change_file)
+    decoding, waiting = (sources.scan_source(str(path))[0] for _ in range(2))
+    results = []
+    owner = threading.Thread(target=lambda: results.append(decoding.full_resolution()))
+    owner.start()
+    assert entered.wait(5)
+    with pytest.raises(OSError, match="reopen the stack"):
+        waiting.full_resolution()
+    owner.join(5)
+    np.testing.assert_array_equal(results[0], pixels)
+
+
+@pytest.mark.parametrize("other_decode", ["succeeds", "fails"])
+def test_reader_under_a_read_only_render_scope_waits_for_a_decode_under_way(tmp_path, monkeypatch, other_decode):
+    """A render that keeps no new frames still uses another reader's decode of the same file."""
+    import threading
+    import time
+
+    from core import frame_resolution_cache
+
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    cache = sources.FrameCache(1 << 20)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", cache)
+    decodes, entered, real_decode = [], threading.Event(), image_loader.decode_image
+
+    def slow_decode(*args, **kwargs):
+        decodes.append(threading.get_ident())
+        if len(decodes) == 1:
+            entered.set()
+            time.sleep(0.2)
+            if other_decode == "fails":
+                raise OSError("first decode failed")
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(image_loader, "decode_image", slow_decode)
+    decoding, rendering = (sources.scan_source(str(path))[0] for _ in range(2))
+
+    def decode_outside_the_render():
+        with frame_resolution_cache.outside_render_scopes():
+            try:
+                decoding.full_resolution()
+            except OSError:
+                pass
+
+    with frame_resolution_cache.render_scope([rendering], reuse_only=True) as scope:
+        assert scope.read_only
+        owner = threading.Thread(target=decode_outside_the_render)
+        owner.start()
+        assert entered.wait(5)
+        image = rendering.full_resolution()
+        owner.join(5)
+    np.testing.assert_array_equal(image, pixels)
+    assert not sources._source_decodes
+    if other_decode == "succeeds":
+        assert len(decodes) == 1 and image is cache.get(rendering._source_cache_key())
+    else:
+        # It decodes for itself, and the render still adds nothing to the cache.
+        assert len(decodes) == 2 and cache.get(rendering._source_cache_key()) is None
+
+
+def test_decode_with_replaced_raw_develop_settings_is_not_kept(tmp_path, monkeypatch):
+    """RAW Develop applying new settings mid-decode keeps the old development out of the cache."""
+    pixels = np.arange(30 * 40 * 3, dtype=np.uint8).reshape(30, 40, 3)
+    path = tmp_path / "frame.png"
+    assert cv2.imwrite(str(path), pixels)
+    monkeypatch.setattr(sources, "SOURCE_CACHE", sources.FrameCache(1 << 20))
+    frame = sources.scan_source(str(path))[0]
+    settings, developed_with = ["before"], []
+    monkeypatch.setattr(sources, "_active_raw_develop_settings", lambda: settings[0])
+    monkeypatch.setattr(image_loader, "is_raw_source", lambda _path: True)
+
+    def develop(*_args, raw_develop_settings=None, apply_new_settings=True, **_kwargs):
+        developed_with.append(raw_develop_settings)
+        if apply_new_settings:
+            # RAW Develop saves its settings, then clears the cache.
+            settings[0] = "after"
+            sources.SOURCE_CACHE.clear()
+        return pixels.copy()
+
+    monkeypatch.setattr(image_loader, "decode_image", develop)
+    np.testing.assert_array_equal(frame.full_resolution(), pixels)
+    assert developed_with == ["before"] and frame.cached_pixels() is None
+
+    # Settings that stay the same keep the decode.
+    monkeypatch.setattr(image_loader, "decode_image", lambda *a, **kw: develop(*a, apply_new_settings=False, **kw))
+    frame.full_resolution()
+    assert developed_with == ["before", "after"] and frame.cached_pixels() is not None
