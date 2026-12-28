@@ -1,20 +1,13 @@
 """Exception/crash capture for executable entry points, independent of Qt."""
 import atexit
 from contextlib import contextmanager
-import datetime
 import faulthandler
-import hashlib
 import os
-from pathlib import Path
 import re
-import stat
 import sys
-import tempfile
 import threading
 import time
-import traceback
 
-from constants import app_display_version
 from utils import logging_setup
 from utils.logging_setup import get_logger, session_id, session_log_path
 
@@ -28,6 +21,13 @@ _FATAL_PYTHON = 'fatal unhandled main-thread exception'
 _CRASH_RECORD = re.compile(
     r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})? session=([^ ]+) (.+)'
 )
+
+
+def __getattr__(name):
+    if name == "tempfile":
+        import tempfile
+        return tempfile
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _faulthandler_all_threads() -> bool:
@@ -72,6 +72,11 @@ def crash_log_path():
 
 def fallback_crash_dir():
     """Return this profile's private temporary crash directory, or None."""
+    import hashlib
+    from pathlib import Path
+    import stat
+    import tempfile
+
     try:
         profile = os.path.normcase(os.path.realpath(os.fspath(logging_setup.logs_dir())))
         root = Path(tempfile.gettempdir()) / 'openfocus-crashes'
@@ -116,18 +121,27 @@ def _prune_fallback_crashes(directory):
 
 def system_facts() -> dict:
     """Collect versions without importing optional GUI/ML packages."""
+    import datetime
     from importlib import metadata
     import platform
+    from constants import app_display_version
     from utils import memory
-    from utils.platform_utils import cached_compute_gpu
+    from utils.platform_utils import cached_compute_gpu, physical_core_count
+    from utils.runtime_limits import NATIVE_THREAD_ENV_VARS
     gpu = cached_compute_gpu()
+    try:
+        physical_cores = physical_core_count()
+    except Exception:
+        physical_cores = 0
     facts = {
         "OpenFocus": app_display_version(),
         "date": datetime.datetime.now().isoformat(timespec="seconds"),
         "session": session_id(), "pid": os.getpid(),
         "platform": platform.platform(), "machine": platform.machine(),
         "python": sys.version.split()[0], "frozen": bool(getattr(sys, "frozen", False)),
-        "cpu_count": os.cpu_count(), "log": str(session_log_path()),
+        "cpu_count": os.cpu_count(), "physical_cores": physical_cores,
+        "native_thread_env": {name: os.environ[name] for name in NATIVE_THREAD_ENV_VARS if name in os.environ},
+        "log": str(session_log_path()),
         "ram": (f"{memory.total_memory_bytes() / 1024 ** 3:.1f} GB total, "
                 f"{memory.available_memory_bytes() / 1024 ** 3:.1f} GB free"),
         "gpu (neural acceleration)": gpu if gpu is not None else "not checked",
@@ -163,6 +177,8 @@ def previous_failure_text(text, session):
 
 
 def _report(kind, exc_info, *, fatal=False):
+    import datetime
+    import traceback
     from utils.logging_setup import mark_session_error
     mark_session_error()
     _logger.critical("%s", kind, exc_info=exc_info, extra={'report_previous_crash': True} if fatal else None)

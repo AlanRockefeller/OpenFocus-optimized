@@ -33,6 +33,7 @@ except ImportError:
     RAWPY_AVAILABLE = False
 
 from core._jpeg_dct import _decode_jpeg_dct_scaled, decode_jpeg_reduced, is_scaled_jpeg  # noqa: F401 - re-exported
+from core._tiff_compat import TIFF_EXTENSIONS
 from core.frame_storage import store_frame
 from utils.image_utils import SourceExifTooLarge, _sanitize_exif, export_exif, read_image_exif
 from utils.logging_setup import get_logger
@@ -45,7 +46,7 @@ RAW_FORMATS = {
     '.kdc', '.mdc', '.mef', '.mos', '.mrw', '.nef', '.nrw', '.orf', '.ori', '.pef', '.raf', '.raw', '.rdc', '.rw2', '.rwl', '.srf', '.sr2', '.srw', '.sti', '.x3f',
 }
 _JPEG_EXTENSIONS = ('.jpg', '.jpeg', '.jpe', '.jfif')
-_TIFF_EXTENSIONS = ('.tif', '.tiff')
+_TIFF_EXTENSIONS = TIFF_EXTENSIONS
 _EXIF_IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp')
 _PARALLEL_DECODE_FORMATS = {'.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.bmp', '.webp'}
 _MAX_DECODE_WORKERS = 8
@@ -120,7 +121,8 @@ def is_raw_source(path):
 
 
 def tiff_source_pages(tif):
-    return ((i, page) for i, page in enumerate(tif.pages) if not getattr(page, 'is_reduced', False))
+    from core._source_frame_tiff import iter_tiff_source_pages
+    return iter_tiff_source_pages(tif.pages)
 
 
 def _get_tiff_page(tif, page=None):
@@ -380,38 +382,14 @@ def _tiff_tag_val(page, name, default):
 
 def validate_tiff_page(path, page):
     """Validate display TIFF metadata only; return whether samples are CMYK."""
-    _validate_depth(path, page.dtype)
-    photometric = int(page.photometric)
-    if photometric == 3:
-        cmap = page.tags.get('ColorMap')
-        if page.samplesperpixel != 1 or not 1 <= page.bitspersample <= 16 or cmap is None or cmap.count != 3 * (1 << page.bitspersample) or int(cmap.dtype) != 3:
-            raise UnsupportedColorSpace(f"Invalid indexed TIFF color map or sample layout: {path}")
-        return False
-    if photometric != 5:
-        return False
-    import tifffile
-    if (np.dtype(page.dtype).itemsize != 1 or page.bitspersample != 8 or page.samplesperpixel != 4
-            or int(page.planarconfig) != 1 or page.extrasamples or _tiff_tag_val(page, 'InkSet', 1) != 1
-            or _tiff_tag_val(page, 'NumberOfInks', 4) != 4 or int(page.predictor) not in (1, 2)):
-        raise UnsupportedColorSpace(
-            f"Unsupported CMYK TIFF layout: {path} (dtype={page.dtype}, bits={page.bitspersample}, "
-            f"samples={page.samplesperpixel}, planar={page.planarconfig}). Convert to 8-bit or 16-bit RGB TIFF.")
-    compression = int(page.compression)
-    try:
-        if compression not in (1, 5, 8, 32946, 32773):
-            raise ValueError('only supported lossless CMYK codecs are accepted')
-        tifffile.TIFF.DECOMPRESSORS[compression]
-    except (KeyError, ImportError, ValueError) as exc:
-        raise UnsupportedColorSpace(f"Unsupported CMYK TIFF compression: {path} ({page.compression}). "
-                                    "Convert to uncompressed RGB TIFF or install the required TIFF codec.") from exc
-    _cmyk_profiles(path, _tiff_tag_val(page, 'InterColorProfile', b''))
-    return True
+    from core._tiff_compat import validate_tiff_page_compat
+    return validate_tiff_page_compat(path, page)
 
 
 def _decode_strips_parallel(page, maxworkers, *, swap_rb=False):
     from core._tiff_io_native import decode_strip_runs
     try:
-        return decode_strip_runs(page, maxworkers, swap_rb=swap_rb, fallback_swap=_exchange_red_blue)
+        return decode_strip_runs(page, maxworkers, swap_rb=swap_rb)
     except Exception:
         logger.debug('Parallel strip decode failed', exc_info=True)
         return None
@@ -478,12 +456,13 @@ def _opencv_tiff_page(path, page_index, page, maxworkers):
         return None
     dtype, channels = page.dtype, int(page.samplesperpixel)
     orientation = page.tags.get('Orientation')
+    from core._tiff_compat import tiff_page_needs_compat
     if (dtype not in (np.uint8, np.uint16) or not dtype.isnative
             or int(page.bitspersample) != dtype.itemsize * 8
             or int(page.planarconfig) != 1 or int(page.fillorder) != 1
-            or int(page.photometric) not in (0, 1, 2) or channels not in (1, 3, 4)
+            or int(page.photometric) not in (1, 2) or channels not in (1, 3, 4)
             or not _within_opencv_decode_limits(page.imagewidth, page.imagelength)
-            or _stored_tiff_layout(page) is not None
+            or _stored_tiff_layout(page) is not None or tiff_page_needs_compat(page)
             or (orientation is not None and int(orientation.value) != 1)):
         return None
     decode = getattr(cv2, 'imdecodemulti', None)
@@ -522,11 +501,8 @@ def decode_tiff_page(path, page_index=None, *, preserve_grayscale=False, maxwork
         if int(page.photometric) == 3:
             return decode_indexed_tiff_page(page)
         if cmyk:
-            samples = page.asarray(maxworkers=maxworkers)
-            _validate_depth(path, samples.dtype)
-            if samples.dtype != np.uint8 or samples.shape != (page.imagelength, page.imagewidth, 4):
-                raise UnsupportedColorSpace(f"Unexpected CMYK TIFF decoded layout: {path}: {samples.shape}/{samples.dtype}")
-            return _orient_tiff_pixels(page, cmyk_to_bgr(PILImage.fromarray(samples, 'CMYK'), path, _tiff_tag_val(page, 'InterColorProfile', b'')))
+            from core._tiff_compat import cmyk_tiff_page_to_bgr
+            return _orient_tiff_pixels(page, cmyk_tiff_page_to_bgr(page, maxworkers=maxworkers, path=path))
         if page.samplesperpixel == 2:
             try:
                 samples = page.asarray(maxworkers=maxworkers)
@@ -550,11 +526,31 @@ def decode_tiff_page(path, page_index=None, *, preserve_grayscale=False, maxwork
         image = _read_stored_tiff_page(tif.filehandle, stored) if stored is not None else None
         if image is None and page_index >= 0:
             image = _decode_compressed_tiff_page(tif, page, maxworkers)
+        if image is None and page_index >= 0:
+            from core._tiff_compat import decode_tiff_page_compat, tiff_page_needs_compat
+            if tiff_page_needs_compat(page, tif):
+                try:
+                    image = decode_tiff_page_compat(path, page, maxworkers=maxworkers, preserve_grayscale=preserve_grayscale)
+                except (UnsupportedTransparency, UnsupportedDepth, UnsupportedColorSpace):
+                    raise
+                except (KeyError, ImportError, OSError, ValueError):
+                    image = None
     if image is None:
         ok, decoded = cv2.imdecodemulti(np.memmap(path, dtype=np.uint8, mode='r'), flags=cv2.IMREAD_UNCHANGED, range=(page_index, page_index + 1))
-        if not ok or len(decoded) != 1:
+        if ok and len(decoded) == 1:
+            from core._source_frame_tiff import _orient_opencv_tiff
+            image = _orient_opencv_tiff(page, decoded[0])
+        elif page_index >= 0 and page.is_tiled:
+            from core._tiff_compat import decode_tiff_page_compat
+            try:
+                with tifffile.TiffFile(path) as fallback_tif:
+                    image = decode_tiff_page_compat(path, fallback_tif.pages[page_index], maxworkers=maxworkers, preserve_grayscale=preserve_grayscale)
+            except (UnsupportedTransparency, UnsupportedDepth, UnsupportedColorSpace):
+                raise
+            except Exception as exc:
+                raise ValueError(f"Could not decode TIFF page {page_index + 1}: {path}") from exc
+        else:
             raise ValueError(f"Could not decode TIFF page {page_index + 1}: {path}")
-        image = decoded[0]
     _validate_depth(path, image.dtype)
     if _has_transparency(image):
         raise UnsupportedTransparency(f"Transparent TIFF pages are unsupported: {path}")
@@ -1041,10 +1037,11 @@ def _quarter_turn(image, turns):
     return np.rot90(image, turns)
 
 
+_exif_cv2_ok = lambda a: isinstance(a, np.ndarray) and a.size > 0 and a.dtype in (np.uint8, np.uint16) and (a.ndim == 2 or (a.ndim == 3 and a.shape[2] in (3, 4)))
 _EXIF_TRANSFORMS = {
-    2: lambda a: a[:, ::-1], 3: lambda a: np.rot90(a, 2), 4: lambda a: a[::-1, :],
-    5: lambda a: np.rot90(a[:, ::-1], 1), 6: lambda a: _quarter_turn(a, -1),
-    7: lambda a: np.rot90(a[::-1, :], 1), 8: lambda a: _quarter_turn(a, 1),
+    2: lambda a: cv2.flip(a, 1) if _exif_cv2_ok(a) else a[:, ::-1], 3: lambda a: cv2.rotate(a, cv2.ROTATE_180) if _exif_cv2_ok(a) else np.rot90(a, 2),
+    5: lambda a: cv2.transpose(a) if _exif_cv2_ok(a) else np.rot90(a[:, ::-1], 1),
+    4: lambda a: a[::-1, :], 6: lambda a: _quarter_turn(a, -1), 7: lambda a: np.rot90(a[::-1, :], 1), 8: lambda a: _quarter_turn(a, 1),
 }
 
 
@@ -1057,7 +1054,7 @@ def apply_exif_orientation(path: str, img: np.ndarray) -> np.ndarray:
     if not PIL_AVAILABLE:
         return img
     try:
-        if os.path.splitext(path)[1].lower() not in ('.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff', '.png', '.webp'):
+        if os.path.splitext(path)[1].lower() not in ('.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp', *_TIFF_EXTENSIONS):
             return img
         with PILImage.open(path) as pil_img:
             orientation = read_image_exif(pil_img).get(274, 1)
@@ -1299,7 +1296,7 @@ def drop_companion_jpeg_paths(paths: List[str]) -> List[str]:
 
 class ImageStackLoader:
     """图像栈加载器"""
-    SUPPORTED_FORMATS = {'.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.bmp', '.tiff', '.tif', '.webp'}
+    SUPPORTED_FORMATS = {'.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.bmp', '.webp', *_TIFF_EXTENSIONS}
     if HEIF_AVAILABLE:
         SUPPORTED_FORMATS |= {'.heic', '.heif'}
     if RAWPY_AVAILABLE:
@@ -1438,11 +1435,13 @@ class ImageStackLoader:
                                            per_worker_bytes=64 * 1024 * 1024, outer_tasks=min(4, len(paths))),
                                   preference=resource_preference, user_threads=thread_count)
             try:
-                with log_operation('linear_source_manifest', count=len(paths), workers=plan.workers), \
-                        ThreadPoolExecutor(max_workers=plan.workers) as pool:
-                    for index, (path, future) in enumerate(_iter_ordered_futures(pool, paths, inspect_one, plan.workers, self.should_cancel)):
-                        if (err := accept(index, path, future.result)) is not None:
-                            return err
+                with log_operation('linear_source_manifest', count=len(paths), workers=plan.workers):
+                    pool = ThreadPoolExecutor(max_workers=plan.workers)
+                    try:
+                        for index, (path, future) in enumerate(_iter_ordered_futures(pool, paths, inspect_one, plan.workers, self.should_cancel)):
+                            if (err := accept(index, path, future.result)) is not None: return err
+                    finally:
+                        pool.shutdown(wait=not self.should_cancel(), cancel_futures=True)
             except _DecodeCancelled:
                 return self._fail(None, 'CANCELLED')
         if self.should_cancel():
@@ -1563,14 +1562,13 @@ class ImageStackLoader:
                 logger.debug('Source manifest scan failed', exc_info=True)
                 return ([], [], None), exc
         self._progress(0, len(sources))
-        with log_operation('source_manifest', count=len(sources), preview_threads=workers), ThreadPoolExecutor(max_workers=workers) as pool:
-            first_preview_future = None
+        with log_operation('source_manifest', count=len(sources), preview_threads=workers):
+            pool, first_preview_future = ThreadPoolExecutor(max_workers=workers), None
             try:
                 for done, (path, future) in enumerate(_iter_ordered_futures(pool, sources, inspect, workers, self.should_cancel), 1):
                     (frames, metadata, px_um), error = future.result()
                     if error is not None:
-                        if isinstance(error, InterruptedError):
-                            return self._fail(None, 'CANCELLED')
+                        if isinstance(error, InterruptedError): return self._fail(None, 'CANCELLED')
                         if isinstance(error, UnsupportedTransparency):
                             from locales import trans
                             return self._fail("unsupported_transparency", trans.t('transparent_desktop_unsupported').format(path=path))
@@ -1579,24 +1577,21 @@ class ImageStackLoader:
                     elif frames:
                         for frame_exif, frame_icc in metadata:
                             exif = exif or frame_exif
-                            exifs.append(frame_exif)
-                            profiles.append(frame_icc)
+                            exifs.append(frame_exif); profiles.append(frame_icc)
                         px_sizes.append(px_um)
                         stem = os.path.splitext(os.path.basename(path))[0]
-                        images.extend(frames)
-                        paths.extend([path] * len(frames))
+                        images.extend(frames); paths.extend([path] * len(frames))
                         names.extend(f'{stem}_page_{i + 1:03d}.tif' if len(frames) > 1 else os.path.basename(path) for i in range(len(frames)))
                         if first_preview_future is None and workers >= 2 and done < len(sources) and not getattr(images[0], 'raw_sensor_shape', ()):
                             first_preview_future = pool.submit(ensure_display_preview, images[0], should_cancel=scan_cancelled)
                     self._progress(done, len(sources))
-                if first_preview_future is not None:
-                    _wait_future(first_preview_future, self.should_cancel)
+                if first_preview_future is not None: _wait_future(first_preview_future, self.should_cancel)
             except _DecodeCancelled:
                 return self._fail(None, 'CANCELLED')
             finally:
-                stop_scans.set()
-                if first_preview_future is not None:
-                    first_preview_future.cancel()
+                cancelled = scan_cancelled(); stop_scans.set()
+                if first_preview_future is not None: first_preview_future.cancel()
+                pool.shutdown(wait=not cancelled, cancel_futures=True)
         if not images:
             self.failed_count = failed
             return self._fail("no_images_loaded", 'Could not load any image files')

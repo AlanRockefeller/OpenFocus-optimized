@@ -640,8 +640,7 @@ def test_openfocus_c_records_finest_detail_winners(use_gpu, monkeypatch):
     assert len(maps) == 1
     positions, scale = maps[0]
     assert scale == 2
-    np.testing.assert_array_equal(positions[1:-1, 1:-1], 1)
-    np.testing.assert_array_equal(positions[[0, -1]], 0)
+    np.testing.assert_array_equal(positions, 1)
     if use_gpu:
         assert devices[0].startswith('OpenCL: ')
 
@@ -898,3 +897,47 @@ def test_depth_map_export_tab_cards_icons_and_compact_mesh_spinbox(qapp):
     finally:
         dlg.reject()
         qapp.processEvents()
+
+
+def test_smooth_index_map_surface_options_and_nan_safety():
+    m = np.full((48, 48), 0.5, np.float32)
+    m[24, 24] = 1.0
+    m[0, 0] = np.nan
+    out = smooth_index_map(m, smoothing=50.0, despike=True)
+    assert out.dtype == np.float32
+    assert np.isnan(out[0, 0])
+    assert abs(float(out[24, 24]) - 0.5) < 0.05
+    valid = np.isfinite(out)
+    assert float(out[valid].min()) >= 0.0 and float(out[valid].max()) <= 1.0
+
+
+@pytest.mark.parametrize("nonfinite", [False, True])
+def test_smooth_index_map_clip_matches_nonfinite_preserving_reference(monkeypatch, nonfinite):
+    from core import _surface_smooth
+    values = np.array([[-2.0, 0.25, 0.75, 2.0], [np.nan, 1.5, -1.5, 0.5]], dtype=np.float32)
+    if nonfinite:
+        values[0, 0], values[1, 3] = np.inf, -np.inf
+    monkeypatch.setattr(_surface_smooth, "smooth_height_field", lambda *a, **k: values.copy())
+    out = smooth_index_map(np.zeros((2, 4), dtype=np.float32), smoothing=1.0, despike=True)
+    valid = np.isfinite(values)
+    expected = values.copy()
+    expected[valid] = np.clip(values[valid], 0.0, 1.0)
+    assert np.array_equal(out, expected, equal_nan=True)
+
+
+def test_estimate_focus_confidence_from_image_and_stack():
+    from core._surface_smooth import estimate_focus_confidence
+
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    checker = ((np.indices((32, 32)).sum(axis=0) % 2) * 220 + 20).astype(np.uint8)
+    img[16:48, 16:48, :] = checker[:, :, None]
+
+    conf_single = estimate_focus_confidence(img)
+    assert conf_single.shape == (64, 64) and conf_single.dtype == np.float32
+    assert float(conf_single[2:10, 2:10].mean()) < 0.15
+    assert float(conf_single[24:40, 24:40].mean()) > 0.6
+
+    conf_stack = estimate_focus_confidence([np.zeros_like(img), img])
+    assert conf_stack.shape == (64, 64)
+    assert float(conf_stack[2:10, 2:10].mean()) < 0.15
+    assert float(conf_stack[24:40, 24:40].mean()) > 0.6

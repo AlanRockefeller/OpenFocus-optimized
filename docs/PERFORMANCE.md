@@ -1289,3 +1289,292 @@ The four fixes behind those numbers:
    from the numpy stack, and the A/B wipe caches one pixmap per side.
 
 `tests/test_display_paths.py` pins the invariants those changes rely on.
+
+## Native kernel microbenchmarks
+
+These are same-process, warm microbenchmarks on the Windows x64 workstation,
+not full-render timings. Each pair produced byte- or pixel-identical output;
+unsupported dtypes/layouts keep the Python fallback.
+
+| Kernel / path | Workload | Fallback | Native | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Background composite | 1024 × 1536 uint8 RGB | 95.5 ms | 22.7 ms | 4.2× |
+| Fusion input normalize | 3 × 1024 × 1536 uint16 | 32.2 ms | 9.6 ms | 3.4× |
+| Exposure matched-strip LUT | 128 × 3072 × 3 uint16 | 4.42 ms | 1.18 ms | 3.7× |
+| PSD winner score / merge | 6-frame 1600 × 1200 | 248.7 ms | 118.4 ms | 2.1× |
+| PSD dense depth winner | 1200 × 1600 × 6 | 21.85 ms | 7.61 ms | 2.9× |
+| Full-resolution Bayer luma | 2000 × 3000 uint16 RGGB | 103.5 ms | 8.86 ms | 11.7× |
+| Masked mosaic sample | 512 × 512 uint8 RGB + mask | 63.25 ms | 1.53 ms | 41× |
+| Masked mosaic render | 2 × 1024 × 1024 tile 512 | 1968 ms | 415 ms | 4.75× |
+| Oriented 24 MP JPEG decode | orientation 3 | 267.4 ms | 199.1 ms | 1.34× |
+| RAW preview gamma | 720 × 1080 float32 RGB | 50.96 ms | 14.73 ms | 3.46× |
+| Monochrome RAW proxy luma | 3000 × 4000 uint16 → uint8 | 101.8 ms | 3.5 ms | 29.1× |
+| Surface smooth, sparse NaN fill | 1500 × 2000, 1% NaN | 87.8 ms | 57.4 ms | 1.53× |
+| PSD RLE plane pipeline | 3 layers × 1200 × 1600, 19 planes | 57.0 ms | 38.2 ms | 1.49× |
+| StackMFF cached soft blend | 1500 × 2000, 4-frame RGB uint8 | 781.6 ms | 497.8 ms | 1.57× |
+| StackMFF cached soft reconstruct | 1500 × 2000, 4-frame RGB uint8 | 706.2 ms | 482.9 ms | 1.46× |
+| Native fast header parsing (JPEG/TIFF/PNG/DNG) | header metadata scan | Python parser | C++ scanner | 1.2–3.8× |
+| PSD layered winner map (RGBA 4K) | 8-layer, resident frames | 0.798 s | 0.536 s | 1.49× |
+| PSD winner-map stage only | 3840 × 2160 × 8 | 519 ms | 195 ms | 2.66× |
+| PSD gray-layer RGB view reuse | 3840 × 2160 × 8 uint16 gray | 0.783 s | 0.687 s | 1.14× |
+| SourceFrame header-only preview | 1024 × 768 JPEG | 0.841 ms | 0.300 ms | 2.80× |
+| SourceFrame construction | lazy lifetime key | 0.578 ms | 0.014 ms | 41× |
+
+The PSD winner-map path avoids full-resolution contiguous BGR/alpha copies
+for uint8 RGBA/gray/strided inputs and resizes directly at work resolution;
+the 4K 8-layer export measured 0.798 → 0.536 s (1.49×) and 392.7 → 369.1 MiB
+peak RSS (+66.4 → +42.9 MiB over resident frames), with identical 243,704,019-byte
+output (SHA-256 `40531085…a15c1`). PSD PackBits word-level encoding measured
+1.24× on 4K planes and 3.2× on a flat mask with byte-identical streams.
+Grayscale PSD layers expand to RGB as a broadcast view over one shared
+contiguous plane instead of a full-resolution BGR copy: 3840 × 2160 × 8 gray
+uint16 measured 0.783 → 0.687 s (1.14×) and 303.8 → 256.3 MiB peak RSS
+(−47.5 MiB), byte-identical SHA-256 `b543c3a9…fe993`.
+`SourceFrame` lifetime keys now register a normalized abspath and resolve
+`realpath` only when retirement needs canonical alias matching; full
+decode-inclusive preview open stays ~26 ms because decoding dominates.
+JPEG/TIFF fast-header scanning measured 1.2–3.8× over the Python parser and
+many-strip TIFF end-to-end 1.35–1.57×; PNG/DNG scanning extends the same
+native dispatch with Python fallback and fail-closed unsupported layouts.
+
+### Peak-memory reductions
+
+OpenFocus B CPU process peak RSS reported by `tools/bench_default_pipeline.py`,
+8 frames, medians of interleaved runs before
+(commit `f7d81fdb`) and after row-band pyramid buffers (exact output parity:
+`np.array_equal` on 4K uint8/uint16, max diff 0.0):
+
+| Workload | Peak RSS before | Peak RSS after | Peak Δ | Time before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1600 × 1200 uint8 | 177.7 MiB | 149.2 MiB | −28.5 MiB (−16.0%) | 0.329 → 0.331 s |
+| 1600 × 1200 uint16 | 237.7 MiB | 208.4 MiB | −29.3 MiB (−12.3%) | 0.341 → 0.342 s |
+| 3840 × 2160 uint8 | 665.9 MiB | 438.8 MiB | −227.1 MiB (−34.1%) | 1.173 → 1.140 s |
+| 3840 × 2160 uint16 | 859.0 MiB | 648.7 MiB | −210.3 MiB (−24.5%) | 1.511 → 1.536 s |
+| OpenFocus C 1600 × 1200 uint8 | 183.7 MiB | 159.9 MiB | −23.8 MiB (−13.0%) | 0.404 → 0.344 s |
+| OpenFocus C 1600 × 1200 uint16 | 227.1 MiB | 196.7 MiB | −30.4 MiB (−13.4%) | 0.458 → 0.432 s (noisy) |
+| OpenFocus C 3840 × 2160 uint8 | 599.8 MiB | 429.0 MiB | −170.8 MiB (−28.5%) | 1.032 → 0.990 s |
+| OpenFocus C 3840 × 2160 uint16 | 659.9 MiB | 489.1 MiB | −170.8 MiB (−25.9%) | 1.366 → 1.287 s |
+
+A repeated 4K uint16 check measured 920.3 → 693.4 MiB (−226.9 MiB, −24.7%)
+and 1.454 → 1.381 s; timing remains within shared-machine variance and shows
+no consistent regression. OpenFocus C rows use the same row-band/fused
+upsample-finalize scheme with contiguous uint16 input/output reuse; small-stack
+baseline output comparison was bit-exact (max diff 0) for A/C uint8/uint16.
+
+Kernel-level gains do not establish whole-pipeline speedups. Current local
+end-to-end baselines (not before/after comparisons) from
+`tools/bench_default_pipeline.py`, OpenFocus B CPU, one run, no alignment or
+exposure matching, output encoded in memory:
+
+| Workload | Time | Peak RSS | Scratch |
+| --- | ---: | ---: | ---: |
+| 1600 × 1200 × 8 uint8 | 0.327 s | 174.0 MiB | none reported |
+| 1600 × 1200 × 8 uint16 | 0.352 s | 223.8 MiB | none reported |
+| 3840 × 2160 × 8 uint16 | 1.300 s | 845.0 MiB | none reported |
+
+## Python CLI startup
+
+Warm-cache Windows x64 subprocess medians before/after lazy-import changes
+(interleaved runs; help output byte-identical):
+
+| Command | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `main.py retouch --help` | 902.9 ms | 484.9 ms | 1.86× |
+| `main.py preview --help` | 595.8 ms | 416.4 ms | 1.43× |
+| `main.py recipe --help` | 395.5 ms | 292.2 ms | 1.35× |
+| `main.py doctor --help` | 319.3 ms | 287.1 ms | 1.11× |
+| `main.py --help` | 361.5 ms | 328.2 ms | 1.10× |
+| `main.py inspect --help` | 315.3 ms | 295.8 ms | 1.07× |
+| `main.py gui --native-gui` | 302.0 ms | 288.4 ms | 1.05× |
+| Normal GUI start → window ready | 1022.2 ms | 948.5 ms | 1.08× |
+| Normal GUI start → event loop | 1119.0 ms | 1030.9 ms | 1.09× |
+| Normal GUI start → window ready (paint-deferred probe) | 673.2 ms | 589.2 ms | 1.14× |
+| Normal GUI start → window ready (lazy managers) | 619.7 ms | 562.6 ms | 1.10× |
+| GUI constructor (lazy managers) | 289.6 ms | 245.6 ms | 1.18× |
+| Normal GUI start → window ready (lazy render queue) | 584.5 ms | 522.6 ms | 1.12× |
+| Offscreen window_init work (resource-root cache + deferred imports) | 796.2 ms | 751.5 ms | 1.06× |
+| Show → first paint (paint-deferred probe) | 134.7 ms | 52.6 ms | 2.56× |
+`resource_path()` ×14 measured 24.93 → 1.47 ms after caching the frozen/
+MEIPASS/`__file__` resource root; `utils.recovery` and `utils.file_modes`
+are no longer imported during startup.
+
+Startup gains are measured under shared-machine load; `--version` and full GUI
+startup are dominated by interpreter/Qt import costs and remain noisy.
+
+## Remote lab large-stack and native CLI measurements
+
+Measurements on `lab-zs1` (Linux x86_64, AMD EPYC 7V12, AVX2 only, 251 GiB
+RAM, Python 3.12, GCC 13.3), current tree `74c7a65e`, synthetic textured
+3840 × 2160 RGB focus stacks with uncompressed TIFF frames. The host GPUs
+(2 × RTX 4090) were heavily occupied by another user process during the run,
+so GPU rows are not clean benchmarks.
+
+Native CLI vs Python startup (fresh subprocesses, medians):
+
+| Command | Native ms | Python ms | Native/Python |
+| --- | ---: | ---: | ---: |
+| `--version` | 1.64 (30 runs) | 40.70 (5 runs) | 24.8× |
+| `--help` | 1.52 (30 runs) | 82.05 (5 runs) | 54.0× |
+| `devices --json` | 30.42 (10 runs) | — | — |
+| `doctor --json` | — | 623.21 (3 runs) | — |
+
+Native CLI `fuse` (CPU/AVX2, explicit `-t 128`, `/usr/bin/time -v`; two full
+passes, warm page cache, one atomic temp sibling written):
+
+| Workload | Method | Wall s (pass 1 → 2) | Internal fuse ms | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: |
+| 3840 × 2160 u8 × 8 | B | 0.351 → 0.338 | 314.7 / 304.2 | 138.8 |
+| 3840 × 2160 u8 × 16 | B | 0.439 → 0.438 | 400.3 / 399.4 | 139.6 |
+| 3840 × 2160 u16 × 8 | B | 0.436 → 0.451 | 388.4 / 406.5 | 186.6 |
+| 3840 × 2160 u16 × 16 | B | 0.549 → 0.565 | 501.1 / 514.0 | 189.3 |
+| 3840 × 2160 u8 × 8 | C | 1.305 → 1.187 | 1263.2 / 1145.0 | 508.2 |
+| 3840 × 2160 u8 × 16 | C | 2.265 → 2.022 | 2234.2 / 1979.8 | 509.6 |
+| 3840 × 2160 u16 × 8 | C | 1.212 → 1.176 | 1168.4 / 1120.7 | 583.0 |
+| 3840 × 2160 u16 × 16 | C | 1.679 → 1.931 | 1623.2 / 1875.6 | 593.7 |
+| 3840 × 2160 u8 × 16 | A | 0.527 → 0.505 | 499.7 / 478.8 | 268.4 |
+| 3840 × 2160 u16 × 16 | A | 0.693 → 0.657 | 655.1 / 619.4 | 390.2 |
+
+Python CLI `fuse --cpu --align none --no-exposure-match` on the same stacks
+measured 3.12–3.78 s wall for B (8/16 frames) and 3.72–3.77 s for C, with
+~2 s interpreter/import overhead beyond logged fusion time; native `fuse` is
+CPU-only and takes 0.34–2.27 s wall end-to-end including startup/IO. Thread
+cap `-t 16` improved B (0.286–0.556 s) but slowed C (1.36–2.38 s) under the
+128-thread host.
+
+Automatic thread selection (`--threads 0`, the default) now caps A at 32
+threads and B at 16 threads instead of using every host thread; C keeps the
+32-thread cap only for frames up to 12 megapixels (4K-class). Comparing the old
+uncapped default on the baseline binary with the new automatic default on the
+same stacks (median wall seconds and peak RSS MiB, two passes each):
+
+| Workload | Method | Wall s old → new | Peak RSS MiB old → new |
+| --- | --- | ---: | ---: |
+| 3840 × 2160 u8 × 8 | A | 0.371 → 0.356 | 264.1 → 262.1 |
+| 3840 × 2160 u8 × 16 | A | 0.528 → 0.486 | 263.0 → 262.0 |
+| 3840 × 2160 u16 × 8 | A | 0.510 → 0.482 | 382.1 → 379.2 |
+| 3840 × 2160 u16 × 16 | A | 0.656 → 0.595 | 382.1 → 380.0 |
+| 3840 × 2160 u8 × 8 | B | 0.381 → 0.325 | 138.2 → 126.7 |
+| 3840 × 2160 u8 × 16 | B | 0.443 → 0.411 | 136.8 → 126.7 |
+| 3840 × 2160 u16 × 8 | B | 0.471 → 0.426 | 186.2 → 175.2 |
+| 3840 × 2160 u16 × 16 | B | 0.622 → 0.561 | 186.2 → 173.3 |
+| 3840 × 2160 u8 × 8 | C | 1.381 → 1.093 | 510.7 → 430.8 |
+| 3840 × 2160 u8 × 16 | C | 2.178 → 1.762 | 496.0 → 432.1 |
+| 3840 × 2160 u16 × 8 | C | 1.248 → 1.084 | 572.3 → 508.8 |
+| 3840 × 2160 u16 × 16 | C | 2.047 → 1.785 | 568.6 → 506.6 |
+
+Output SHA-256 matched across explicit `-t 16/32/64/128` and automatic runs
+for every stack and method. On `lab-zs2` (32 logical CPUs, AVX-512, shared
+host), A/C automatic defaults stay at 32 and B's 16-thread cap measured 0–15%
+faster than 32 across the four workloads. These figures use warm page cache
+and synthetic textures on shared hosts; explicit `-t N` still requests exactly
+N threads.
+
+An 8K (7680 × 4320) synthetic RGB16 check on the remote lab found method C at
+32 threads slower than `-t 128`: 8 frames 4.009 vs 3.062 s (+31%) and 64 frames
+18.313 vs 12.734 s (+44%), while A and B still favored their caps (A 64 frames
+5.499 vs 5.913 s; B 8 frames 1.111 vs 1.214 s and 64 frames 3.487 vs 3.914 s).
+Above 12 megapixels C therefore keeps hardware concurrency instead of the
+32-thread cap; the 4K figures above remain subject to that smaller-frame rule.
+
+Clean 8K (7680 × 4320 RGB16, 199,065,824 B/frame) automatic-thread recheck on
+`lab-zs1` (128 logical CPUs, AVX2), two passes, `--align none --no-exposure`,
+with warm page cache and no GPU fusion (native `fuse` is CPU-only; host GPUs
+were occupied by another process):
+
+| Workload | Method | Threads | Wall s (pass 1 → 2) | Internal fuse ms | Peak RSS MiB (CLI/sampled) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8 frames | A | 32 | 1.919 → 1.911 | 1804 → 1796 | 1474 / 1481 |
+| 8 frames | B | 16 | 1.459 → 1.489 | 1341 → 1370 | 676 / 689 |
+| 8 frames | C | 128 | 3.126 → 3.149 | 2943 → 2972 | 2291 / 2310 |
+| 64 frames | A | 32 | 6.474 → 5.840 | 6358 → 5725 | 1475 / 1481 |
+| 64 frames | B | 16 | 3.408 → 3.603 | 3292 → 3484 | 674 / 689 |
+| 64 frames | C | 128 | 13.209 → 13.023 | 13044 → 12843 | 2281 / 2310 |
+
+A later current-main (16/64-frame RGB16) run on the same host confirmed the
+thread rules with 4K uint16 A 32 / B 16 / C 32 and 8K uint16 A 32 / B 16 /
+C 128: 4K ×8 A 0.514→0.493 s, B 0.431→0.451 s, C 1.124→1.027 s; 8K ×8 A
+2.186→1.923 s, B 1.563→1.540 s, C 3.117→3.115 s; 8K ×64 A 5.628→5.606 s,
+B 5.564→5.470 s, C 13.396→12.900 s, with identical output SHA-256 across
+passes. Python CLI startup on that host measured `--version` 41.1 ms and
+`--help` 84.7 ms (native equivalents 1.6 / 1.5 ms). Python CPU fuse on 4K
+uint16 was 3.9–5.0 s for B ×8/×16 and 3.3–4.3 s for C (CPU fallback; OpenCL
+unavailable, host GPUs occupied by another process), with ~520–549 MiB peak
+RSS and no scratch data. Layered PSD 4K uint8 ×8 measured 0.394 s / 93.9 MiB
+output; uint16 ×16 without a depth index measured 4.906 s / 169.4 MiB.
+
+Compared with explicit `-t 128`, automatic selection improved wall time by
+A 2–23%, B 6–13%, and C 22–34% on 8K (C auto uses all 128 threads above 12 MP),
+with identical output SHA-256. 4K rechecks confirmed B 16 / C 32: on zs1 B auto
+0.528–0.557 s and C auto 1.785–1.795 s; on shared zs2 B auto 0.340–0.371 s and
+C auto 1.008–1.047 s (one-pass `-t128` 0.938 s) with ~66–69 MiB lower peak RSS
+for the cap. Every run wrote one atomic sibling temp and left no scratch after
+exit; sampled peak temp reached 189.4 MiB for 8K and 38–42 MiB for 4K.
+
+Python default-pipeline 4K measurements on the same host (16 frames, bounded-focus
+disk-streamed stack) gave B CPU 2.33 s (warm repeat), C CPU 2.10–2.73 s,
+B/C uint16 2.67–2.92 s warm; process `VmHWM` peaks were 1.26–1.39 GiB and the
+streamed stack temp peaked at 284.3 MiB (uint8) / 369.6 MiB (uint16), with
+scratch/log output ~0.54 MiB. C GPU uint8 executed on OpenCL in one run
+(0.947 s) but fell back to CPU in others (2.13–8.04 s); uint16 C GPU fell
+back to CPU in every run; B GPU uint8/u16 ran 4.17–4.94 s due to shared-GPU
+contention. Layered PSD export on 4K synthetic stacks took 0.305 s (8 × u8,
+230.7 MiB output) and 0.654 s (16 × u16, 417.0 MiB output), with peak process
+RSS 980.4 / 1454.9 MiB including resident frames and no persistent scratch
+besides the atomic output file. Absolute figures reflect synthetic textures,
+warm page cache, and a loaded shared host, not camera RAW or cold-disk reads.
+
+## Package artifacts
+
+Local Windows x64 measurements from the current tree:
+
+| Artifact | Bytes | Size |
+| --- | ---: | ---: |
+| Python wheel (cp313 win_amd64) | 10,938,313 | 10.4 MiB |
+| Source distribution (tar.gz) | 11,959,968 | 11.4 MiB |
+| Standalone pruned native GUI stage | 36,742,335 | 35.0 MiB |
+| Native GUI executable (staged) | 4,771,840 | 4.6 MiB |
+
+The standalone native stage duplicates Qt6 Core/Gui/Widgets/Network and plugins
+already shipped with PyQt6. The latest stage (multi-output history, control
+workflow commands, flat PSD export, TIFF calibration metadata, single-instance
+forwarding, processing templates, tiled/rotated watermarks, raster stack
+input/projects/watch, output/batch control, Explorer shell-import, output-label
+overlays, TIFF calibration metadata export, batch output filename templates,
+custom watermark position/font family, native Windows OLE Explorer drop server,
+tiled watermark macros, input-target labels, label EXIF/file macros, scheduled
+`ui.click`, multi-language catalog-backed i18n (JA/KO/FR/DE/ES), read-only
+native UI tree/context controls, PNG/DNG fast headers, native CLI
+inspect/doctor diagnostics, MinGW GUI strip/gc, and smoke race fixes) passes
+the full 3-frame smoke marker set including
+`outputs=ok psd=ok scalebar_meta=ok tiff_cal=ok template=ok
+batch_name=ok annotation_tile=ok annotation_custom=ok annotation_macro=ok
+annotation_tile_macro=ok labels=ok labels_input=ok labels_macro=ok raster=ok
+settings=ok`, with 15 required files present and 6 pruned. Stripping COFF
+symbols and unused sections from the MinGW GUI cut `openfocus-gui.exe` from
+6,791,933 to 4,650,496 bytes (−31.5%) with the full smoke pass; the staged
+executable is 4,771,840 bytes. The project-guard test target now builds the
+bounded label parser subset (Qt Gui/Widgets), and release workflow contract
+tests pin prune ordering, shared native GUI protection, and baseline mapping. Safe payload pruning estimates for the published v2.2.3
+artifacts (standalone ONNX Runtime, Pillow `libavif`, orphaned imagecodecs
+dylibs, rawpy duplicate libraw, duplicate Windows `ucrtbase`, dangling
+symlinks) total about 1.30 MiB raw for Windows, 28.91 MiB for Linux, and
+57.78 / 65.11 MiB raw for macOS arm64 / x86_64 (zip members ~20–22 MiB).
+The local PyInstaller
+6.22.3 + PyQt6 6.12 probe `_internal` tree measures 85,414,478 → 57,468,349
+bytes (81.46 → 54.81 MiB, 184 → 79 files) after pruning unused Qt modules and
+all Qt `*.qm` translation catalogs (7,022,569 bytes, 99 files); the translation
+rule adds 2,202,336 bytes over the prior locale filter. Release staging now
+places the native executable
+inside the bundled PyQt6/Qt6 runtime instead; the removed duplicate Qt payload
+is 29,564,336 bytes (28.19 MiB), with an expected local-equivalent net saving
+of ~30.5 MiB (the real MSVC PyQt6 runtime already contains the compiler
+runtime DLLs). The frozen PyQt6 desktop bundle is still dominated by the PyQt6
+Qt runtime, OpenCV, FFmpeg, and inference model payloads. A release container
+budget gate now compares each Windows/macOS/Linux packaging report against the
+published v2.2.3 baseline (portable zips 110.97–202.74 MB, installers/DMGs
+85.71–118.38 MB) with allowed growth `max(2 MiB, 2%)`; all v2.2.3 reports
+validate at `+0` bytes. A real MSVC release build with this gate executed in
+CI remains pending.
+
+Representative and large-stack before/after time, peak RAM, scratch, GPU, and
+package-size evidence still needs a dedicated benchmark pass.

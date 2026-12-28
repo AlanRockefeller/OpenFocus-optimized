@@ -25,6 +25,63 @@ using openfocus::AnyCpuArray;
 using openfocus::ConstAnyCpuArray;
 using openfocus::make_array_view;
 
+template <typename NDArray>
+openfocus::ArrayView make_raw_array_view(const NDArray& arr) {
+    if (arr.dtype() == nb::dtype<int16_t>()) {
+        openfocus::ArrayView view{};
+        view.data = const_cast<void*>(static_cast<const void*>(arr.data()));
+        view.ndim = static_cast<int>(arr.ndim());
+        if (view.ndim < 1 || view.ndim > 3) {
+            throw std::invalid_argument("Unsupported array ndim");
+        }
+        for (int i = 0; i < view.ndim; ++i) {
+            view.shape[i] = static_cast<int64_t>(arr.shape(i));
+            view.stride[i] = static_cast<int64_t>(arr.stride(i));
+        }
+        view.itemsize = 2;
+        view.is_signed = true;
+        view.is_float = false;
+        return view;
+    }
+    return openfocus::make_array_view(arr);
+}
+
+void of_raw_bayer_luma_full_prepare_py(
+        ConstAnyCpuArray vis,
+        AnyCpuArray chroma_half,
+        AnyCpuArray g_full,
+        ConstAnyCpuArray lut_g0,
+        ConstAnyCpuArray lut_g1,
+        int rr, int rc, int g0r, int g0c, int g1r, int g1c, int br, int bc,
+        double blk_r, double blk_g0, double blk_g1, double blk_b,
+        double white_val, double wb_r, double wb_b, double exp_shift,
+        int num_threads) {
+    const auto vv = make_raw_array_view(vis);
+    const auto cv = make_raw_array_view(chroma_half);
+    const auto gv = make_raw_array_view(g_full);
+    const auto l0 = make_raw_array_view(lut_g0);
+    const auto l1 = make_raw_array_view(lut_g1);
+    nb::gil_scoped_release release;
+    openfocus::of_raw_bayer_luma_full_prepare(
+        vv, cv, gv, l0, l1,
+        rr, rc, g0r, g0c, g1r, g1c, br, bc,
+        blk_r, blk_g0, blk_g1, blk_b, white_val, wb_r, wb_b, exp_shift, num_threads);
+}
+
+void of_raw_bayer_luma_full_apply_py(
+        ConstAnyCpuArray g_full,
+        ConstAnyCpuArray chroma_full,
+        ConstAnyCpuArray srgb_lut,
+        AnyCpuArray out,
+        int num_threads) {
+    const auto gv = make_raw_array_view(g_full);
+    const auto cv = make_raw_array_view(chroma_full);
+    const auto lv = make_raw_array_view(srgb_lut);
+    const auto ov = make_raw_array_view(out);
+    nb::gil_scoped_release release;
+    openfocus::of_raw_bayer_luma_full_apply(gv, cv, lv, ov, num_threads);
+}
+
 void of_table_rows_py(ConstAnyCpuArray image, ConstAnyCpuArray table, AnyCpuArray output,
                       int64_t start, int64_t stop) {
     const auto iv = make_array_view(image);
@@ -236,6 +293,15 @@ void of_u16_to_display_u8_py(
     const auto dv = make_array_view(dst);
     nb::gil_scoped_release release;
     openfocus::of_u16_to_display_u8_cpp(sv, dv, bgr_rev, num_threads);
+}
+
+void of_float_to_display_u8_py(
+    ConstAnyCpuArray src, AnyCpuArray dst, int num_threads
+) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::of_float_to_display_u8_cpp(sv, dv, num_threads);
 }
 
 void of_bgr_to_rgb_py(
@@ -664,6 +730,15 @@ void of_apply_lut_bgra_rows_py(ConstAnyCpuArray src, ConstAnyCpuArray lut, AnyCp
     openfocus::misc::apply_lut_bgra_rows(sv, lv, dv, start, stop);
 }
 
+void of_exposure_matched_rows_py(ConstAnyCpuArray src, AnyCpuArray dst,
+                                 int64_t start, int64_t stop,
+                                 float g0, float g1, float g2) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    nb::gil_scoped_release release;
+    openfocus::misc::exposure_matched_rows(sv, dv, start, stop, g0, g1, g2);
+}
+
 void of_u16_bgr_rev_to_display_u8_py(ConstAnyCpuArray src, AnyCpuArray dst,
                                      int64_t start, int64_t stop) {
     const auto sv = make_array_view(src);
@@ -697,6 +772,8 @@ void register_misc_bindings(nb::module_& m) {
     m.def("of_tile_finalize", &of_tile_finalize_py);
     m.def("of_u16_to_display_u8", &of_u16_to_display_u8_py,
           nb::arg("src"), nb::arg("dst"), nb::arg("bgr_rev") = false, nb::arg("num_threads") = 8);
+    m.def("of_float_to_display_u8", &of_float_to_display_u8_py,
+          nb::arg("src"), nb::arg("dst"), nb::arg("num_threads") = 8);
     m.def("of_bgr_to_rgb", &of_bgr_to_rgb_py,
           nb::arg("src"), nb::arg("dst"), nb::arg("num_threads") = 8);
     m.def("pack_png_scanlines", &pack_png_scanlines_py,
@@ -713,6 +790,17 @@ void register_misc_bindings(nb::module_& m) {
           nb::arg("src"), nb::arg("dst"), nb::arg("lut"),
           nb::arg("y_start") = 0, nb::arg("y_stop") = -1,
           nb::arg("num_threads") = 4);
+    m.def("of_raw_bayer_luma_full_prepare", &of_raw_bayer_luma_full_prepare_py,
+          nb::arg("vis"), nb::arg("chroma_half"), nb::arg("g_full"),
+          nb::arg("lut_g0"), nb::arg("lut_g1"),
+          nb::arg("rr"), nb::arg("rc"), nb::arg("g0r"), nb::arg("g0c"),
+          nb::arg("g1r"), nb::arg("g1c"), nb::arg("br"), nb::arg("bc"),
+          nb::arg("blk_r"), nb::arg("blk_g0"), nb::arg("blk_g1"), nb::arg("blk_b"),
+          nb::arg("white_val"), nb::arg("wb_r"), nb::arg("wb_b"), nb::arg("exp_shift"),
+          nb::arg("num_threads") = 0);
+    m.def("of_raw_bayer_luma_full_apply", &of_raw_bayer_luma_full_apply_py,
+          nb::arg("g_full"), nb::arg("chroma_full"), nb::arg("srgb_lut"), nb::arg("out"),
+          nb::arg("num_threads") = 0);
     m.def("sensor_scan_seed_votes_cpp", &sensor_scan_tile_py,
           nb::arg("tile"), nb::arg("row_start"), nb::arg("row_stop"),
           nb::arg("col_start"), nb::arg("col_stop"), nb::arg("channels"),
@@ -752,6 +840,7 @@ void register_misc_bindings(nb::module_& m) {
     m.def("of_apply_lut_bgr_rev_rows", &of_apply_lut_bgr_rev_rows_py);
     m.def("of_apply_lut_exchange_red_blue_rows", &of_apply_lut_exchange_red_blue_rows_py);
     m.def("of_apply_lut_bgra_rows", &of_apply_lut_bgra_rows_py);
+    m.def("of_exposure_matched_rows", &of_exposure_matched_rows_py);
     m.def("of_u16_bgr_rev_to_display_u8", &of_u16_bgr_rev_to_display_u8_py);
 }
 

@@ -79,6 +79,176 @@ directly in a user-owned directory with group and other writes disabled.
 On shutdown the server removes its path if it still identifies the socket it
 created.
 
+### Native Qt6 frontend opt-in subset
+
+The optional native Qt6 frontend (`openfocus gui --native-gui`) uses the same
+discovery file, `openfocus/control/1` JSON framing, token authentication,
+request/response ids, and error envelope. Unlike the PyQt desktop it is
+opt-in: pass `--control` (default socket `OpenFocus-control-<pid>`) or
+`--socket NAME` (also accepted as `--control-socket NAME`) to enable the
+server. `OPENFOCUS_CONTROL_FILE` and `OPENFOCUS_DATA_DIR` isolate discovery
+files; the discovery file is removed on clean quit. Normal native launches
+also implement opt-out single-instance file forwarding over a separate hashed
+per-data-directory local server: a second launch sends positional paths as a
+bounded JSON line to the running GUI, which opens the stack and raises its
+window, then the second process exits 0. `--control` launches never forward
+(and may still host the instance server when no normal primary owns it);
+`--smoke`, `--shot`, `--help`, `--version`, `--no-single-instance`, and
+`OPENFOCUS_NATIVE_GUI_NO_SINGLE_INSTANCE=1` bypass single-instance handling so
+control and test runs remain independent.
+
+The native server supports the handshake/status commands `ping`, `app.info`,
+`app.state`, `stack.frames`, `render.state`, `output.list`, and `batch.state`,
+plus `app.quit` (`{force}`; closes the window after the reply) and the
+write/workflow subset `stack.load`, `stack.clear`, `stack.include`,
+`method.set`, `method.parameters`, `align.set`, `option.set`, `render.start`,
+`render.cancel`, `render.result`, `output.select`, `output.display`,
+`output.export`, `output.delete`, `project.save`, `project.open`,
+`batch.cancel`, `dialog.list`, `dialog.close`, `ui.actions`, `ui.trigger`,
+`ui.tree`, `ui.find`, `ui.context`, and `ui.click`. `app.info.control.commands` lists only
+those supported commands. Native status values map the loaded stack, excluded
+frames, selected method/alignment, session render progress/state, retained
+fused outputs, and batch activity; `output.list` reports the bounded native
+output store and its selected index (each record includes an `id` and the
+stored snapshot shape/dtype).
+
+Native `stack.load` accepts `folder` or explicit `files` with `scale:1`,
+`append:false`, and `linear_raw:false`; loading runs synchronously on the GUI
+thread, increments `load_id`, and reports `finished:true` in `stack.frames`
+with `load.error` on a failed path decode while retaining the previous stack.
+Native `stack.load` also accepts PNG, JPEG, BMP, and WebP raster stacks (and
+mixed TIFF+raster stacks): 8-bit RGB/grayscale frames or exact 16-bit
+RGBX64/Grayscale16 (or fully opaque RGBA64) are decoded through Qt
+`QImageReader` and installed with the original source paths, without temp TIFF
+files; alpha/transparent images, unknown extensions, corrupt images, and
+dimension/frame-size mismatches fail with `load.error` while retaining the
+previous stack. Format coverage follows the linked Qt runtime's image plugins
+(PNG/JPEG/BMP are available in the bundled runtime; WebP and mixed
+TIFF+raster decoding require Qt WebP/TIFF plugins and otherwise fail clearly).
+Folder loads expand TIFF and raster extensions together in natural order.
+Native `project.save` / `project.open` support raster and mixed stacks too:
+sources are saved as absolute paths and loaded from absolute or relative
+`sources` + `source_folders` (relative entries resolve against the project
+directory), while excluded frames, render options, ROI, tone, watermark,
+scale-bar, brush, and supported output-label settings are restored; invalid, missing, corrupt, or
+unsupported raster projects fail closed with an error and leave the previous
+stack intact. Native watermark settings support custom single-mode positions
+(normalized custom_x/custom_y in 0..1), optional font_family, and a bounded
+EXIF/file macro subset (`{value}`, `{filename}`, `{date}`,
+`{date_compact}`, `{time}`, `{time_short}`, `{time_ms}`, `{datetime}`,
+`{camera}`, `{lens}`, `{aperture}`, `{shutter}`, `{iso}`, `{focal_length}`,
+`{method}`, `{frames}`) supported in single and tiled modes and resolved from
+the first included stack frame's TIFF/EXIF tags, filename timestamp subset,
+frame count, and fusion method display name;
+persisting them in native-gui/annotation QSettings JSON and openfocus_project
+settings.watermark. Unsupported scopes, wrong-case token spellings,
+out-of-range coordinates, and unknown fields fail closed. Native batch jobs queued from the UI or watch folder use the optional QSettings `native-gui/batch_filename_template` subset (`core/filename_template.py` tokens, sanitization, default empty `<stem>_fused` naming, `_2` collision suffixes); the control channel exposes `batch.state`/`batch.cancel` but no batch-template mutation command, so template changes are performed in the Batch / Watch Queue dialog. Native output and input labels share the bounded EXIF/file macro subset used by
+native watermarks (`{value}`, `{filename}`, `{date}`, `{date_compact}`,
+`{time}`, `{time_short}`, `{time_ms}`, `{datetime}`, `{camera}`, `{lens}`,
+`{aperture}`, `{shutter}`, `{iso}`, `{focal_length}`, `{method}`, `{frames}`),
+resolved from the first included stack frame's TIFF/EXIF tags, filename
+timestamp, frame count, and fusion method display name; `{value}` keeps label
+range semantics (`starting_value + frame_index * interval`, with frame index
+for input labels). Supported native output labels persist in project root
+`labels` as `{"version":2,"labels_v2":[...]}` with `target:"output"`,
+`target_stack:1`, and `range:"All"`, storing raw macro templates unchanged;
+input labels serialize `target:"input"`, `target_stack:0`. Unsupported targets,
+ranges, per-output IDs, non-empty `frame_ids`, unsupported or wrong-case macro
+tokens, unknown fields, and malformed numbers or colors fail closed. Watch-folder scanning accepts TIFF/raster files in natural order,
+groups flat files and child stack folders, ignores derived `*_fused` outputs,
+settle-time, hidden, temp, and symlink entries, and renders watched raster jobs
+through the batch worker.
+`stack.include` validates every index before mutation. `method.set` and
+`method.parameters` cover native OpenFocus A/B/C (`radius`, `smoothing`,
+`feather`); `align.set` covers `none`/`ecc`/`openfocus` without alignment
+parameters. `option.set` supports the native render options `base_correct`,
+`exposure_match`, `reverse_order`, `sharpen_output`, `sharpen_strength`,
+`preview`, and `thread_count`; other option names remain invalid arguments.
+`render.start` starts a full native render (no preview, ROI, confirmation
+warnings, or storage estimate), `render.cancel` reports `cancelling:false`
+when idle, and `render.result` merges completed metadata with the selected
+output record. `output.select` changes the current stored output;
+`output.display` selects and displays an output and returns `{displayed:true}`;
+`output.export` writes the selected or indexed output through the normal
+native writer; active output labels compose before watermark and scale-bar
+overlays, while disabled or empty labels preserve exact baseline bytes. Native TIFF exports (full/region and overlay/batch writers) also attach IFD0 calibration tags when a positive plausible value is known: scale-bar `scale_um_per_px_manual` (manual/From metadata, including disabled scale bar) takes precedence, else first-frame TIFF metadata, else no tags; PNG/other formats are unchanged and disabled/0 preserves exact TIFF bytes. `output.delete` removes the indexed stored output with fallback
+selection (`min(index, count-2)` after removal) and returns
+`{deleted:true,index}`; native outputs have no protected/exported flag, so
+`force` is accepted as a parity no-op, and deleting the last stored output is
+rejected with `invalid_argument` (`confirm_required` is reserved for the
+Python retouch/compare protection subset). `batch.cancel` returns
+`{cancelling:true}` only when a batch worker is running and
+`{cancelling:false}` when idle. `project.save`/`project.open` use the native
+project writer and loader; native dirty tracking covers control-driven
+method/alignment/option/include changes, and `project.open` refuses those dirty
+projects with `confirm_required` unless `force:true`. The native GUI also
+implements a generic UI/dialog subset: `ui.actions` inventories every
+non-separator leaf menu `QAction` in deterministic depth-first menu-bar order
+with keys `menu_action_<n>` (assigned in deterministic menu order and retained
+on existing actions across language changes and dynamic recent-menu updates),
+reporting `key`, `text`, `enabled`, `checkable`, `checked`,
+`shortcut`, `source:"menu"`, and `menu` (the cleaned menu path); `ui.trigger`
+requires a non-empty string `key`, returns `not_found` for unknown keys and
+`busy` for disabled actions, and schedules enabled actions through
+`QTimer::singleShot` returning `{scheduled:true}`. `dialog.list` returns
+`{dialogs:[...]}` for every visible non-main top-level Qt window (dialogs
+sorted by title, then popups sorted by object name), each with `index`, `root`
+(`dialog[N]`/`popup[N]`), `title`, `class`, `visible`, `modal`, `popup`, and
+`active`; `dialog.close` accepts optional `index`, `title`, or `root`
+selectors, rejects malformed arguments, and closes the single matching visible
+window (`title` matches case-insensitively), returning `{closed}`. Native
+`ui.tree` returns a bounded read-only widget snapshot: with `window` it returns
+one root node, otherwise an array of roots in deterministic `main`,
+`dialog[N]`, `popup[N]` order. `window` must be a non-empty string naming a
+current root (`not_found` otherwise), and `depth` defaults to 8 and must be an
+integer in 0..16 (`invalid_argument` otherwise). Nodes include `path`, `class`,
+`objectName`/`object_name`, `controlId`/`control_id`, `text`, `enabled`,
+`visible`, `focus`, `checkable`, `checked`, `value`, `geometry`, `global_origin`,
+and `children` (plus `tabs` for `QTabWidget`), and `truncated:true` when the
+4096-node budget is exhausted. Paths use
+`controlId`/`objectName`/`Class[n]` segments with occurrence suffixes for
+duplicate siblings. `ui.find` accepts optional non-empty string filters
+`object_name` (also matches `controlId`), `control_id` (takes precedence),
+`class`, `text` (case-insensitive substring), and `window`; it walks the
+selected roots up to depth 24 and 20,000 visited nodes, returns `{matches:[...]}`
+with at most 256 summary nodes (no `children`), and adds `truncated:true` when a
+bound is reached. `ui.context` reports `level` (`main`, `dialog`, `popup`, or
+`modal`), `active` (`root`, `path`, `title`, `class`), `focus` (`path`,
+`class`, `object_name`/`objectName`, `control_id`/`controlId`, `text`),
+`roots`, `dialogs`, `view`, `stack`, and `render`, so an agent can see whether
+input is aimed at the main window, a dialog, or a modal box. Native `ui.click`
+accepts either a non-empty `path` (a current `ui.tree`/`ui.find` widget path) or
+a non-empty `key` (a `ui.actions` menu key), never both, and optional boolean
+`async` that must be omitted or `true` because the native implementation always
+queues the click. It resolves paths through the current roots with a 4096
+character/64-segment bound, accepts only enabled and visible
+`QAbstractButton` widgets (`QPushButton`, `QToolButton`, `QCheckBox`,
+`QRadioButton`) or enabled menu actions, schedules the click or
+`action->trigger()` after 100 ms via `QTimer::singleShot` with a `QPointer`
+lifetime guard, and returns `{scheduled:true}` before the slot runs. Malformed
+or oversized paths, unsupported widget classes, hidden widgets, and `async:false`
+fail with `invalid_argument`; unknown paths/keys fail with `not_found`; disabled
+widgets/actions fail with `busy`. Video, scaled,
+appended, or linear-RAW loads, alignment parameters, and the remaining dialog/ui
+write and input automation (`dialog.open`, `dialog.accept`, `dialog.reject`,
+`dialog.file`, `dialog.color`, `ui.set`, `ui.grab`, `ui.focus`,
+`ui.mouse`, `ui.key`, `ui.type`, and `ui.menu`) remain unsupported or rejected;
+commands outside the protocol return `not_found`.
+`openfocus gui --native-gui --control` and `--socket NAME` wait for discovery
+and a successful `ping` before printing `{ready, backend: "native", socket,
+pid, version, discovery}`. Native Explorer activation via
+`--shell-server` runs the native OLE LocalServer before QApplication (fixed
+CLSID, STA, CF_HDROP request file in user temp, detached same-exe
+`--shell-import`, 60-second message pump) and exits 0; smoke/shot/control flags
+bypass it. `--shell-import <request.json>` bypasses generic client argument forwarding:
+the request must be a regular non-symlink `openfocus-shell-*.json` file in the
+user's temp directory containing a bounded (1 MiB, 256-path) JSON array of
+non-empty path strings. The consumed request is removed, decoded paths are
+forwarded to the live primary (or opened directly when no primary exists or
+control/instance bypass is active), and malformed, empty, oversized, symlinked,
+or out-of-temp requests exit nonzero with a diagnostic without changing the
+primary stack.
+
 ## 4. Framing
 
 One request per line, one response per line, UTF-8, max 1 MiB per line.
@@ -419,7 +589,7 @@ multi-page TIFF, updates, help, …).
 | Command | Args | Result |
 |---|---|---|
 | `batch.state` | — | `{busy, results, error}` |
-| `batch.cancel` | — | `{cancelling:true}` |
+| `batch.cancel` | — | `{cancelling:true}` while running, `{cancelling:false}` when idle |
 
 Start a batch by opening the dialog (`dialog.open --name batch`), filling it
 through `ui.set`, and clicking Start (or `dialog.accept`); both paths run the
@@ -453,7 +623,7 @@ and produces no original-frame depth, provenance or aligned-frame export.
 ```
 openfocus version
 openfocus describe                 # JSON capabilities/methods/commands
-openfocus gui [--control] [--socket NAME] [paths…]
+openfocus gui [--control] [--socket NAME] [--native-gui] [paths…]
 openfocus ctl <command> [flags] [--json|--pretty] [--launch] [--timeout N]
 openfocus ctl raw '<json request>'
 openfocus ctl render.start --wait

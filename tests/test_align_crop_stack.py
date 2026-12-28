@@ -12,6 +12,7 @@ from core.registration import RegistrationCancelled
 from core.source_frames import resolve_frame, scan_source
 from core.stack_align_crop import align_and_crop_stack, center_crop_frames
 from core.stack_video_export import VideoExportOptions, export_stack_video
+from tests.test_batch_export_contract import OutputRecord, _slow_frame, _wait_preview, preview_window  # noqa: F401
 from tests.test_control_channel import control_window  # noqa: F401
 from utils.image_utils import imwrite_auto
 
@@ -146,6 +147,78 @@ def test_align_crop_gui_entries_align_and_export_video(control_window, tmp_path,
     assert result.frame_count == 3 and dest.is_file()
 
 
+def test_align_crop_render_honors_exposure_matching(control_window):
+    from tests.test_control_channel import wait_until
+
+    window = control_window
+    base = _make_mixed_size_asymmetric_crops(seed=23)
+    frames = [base[0], (base[1] * 0.35).astype(np.uint8), (base[2] * 0.65).astype(np.uint8)]
+    window.raw_images = list(frames)
+    window.base_images = list(frames)
+    window.image_filenames = ["a.png", "b.png", "c.png"]
+    assert window.transform_manager.reload_image_stack()
+    window.set_fusion_method("none")
+    window.set_alignment_method(ALIGN_CROP_ALIGNMENT)
+    window.chk_exposure_match.setChecked(True)
+
+    def render():
+        window.btn_render.click()
+        assert wait_until(
+            lambda: window.render_manager.last_state in ("done", "error")
+            and not window.render_manager.is_pipeline_busy(), timeout=20.0)
+        assert window.render_manager.last_state == "done", window.render_manager.last_error
+        return [np.asarray(resolve_frame(frame), np.float32) for frame in window.registration_results]
+
+    matched = render()
+    matched_means = [float(frame.mean()) for frame in matched]
+    assert max(matched_means) - min(matched_means) < 1.5
+
+    window.chk_exposure_match.setChecked(False)
+    unmatched = render()
+    unmatched_means = [float(frame.mean()) for frame in unmatched]
+    assert unmatched_means[1] < unmatched_means[0] * 0.6
+
+
+def test_align_crop_queue_snapshot_captures_exposure_choice(control_window):
+    window = control_window
+    frames = [np.full((16, 24, 3), value, np.uint8) for value in (20, 40, 60)]
+    window.raw_images = frames
+    window.base_images = list(frames)
+    window.image_filenames = ["a.png", "b.png", "c.png"]
+    assert window.transform_manager.reload_image_stack()
+    window.set_fusion_method("none")
+    window.set_alignment_method(ALIGN_CROP_ALIGNMENT)
+    window.chk_exposure_match.setChecked(False)
+    window.render_queue.pause()
+    job_id = window.enqueue_render_job()
+    try:
+        item = window.render_queue.get_job(job_id)
+        assert item is not None and item.options["exposure_match"] is False
+        assert item.options["exposure_reference_index"] == window.exposure_reference_index
+    finally:
+        window.render_queue.remove_job(job_id)
+        window.render_queue.resume()
+
+
+def test_align_only_exposure_reference_badge_uses_first_included_frame(control_window):
+    window = control_window
+    frames = [np.full((16, 24, 3), value, np.uint8) for value in (20, 40, 60)]
+    window.raw_images = frames
+    window.base_images = list(frames)
+    window.image_filenames = ["a.png", "b.png", "c.png"]
+    assert window.transform_manager.reload_image_stack()
+    window.source_manager.set_rows_checked([0], False)
+    window.set_fusion_method("none")
+    window.set_alignment_method("ecc")
+    assert window.source_manager._effective_exposure_reference() == 1
+    window.set_alignment_method("none")
+    assert window.source_manager._effective_exposure_reference() == 1
+    window.set_alignment_method(ALIGN_CROP_ALIGNMENT)
+    assert window.source_manager._effective_exposure_reference() == 1
+    window.set_alignment_method(CROP_ONLY_ALIGNMENT)
+    assert window.source_manager._effective_exposure_reference() is None
+
+
 def test_align_crop_project_restore_and_recipe_rejection(control_window, tmp_path):
     from core.recipes import capture_project_recipe
     from utils import project_file
@@ -243,3 +316,108 @@ def test_cli_video_and_inspect_support_align_crop_and_center_crop(tmp_path, monk
         assert out_video.is_file()
         shapes = exported_shapes[f"out_{mode}"]
         assert len(shapes) == 3 and len(set(shapes)) == 1
+
+
+def test_align_crop_registered_preview_and_direct_region_avoid_full_decode(tmp_path, monkeypatch):
+    from core.aligned_previews import can_preview, instant_registered_preview, registered_preview
+    from core.source_frames import ProcessedFrame, _small, resolve_region
+
+    frames = _make_mixed_size_asymmetric_crops(seed=37)
+    paths = []
+    for idx, frame in enumerate(frames):
+        path = tmp_path / f"crop_{idx:02d}.png"
+        assert imwrite_auto(str(path), frame, exif=b"")
+        paths.append(str(path))
+    sources = [scan_source(p)[0] for p in paths]
+    aligned = align_and_crop_stack(sources, defer_warps=True)
+    expected_full = [resolve_frame(f) for f in aligned]
+
+    monkeypatch.setattr(
+        ProcessedFrame, "full_resolution",
+        lambda *args, **kwargs: pytest.fail("align_crop preview/region resolved full frame"),
+    )
+    for frame, full in zip(aligned, expected_full):
+        assert can_preview(frame) is True
+        preview, is_display = registered_preview(frame, captured_only=True)
+        assert not is_display
+        expected_preview = _small(full)
+        assert preview.shape == expected_preview.shape
+        mad = float(np.abs(preview.astype(np.float32) - expected_preview.astype(np.float32)).mean())
+        assert mad < 3.0
+
+        instant = instant_registered_preview(frame)
+        assert instant is not None
+        np.testing.assert_array_equal(instant[0], preview)
+
+        region = resolve_region(frame, 12, 10, 48, 36)
+        np.testing.assert_array_equal(region, full[10:46, 12:60])
+
+
+def test_registered_slider_scrub_is_instant_and_never_flashes_loading_within_stack(
+    tmp_path, monkeypatch, preview_window,
+):
+    from core.aligned_previews import prefetch_order
+    from core.source_frames import ProcessedFrame
+
+    assert list(prefetch_order(6, 3)) == [3, 4, 2, 5, 1, 0]
+    assert list(prefetch_order(6, 3, radius=1)) == [3, 4, 2]
+
+    window, releases = preview_window
+    # 1. Ready align-crop SourceFrames display synchronously without flashing loading text or spawning workers while dragging
+    paths = []
+    for idx, img in enumerate(_make_mixed_size_asymmetric_crops(seed=53)):
+        path = tmp_path / f"drag_{idx:02d}.png"
+        assert imwrite_auto(str(path), img, exif=b"")
+        paths.append(str(path))
+    sources = [scan_source(p)[0] for p in paths]
+    aligned = align_and_crop_stack(sources, defer_warps=True)
+    record = OutputRecord.create(None, "align_crop", kind="aligned")
+    record.aligned_methods = (ALIGN_CROP_ALIGNMENT,)
+    record.aligned_frames = tuple(aligned)
+    record.aligned_names = tuple(Path(p).name for p in paths)
+    item = window.output_manager._insert_output(None, record.label, record)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ProcessedFrame, "full_resolution",
+            lambda *args, **kwargs: pytest.fail("slider scrub resolved full frame"),
+        )
+        window.output_manager.display_output_image_in_result_view(item)
+        assert window.lbl_result_img._has_pixmap()
+        assert window.lbl_result_img.text() == ""
+        _wait_preview(window)
+        # All 3 frames prefetched (not capped at ±1 when can_preview is True)
+        assert len(window.output_manager._registration_previews) == 3
+
+        window.output_manager.clear_registration_previews()
+        window.result_slider.setSliderDown(True)
+        for idx in (0, 1, 2, 1):
+            window.output_manager.show_registration_result(idx)
+            assert window.lbl_result_img._has_pixmap()
+            assert window.lbl_result_img.text() == ""
+            assert window.output_manager._registration_preview_worker is None
+        window.result_slider.setSliderDown(False)
+        window.output_manager._finish_result_slider_drag()
+        _wait_preview(window)
+
+    # 2. Slow non-previewable frames keep previous frame visible within the same stack (no blank loading flash)
+    first = np.full((12, 16, 3), 40, np.uint8)
+    slow, entered, release = _slow_frame(np.full((12, 16, 3), 200, np.uint8))
+    releases.append(release)
+    rec2 = OutputRecord.create(None, "slow_aligned", kind="aligned")
+    rec2.aligned_frames, rec2.aligned_names = (first, slow), ("a.png", "b.png")
+    item2 = window.output_manager._insert_output(None, rec2.label, rec2)
+    window.output_manager.display_output_image_in_result_view(item2)
+    assert window.lbl_result_img._has_pixmap()
+    assert window.lbl_result_img._base_pixmap.toImage().pixelColor(0, 0).red() == 40
+
+    from tests.test_control_channel import wait_until
+
+    window.output_manager.show_registration_result(1)
+    assert wait_until(entered.is_set, timeout=5.0)
+    assert window.lbl_result_img._has_pixmap()
+    assert window.lbl_result_img.text() == ""
+    assert window.lbl_result_img._base_pixmap.toImage().pixelColor(0, 0).red() == 40
+    release.set()
+    _wait_preview(window)
+    assert window.lbl_result_img._base_pixmap.toImage().pixelColor(0, 0).red() == 200

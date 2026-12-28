@@ -87,7 +87,8 @@ def _select_active(tile_probs: np.ndarray, count: int) -> tuple[int, ...]:
 
 
 def select_tile_active_frames(frames, tiles, model_path, use_gpu, mode='soft', should_cancel=None,
-                              thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT, *, preview_probs=None):
+                              thread_count=None, resource_preference=RESOURCE_PREFERENCE_DEFAULT, *,
+                              preview_probs=None, smoothing=0.0):
     """Return one ordered original-frame-index tuple per tile, or ``None`` when the gate fails."""
     from core.registration import _check_cancel
     count = len(frames)
@@ -156,6 +157,8 @@ def fuse_tiled_stackmffv4_sparse(self, imgs, img_dir, height, width, channels, b
     requested_device = resolve_job_device(self.use_gpu, linear_layers=True, model_path=model_path)
     mode = mode_normalizer(kwargs.get('mode', self.fusion_parameters.get('mode', 'soft')))
     kwargs['mode'] = mode
+    smoothing = float(kwargs.get('smoothing', self.fusion_parameters.get('smoothing', 0.0)) or 0.0)
+    kwargs['smoothing'] = smoothing
     hard_pick = mode == 'hard'
     profile = _profile()
     target_block = v4_cuda_target_block(requested_block, height, width, requested_device)
@@ -183,7 +186,7 @@ def fuse_tiled_stackmffv4_sparse(self, imgs, img_dir, height, width, channels, b
         overlap = _effective_tile_overlap(overlap, block_size)
         try:
             active_list = select_tile_active_frames(imgs, tile_coords, model_path, self.use_gpu, mode, should_cancel,
-                                                    thread_count, resource_preference)
+                                                    thread_count, resource_preference, smoothing=smoothing)
         except (NeuralTileMemoryError, policy.ResourceLimitError):
             # The preview gate plans and admits its own full-stack budget at preview
             # resolution; on a tight machine that admission can refuse the whole preview
@@ -230,8 +233,18 @@ def fuse_tiled_stackmffv4_sparse(self, imgs, img_dir, height, width, channels, b
                 if tile_focus is None or np.asarray(tile_focus).shape != (tile_h, tile_w):
                     raise RuntimeError('Sparse V4 fusion returned no matching focus positions for a tile')
                 local = np.asarray(tile_focus)
-                local = np.rint(local).astype(np.intp) if local.dtype.kind == 'f' else local.astype(np.intp)
-                tile_focus = np.asarray(active)[np.clip(local, 0, len(active) - 1)]
+                active_arr = np.asarray(active, dtype=np.float32)
+                if local.dtype.kind == 'f' and not hard_pick:
+                    clamped = np.clip(local, 0.0, float(len(active) - 1))
+                    lo = np.floor(clamped).astype(np.intp)
+                    hi = np.minimum(lo + 1, len(active) - 1)
+                    frac = (clamped - lo).astype(np.float32)
+                    contiguous = (active_arr[hi] - active_arr[lo]) == 1.0
+                    nearest = active_arr[np.clip(np.rint(clamped).astype(np.intp), 0, len(active) - 1)]
+                    tile_focus = np.where(contiguous, active_arr[lo] + frac, nearest)
+                else:
+                    idx = np.rint(local).astype(np.intp) if local.dtype.kind == 'f' else local.astype(np.intp)
+                    tile_focus = active_arr[np.clip(idx, 0, len(active) - 1)]
             with profile.stage('accumulate'):
                 weight2d = self._compute_tile_weights(x0, y0, x1, y1, tile_w, tile_h, width, height, overlap)
                 self._accumulate_tile_blend(acc, weight, x0, y0, tile_h, tile_w, fused_tile, weight2d, channels,

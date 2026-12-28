@@ -6,7 +6,6 @@ from fusion_methods._openfocus_execution import run_bands
 
 _EVEN = np.array([0.019027505, 0.318410337, 0.559359729, 0.103202470, 0], dtype=np.float32)
 _ODD = _EVEN[::-1].copy()
-_DOWN = np.array([0.125, 0.375, 0.375, 0.125], dtype=np.float32)
 _PYRAMID_BAND = 64
 _L0_NOISE_FLOOR = 0
 
@@ -15,7 +14,6 @@ _D0, _D1 = np.float32(0.125), np.float32(0.375)
 _E0, _E1, _E2, _E3 = np.float32(0.019027505), np.float32(0.318410337), np.float32(0.559359729), np.float32(0.103202470)
 _THREE, _ONE_HALF = np.float32(3), np.float32(1.5)
 _W_SCALE, _F65535, _INV257 = np.float32(21845), np.float32(65535), np.float32(1.0 / 257.0)
-_INV65535, _SOFT_EPS = np.float32(1.0 / 65535.0), np.float32(1e-4)
 _QUARTER = np.float32(0.25)
 
 
@@ -349,26 +347,6 @@ def _merge_rows(detail, weight, accumulator, best, first, start, stop, winner=No
                     accumulator[y, x, c] = detail[y, x, c]
 
 
-def _merge_soft_rows(detail, weight, accumulator, wsum, first, start, stop):
-    width, channels = weight.shape[1], detail.shape[2]
-    for y in range(start, stop):
-        for x in range(width):
-            wn = np.float32(np.float32(weight[y, x]) * _INV65535 + _SOFT_EPS)
-            wn2 = np.float32(wn * wn)
-            w = np.float32(wn2 * wn2)
-            if first:
-                wsum[y, x] = w
-                for c in range(channels):
-                    accumulator[y, x, c] = detail[y, x, c]
-            else:
-                total = np.float32(wsum[y, x] + w)
-                wsum[y, x] = total
-                alpha = np.float32(w / total)
-                for c in range(channels):
-                    cur = accumulator[y, x, c]
-                    accumulator[y, x, c] = np.float32(cur + np.float32(np.float32(detail[y, x, c] - cur) * alpha))
-
-
 def _output_rows(source, output, is_u8, start, stop):
     for y in range(start, stop):
         for x in range(source.shape[1]):
@@ -689,6 +667,18 @@ def _compute_prefetch_slots(frames, shape, img_resize, source_codes_fn,
 
 def _pool_weight_2x2(prev_weight, dst_weight):
     """Exact 2x2 box average pooling of focus weights (uint16 or float32 -> float32)."""
+    try:
+        from core._native import load_native
+        native = load_native()
+        fn = getattr(native, 'of_pyr_pool_weight_2x2', None) if native is not None else None
+        if (fn is not None and prev_weight.ndim == 2 and dst_weight.ndim == 2
+                and dst_weight.dtype == np.float32 and dst_weight.flags.c_contiguous
+                and prev_weight.dtype in (np.uint16, np.float32)
+                and prev_weight.strides[1] == prev_weight.itemsize):
+            fn(prev_weight, dst_weight, 1)
+            return dst_weight
+    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
+        pass
     ph, pw = prev_weight.shape[:2]
     ch, cw = dst_weight.shape[:2]
     w_f = np.asarray(prev_weight, dtype=np.float32)
@@ -721,6 +711,19 @@ def _select_coarsest(coarse, last_weight, coarsest, coarsest_w, first):
     the coarsest base consistent with fine detail levels without bokeh lift or
     edge halos.
     """
+    try:
+        from core._native import load_native
+        native = load_native()
+        fn = getattr(native, 'of_pyr_select_coarsest', None) if native is not None else None
+        if (fn is not None and coarse.ndim == 3 and coarsest.ndim == 3
+                and coarse.shape == coarsest.shape
+                and coarse.dtype == np.float32 and coarsest.dtype == np.float32
+                and coarsest_w.ndim == 2 and coarsest_w.dtype == np.float32
+                and last_weight.ndim == 2 and last_weight.dtype in (np.uint16, np.float32)):
+            fn(coarse, last_weight, coarsest, coarsest_w, bool(first), 1)
+            return
+    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
+        pass
     ch, cw = coarsest.shape[:2]
     w_c = _pool_weight_2x2(last_weight, np.empty((ch, cw), dtype=np.float32))
     if first:
@@ -780,6 +783,63 @@ def fuse_pyramid(frames, shape, img_resize, smoothing, should_cancel, progress_c
 
     job = _current.get()
     n_threads = job.workers if (job is not None and job.row_mode) else 1
+
+    if (hooks_default and output_hooks_default
+            and native is not None and hasattr(native, 'OpenFocusCGammaSession')
+            and channels in (1, 3, 4)):
+        from fusion_methods import _frame_prefetch
+        height, width = int(shape[0]), int(shape[1])
+        total = len(frames) + 1
+        if progress_callback is not None:
+            progress_callback(0, total)
+        cancel()
+        keep_winner = focus_callback is not None or live_preview is not None
+        is_8bit_stack = all(frame.dtype == np.uint8 for frame in frames)
+        session = native.OpenFocusCGammaSession(
+            height, width, channels, float(smoothing), keep_winner, max(1, int(n_threads)),
+            bool(is_8bit_stack),
+        )
+        winner = create_frame((height, width), np.uint16) if keep_winner else None
+        prepared_iter = None
+        try:
+            def _prepare_gamma(_index, frame, cancelled):
+                _check_cancel(cancelled)
+                with without_source_cache_growth(), without_storing_resolved_frames():
+                    pixels, scale = _source_codes(frame, img_resize, cancelled)
+                if tuple(pixels.shape) != tuple(shape):
+                    raise ValueError('OpenFocus C requires frames with matching shapes')
+                return np.ascontiguousarray(pixels)
+
+            prepared_iter = _frame_prefetch._iter_prefetched(
+                frames, _prepare_gamma, enabled=len(frames) >= 2 and n_threads >= 2,
+                should_cancel=should_cancel, max_in_flight=2,
+            )
+            for index, pixels in prepared_iter:
+                cancel()
+                session.process_frame(_as_ndarray(pixels), int(index), max(1, int(n_threads)))
+                del pixels
+                if live_preview is not None and winner is not None:
+                    if live_preview.ready():
+                        session.copy_winner(_as_ndarray(winner))
+                        live_preview.show_positions(winner, index, len(frames), max(1, len(frames) - 1))
+                if progress_callback is not None:
+                    progress_callback(index + 1, total)
+            cancel()
+            output = create_frame(shape, np.uint8 if is_u8 else np.float32)
+            session.finalize(_as_ndarray(output), bool(is_u8), max(1, int(n_threads)))
+            if focus_callback is not None and winner is not None:
+                session.copy_winner(_as_ndarray(winner))
+        finally:
+            if prepared_iter is not None:
+                prepared_iter.close()
+            session.release()
+        if progress_callback is not None:
+            progress_callback(total, total)
+        cancel()
+        if focus_callback is not None and winner is not None:
+            focus_callback(winner, max(1, len(frames) - 1))
+        return output
+
     scratch_pool = None
     level_iir = []
     if use_fused_native:

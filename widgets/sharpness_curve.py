@@ -7,13 +7,11 @@ import time
 from bisect import bisect_left
 from typing import List
 
-from PyQt6.QtCore import QPointF, Qt, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import QInputDialog, QMenu, QWidget
 
 from locales import trans
-from ui.file_dialogs import FileDialog
-from utils.file_modes import apply_destination_mode
 from utils.settings_store import get_last_dialog_dir, set_last_dialog_dir
 from ui.ui_utils import show_error_box
 
@@ -35,6 +33,8 @@ class SharpnessCurveWidget(QWidget):
         self._rows: List[int] = []
         self._sources: list[tuple[str, str]] | None = None
         self._peak, self._threshold_percent, self._current, self._tooltip_base = 1.0, round(OUTLIER_RATIO * 100), -1, ""
+        self._highlight_range: tuple[int, int] | None = None
+        self._pad_x: float = 1.0
         self.setMinimumHeight(34)
         self.setMaximumHeight(44)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -59,16 +59,29 @@ class SharpnessCurveWidget(QWidget):
         self._current = pos if pos < len(self._rows) and self._rows[pos] == index else -1
         self.update()
 
+    def set_highlight_range(self, start: int | None, end: int | None) -> None:
+        self._highlight_range = (int(start), int(end)) if start is not None and end is not None else None
+        self.update()
+
+    def set_horizontal_padding(self, pad_x: float) -> None:
+        self._pad_x = max(1.0, float(pad_x))
+        self.update()
+
     def clear(self) -> None:
         self._values, self._rows, self._sources = [], [], None
-        self._peak, self._current = 1.0, -1
+        self._peak, self._current, self._highlight_range = 1.0, -1, None
         self.setToolTip(self._tooltip_base)
         self.setVisible(False)
         self.update()
 
+    def _x_for_pos(self, pos: int, count: int) -> float:
+        span_w = max(1.0, self.width() - 2.0 * self._pad_x)
+        return self._pad_x + (pos / max(1, count - 1)) * span_w
+
     def _index_from_x(self, x: float) -> int:
         n = len(self._values)
-        return max(0, min(n - 1, round((x - 1) / max(1, self.width() - 2) * (n - 1))))
+        span_w = max(1.0, self.width() - 2.0 * self._pad_x)
+        return max(0, min(n - 1, round((x - self._pad_x) / span_w * (n - 1))))
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and len(self._values) >= 2:
@@ -122,6 +135,7 @@ class SharpnessCurveWidget(QWidget):
     def _export_csv(self) -> None:
         values, rows, sources = self._values, self._rows, self._sources
         cutoff, percent = self._cutoff(), self._threshold_percent
+        from ui.file_dialogs import FileDialog
         default_dir = get_last_dialog_dir() or os.path.expanduser("~")
         path, _ = FileDialog.getSaveFileName(
             self, trans.t("sharpness_export_csv"), os.path.join(default_dir, "sharpness.csv"), trans.t("sharpness_csv_filter"),
@@ -143,6 +157,7 @@ class SharpnessCurveWidget(QWidget):
                 for idx, (row, value) in enumerate(zip(rows, values)):
                     name, frame_id = sources[idx] if sources is not None else ("", "")
                     writer.writerow((row + 1, name, frame_id, value, percent, int(value < cutoff)))
+            from utils.file_modes import apply_destination_mode
             apply_destination_mode(tmp_path, target_path)
             os.replace(tmp_path, target_path)
             tmp_path = None
@@ -173,17 +188,39 @@ class SharpnessCurveWidget(QWidget):
         w, h = self.width(), self.height()
         line, axis, text, marker = self._theme_colors()
         painter.setPen(QPen(axis, 1))
-        painter.drawLine(QPointF(0, h - 4), QPointF(w, h - 4))
+        painter.drawLine(QPointF(self._pad_x - 1.0, h - 4), QPointF(w - self._pad_x + 1.0, h - 4))
         if (n := len(self._values)) < 2:
             return
+        if self._highlight_range is not None:
+            s_idx = max(0, min(n - 1, self._highlight_range[0]))
+            e_idx = max(s_idx, min(n - 1, self._highlight_range[1]))
+            xs, xe = self._x_for_pos(s_idx, n), self._x_for_pos(e_idx, n)
+            left_x, right_x = self._pad_x, w - self._pad_x
+            scrim = QColor(tokens()["text"])
+            scrim.setAlpha(28)
+            if s_idx > 0 and xs > left_x:
+                painter.fillRect(QRectF(left_x, 0.0, xs - left_x, h - 4.0), scrim)
+            if e_idx < n - 1 and xe < right_x:
+                painter.fillRect(QRectF(xe, 0.0, right_x - xe, h - 4.0), scrim)
         cutoff, flagged, poly = self._cutoff(), [], QPolygonF()
         for i, v in enumerate(self._values):
-            pt = QPointF(i / (n - 1) * (w - 2) + 1, (h - 8) * (1.0 - v / self._peak) + 4)
+            pt = QPointF(self._x_for_pos(i, n), (h - 8) * (1.0 - v / self._peak) + 4)
             poly.append(pt)
             if v < cutoff:
                 flagged.append(pt)
         painter.setPen(QPen(line, 1.6))
         painter.drawPolyline(poly)
+        if self._highlight_range is not None:
+            s_idx = max(0, min(n - 1, self._highlight_range[0]))
+            e_idx = max(s_idx, min(n - 1, self._highlight_range[1]))
+            if s_idx > 0 or e_idx < n - 1:
+                painter.setPen(QPen(text, 1.4))
+                if s_idx > 0:
+                    xs = self._x_for_pos(s_idx, n)
+                    painter.drawLine(QPointF(xs, 0.0), QPointF(xs, h - 4.0))
+                if e_idx < n - 1:
+                    xe = self._x_for_pos(e_idx, n)
+                    painter.drawLine(QPointF(xe, 0.0), QPointF(xe, h - 4.0))
         if flagged:
             painter.setPen(QPen(marker, 1.5))
             painter.setBrush(QColor(tokens()["surface"]))
@@ -191,6 +228,6 @@ class SharpnessCurveWidget(QWidget):
                 painter.drawEllipse(pt, 2.8, 2.8)
             painter.setBrush(Qt.BrushStyle.NoBrush)
         if 0 <= self._current < n:
-            x = self._current / (n - 1) * (w - 2) + 1
+            x = self._x_for_pos(self._current, n)
             painter.setPen(QPen(text, 1))
             painter.drawLine(QPointF(x, 0), QPointF(x, h - 4))

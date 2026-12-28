@@ -4,9 +4,12 @@
 or GUI stacks: those imports dominate cold-start time and are only needed by
 the heavy execution paths.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from constants import app_display_version
 
@@ -28,11 +31,11 @@ _VERSION_SCRIPT = (
 )
 
 
-def _run_subprocess(script: str) -> subprocess.CompletedProcess:
+def _run_subprocess(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=180, cwd=str(PROJECT_ROOT),
+        timeout=180, cwd=str(PROJECT_ROOT), env=env,
     )
 
 
@@ -75,3 +78,67 @@ def test_help_command_and_cli_spec_load_no_heavy_modules():
     help_heavy = help_result.stderr.strip()
     assert not help_heavy, f"openfocus --help loaded heavy modules: {help_heavy}"
     assert "usage:" in help_result.stdout.lower()
+
+
+@pytest.mark.parametrize(("argv", "visible"), [
+    (("preview", "--help"), "--size"),
+    (("retouch", "--help"), "replay"),
+    (("retouch", "replay", "--help"), "--base"),
+    (("inspect", "--help"), "--json"),
+    (("doctor", "--help"), "--json"),
+])
+def test_subcommand_help_does_not_load_heavy_modules(tmp_path, argv, visible):
+    script = (
+        "import runpy, sys\n"
+        f"sys.argv = ['main.py', *{argv!r}]\n"
+        "try:\n"
+        "    runpy.run_path('main.py', run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code if isinstance(exc.code, int) else 0\n"
+        "else:\n"
+        "    code = 0\n"
+        f"print(','.join(sorted(n for n in ({_HEAVY},) if n in sys.modules)), file=sys.stderr)\n"
+        "sys.exit(code)\n"
+    )
+    env = dict(os.environ)
+    env.update({
+        "OPENFOCUS_DATA_DIR": str(tmp_path / "data"),
+        "OPENFOCUS_LOG_DIR": str(tmp_path / "logs"),
+        "TEMP": str(tmp_path), "TMP": str(tmp_path), "TMPDIR": str(tmp_path),
+    })
+    result = _run_subprocess(script, env=env)
+    assert result.returncode == 0, result.stderr
+    heavy = result.stderr.strip()
+    assert not heavy, f"openfocus {argv[0]} --help loaded heavy modules: {heavy}"
+    assert "usage:" in result.stdout.lower() and visible in result.stdout
+
+
+def test_main_version_skips_numeric_runtime_environment_setup():
+    script = (
+        "import runpy, sys\n"
+        "sys.argv = ['main.py', '--version']\n"
+        "try:\n"
+        "    runpy.run_path('main.py', run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code if isinstance(exc.code, int) else 0\n"
+        "else:\n"
+        "    code = 0\n"
+        "loaded = ','.join(n for n in ('utils.runtime_limits', 'multiprocessing') if n in sys.modules)\n"
+        "print(loaded, file=sys.stderr)\n"
+        "sys.exit(code)\n"
+    )
+    result = _run_subprocess(script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == app_display_version()
+    assert result.stderr.strip() == ''
+
+
+def test_diagnostics_import_defers_crash_fallback_dependencies():
+    script = (
+        "import sys\n"
+        "import utils.diagnostics\n"
+        "print(','.join(n for n in ('hashlib', 'tempfile', 'fractions') if n in sys.modules))\n"
+    )
+    result = _run_subprocess(script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ''

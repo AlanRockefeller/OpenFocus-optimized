@@ -750,14 +750,36 @@ def test_depth_surface_uses_the_new_theme_without_moving_camera(qapp, theme_envi
     surface = DepthSurface()
     surface.resize(390, 260)
     surface.set_surface(np.full((120, 160), 0.5, np.float32))
+    surface.set_camera_state(25.0, 30.0, 1.4, (0.05, -0.05))
+    expected_camera = surface.camera_state()
+    expected_pan = surface.pan_offset()
+    studio_bg = QColor("#000000")
     try:
-        for theme, surround in (("light", "#F9FAFB"), ("gray", "#606060"),
-                                ("dark", "#12161B")):
+        center_colors = {}
+        for theme in ("light", "gray", "dark"):
             set_current_theme(theme)
             qapp.setStyleSheet(get_theme_style(theme))
             image = surface.grab().toImage()
-            assert image.pixelColor(4, 4) == QColor(surround)
-            assert image.pixelColor(image.rect().center()) != QColor(surround)
+            assert surface.bg_color() == "#000000"
+            assert image.pixelColor(4, 4) == studio_bg
+            center = image.pixelColor(image.rect().center())
+            assert center != studio_bg
+            center_colors[theme] = center.name().lower()
+            assert surface.camera_state() == expected_camera
+            assert surface.pan_offset() == expected_pan
+        assert len(set(center_colors.values())) == 3
+
+        custom_bg = "#203040"
+        surface.set_bg_color(custom_bg)
+        for theme in ("light", "dark"):
+            set_current_theme(theme)
+            qapp.setStyleSheet(get_theme_style(theme))
+            image = surface.grab().toImage()
+            assert surface.bg_color() == custom_bg
+            assert image.pixelColor(4, 4) == QColor(custom_bg)
+            assert image.pixelColor(image.rect().center()) != QColor(custom_bg)
+            assert surface.camera_state() == expected_camera
+            assert surface.pan_offset() == expected_pan
     finally:
         surface.deleteLater()
         qapp.processEvents()
@@ -794,41 +816,4 @@ def test_batch_dialog_has_an_empty_state(qapp, tmp_path):
             assert worker.wait(20000)
         dialog.close()
         dialog.deleteLater()
-        qapp.processEvents()
-
-
-@pytest.mark.parametrize('language', ['en', 'zh'])
-@pytest.mark.parametrize(('backend', 'engine'), [('TORCH_CUDA', 'PyTorch CUDA'), ('TORCH_MPS', 'PyTorch MPS')])
-def test_accelerator_download_priority_can_override_region(qapp, monkeypatch, language, backend, engine):
-    from PyQt6.QtWidgets import QWidget
-    from core.inference_pack import PackStatus
-    from locales import trans
-    from ui import accelerator_setup
-
-    monkeypatch.setattr(trans, 'current_lang', language)
-    window = QWidget()
-    banner = accelerator_setup.AcceleratorBanner(window)
-    banner.status = PackStatus(True, 'Test GPU', '', 100, False, (backend,), 'test', 200)
-    installs = []
-    monkeypatch.setattr(banner, '_start', lambda *args: installs.append(args))
-    try:
-        window.show()
-        banner.open_settings()
-        qapp.processEvents()
-        dialog = banner.dialog
-        assert engine in banner.label.text()
-        assert dialog.engines.text() == engine
-        assert dialog.install_button.isVisible()
-        assert dialog.source.isVisible()
-        assert dialog.source.currentIndex() == 0
-        for index, expected in enumerate((None, True, False)):
-            dialog.source.setCurrentIndex(index)
-            banner.retranslate()
-            dialog.install_button.click()
-            assert installs[-1] == (True, None, expected)
-    finally:
-        if banner.dialog is not None:
-            banner.dialog.close()
-        window.close()
-        window.deleteLater()
         qapp.processEvents()

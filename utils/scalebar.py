@@ -63,6 +63,9 @@ def _calibration_from_tags(desc, xres, resunit) -> Optional[float]:
                     return hit
             except ValueError:
                 pass
+    from core._microscope_tiff import extract_microscope_calibration_um_from_desc
+    if (hit := extract_microscope_calibration_um_from_desc(str(desc or ""))) is not None:
+        return hit
     if not xres or xres <= 0:
         return None
     if "ImageJ=" in desc:
@@ -94,14 +97,24 @@ def _read_dng_calibration_tags(path: str):
 def detect_px_size_um(path: str) -> Optional[float]:
     """Read µm/px from a TIFF or TIFF-based DNG's microscopy metadata."""
     ext = os.path.splitext(path)[1].lower()
-    if ext not in (".tif", ".tiff", ".dng"):
+    if ext not in (".tif", ".tiff", ".tf2", ".tf8", ".btf", ".lsm", ".dng"):
         return None
+    tags = None
     try:
         tags = _read_dng_calibration_tags(path) if ext == ".dng" else _read_tiff_calibration_tags(path)
     except Exception:
         _logger.debug("Scalebar calibration tags unreadable", exc_info=True)
+    if tags is not None:
+        if (hit := _calibration_from_tags(*tags)) is not None:
+            return hit
+    try:
+        import tifffile
+        from core._microscope_tiff import extract_microscope_calibration_um_from_tiff
+        with tifffile.TiffFile(path) as tif:
+            return extract_microscope_calibration_um_from_tiff(tif)
+    except Exception:
+        _logger.debug("Scalebar microscope calibration unreadable", exc_info=True)
         return None
-    return _calibration_from_tags(*tags)
 
 
 def _next_shorter_nice(value: float) -> float:
@@ -159,7 +172,11 @@ def draw_scale_bar(img: np.ndarray, px_um: float, position: str = "bottom-right"
     if text_align not in ("auto", "left", "center", "right"):
         text_align = "auto"
     if img.dtype != np.uint8:
+        is_float = np.issubdtype(img.dtype, np.floating)
+        peak = float(np.nanmax(img)) if (is_float and img.size) else 0.0
+        is_unit_float = bool(is_float and (not math.isfinite(peak) or peak <= 1.0 + 1e-6))
         img8 = (cv2.convertScaleAbs(img, alpha=255.0 / 65535.0) if img.dtype == np.uint16
+                else np.clip(np.rint(img * 255.0), 0, 255).astype(np.uint8) if is_unit_float
                 else np.clip(img, 0, 255).astype(np.uint8))
         drawn = draw_scale_bar(
             img8, px_um, position, color, font_family=font_family, font_size=font_size, font_bold=font_bold,
@@ -170,7 +187,12 @@ def draw_scale_bar(img: np.ndarray, px_um: float, position: str = "bottom-right"
             return img
         mask = drawn != img8 if img.ndim == 2 else np.any(drawn != img8, axis=2)
         out = img.copy()
-        out[mask] = drawn[mask].astype(np.uint16) * 257 if img.dtype == np.uint16 else drawn[mask].astype(img.dtype)
+        if img.dtype == np.uint16:
+            out[mask] = drawn[mask].astype(np.uint16) * 257
+        elif is_unit_float:
+            out[mask] = (drawn[mask].astype(np.float32) / 255.0).astype(img.dtype)
+        else:
+            out[mask] = drawn[mask].astype(img.dtype)
         return out
 
     layout = _scale_bar_layout(img, px_um, position, font_family, font_size, font_bold,

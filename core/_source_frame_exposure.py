@@ -12,6 +12,21 @@ def _normalize_frame(image, *, should_cancel, gain=1.0):
     from core.frame_storage import create_transient_frame
     from utils.image_utils import apply_exposure_gain
     output = create_transient_frame(image.shape, np.float32)
+    native = None
+    try:
+        from core._native import load_native
+        native = load_native()
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        pass
+    if native is not None and hasattr(native, "of_exposure_normalize_gain") and image.flags.c_contiguous and output.flags.c_contiguous:
+        gains = gain if isinstance(gain, tuple) else (gain, gain, gain)
+        clamp_max = 255.0
+        for y in range(0, image.shape[0], 128):
+            _sf._check_resolution_cancel(should_cancel)
+            native.of_exposure_normalize_gain(image[y:y + 128], output[y:y + 128], *map(float, gains),
+                                              255.0 / 65535.0 if image.dtype == np.uint16 else 1.0,
+                                              clamp_max, 1.0, False, 0)
+        return output
     for y in range(0, image.shape[0], 128):
         _sf._check_resolution_cancel(should_cancel)
         pixels, strip = image[y:y + 128], output[y:y + 128]
@@ -63,10 +78,13 @@ class _ExposureGain:
             if self.target is not None and _uses_exposure_table(image.shape, image.dtype):
                 _match_through_table(image, self.gain, destination, should_cancel)
             else:
-                adjust = _matched_strip if self.target is not None else apply_exposure_gain
                 for y in range(0, image.shape[0], 128):
                     _sf._check_resolution_cancel(should_cancel)
-                    destination[y:y + 128] = adjust(image[y:y + 128], self.gain)
+                    band = slice(y, y + 128)
+                    if self.target is not None:
+                        _matched_strip(image[band], self.gain, out=destination[band])
+                    else:
+                        apply_exposure_gain(image[band], self.gain, out=destination[band])
         return output
 
     def can_preview(self, is_display, linear_metadata):
@@ -97,19 +115,61 @@ def exposure_frames(frames, gains, should_cancel=None, *, normalize=False):
     return result
 
 
-def _matched_strip(strip, gain):
+def _matched_strip(strip, gain, *, out=None):
     from utils.image_utils import apply_exposure_gain, normalize_fuse_input, quantize_fuse_output
+    native = None
+    try:
+        from core._native import load_native
+        native = load_native()
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        pass
+    direct = (out is not None and out.shape == strip.shape and out.dtype == strip.dtype
+              and out.flags.c_contiguous)
+    if (native is not None and hasattr(native, "of_exposure_matched_rows")
+            and strip.flags.c_contiguous and strip.ndim in (2, 3) and strip.size > 0
+            and (out is None or direct)):
+        tuple_gain = isinstance(gain, tuple)
+        gains = gain if tuple_gain else (gain, gain, gain)
+        if (strip.dtype in (np.uint8, np.uint16) and strip.shape[0] <= 128
+                and (strip.ndim == 2 or strip.shape[2] in (1, 3, 4))
+                and len(gains) == 3 and all(math.isfinite(float(g)) for g in gains)):
+            adjusted = out if direct else np.empty(strip.shape, dtype=strip.dtype)
+            native.of_exposure_matched_rows(strip, adjusted, 0, int(strip.shape[0]), *map(float, gains))
+            return adjusted
+        if (strip.dtype == np.float32 and not tuple_gain and gain != 1.0
+                and math.isfinite(float(gain))):
+            adjusted = out if direct else np.empty(strip.shape, dtype=strip.dtype)
+            g = float(gain)
+            native.of_exposure_matched_rows(strip, adjusted, 0, int(strip.shape[0]), g, g, g)
+            return adjusted
+    if native is not None and hasattr(native, "of_exposure_normalize_gain") and strip.flags.c_contiguous and strip.dtype in (np.uint8, np.uint16):
+        gains = gain if isinstance(gain, tuple) else (gain, gain, gain)
+        adjusted = out if direct else np.empty(strip.shape, dtype=strip.dtype)
+        is_16 = strip.dtype == np.uint16
+        native.of_exposure_normalize_gain(
+            strip, adjusted, *map(float, gains),
+             (255.0 / 65535.0) if is_16 else 1.0,
+             255.0, (65535.0 / 255.0) if is_16 else 1.0, True, 0)
+        if out is not None and adjusted is not out:
+            np.copyto(out, adjusted)
+            return out
+        return adjusted
     if strip.dtype == np.uint8:
         # Truncating a gain just below one darkens every nonzero sample.
         adjusted = apply_exposure_gain(strip.astype(np.float32), gain, copy=False)
         np.rint(adjusted, out=adjusted)
-        return adjusted.astype(np.uint8)
-    if strip.dtype == np.uint16:
+        adjusted = adjusted.astype(np.uint8)
+    elif strip.dtype == np.uint16:
         normalized, _ = normalize_fuse_input([strip])
         adjusted = apply_exposure_gain(normalized[0], gain)
         del normalized
-        return quantize_fuse_output(adjusted, True)
-    return apply_exposure_gain(strip, gain)
+        adjusted = quantize_fuse_output(adjusted, True)
+    else:
+        adjusted = apply_exposure_gain(strip, gain)
+    if out is not None:
+        np.copyto(out, adjusted)
+        return out
+    return adjusted
 
 
 _EXPOSURE_TABLE_MIN_RATIO = 4
@@ -168,6 +228,22 @@ def match_exposure_frames(frames, should_cancel=None, *, reference_index=0, matc
                           scratch_bytes=frame.nbytes + _exposure_workspace_bytes(frame))
         for frame in frames
     ]
+
+
+def match_align_only_exposure(frames, should_cancel=None, *, exposure_match=True,
+                              exposure_match_rgb=False, exposure_reference_index=None):
+    """Match exposure for align-only output without rewriting registered pixels."""
+    if not exposure_match or frames is None or len(frames) < 2:
+        return frames
+    reference = 0 if exposure_reference_index is None else exposure_reference_index
+    if not isinstance(reference, int) or isinstance(reference, bool) or not 0 <= reference < len(frames):
+        raise ValueError('Exposure reference index is outside the input stack')
+    from utils.logging_setup import log_action
+
+    log_action('align_only_exposure_match', frames=len(frames), reference=reference,
+               match_rgb=bool(exposure_match_rgb))
+    return match_exposure_frames(frames, should_cancel, reference_index=reference,
+                                 match_rgb=bool(exposure_match_rgb))
 
 
 def crop_transparent_frames(frames, should_cancel=None):

@@ -50,29 +50,10 @@ def test_there_are_no_optional_dependency_groups():
 def test_the_ai_stack_is_a_base_dependency():
     deps = [Requirement(dep) for dep in _project()["dependencies"]]
     names = {dep.name for dep in deps}
-    for required in ("onnxruntime", "onnxruntime-directml", "numpy", "opencv-python-headless"):
+    for required in ("numpy", "opencv-python-headless", "pyopencl"):
         assert required in names, f"{required} must be declared for the supported platforms"
-    for removed in ("scipy", "dtcwt", "six"):
-        assert removed not in names, f"{removed} was replaced by native C++17/NumPy implementations"
-    runtime = [dep for dep in deps if dep.name.startswith("onnxruntime")]
-    for platform, machine, expected in (
-        ("win32", "AMD64", "onnxruntime-directml"),
-        ("win32", "ARM64", "onnxruntime"),
-        ("darwin", "arm64", "onnxruntime"),
-        ("darwin", "x86_64", "onnxruntime"),
-        ("linux", "x86_64", "onnxruntime"),
-    ):
-        for python_version in ("3.10", "3.11", "3.12", "3.13"):
-            environment = {
-                "sys_platform": platform,
-                "platform_machine": machine,
-                "python_version": python_version,
-            }
-            selected = [
-                dep for dep in runtime if dep.marker is None or dep.marker.evaluate(environment)
-            ]
-            assert [dep.name for dep in selected] == [expected], (environment, selected)
-            assert "1.23.0" in selected[0].specifier, (environment, selected)
+    for removed in ("scipy", "dtcwt", "six", "onnxruntime", "onnxruntime-directml"):
+        assert removed not in names, f"{removed} was replaced by built-in native C++17/OpenCL/NumPy implementations"
 
 
 def test_dynamic_onnx_checkpoints_are_packaged():
@@ -117,6 +98,20 @@ def test_python_floor_matches_the_ci_matrix():
 
 def test_console_script_is_exposed():
     assert "openfocus" in _project()["scripts"]
+
+
+def test_sdist_keeps_build_sources_but_excludes_heavy_media_and_fixtures():
+    scikit_build = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"]["scikit-build"]
+    included = set(scikit_build["sdist"]["include"])
+    excluded = set(scikit_build["sdist"]["exclude"])
+    for required in ("CMakeLists.txt", "cpp/**", "README.md", "LICENSE", "NOTICE",
+                     "docs/THIRD_PARTY_NOTICES.md", "constants.py"):
+        assert required in included, required
+    for heavy in ("assets/launch.mp4", "assets/readme/**", "tests/**", "assets/Examples/**"):
+        assert heavy in excluded, heavy
+    for required in ("assets/OpenFocus.ico", "assets/OpenFocus.png", "weights"):
+        assert not any(pattern == required or pattern.startswith(required + "/")
+                       for pattern in excluded), required
 
 
 

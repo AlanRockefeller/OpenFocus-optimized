@@ -603,6 +603,29 @@ def test_small_lzw_preview_uses_bundled_opencv_codec(tmp_path, monkeypatch):
     np.testing.assert_array_equal(sources.display_image(frame), expected)
 
 
+@pytest.mark.parametrize('reader_orients', [False, True])
+def test_rotated_lzw_preview_matches_oriented_dimensions(tmp_path, monkeypatch, reader_orients):
+    import tifffile
+    from types import SimpleNamespace
+    from core import _source_frame_tiff
+    from core.image_loader import _apply_orientation_value
+    path = str(tmp_path / 'rotated-lzw.tif')
+    rgb = np.arange(12 * 20 * 3, dtype=np.uint16).reshape(12, 20, 3)
+    with tifffile.TiffWriter(path) as writer:
+        writer.write(rgb, photometric='rgb', compression='lzw',
+                     extratags=[(274, 'H', 1, 6, False)])
+    raw = np.ascontiguousarray(rgb[:, :, ::-1])
+    expected = _apply_orientation_value(raw, 6)
+    decode = lambda *_a, **_k: (True, [expected if reader_orients else raw])
+    monkeypatch.setattr(_source_frame_tiff, 'cv2',
+                        SimpleNamespace(IMREAD_UNCHANGED=cv2.IMREAD_UNCHANGED, imdecodemulti=decode))
+    with tifffile.TiffFile(path) as tif:
+        page = tif.pages[0]
+        for preview in (sources._opencv_tiff_preview(page), sources._tiff_preview(page)):
+            assert preview.shape == expected.shape == (20, 12, 3)
+            np.testing.assert_array_equal(preview, expected)
+
+
 def test_oversized_lzw_preview_never_calls_full_decoder(monkeypatch):
     from types import SimpleNamespace
     def forbidden(*_args, **_kwargs): raise AssertionError('oversized LZW decode')
@@ -1524,6 +1547,54 @@ def test_retired_owned_source_waits_for_replaced_descriptors(tmp_path):
     assert cleaned == [True]
 
 
+def test_source_lifetime_key_resolves_only_at_retirement(tmp_path, monkeypatch):
+    import gc
+    path = _jpeg(tmp_path, shape=(8, 10))
+    calls = []
+    realpath = sources.os.path.realpath
+    def record(path):
+        calls.append(path)
+        return realpath(path)
+    monkeypatch.setattr(sources.os.path, 'realpath', record)
+    frame = sources.scan_source(path, header_only=True)[0]
+    assert calls == []
+    cleaned = []
+    sources.retire_owned_files([path], lambda: cleaned.append(True))
+    assert calls and not cleaned
+    del frame
+    gc.collect()
+    assert cleaned == [True]
+
+
+def test_lifetime_aliases_share_canonical_retirement(tmp_path, monkeypatch):
+    import gc
+    from dataclasses import replace
+    path = _jpeg(tmp_path, shape=(8, 10))
+    alias = str(tmp_path / 'alias.jpg')
+    with open(path, 'rb') as source, open(alias, 'wb') as target:
+        target.write(source.read())
+    raw_key = sources._source_lifetime_raw_key
+    original_key = sources._source_lifetime_key
+    canonical = original_key(path)
+    aliases = {raw_key(path), raw_key(alias)}
+    monkeypatch.setattr(sources, '_source_lifetime_key',
+                        lambda value: canonical if raw_key(value) in aliases else original_key(value))
+    first = sources.scan_source(path, header_only=True)[0]
+    second = sources.scan_source(alias, header_only=True)[0]
+    cleaned = []
+    sources.retire_owned_files([path], lambda: cleaned.append(True))
+    del first
+    gc.collect()
+    assert not cleaned
+    replacement = replace(second)
+    del second
+    gc.collect()
+    assert not cleaned
+    del replacement
+    gc.collect()
+    assert cleaned == [True]
+
+
 def test_tiff_alpha_validation_stops_before_next_band():
     from types import SimpleNamespace
     cancelled = []
@@ -1536,6 +1607,23 @@ def test_tiff_alpha_validation_stops_before_next_band():
     with pytest.raises(InterruptedError):
         sources._validate_tiff_alpha(page, lambda: bool(cancelled))
     assert len(cancelled) == 1
+
+
+def test_gray_alpha_validation_budget_uses_two_samples(monkeypatch):
+    from types import SimpleNamespace
+    from core import resource_policy
+    side = 2048
+    segment = np.full((1, 1, 1, 2), 255, np.uint8)
+    def segments(**_kwargs):
+        yield segment, (0, 0, 0, 0, 0), 0
+    page = SimpleNamespace(samplesperpixel=2, planarconfig=1, dtype=np.dtype(np.uint8),
+                           is_memmappable=False, compression=1, imagelength=side, imagewidth=side,
+                           is_tiled=False, rowsperstrip=side, databytecounts=(),
+                           segments=segments, nodata=0)
+    admitted = []
+    monkeypatch.setattr(resource_policy, 'require_memory', lambda required, *_a, **_k: admitted.append(required))
+    sources._validate_tiff_alpha(page)
+    assert admitted == [sources.PREVIEW_DECODE_BUDGET]
 
 
 def test_raw_frame_budget_includes_masked_sensor_margins(tmp_path):
@@ -1890,3 +1978,46 @@ def test_decode_with_replaced_raw_develop_settings_is_not_kept(tmp_path, monkeyp
     monkeypatch.setattr(image_loader, "decode_image", lambda *a, **kw: develop(*a, apply_new_settings=False, **kw))
     frame.full_resolution()
     assert developed_with == ["before", "after"] and frame.cached_pixels() is not None
+
+
+def test_fast_scan_png_header_parity_and_fallbacks(tmp_path, monkeypatch):
+    from PIL import Image
+    from core import _fast_header_scan as fhs
+    from utils.image_utils import srgb_icc_profile
+
+    profile = srgb_icc_profile()
+    exif = Image.Exif()
+    exif[271] = 'OpenFocusPngCam'
+    exif[274] = 6  # 90 CW -> (30, 20) becomes (20, 30) -> shape (30, 20, 3)
+
+    # 1. 8-bit RGB PNG with EXIF + ICC at scale=1.0 and scale=0.5
+    rgb_path = tmp_path / 'rgb_meta.png'
+    Image.fromarray(np.full((20, 30, 3), 120, np.uint8), 'RGB').save(
+        rgb_path, format='PNG', exif=exif.tobytes(), icc_profile=profile,
+    )
+    meta_fast, prof_fast = [], []
+    fast_frame = sources.scan_source(str(rgb_path), 1.0, header_only=True, metadata_out=meta_fast, profiles_out=prof_fast)[0]
+    assert fast_frame.shape == (30, 20, 3)
+    assert fast_frame.dtype == np.uint8 and not fast_frame.grayscale and fast_frame.orientation == 6
+    assert prof_fast == [profile] and len(meta_fast) == 1 and meta_fast[0][0]
+    scaled_frame = sources.scan_source(str(rgb_path), 0.5, header_only=True)[0]
+    assert scaled_frame.shape == (15, 10, 3)
+
+    # 2. 16-bit RGB and 16-bit Grayscale PNGs handled without Pillow
+    rgb16_path = tmp_path / 'rgb16.png'
+    gray16_path = tmp_path / 'gray16.png'
+    assert cv2.imwrite(str(rgb16_path), np.full((12, 16, 3), 40000, np.uint16))
+    assert cv2.imwrite(str(gray16_path), np.full((12, 16), 30000, np.uint16))
+    monkeypatch.setattr(sources, '_scan_pil_source', lambda *a, **kw: pytest.fail('fast PNG path should handle opaque 8/16-bit PNGs'))
+    f_rgb16 = sources.scan_source(str(rgb16_path), header_only=True)[0]
+    f_gray16 = sources.scan_source(str(gray16_path), header_only=True)[0]
+    assert f_rgb16.shape == (12, 16, 3) and f_rgb16.dtype == np.uint16 and not f_rgb16.grayscale
+    assert f_gray16.shape == (12, 16, 3) and f_gray16.dtype == np.uint16 and f_gray16.grayscale
+
+    # 3. RGBA and palette/tRNS PNGs return None from fast_scan_png_header so Pillow validates transparency
+    rgba_path = tmp_path / 'rgba.png'
+    pal_path = tmp_path / 'palette.png'
+    Image.new('RGBA', (10, 8), (10, 20, 30, 128)).save(rgba_path, format='PNG')
+    Image.new('P', (10, 8), 0).save(pal_path, format='PNG', transparency=0)
+    assert fhs.fast_scan_png_header(str(rgba_path), 1.0, None, None, None) is None
+    assert fhs.fast_scan_png_header(str(pal_path), 1.0, None, None, None) is None

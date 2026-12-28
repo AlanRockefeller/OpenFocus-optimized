@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,14 +42,16 @@ UNUSED_BINDINGS = ("QtQml", "QtQuick", "QtQuickWidgets", "QtSql", "QtOpenGL",
                    "QtOpenGLWidgets", "QtPdf", "QtPrintSupport", "QtMultimedia",
                    "QtMultimediaWidgets", "QtSensors", "QtPositioning")
 KEPT_BINDINGS = ("QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtSvg", "QtTest")
-KEPT_QM = ("qtbase_en.qm", "qtbase_de.qm", "qtbase_fr.qm", "qtbase_es.qm",
-           "qtbase_it.qm", "qtbase_ja.qm", "qtbase_ko.qm", "qtbase_nl.qm",
-           "qtbase_pl.qm", "qtbase_ru.qm", "qtbase_zh_CN.qm", "qtbase_zh_TW.qm",
-           "qtbase_pt_BR.qm", "qt_de.qm", "qt_zh.qm", "qt_pt_PT.qm")
-PRUNED_QM = ("qtbase_sv.qm", "qtbase_tr.qm", "qtbase_ar.qm", "qtbase_ca.qm",
-             "qtbase_fi.qm", "qt_help_sv.qm", "qtwebsockets_sv.qm",
-             "qt_help_zh_TW.qm", "qtwebsockets_zh_CN.qm",
-             "qtdeclarative_en.qm", "qtmultimedia_zh_CN.qm")
+QT_TRANSLATIONS = (
+    "qtbase_en.qm", "qtbase_de.qm", "qtbase_fr.qm", "qtbase_es.qm",
+    "qtbase_it.qm", "qtbase_ja.qm", "qtbase_ko.qm", "qtbase_nl.qm",
+    "qtbase_pl.qm", "qtbase_ru.qm", "qtbase_zh_CN.qm", "qtbase_zh_TW.qm",
+    "qtbase_pt_BR.qm", "qt_de.qm", "qt_zh.qm", "qt_pt_PT.qm",
+    "qtbase_sv.qm", "qtbase_tr.qm", "qtbase_ar.qm", "qtbase_ca.qm",
+    "qtbase_fi.qm", "qt_help_sv.qm", "qtwebsockets_sv.qm",
+    "qt_help_zh_TW.qm", "qtwebsockets_zh_CN.qm",
+    "qtdeclarative_en.qm", "qtmultimedia_zh_CN.qm",
+)
 STRAY_FILES = ("libfoo.a", "foo.pdb", "bar.lib", "api.hpp", "mod.pyx",
                "mod.pxd", "mod.pyi", "src/impl.c", "src/impl.cpp")
 SHIPPED_RESOURCES = ("LICENSE", "NOTICE", "COPYING", "weights/stackmff_final.onnx",
@@ -177,7 +180,7 @@ def _build_bundle(tmp_path: Path, platform: str):
         _write(bindings / _binding(platform, "QtDBus"))
 
     translations = qt / "translations"
-    for name in KEPT_QM + PRUNED_QM:
+    for name in QT_TRANSLATIONS:
         _write(translations / name)
     if platform == "macos":
         legacy = payload / "Qt" / "translations"
@@ -250,18 +253,48 @@ def test_windows_only_removals(tmp_path):
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_translation_catalogs_keep_only_shipped_languages(tmp_path, platform):
+def test_qt_translation_catalogs_are_pruned_everywhere(tmp_path, platform):
     root, payload = _build_bundle(tmp_path, platform)
     prune(root, platform)
     translations = payload / "PyQt6" / "Qt6" / "translations"
-    for name in KEPT_QM:
-        assert (translations / name).exists(), name
-    for name in PRUNED_QM:
+    for name in QT_TRANSLATIONS:
         assert not (translations / name).exists(), name
+    assert not translations.exists()
     if platform == "macos":
-        legacy = payload / "Qt" / "translations"
-        assert (legacy / "qtbase_de.qm").exists()
-        assert not (legacy / "qtbase_sv.qm").exists()
+        assert not (payload / "Qt" / "translations").exists()
+
+
+def test_shared_native_gui_runtime_files_are_never_pruned(tmp_path):
+    root, payload = _build_bundle(tmp_path, "windows")
+    qt_bin = payload / "PyQt6" / "Qt6" / "bin"
+    shared = (
+        _write(qt_bin / "openfocus-gui.exe", "native gui"),
+        _write(qt_bin / "qt.conf", "[Paths]\nPrefix=..\n"),
+        _write(qt_bin / "native-gui-stage-manifest.json", "{}"),
+        _write(qt_bin / "Qt6.dll", "Qt6 runtime"),
+    )
+    tls = payload / "PyQt6" / "Qt6" / "plugins" / "tls"
+    networkinformation = (
+        payload / "PyQt6" / "Qt6" / "plugins" / "networkinformation"
+        / "qnetworklistmanager.dll"
+    )
+    _write(networkinformation)
+    style = payload / "PyQt6" / "Qt6" / "plugins" / "styles" / "qmodernwindowsstyle.dll"
+    _write(style)
+
+    prune(root, "windows")
+
+    for path in shared:
+        assert path.is_file(), path.name
+    for name in ("Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll",
+                 "Qt6Network.dll", "Qt6Svg.dll", "Qt6Test.dll"):
+        assert (qt_bin / name).is_file(), name
+    for name in ("qschannelbackend.dll", "qopensslbackend.dll", "qcertonlybackend.dll"):
+        assert (tls / name).is_file(), name
+    assert networkinformation.is_file()
+    assert style.is_file()
+    assert (payload / "PyQt6" / "Qt6" / "plugins" / "platforms" / "qwindows.dll").is_file()
+    assert (payload / "PyQt6" / "Qt6" / "plugins" / "imageformats" / "qjpeg.dll").is_file()
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
@@ -420,6 +453,126 @@ def test_imagecodecs_unused_codecs_pruned_while_required_codecs_survive(tmp_path
     assert summary["imagecodecs-unused"][0] == len(pruned)
 
 
+@pytest.mark.parametrize("platform,library_name", [
+    ("linux", "libonnxruntime.so.1.23.2"),
+    ("macos", "libonnxruntime.1.23.2.dylib"),
+])
+def test_standalone_onnxruntime_library_pruned_while_pybind_state_survives(
+        tmp_path, platform, library_name):
+    root, payload = _build_bundle(tmp_path, platform)
+    capi = payload / "onnxruntime" / "capi"
+    unused = _write(capi / library_name)
+    extension = {"linux": ".so", "macos": ".dylib"}[platform]
+    kept = (
+        _write(capi / f"onnxruntime_pybind11_state{extension}"),
+        _write(capi / f"onnxruntime_providers_shared{extension}"),
+    )
+    summary = prune(root, platform)
+    assert not unused.exists()
+    for path in kept:
+        assert path.exists(), path.name
+    assert summary["unused-package-libs"][0] == 1
+
+
+def test_pil_unused_libavif_pruned_but_opencv_libavif_survives(tmp_path):
+    root, payload = _build_bundle(tmp_path, "linux")
+    unused = _write(payload / "pillow.libs" / "libavif-c6062d5f.so.16.4.2")
+    opencv = _write(
+        payload / "opencv_python_headless.libs" / "libavif-24bb8032.so.16.4.2")
+    summary = prune(root, "linux")
+    assert not unused.exists()
+    assert opencv.exists()
+    assert summary["unused-package-libs"][0] >= 1
+
+    root, payload = _build_bundle(tmp_path / "macos", "macos")
+    pil_libs = root / "Contents" / "Frameworks" / "PIL" / "__dot__dylibs"
+    unused = _write(pil_libs / "libavif.16.4.2.dylib")
+    kept = _write(pil_libs / "libpng16.16.59.0.dylib")
+    imagecodecs_avif = _write(
+        payload / "imagecodecs" / "__dot__dylibs" / "libavif.16.4.2.dylib")
+    prune(root, "macos")
+    assert not unused.exists()
+    assert kept.exists()
+    assert not imagecodecs_avif.exists()
+
+
+def test_macos_imagecodecs_orphan_dylibs_pruned_while_lcms_and_modules_survive(
+        tmp_path):
+    root, payload = _build_bundle(tmp_path, "macos")
+    libs = payload / "imagecodecs" / "__dot__dylibs"
+    pruned = (
+        _write(libs / "libaom.3.15.3.dylib"),
+        _write(libs / "libjxl.0.13.0.dylib"),
+        _write(libs / "libtiff.6.3.0.dylib"),
+    )
+    kept = (
+        _write(libs / "liblcms2.2.dylib"),
+        _write(libs / "LICENSE"),
+        _write(payload / "imagecodecs" / "_cms.abi3.so"),
+        _write(payload / "imagecodecs" / "_imcd.abi3.so"),
+        _write(payload / "imagecodecs.libs" / "liblcms2-03c3bb3d.so.2.0.20"),
+    )
+    summary = prune(root, "macos")
+    for path in pruned:
+        assert not path.exists(), path.name
+    for path in kept:
+        assert path.exists(), path.name
+    assert summary["imagecodecs-unused"][0] >= len(pruned)
+
+
+@pytest.mark.parametrize("platform,names,kept_name", [
+    ("linux",
+     ("libraw_r.so", "libraw_r.so.25", "libraw_r.so.25.0.0"),
+     "libraw_r.so.25"),
+    ("macos",
+     ("libraw_r.dylib", "libraw_r.25.dylib", "libraw_r.25.0.0.dylib"),
+     "libraw_r.25.dylib"),
+])
+def test_rawpy_duplicate_libraw_aliases_pruned(tmp_path, platform, names, kept_name):
+    root, payload = _build_bundle(tmp_path, platform)
+    rawpy = payload / "rawpy"
+    paths = {name: _write(rawpy / name, "same libraw payload") for name in names}
+    summary = prune(root, platform)
+    for name, path in paths.items():
+        assert path.exists() == (name == kept_name), name
+    assert summary["duplicate-libs"][0] == 2
+
+
+@pytest.mark.parametrize("platform,only_name", [
+    ("linux", "libraw_r.so.25.0.0"),
+    ("macos", "libraw_r.23.0.0.dylib"),
+])
+def test_rawpy_full_version_copy_kept_when_short_soname_is_absent(
+        tmp_path, platform, only_name):
+    root, payload = _build_bundle(tmp_path, platform)
+    only = _write(payload / "rawpy" / only_name)
+    prune(root, platform)
+    assert only.exists()
+
+
+def test_windows_ucrtbase_extensionless_duplicate_pruned(tmp_path):
+    root, payload = _build_bundle(tmp_path, "windows")
+    alias = _write(payload / "ucrtbase", "ucrt significance")
+    dll = _write(payload / "ucrtbase.dll", "ucrt significance")
+    summary = prune(root, "windows")
+    assert not alias.exists()
+    assert dll.exists()
+    assert summary["duplicate-libs"][0] >= 1
+
+
+def test_symlink_aliases_to_pruned_libraries_removed(tmp_path):
+    root, payload = _build_bundle(tmp_path, "macos")
+    target = _write(payload / "imagecodecs" / "__dot__dylibs" / "libaom.3.15.3.dylib")
+    link = payload / "imagecodecs" / "libaom-alias.dylib"
+    try:
+        os.symlink("__dot__dylibs/libaom.3.15.3.dylib", link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    prune(root, "macos")
+    assert not target.exists()
+    assert not link.is_symlink()
+
+
 @pytest.mark.parametrize("platform", PLATFORMS)
 def test_dry_run_deletes_nothing(tmp_path, platform):
     root, _payload = _build_bundle(tmp_path, platform)
@@ -454,7 +607,11 @@ def test_collect_removals_is_deterministic(tmp_path):
 
 
 def test_summary_covers_every_category_with_counts(tmp_path, capsys):
-    root, _payload = _build_bundle(tmp_path, "windows")
+    root, payload = _build_bundle(tmp_path, "windows")
+    _write(payload / "PIL" / "__dot__dylibs" / "libavif.16.4.2.dylib")
+    _write(payload / "imagecodecs" / "__dot__dylibs" / "libaom.3.15.3.dylib")
+    _write(payload / "ucrtbase")
+    _write(payload / "ucrtbase.dll")
     summary = prune(root, "windows")
     assert set(summary) == set(CATEGORIES)
     assert all(count > 0 for count, _ in summary.values())
@@ -510,6 +667,71 @@ def test_prune_step_runs_immediately_after_every_pyinstaller_build():
         assert verify and pruned < min(verify), job
 
 
+@pytest.mark.parametrize("job,platform,prune_target", [
+    ("build-windows", "windows",
+     "dist/OpenFocus/_openfocus_runtime_${{ needs.prepare.outputs.label }}"),
+    ("build-macos", "macos", "dist/OpenFocus.app"),
+    ("build-linux", "linux", "dist/OpenFocus/_internal"),
+])
+def test_prune_runs_before_packaging_report_and_budget_gate(job, platform, prune_target):
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"][job]["steps"]
+    build_index = next(i for i, step in enumerate(steps)
+                       if step.get("name") == "Build with PyInstaller")
+    prune_index = next(i for i, step in enumerate(steps)
+                       if "prune_bundle.py" in str(step.get("run", "")))
+    report_index = next(i for i, step in enumerate(steps)
+                        if "packaging_report.py" in str(step.get("run", "")))
+    budget_index = next(i for i, step in enumerate(steps)
+                        if "packaging_budget.py" in str(step.get("run", "")))
+    assert build_index == prune_index - 1, job
+    assert prune_index < report_index < budget_index, job
+
+    build_run = steps[build_index]["run"]
+    prune_run = steps[prune_index]["run"]
+    assert prune_target in prune_run, job
+    assert f"--platform {platform}" in prune_run, job
+    if platform == "windows":
+        contents = re.search(r'--contents-directory\s+"([^"]+)"', build_run).group(1)
+        assert prune_target == f"dist/OpenFocus/{contents}", job
+    elif platform == "macos":
+        assert "--windowed" in build_run, job
+        assert prune_target == "dist/OpenFocus.app", job
+    else:
+        assert "--onedir" in build_run, job
+        assert prune_target == "dist/OpenFocus/_internal", job
+
+    report_run = steps[report_index]["run"]
+    if platform == "macos":
+        assert "--package dist/OpenFocus.app" in report_run, job
+    else:
+        assert "--package dist/OpenFocus" in report_run, job
+    package_step = "Package zip (portable)" if platform != "linux" else (
+        "Package and verify extracted desktop and CLI")
+    package_index = next(i for i, step in enumerate(steps)
+                         if step.get("name") == package_step)
+    assert prune_index < package_index < report_index < budget_index, job
+
+
+def test_release_workflow_prunes_before_staging_and_smokes_shared_native_gui():
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["build-windows"]["steps"]
+    by_name = {step.get("name"): index for index, step in enumerate(steps)}
+    prune_index = by_name["Prune unused runtime files"]
+    stage_index = by_name["Build and stage native Qt6 GUI"]
+    smoke_index = by_name["Smoke native Qt6 GUI"]
+    assert prune_index < stage_index < smoke_index
+    stage_run = steps[stage_index]["run"]
+    assert "--shared-runtime" in stage_run
+    assert "dist/OpenFocus/_openfocus_runtime_${{ needs.prepare.outputs.label }}" in stage_run
+    smoke = steps[smoke_index]
+    assert smoke.get("env", {}).get("QT_QPA_PLATFORM") == "windows"
+    assert (
+        'dist/OpenFocus/_openfocus_runtime_${{ needs.prepare.outputs.label }}'
+        '/PyQt6/Qt6/bin/openfocus-gui.exe" --smoke' in smoke["run"]
+    )
+
+
 def test_macos_dmg_uses_the_lzma_ulmo_format():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "-format ULMO" in text
@@ -556,7 +778,7 @@ def test_newly_unlocked_dev_and_unused_modules_are_excluded_everywhere():
         "unittest", "pydoc", "pydoc_data", "pdb",
         "numpy.f2py", "numpy.testing", "numpy.polynomial", "numpy.matlib",
         "pyreadline3", "readline", "yaml", "PIL.ImageTk",
-        "onnxruntime.transformers",
+        "onnxruntime",
         "code", "codeop", "fileinput", "difflib", "ftplib", "smtplib", "netrc",
     }
     for command in _pyinstaller_commands():

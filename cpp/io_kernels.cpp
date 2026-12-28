@@ -12,6 +12,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -307,6 +310,22 @@ void xtrans_luma_half_typed(const std::uint16_t* vis, int64_t stride_y, int64_t 
 }
 
 
+template <typename OutT>
+void mono_luma_full_typed(const std::uint16_t* vis, int64_t stride_y, int64_t stride_x,
+                          int64_t height, int64_t width, float black, float scale,
+                          const OutT* lut, OutT* out, int num_threads) {
+    parallel_bands(height, 64, num_threads, [&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; ++y) {
+            const std::uint16_t* row = vis + y * stride_y;
+            OutT* orow = out + y * width;
+            for (int64_t x = 0; x < width; ++x) {
+                const float v = (static_cast<float>(row[x * stride_x]) - black) * scale;
+                orow[x] = lut[round_u16_idx(v)];
+            }
+        }
+    });
+}
+
 }  // namespace
 
 void tiff_postprocess_inplace(const ArrayView& arr,
@@ -341,6 +360,227 @@ void tiff_postprocess_inplace(const ArrayView& arr,
             tiff_postprocess_u16_band(p16, w, ch, y0, y1, byteswap, unpredict_hdiff, swap_rb);
         });
     }
+}
+
+namespace {
+
+inline int lowest_bit(std::uint64_t value) {
+#if defined(_MSC_VER)
+    unsigned long index = 0;
+    _BitScanForward64(&index, value);
+    return static_cast<int>(index);
+#else
+    return __builtin_ctzll(value);
+#endif
+}
+
+inline std::uint64_t zero_byte_high_bits(std::uint64_t value) {
+    constexpr std::uint64_t kLow = 0x7F7F7F7F7F7F7F7FULL;
+    constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
+    return ~(((value & kLow) + kLow) | value) & kHigh;
+}
+
+int64_t next_packbits_run(const std::uint8_t* sp, int64_t n, int64_t pos) {
+    while (pos + 8 <= n) {
+        std::uint64_t value = 0;
+        std::memcpy(&value, sp + pos, sizeof(value));
+        const std::uint64_t x = value ^ (value >> 8);
+        const std::uint64_t zero_high = zero_byte_high_bits(x);
+        const std::uint64_t triple_high = zero_high & (zero_high >> 8) & 0x0000FFFFFFFFFFFFULL;
+        if (triple_high != 0) {
+            return pos + lowest_bit(triple_high) / 8;
+        }
+        pos += 6;
+    }
+    for (; pos + 2 < n; ++pos) {
+        if (sp[pos] == sp[pos + 1] && sp[pos + 1] == sp[pos + 2]) {
+            return pos;
+        }
+    }
+    return n;
+}
+
+int64_t extend_packbits_run(const std::uint8_t* sp, int64_t n, int64_t pos, std::uint8_t value) {
+    const std::uint64_t repeated = 0x0101010101010101ULL * static_cast<std::uint64_t>(value);
+    while (pos + 8 <= n) {
+        std::uint64_t current = 0;
+        std::memcpy(&current, sp + pos, sizeof(current));
+        if (current != repeated) {
+            return pos + lowest_bit(current ^ repeated) / 8;
+        }
+        pos += 8;
+    }
+    while (pos < n && sp[pos] == value) {
+        ++pos;
+    }
+    return pos;
+}
+
+void packbits_encode_into(const std::uint8_t* sp, int64_t n, std::vector<std::uint8_t>& out) {
+    if (n <= 0) {
+        return;
+    }
+    out.reserve(out.size() + static_cast<size_t>(n + n / 64 + 2));
+    if (n == 1) {
+        out.push_back(0u);
+        out.push_back(sp[0]);
+        return;
+    }
+    auto emit_literals = [&](int64_t start, int64_t stop) {
+        for (int64_t pos = start; pos < stop; pos += 128) {
+            const int64_t chunk = std::min<int64_t>(128, stop - pos);
+            out.push_back(static_cast<std::uint8_t>(chunk - 1));
+            out.insert(out.end(), sp + pos, sp + pos + chunk);
+        }
+    };
+    auto emit_run = [&](std::uint8_t value, int64_t count) -> bool {
+        const int64_t full = count / 128;
+        const int64_t rem = count % 128;
+        for (int64_t i = 0; i < full; ++i) {
+            out.push_back(129u);
+            out.push_back(value);
+        }
+        if (rem >= 3) {
+            out.push_back(static_cast<std::uint8_t>((257 - rem) & 0xFF));
+            out.push_back(value);
+            return true;
+        }
+        return rem == 0;
+    };
+    int64_t literal_start = 0;
+    int64_t search = 0;
+    while (search < n) {
+        const int64_t pos = next_packbits_run(sp, n, search);
+        if (pos >= n) {
+            break;
+        }
+        const int64_t run_end = extend_packbits_run(sp, n, pos + 3, sp[pos]);
+        const int64_t run_len = run_end - pos;
+        if (pos > literal_start) {
+            emit_literals(literal_start, pos);
+        }
+        const bool consumed = emit_run(sp[pos], run_len);
+        literal_start = consumed ? run_end : run_end - (run_len % 128);
+        search = run_end;
+    }
+    if (literal_start < n) {
+        emit_literals(literal_start, n);
+    }
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> packbits_encode(const ArrayView& src) {
+    const std::uint8_t* sp = static_cast<const std::uint8_t*>(src.data);
+    std::vector<std::uint8_t> out;
+    packbits_encode_into(sp, src.shape[0], out);
+    return out;
+}
+
+std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> packbits_encode_rows(
+    const ArrayView& src,
+    int32_t count_bytes
+) {
+    if (src.ndim != 2) {
+        throw std::invalid_argument("packbits_encode_rows expects a 2D array");
+    }
+    if (count_bytes != 2 && count_bytes != 4) {
+        throw std::invalid_argument("packbits_encode_rows count_bytes must be 2 or 4");
+    }
+    const int64_t height = src.shape[0];
+    const int64_t width = src.shape[1];
+    const int64_t row_stride = src.stride[0];
+    const int64_t element_step = src.stride[1];
+    const std::uint8_t* base = static_cast<const std::uint8_t*>(src.data);
+    std::vector<std::uint8_t> counts;
+    std::vector<std::uint8_t> packed;
+    if (height <= 0) {
+        return {std::move(counts), std::move(packed)};
+    }
+    if (width <= 0) {
+        counts.assign(static_cast<size_t>(height) * static_cast<size_t>(count_bytes), 0u);
+        return {std::move(counts), std::move(packed)};
+    }
+    if (element_step == 0) {
+        throw std::invalid_argument("packbits_encode_rows requires non-zero element stride");
+    }
+    counts.reserve(static_cast<size_t>(height) * static_cast<size_t>(count_bytes));
+    packed.reserve(static_cast<size_t>(height) * static_cast<size_t>(width + width / 128 + 2));
+    std::vector<std::uint8_t> row_in;
+    if (element_step != 1) {
+        row_in.resize(static_cast<size_t>(width));
+    }
+    for (int64_t y = 0; y < height; ++y) {
+        const std::size_t row_start = packed.size();
+        const std::uint8_t* row = base + y * row_stride;
+        if (element_step != 1) {
+            for (int64_t x = 0; x < width; ++x) {
+                row_in[static_cast<size_t>(x)] = row[x * element_step];
+            }
+            row = row_in.data();
+        }
+        packbits_encode_into(row, width, packed);
+        const uint64_t encoded_len = packed.size() - row_start;
+        if (count_bytes == 2 && encoded_len > 0xFFFFu) {
+            throw std::overflow_error("PackBits row encoded length exceeds uint16 count");
+        }
+        if (count_bytes == 4 && encoded_len > 0xFFFFFFFFu) {
+            throw std::overflow_error("PackBits row encoded length exceeds uint32 count");
+        }
+        for (int shift = count_bytes - 1; shift >= 0; --shift) {
+            counts.push_back(static_cast<std::uint8_t>((encoded_len >> (8 * shift)) & 0xFFu));
+        }
+    }
+    return {std::move(counts), std::move(packed)};
+}
+
+int32_t png_scanline_opaque(const ArrayView& buf, int64_t offset, int64_t row_bytes,
+                            int64_t row_idx, int64_t bpp, int64_t sample_bytes) {
+    if (buf.ndim != 1 || buf.itemsize != 1 || buf.is_float || buf.is_signed) {
+        throw std::invalid_argument("png_scanline_opaque expects a 1D uint8 buffer");
+    }
+    if (offset < 0 || row_bytes < 2 || row_idx < 0 || bpp < 1 || sample_bytes < 1
+            || sample_bytes > bpp || offset > buf.shape[0] - row_bytes
+            || ((row_bytes - 1) % bpp) != 0) {
+        throw std::invalid_argument("Invalid PNG scanline parameters");
+    }
+    const int64_t width = (row_bytes - 1) / bpp;
+    if (width <= 0) {
+        throw std::invalid_argument("PNG scanline width must be positive");
+    }
+    const std::uint8_t* row = static_cast<const std::uint8_t*>(buf.data) + offset;
+    const int filter = row[0];
+    if (filter > 4) {
+        return -1;
+    }
+    for (int64_t sample = 0; sample < sample_bytes; ++sample) {
+        const int64_t alpha_off = bpp - sample_bytes + sample;
+        const auto lane = [&](int64_t x) -> int {
+            return row[1 + x * bpp + alpha_off];
+        };
+        const auto all_equal = [&](int64_t start, int value) {
+            for (int64_t x = start; x < width; ++x) {
+                if (lane(x) != value) return false;
+            }
+            return true;
+        };
+        bool ok = false;
+        if (filter == 0 || (row_idx == 0 && filter == 2)) {
+            ok = all_equal(0, 255);
+        } else if (filter == 1 || (row_idx == 0 && filter == 4)) {
+            ok = lane(0) == 255 && all_equal(1, 0);
+        } else if (row_idx == 0) {
+            ok = lane(0) == 255 && all_equal(1, 128);
+        } else if (filter == 2 || filter == 4) {
+            ok = all_equal(0, 0);
+        } else {
+            ok = lane(0) == 128 && all_equal(1, 0);
+        }
+        if (!ok) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int64_t packbits_decode(const ArrayView& src, const ArrayView& dst) {
@@ -487,6 +727,130 @@ void bayer_bgr_half(
     }
 }
 
+namespace {
+
+inline float psd_score_value(const std::uint8_t* sp, const std::uint8_t* rp,
+                             int64_t sc, int64_t rc, float lap_value) {
+    const int d0 = std::abs(static_cast<int>(sp[0]) - static_cast<int>(rp[0]));
+    const int d1 = std::abs(static_cast<int>(sp[sc]) - static_cast<int>(rp[rc]));
+    const int d2 = std::abs(static_cast<int>(sp[2 * sc]) - static_cast<int>(rp[2 * rc]));
+    float score = static_cast<float>(d0);
+    score += static_cast<float>(d1);
+    score += static_cast<float>(d2);
+    score *= static_cast<float>(1.0 / 3.0);
+    float lap = std::fabs(lap_value);
+    lap = lap > 64.0f ? 64.0f : lap;
+    score -= static_cast<float>(0.05) * lap;
+    return score;
+}
+
+}  // namespace
+
+void psd_score_rows(const ArrayView& src, const ArrayView& reference,
+                    const ArrayView& lap, const ArrayView& out) {
+    if (src.ndim != 3 || reference.ndim != 3 || src.shape[2] != 3 || reference.shape[2] != 3
+            || src.itemsize != 1 || reference.itemsize != 1 || src.is_float || reference.is_float
+            || src.is_signed || reference.is_signed || lap.ndim != 2 || out.ndim != 2
+            || lap.itemsize != 4 || out.itemsize != 4 || !lap.is_float || !out.is_float
+            || src.shape[0] != reference.shape[0] || src.shape[1] != reference.shape[1]
+            || src.shape[0] != lap.shape[0] || src.shape[1] != lap.shape[1]
+            || lap.shape[0] != out.shape[0] || lap.shape[1] != out.shape[1]) {
+        throw std::invalid_argument("psd_score_rows expects matching BGR u8 and float32 planes");
+    }
+    const int64_t height = src.shape[0];
+    const int64_t width = src.shape[1];
+    if (height == 0 || width == 0) {
+        return;
+    }
+    const auto* sbase = static_cast<const std::uint8_t*>(src.data);
+    const auto* rbase = static_cast<const std::uint8_t*>(reference.data);
+    const auto* lbase = static_cast<const float*>(lap.data);
+    auto* obase = static_cast<float*>(out.data);
+    const bool packed_src = src.stride[1] == 3 && src.stride[2] == 1;
+    const bool packed_ref = reference.stride[1] == 3 && reference.stride[2] == 1;
+    const bool packed_lap = lap.stride[1] == 1;
+    const bool packed_out = out.stride[1] == 1;
+    if (packed_src && packed_ref && packed_lap && packed_out) {
+        for (int64_t y = 0; y < height; ++y) {
+            const std::uint8_t* sr = sbase + y * src.stride[0];
+            const std::uint8_t* rr = rbase + y * reference.stride[0];
+            const float* lr = lbase + y * lap.stride[0];
+            float* orow = obase + y * out.stride[0];
+            for (int64_t x = 0; x < width; ++x) {
+                const int64_t off = x * 3;
+                const float lapv = lr[x];
+                float score = static_cast<float>(std::abs(static_cast<int>(sr[off]) - static_cast<int>(rr[off])));
+                score += static_cast<float>(std::abs(static_cast<int>(sr[off + 1]) - static_cast<int>(rr[off + 1])));
+                score += static_cast<float>(std::abs(static_cast<int>(sr[off + 2]) - static_cast<int>(rr[off + 2])));
+                score *= static_cast<float>(1.0 / 3.0);
+                float l = std::fabs(lapv);
+                l = l > 64.0f ? 64.0f : l;
+                score -= static_cast<float>(0.05) * l;
+                orow[x] = score;
+            }
+        }
+        return;
+    }
+    for (int64_t y = 0; y < height; ++y) {
+        const std::uint8_t* sr = sbase + y * src.stride[0];
+        const std::uint8_t* rr = rbase + y * reference.stride[0];
+        const float* lr = lbase + y * lap.stride[0];
+        float* orow = obase + y * out.stride[0];
+        for (int64_t x = 0; x < width; ++x) {
+            orow[x * out.stride[1]] = psd_score_value(
+                sr + x * src.stride[1], rr + x * reference.stride[1],
+                src.stride[2], reference.stride[2], lr[x * lap.stride[1]]);
+        }
+    }
+}
+
+namespace {
+
+template <typename WinnerT>
+void psd_winner_update_typed(const ArrayView& score, const ArrayView& best,
+                             const ArrayView& winner, int64_t frame_index) {
+    const int64_t height = score.shape[0];
+    const int64_t width = score.shape[1];
+    const auto* sbase = static_cast<const float*>(score.data);
+    auto* bbase = static_cast<float*>(best.data);
+    auto* wbase = static_cast<WinnerT*>(winner.data);
+    for (int64_t y = 0; y < height; ++y) {
+        const float* sr = sbase + y * score.stride[0];
+        float* br = bbase + y * best.stride[0];
+        WinnerT* wr = wbase + y * winner.stride[0];
+        for (int64_t x = 0; x < width; ++x) {
+            const float value = sr[x * score.stride[1]];
+            const int64_t boff = x * best.stride[1];
+            const float current = br[boff];
+            if (value < current) {
+                br[boff] = value;
+                wr[x * winner.stride[1]] = static_cast<WinnerT>(frame_index);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void psd_winner_update(const ArrayView& score, const ArrayView& best,
+                       const ArrayView& winner, int64_t frame_index) {
+    if (score.ndim != 2 || best.ndim != 2 || winner.ndim != 2
+            || score.shape[0] != best.shape[0] || score.shape[1] != best.shape[1]
+            || score.shape[0] != winner.shape[0] || score.shape[1] != winner.shape[1]
+            || score.itemsize != 4 || best.itemsize != 4 || !score.is_float || !best.is_float
+            || !winner.is_signed || (winner.itemsize != 2 && winner.itemsize != 4)) {
+        throw std::invalid_argument("psd_winner_update expects matching float32 score/best and int16/int32 winner planes");
+    }
+    if (score.shape[0] == 0 || score.shape[1] == 0) {
+        return;
+    }
+    if (winner.itemsize == 2) {
+        psd_winner_update_typed<int16_t>(score, best, winner, frame_index);
+    } else {
+        psd_winner_update_typed<int32_t>(score, best, winner, frame_index);
+    }
+}
+
 void xtrans_luma_half(
         const ArrayView& vis, const ArrayView& colors_6x6,
         double blk_r, double blk_g, double blk_b,
@@ -539,6 +903,49 @@ void xtrans_luma_half(
         xtrans_luma_half_typed<std::uint16_t>(
             vptr, sy, sx, gh, gw, cmap, blk, sc,
             static_cast<const std::uint16_t*>(lptr), static_cast<std::uint16_t*>(optr), num_threads);
+    }
+}
+
+void mono_luma_full(
+        const ArrayView& vis, double black_val, double white_val, double exp_shift,
+        const ArrayView& srgb_lut, const ArrayView& out, int num_threads) {
+    if (vis.ndim != 2 || out.ndim != 2 || srgb_lut.ndim != 1 || srgb_lut.shape[0] < 65536
+            || vis.shape[0] != out.shape[0] || vis.shape[1] != out.shape[1]) {
+        throw std::invalid_argument("invalid inputs for of_io_mono_luma_full");
+    }
+    if (vis.itemsize != 2 || vis.is_float || vis.is_signed) {
+        throw std::invalid_argument("of_io_mono_luma_full expects uint16 vis");
+    }
+    const int64_t height = out.shape[0];
+    const int64_t width = out.shape[1];
+    if (height <= 0 || width <= 0) {
+        return;
+    }
+    if (width > 1 && vis.stride[1] == 0) {
+        throw std::invalid_argument("of_io_mono_luma_full requires non-zero column stride");
+    }
+    const bool lut_u8 = srgb_lut.itemsize == 1 && !srgb_lut.is_float && !srgb_lut.is_signed;
+    const bool lut_u16 = srgb_lut.itemsize == 2 && !srgb_lut.is_float && !srgb_lut.is_signed;
+    const bool out_u8 = out.itemsize == 1 && !out.is_float && !out.is_signed;
+    const bool out_u16 = out.itemsize == 2 && !out.is_float && !out.is_signed;
+    if (!((lut_u8 && out_u8) || (lut_u16 && out_u16))) {
+        throw std::invalid_argument("of_io_mono_luma_full supports matching uint8 or uint16 lut/out");
+    }
+    const float black = static_cast<float>(black_val);
+    const float scale = static_cast<float>(exp_shift / std::max(1.0, white_val - black_val));
+    const auto* vptr = static_cast<const std::uint16_t*>(vis.data);
+    const int64_t sy = vis.stride[0];
+    const int64_t sx = vis.stride[1];
+    if (out_u8) {
+        mono_luma_full_typed<std::uint8_t>(
+            vptr, sy, sx, height, width, black, scale,
+            static_cast<const std::uint8_t*>(srgb_lut.data),
+            static_cast<std::uint8_t*>(out.data), num_threads);
+    } else {
+        mono_luma_full_typed<std::uint16_t>(
+            vptr, sy, sx, height, width, black, scale,
+            static_cast<const std::uint16_t*>(srgb_lut.data),
+            static_cast<std::uint16_t*>(out.data), num_threads);
     }
 }
 

@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #define OF_C_API_VERSION_MAJOR 1
-#define OF_C_API_VERSION_MINOR 3
+#define OF_C_API_VERSION_MINOR 9
 #define OF_C_API_VERSION_PATCH 0
 
 #if defined(_WIN32) || defined(__CYGWIN__)
@@ -60,7 +60,8 @@ typedef enum of_status_t {
     OF_STATUS_CANCELLED = 3,
     OF_STATUS_OUT_OF_MEMORY = 4,
     OF_STATUS_UNSUPPORTED = 5,
-    OF_STATUS_INTERNAL = 6
+    OF_STATUS_INTERNAL = 6,
+    OF_STATUS_NOT_FOUND = 7
 } of_status_t;
 
 /*
@@ -136,8 +137,25 @@ typedef struct of_tiff_info_t {
 /*
  * Parses IFD0 of a Classic TIFF or BigTIFF file without reading pixel data.
  * Populates *out_info (including out_info->struct_size = sizeof(of_tiff_info_t)).
+ * is_streamable is set for strip-based chunky RGB (photometric=2, samples=3) or
+ * grayscale (photometric=1, samples=1) 8/16-bit unsigned TIFFs using
+ * uncompressed or PackBits strips and Orientation 1..8; tiled, planar and
+ * other layouts report is_streamable=0.
  */
 OF_API of_status_t of_inspect_tiff(const char* path, of_tiff_info_t* out_info);
+
+/*
+ * Detects TIFF IFD0 microscopy calibration in micrometres per pixel using the
+ * native subset of utils/scalebar.py rules: OME PhysicalSizeX/PhysicalSizeXUnit,
+ * ImageJ "ImageJ=" + "unit=" with XResolution, and ResolutionUnit=3 (cm)
+ * 1e4/XResolution, with finite plausible bounds [1e-4, 1e3]. Reads classic TIFF
+ * and BigTIFF tags without decoding pixels. Returns OF_STATUS_OK and writes
+ * *out_um_per_px on success, OF_STATUS_NOT_FOUND (out=0) when tags are absent,
+ * malformed, or implausible, OF_STATUS_INVALID_ARG for null/empty inputs, and
+ * OF_STATUS_IO_ERROR for unreadable/non-TIFF files. Malformed metadata tags do
+ * not throw or break normal TIFF opening.
+ */
+OF_API of_status_t of_detect_tiff_calibration_um(const char* path, double* out_um_per_px);
 
 /* -------------------------------------------------------------------------- */
 /* Output image buffer handle                                                 */
@@ -202,14 +220,21 @@ typedef struct of_fuse_options_t {
     /* Added in C ABI 1.1.0 (guarded by struct_size for 1.0.0 binary compatibility): */
     int32_t align_mode;   /* of_align_mode_t (default: OF_ALIGN_NONE) */
     uint32_t reserved_v11;/* Reserved padding for 8-byte alignment (must be 0) */
+    /* Added in C ABI 1.6.0 (guarded by struct_size; zero/false defaults for older callers): */
+    int32_t reverse_order;      /* 0 = asc (default), 1 = reverse frame order before stacking */
+    int32_t base_frame_correct; /* 0 = off (default), 1 = first-frame low-frequency correction */
+    int32_t sharpen_output;     /* 0 = off (default), 1 = apply output unsharp mask */
+    int32_t sharpen_strength;   /* 0..200 percent, default 100 (matches output_sharpen) */
 } of_fuse_options_t;
 
 /* Initializes *opts with ABI struct_size and default fusion parameters. */
 OF_API of_status_t of_fuse_options_init_defaults(of_fuse_options_t* opts);
 
 /*
- * Fuses a stack of 2..65536 streamable RGB 8-bit or 16-bit TIFF frames using
- * openfocus_core's bounded-memory streaming pipeline, optionally preceded by:
+ * Fuses a stack of 2..65536 streamable RGB or grayscale 8-bit or 16-bit TIFF
+ * frames using openfocus_core's bounded-memory streaming pipeline. Grayscale
+ * input frames are expanded to R=G=B so the output buffer is always 3-channel
+ * RGB. Optionally preceded by:
  * - Pure-C++17 alignment (OF_ALIGN_ECC or OF_ALIGN_OPENFOCUS), anchored to
  *   the middle reference frame (num_frames / 2).
  * - Pure-C++17 exposure matching (OF_FUSE_FLAG_MATCH_EXPOSURE for scalar
@@ -508,9 +533,12 @@ OF_API void of_session_destroy(of_session_t* session);
 /*
  * Replaces the session's loaded TIFF stack with `count` file and/or directory
  * paths (directories are expanded to naturally sorted .tif/.tiff regular files).
- * Validates and inspects TIFF headers, caches metadata, cancels/joins any
- * active render, and resets stale outputs and DisplayPyramid caches.
- * Passing count == 0 clears the stack cleanly (paths may be NULL when count == 0).
+ * Accepts streamable RGB and photometric=1 grayscale 8/16-bit TIFFs
+ * (uncompressed or PackBits strips, Orientation 1..8); grayscale frames are
+ * expanded to R=G=B for rendering and export. Validates and inspects TIFF
+ * headers, caches metadata, cancels/joins any active render, and resets stale
+ * outputs and DisplayPyramid caches. Passing count == 0 clears the stack
+ * cleanly (paths may be NULL when count == 0).
  */
 OF_API of_status_t of_session_set_stack_paths(
     of_session_t* session,
@@ -518,11 +546,40 @@ OF_API of_status_t of_session_set_stack_paths(
     int32_t count
 );
 
+/*
+ * Replaces the session's loaded stack with `count` pre-decoded packed RGB
+ * frames held in caller memory (additive since C ABI 1.8.0). Every frame is
+ * a tightly packed chunky RGB buffer of `frame_bytes[i]` bytes with
+ * width * height * 3 * (bits_per_sample / 8) bytes, in native host byte order
+ * (8-bit RGB or native-endian uint16 RGB; no alpha, no row padding). All frames
+ * must share width, height and bits_per_sample (8 or 16; dimensions 1..65536).
+ * The ABI validates arguments, copies each payload into session-owned memory
+ * before returning (the caller may free/reuse buffers immediately), cancels and
+ * joins any active render, and resets stale outputs/pyramids.
+ * `source_paths` is optional: NULL/omitted uses synthetic frame_N labels, or a
+ * `count`-entry array of non-empty UTF-8 original labels (e.g. source files).
+ * Passing count == 0 clears the stack cleanly (all other arguments ignored).
+ * Returns OF_STATUS_INVALID_ARG for invalid arguments/unsupported dimensions or
+ * bit depth, and OF_STATUS_UNSUPPORTED/IO_ERROR/INTERNAL as translated.
+ */
+OF_API of_status_t of_session_set_stack_rgb(
+    of_session_t* session,
+    int32_t count,
+    const uint8_t* const* frames,
+    const uint64_t* frame_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint16_t bits_per_sample,
+    const char* const* source_paths
+);
+
 /* Returns the number of loaded frames in session, or 0 if session is NULL. */
 OF_API int32_t of_session_frame_count(const of_session_t* session);
 
 /*
  * Populates *out_info with cached TIFF header metadata for 0-based `frame_index`.
+ * width/height are the logical oriented dimensions (5..8 swap the stored
+ * header width/height); channels reports the stored samples per pixel.
  * Returns OF_STATUS_INVALID_ARG if session/out_info is NULL or frame_index is out of range.
  */
 OF_API of_status_t of_session_frame_info(
@@ -589,6 +646,23 @@ OF_API of_status_t of_session_render_output_viewport_bgra(
 );
 
 /*
+ * Renders one loaded source frame viewport directly into caller-owned out_bgra
+ * (BGRA32, 4 bytes/pixel), using the session's bounded DisplayPyramid cache.
+ * Usable before any render completes; after a completed render, alignment and
+ * exposure transforms are applied when available. frame_index must be in range.
+ */
+OF_API of_status_t of_session_render_source_viewport_bgra(
+    of_session_t* session,
+    int32_t frame_index,
+    uint8_t* out_bgra,
+    int32_t vw,
+    int32_t vh,
+    int64_t out_stride_bytes,
+    const of_viewport_spec_t* vp,
+    int32_t num_threads
+);
+
+/*
  * Single-pass wipe comparison rendering reference source frame `frame_index`
  * (side A: left/top) against the completed output (side B: right/bottom)
  * directly into caller-owned out_bgra using the session's bounded DisplayPyramid cache.
@@ -613,6 +687,199 @@ OF_API of_status_t of_session_render_wipe_viewport_bgra(
 OF_API of_status_t of_session_export_output_tiff(
     const of_session_t* session,
     const char* output_path
+);
+
+/*
+ * Atomically exports the session's completed output as an RGB PNG
+ * (8-bit or 16-bit, no filter).
+ */
+OF_API of_status_t of_session_export_output_png(
+    const of_session_t* session,
+    const char* output_path
+);
+
+/*
+ * Atomically exports a sub-rectangle (x, y, width, height) of the completed output
+ * as an uncompressed chunky RGB TIFF or RGB PNG, preserving 8/16-bit depth.
+ * Invalid or out-of-bounds regions leave session state and destination untouched.
+ */
+OF_API of_status_t of_session_export_output_region_tiff(
+    const of_session_t* session,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    const char* output_path
+);
+
+OF_API of_status_t of_session_export_output_region_png(
+    const of_session_t* session,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    const char* output_path
+);
+
+/*
+ * Sets/gets the microscopy output calibration (µm/px) attached to subsequent
+ * native TIFF exports (full and region; additive since C ABI 1.9.0).
+ * 0.0 (the default) disables calibration tags and preserves exact existing
+ * TIFF bytes; positive values must be within 1e-4..1e3 µm/px and are written
+ * as IFD0 ResolutionUnit=3 (cm) with XResolution/YResolution = 1e4 / um_per_px.
+ * PNG and non-TIFF exports are unaffected.
+ */
+OF_API of_status_t of_session_set_output_calibration_um(
+    of_session_t* session,
+    double um_per_px
+);
+
+OF_API of_status_t of_session_get_output_calibration_um(
+    const of_session_t* session,
+    double* out_um_per_px
+);
+
+/*
+ * Atomically saves the session's loaded stack paths and current render options
+ * (defaults before first render, or last started render options) to a project file.
+ */
+OF_API of_status_t of_session_save_project(
+    const of_session_t* session,
+    const char* output_path
+);
+
+/*
+ * Loads stack paths and render options from a project file, replacing the session's
+ * loaded stack and options. Invalid or missing project files leave session state intact.
+ */
+OF_API of_status_t of_session_load_project(
+    of_session_t* session,
+    const char* input_path
+);
+
+/*
+ * Populates *out_opts with the session's current render options.
+ * The returned struct_size is always sizeof(of_fuse_options_t).
+ */
+OF_API of_status_t of_session_get_options(
+    const of_session_t* session,
+    of_fuse_options_t* out_opts
+);
+
+/* -------------------------------------------------------------------------- */
+/* Depth Map Capture, Preview, and Export (added in C ABI 1.4.0)              */
+/* -------------------------------------------------------------------------- */
+
+typedef struct of_depth_info_t {
+    uint32_t struct_size;       /* Populated with sizeof(of_depth_info_t) */
+    int32_t available;          /* 1 when a completed depth map is retained, else 0 */
+    int32_t width;              /* Depth map width in pixels (0 when unavailable) */
+    int32_t height;             /* Depth map height in pixels (0 when unavailable) */
+    int32_t frame_count;        /* Source frame count; value * (frame_count - 1) = frame index */
+    uint32_t reserved;          /* Reserved padding (always 0) */
+} of_depth_info_t;
+
+/*
+ * Enables or disables OpenFocus B depth-map retention for subsequent renders.
+ * Disabled by default; normal renders retain no depth memory. Disabling releases
+ * any retained depth map immediately. OpenFocus A/C do not produce depth maps.
+ */
+OF_API of_status_t of_session_set_depth_capture(
+    of_session_t* session,
+    int32_t enabled
+);
+
+/*
+ * Populates *out_enabled with 1 when depth capture is enabled, else 0.
+ */
+OF_API of_status_t of_session_get_depth_capture(
+    const of_session_t* session,
+    int32_t* out_enabled
+);
+
+/*
+ * Populates *out_info with retained depth-map availability and dimensions.
+ * Always succeeds for a valid session/out_info, with available == 0 when no
+ * depth map is currently retained.
+ */
+OF_API of_status_t of_session_get_depth_info(
+    const of_session_t* session,
+    of_depth_info_t* out_info
+);
+
+/*
+ * Copies row-major float32 normalized focus positions in [0, 1] (width * height
+ * values) into caller-owned out_values. `count` must be at least width * height.
+ * Returns OF_STATUS_UNSUPPORTED when no depth map is available.
+ */
+OF_API of_status_t of_session_copy_depth_normalized(
+    const of_session_t* session,
+    float* out_values,
+    int64_t count
+);
+
+/*
+ * Renders the full-resolution turbo-colorized depth map (matching
+ * utils/colormap.py Turbo) into caller-owned BGRA32 (4 bytes/pixel).
+ * out_stride_bytes == 0 uses tightly packed (width * 4).
+ * Returns OF_STATUS_UNSUPPORTED when no depth map is available.
+ */
+OF_API of_status_t of_session_render_depth_bgra(
+    const of_session_t* session,
+    uint8_t* out_bgra,
+    int64_t out_stride_bytes,
+    int32_t num_threads
+);
+
+/*
+ * Atomically exports the full-resolution turbo-colorized depth map as an 8-bit
+ * RGB PNG. Returns OF_STATUS_UNSUPPORTED when no depth map is available.
+ */
+OF_API of_status_t of_session_export_depth_png(
+    const of_session_t* session,
+    const char* output_path
+);
+
+/* -------------------------------------------------------------------------- */
+/* Global Retouch Tone Controls (added in C ABI 1.5.0)                        */
+/* -------------------------------------------------------------------------- */
+
+typedef struct of_tone_settings_t {
+    uint32_t struct_size;       /* Populated with sizeof(of_tone_settings_t) */
+    float exposure;             /* Exposure in EV (2^x); 0 is identity */
+    float contrast;             /* Contrast in EV (2^x); 0 is identity */
+    float highlights;           /* [-1, 1], 0 is identity */
+    float shadows;              /* [-1, 1], 0 is identity */
+    float saturation;           /* [-1, 1], 0 is identity */
+    float temperature;          /* [-1, 1], 0 is identity */
+    float sharpen;              /* Unsharp strength percent [0, 200]; kernel amount = sharpen / 200 */
+} of_tone_settings_t;
+
+/*
+ * Populates out_settings with sizeof(of_tone_settings_t) and all identity values.
+ */
+OF_API of_status_t of_tone_settings_init_defaults(
+    of_tone_settings_t* out_settings
+);
+
+/*
+ * Applies global non-destructive retouch tone settings to the completed output.
+ * The originally fused output is retained; identity settings restore it exactly.
+ * Settings persist across subsequent renders and are applied to existing output,
+ * previews, and all output exports (TIFF/PNG/regions/viewport). Returns
+ * OF_STATUS_INVALID_ARG for malformed settings or out-of-range values.
+ */
+OF_API of_status_t of_session_set_tone_settings(
+    of_session_t* session,
+    const of_tone_settings_t* settings
+);
+
+/*
+ * Populates out_settings with the session's current tone settings.
+ */
+OF_API of_status_t of_session_get_tone_settings(
+    const of_session_t* session,
+    of_tone_settings_t* out_settings
 );
 
 /* -------------------------------------------------------------------------- */

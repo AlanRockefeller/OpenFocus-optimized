@@ -2,6 +2,7 @@
 
 #include "async_pipeline.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -37,26 +38,69 @@ struct TiffImageInfo {
 TiffImageInfo inspect_tiff(const std::string& path);
 
 // Validates that ``info`` can be streamed directly by openfocus_core's TIFF
-// reader (uncompressed or PackBits chunky RGB 8-bit/16-bit TIFF) and builds
-// the corresponding TiffFrameSpec. Throws std::runtime_error with a clear
+// reader (uncompressed or PackBits chunky RGB 8-bit/16-bit TIFF, or
+// photometric=1 grayscale samples=1 8-bit/16-bit TIFF, orientations 1..8) and
+// builds the corresponding TiffFrameSpec. Grayscale frames are expanded to
+// R=G=B during decode to match Python/tifffile's default RGB-normalized load.
+// Orientations 2..8 are transformed after decode to match Python/tifffile EXIF
+// orientation; 5..8 swap width/height. Throws std::runtime_error with a clear
 // diagnostic if unsupported.
 openfocus::TiffFrameSpec make_tiff_frame_spec(const TiffImageInfo& info, bool swap_rb = false);
 
 // Returns true if ``info`` is directly supported by ``make_tiff_frame_spec``.
 // If ``reason`` is non-null and false is returned, populates a short message.
-bool is_streamable_rgb_tiff(const TiffImageInfo& info, std::string* reason = nullptr);
+bool is_streamable_tiff(const TiffImageInfo& info, std::string* reason = nullptr);
+
+// Logical frame dimensions after applying the TIFF Orientation tag (5..8
+// transpose the stored header width/height).
+uint32_t tiff_oriented_width(const TiffImageInfo& info) noexcept;
+uint32_t tiff_oriented_height(const TiffImageInfo& info) noexcept;
 
 // Atomically writes a baseline uncompressed chunky RGB 8-bit or 16-bit TIFF
 // (classic TIFF below 4 GiB, BigTIFF above) by writing to a sibling temp file
-// and replacing ``output_path``. Throws std::runtime_error on failure.
+// and replacing ``output_path``. ``row_stride_bytes`` is 0 for tightly packed
+// rows or a positive source row stride in bytes. Throws std::runtime_error on failure.
 void write_rgb_tiff_atomic(
     const std::string& output_path,
     const void* rgb_pixels,
     uint32_t width,
     uint32_t height,
     uint16_t bits_per_sample,
-    const std::string& software_tag = "OpenFocus"
+    const std::string& software_tag = "OpenFocus",
+    size_t row_stride_bytes = 0,
+    double calibration_um_per_px = 0.0
 );
+
+// Atomically writes a baseline RGB PNG (8-bit or 16-bit, no filter) to a sibling
+// temp file and replaces ``output_path`` using bounded streaming buffers.
+// ``row_stride_bytes`` is 0 for tightly packed rows or a positive source row
+// stride in bytes. Throws std::runtime_error on failure.
+void write_rgb_png_atomic(
+    const std::string& output_path,
+    const void* rgb_pixels,
+    uint32_t width,
+    uint32_t height,
+    uint16_t bits_per_sample,
+    size_t row_stride_bytes = 0
+);
+
+// Atomically writes UTF-8 text to a sibling temp file and replaces ``output_path``.
+// Throws std::runtime_error on failure.
+void write_text_atomic(
+    const std::string& output_path,
+    const std::string& utf8_text
+);
+
+// Reads IFD0 microscopy calibration tags (ImageDescription, XResolution,
+// ResolutionUnit) and applies the native subset of utils/scalebar.py rules.
+// Throws std::runtime_error on unreadable/non-TIFF files; malformed metadata
+// tags are ignored and yield found=false.
+struct TiffCalibrationInfo {
+    bool found = false;
+    double um_per_pixel = 0.0;
+};
+
+TiffCalibrationInfo detect_tiff_calibration(const std::string& path);
 
 const char* compression_name(uint16_t code) noexcept;
 const char* photometric_name(uint16_t code) noexcept;

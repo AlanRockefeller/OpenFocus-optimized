@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -24,6 +25,8 @@ from core.canvas_engine import (
 )
 from fusion_methods.openfocus_a import openfocus_a_impl
 from fusion_methods.openfocus_bc import openfocus_b_impl, openfocus_c_impl
+from core.image_loader import _apply_orientation_value
+from core.multi_focus_fusion import MultiFocusFusion
 from utils.image_utils import quantize_fuse_output
 
 
@@ -44,6 +47,8 @@ C_API_SOURCES = (
     "cpp/native_openfocus_align.cpp",
     "cpp/native_session.hpp",
     "cpp/native_session.cpp",
+    "cpp/native_session_depth.cpp",
+    "cpp/native_session_tones.cpp",
 )
 
 EXPECTED_EXPORTED_SYMBOLS = frozenset({
@@ -56,6 +61,7 @@ EXPECTED_EXPORTED_SYMBOLS = frozenset({
     "of_cancel_token_is_cancelled",
     "of_cancel_token_destroy",
     "of_inspect_tiff",
+    "of_detect_tiff_calibration_um",
     "of_image_buffer_destroy",
     "of_image_buffer_write_tiff",
     "of_fuse_options_init_defaults",
@@ -74,6 +80,7 @@ EXPECTED_EXPORTED_SYMBOLS = frozenset({
     "of_session_create",
     "of_session_destroy",
     "of_session_set_stack_paths",
+    "of_session_set_stack_rgb",
     "of_session_frame_count",
     "of_session_frame_info",
     "of_session_start_render",
@@ -81,8 +88,26 @@ EXPECTED_EXPORTED_SYMBOLS = frozenset({
     "of_session_cancel_render",
     "of_session_wait_render",
     "of_session_render_output_viewport_bgra",
+    "of_session_render_source_viewport_bgra",
     "of_session_render_wipe_viewport_bgra",
     "of_session_export_output_tiff",
+    "of_session_export_output_png",
+    "of_session_export_output_region_tiff",
+    "of_session_export_output_region_png",
+    "of_session_set_output_calibration_um",
+    "of_session_get_output_calibration_um",
+    "of_session_save_project",
+    "of_session_load_project",
+    "of_session_get_options",
+    "of_session_set_depth_capture",
+    "of_session_get_depth_capture",
+    "of_session_get_depth_info",
+    "of_session_copy_depth_normalized",
+    "of_session_render_depth_bgra",
+    "of_session_export_depth_png",
+    "of_tone_settings_init_defaults",
+    "of_session_set_tone_settings",
+    "of_session_get_tone_settings",
     "of_gpu_opencl_available",
     "of_gpu_device_count",
     "of_gpu_get_device_info",
@@ -95,6 +120,7 @@ OF_STATUS_CANCELLED = 3
 OF_STATUS_OUT_OF_MEMORY = 4
 OF_STATUS_UNSUPPORTED = 5
 OF_STATUS_INTERNAL = 6
+OF_STATUS_NOT_FOUND = 7
 
 OF_METHOD_A = 0
 OF_METHOD_B = 1
@@ -180,6 +206,20 @@ class OfFuseOptionsV10(ctypes.Structure):
     ]
 
 
+class OfFuseOptionsV15(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("method", ctypes.c_int32),
+        ("radius", ctypes.c_int32),
+        ("feather", ctypes.c_int32),
+        ("smoothing", ctypes.c_double),
+        ("num_threads", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("align_mode", ctypes.c_int32),
+        ("reserved_v11", ctypes.c_uint32),
+    ]
+
+
 class OfFuseOptions(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -191,6 +231,10 @@ class OfFuseOptions(ctypes.Structure):
         ("flags", ctypes.c_uint32),
         ("align_mode", ctypes.c_int32),
         ("reserved_v11", ctypes.c_uint32),
+        ("reverse_order", ctypes.c_int32),
+        ("base_frame_correct", ctypes.c_int32),
+        ("sharpen_output", ctypes.c_int32),
+        ("sharpen_strength", ctypes.c_int32),
     ]
 
 
@@ -310,6 +354,9 @@ def _bind_c_api(lib_path: Path) -> ctypes.CDLL:
 
     lib.of_inspect_tiff.argtypes = [ctypes.c_char_p, ctypes.POINTER(OfTiffInfo)]
     lib.of_inspect_tiff.restype = ctypes.c_int
+
+    lib.of_detect_tiff_calibration_um.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_double)]
+    lib.of_detect_tiff_calibration_um.restype = ctypes.c_int
 
     lib.of_image_buffer_destroy.argtypes = [ctypes.POINTER(OfImageBuffer)]
     lib.of_image_buffer_destroy.restype = None
@@ -518,6 +565,31 @@ def _run_python_reference(
 
     quantized = quantize_fuse_output(raw, is_16bit)
     return np.ascontiguousarray(quantized[:, :, ::-1])
+
+
+def _run_python_render_reference(
+    rgb_frames: list[np.ndarray],
+    *,
+    reverse: bool,
+    base_frame_correct: bool,
+    sharpen_output: bool,
+    sharpen_strength: int,
+) -> np.ndarray:
+    fusion = MultiFocusFusion(
+        "openfocus_b",
+        use_gpu=False,
+        tile_enabled=False,
+        exposure_match=False,
+        base_frame="first" if base_frame_correct else "none",
+        sort_mode="desc" if reverse else "asc",
+    )
+    raw = fusion.fuse(
+        rgb_frames,
+        thread_count=2,
+        sharpen_output=sharpen_output,
+        sharpen_strength=sharpen_strength,
+    )
+    return np.ascontiguousarray(quantize_fuse_output(raw, rgb_frames[0].dtype == np.uint16))
 
 
 def _image_buffer_to_numpy(buf_ptr: ctypes.POINTER(OfImageBuffer)) -> np.ndarray:
@@ -756,11 +828,11 @@ int main(int argc, char** argv) {
     if (api_ver == NULL || eng_ver == NULL || simd == NULL) {
         return 3;
     }
-    if (strcmp(api_ver, "1.3.0") != 0) {
+    if (strcmp(api_ver, "1.9.0") != 0) {
         fprintf(stderr, "unexpected api version: %s\n", api_ver);
         return 4;
     }
-    if (sizeof(of_fuse_options_t) != 40u) {
+    if (sizeof(of_fuse_options_t) != 56u) {
         fprintf(stderr, "unexpected of_fuse_options_t size: %zu\n", sizeof(of_fuse_options_t));
         return 4;
     }
@@ -988,7 +1060,7 @@ int main(int argc, char** argv) {
 
 
 def test_version_capabilities_and_cancel_token(c_api: ctypes.CDLL):
-    assert c_api.of_c_api_version().decode("utf-8") == "1.3.0"
+    assert c_api.of_c_api_version().decode("utf-8") == "1.9.0"
     assert c_api.of_engine_version().decode("utf-8") == APP_VERSION
     assert c_api.of_simd_isa_name().decode("utf-8") in {"AVX-512", "AVX2", "NEON", "Scalar"}
 
@@ -1008,6 +1080,95 @@ def test_version_capabilities_and_cancel_token(c_api: ctypes.CDLL):
         assert c_api.of_cancel_token_is_cancelled(token) == 1
     finally:
         c_api.of_cancel_token_destroy(token)
+
+
+def _write_calibration_fixture(path: Path, description: str, resolution: tuple[int, int], resolutionunit: int) -> None:
+    pixels = np.zeros((4, 4, 3), dtype=np.uint8)
+    tifffile.imwrite(
+        path,
+        pixels,
+        photometric="rgb",
+        metadata=None,
+        resolution=resolution,
+        resolutionunit=resolutionunit,
+        extratags=[(270, "s", 0, description, False)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("description", "resolution", "resolutionunit", "expected"),
+    [
+        ('<OME><Pixels PhysicalSizeX="0.25" PhysicalSizeXUnit="mm"/></OME>', (1, 1), 2, 250.0),
+        ('<OME><Pixels PhysicalSizeX="250" PhysicalSizeXUnit="nm"/></OME>', (1, 1), 2, 0.25),
+        ('<OME><Pixels PhysicalSizeX="0.5"/></OME>', (1, 1), 2, 0.5),
+        ('<OME><Pixels PhysicalSizeX="0.0005" PhysicalSizeXUnit="m"/></OME>', (1, 1), 2, 500.0),
+        ("ImageJ=1.54\nunit=um\n", (2, 1), 2, 0.5),
+        ("ImageJ=1.54\nunit=mm\n", (2, 1), 2, 500.0),
+        ("plain", (25, 1), 3, 400.0),
+        ("plain", (2, 1), 2, None),
+    ],
+)
+def test_detect_tiff_calibration_matches_python(
+    c_api: ctypes.CDLL,
+    tmp_path: Path,
+    description: str,
+    resolution: tuple[int, int],
+    resolutionunit: int,
+    expected: float | None,
+) -> None:
+    from utils.scalebar import detect_px_size_um
+
+    path = tmp_path / "calibrated.tif"
+    _write_calibration_fixture(path, description, resolution, resolutionunit)
+    out = ctypes.c_double(-1.0)
+    status = c_api.of_detect_tiff_calibration_um(os.fsencode(str(path)), ctypes.byref(out))
+    python_value = detect_px_size_um(str(path))
+    if expected is None:
+        assert status == OF_STATUS_NOT_FOUND
+        assert out.value == 0.0
+        assert python_value is None
+    else:
+        assert status == OF_STATUS_OK
+        assert out.value == pytest.approx(expected, rel=1e-12)
+        assert python_value == pytest.approx(out.value, rel=1e-12)
+
+
+def test_detect_tiff_calibration_malformed_tags_are_graceful(c_api: ctypes.CDLL, tmp_path: Path) -> None:
+    path = tmp_path / "malformed.tif"
+    _write_calibration_fixture(path, "ImageJ=1.54\nunit=um\n", (2, 1), 2)
+    data = bytearray(path.read_bytes())
+    assert data[:2] == b"II"
+    ifd = struct.unpack_from("<I", data, 4)[0]
+    count = struct.unpack_from("<H", data, ifd)[0]
+    entries = {}
+    for index in range(count):
+        offset = ifd + 2 + index * 12
+        tag = struct.unpack_from("<H", data, offset)[0]
+        entries[tag] = offset
+    assert 282 in entries
+    rational_entry = entries[282]
+    rational_offset = struct.unpack_from("<I", data, rational_entry + 8)[0]
+    data[rational_offset:rational_offset + 8] = b"\x00" * 8  # zero denominator
+    malformed = tmp_path / "zero_denominator.tif"
+    malformed.write_bytes(data)
+    out = ctypes.c_double(123.0)
+    assert c_api.of_detect_tiff_calibration_um(os.fsencode(str(malformed)), ctypes.byref(out)) == OF_STATUS_NOT_FOUND
+    assert out.value == 0.0
+    info = OfTiffInfo()
+    assert c_api.of_inspect_tiff(os.fsencode(str(malformed)), ctypes.byref(info)) == OF_STATUS_OK
+
+    # Malformed tag type/offset: detector not found, TIFF inspection unaffected.
+    bad_type = bytearray(path.read_bytes())
+    struct.pack_into("<H", bad_type, rational_entry + 2, 99)
+    bad_path = tmp_path / "bad_tag_type.tif"
+    bad_path.write_bytes(bad_type)
+    assert c_api.of_detect_tiff_calibration_um(os.fsencode(str(bad_path)), ctypes.byref(out)) == OF_STATUS_NOT_FOUND
+    assert c_api.of_inspect_tiff(os.fsencode(str(bad_path)), ctypes.byref(info)) == OF_STATUS_OK
+
+    invalid = tmp_path / "invalid_argument.tif"
+    invalid.write_bytes(b"not a tiff")
+    assert c_api.of_detect_tiff_calibration_um(None, ctypes.byref(out)) == OF_STATUS_INVALID_ARG
+    assert c_api.of_detect_tiff_calibration_um(os.fsencode(str(invalid)), None) == OF_STATUS_INVALID_ARG
 
 
 def test_inspect_tiff_variants_and_errors(c_api: ctypes.CDLL, tmp_path: Path):
@@ -1042,7 +1203,7 @@ def test_inspect_tiff_variants_and_errors(c_api: ctypes.CDLL, tmp_path: Path):
     assert info.compression == 32773 and info.strip_count == 4 and info.is_streamable == 1
 
     assert c_api.of_inspect_tiff(os.fsencode(str(p_gray)), ctypes.byref(info)) == OF_STATUS_OK
-    assert info.channels == 1 and info.is_streamable == 0
+    assert info.channels == 1 and info.photometric == 1 and info.is_streamable == 1
 
     # Errors
     assert c_api.of_inspect_tiff(None, ctypes.byref(info)) == OF_STATUS_INVALID_ARG
@@ -1052,6 +1213,220 @@ def test_inspect_tiff_variants_and_errors(c_api: ctypes.CDLL, tmp_path: Path):
     assert len(c_api.of_last_error_message()) > 0
     assert c_api.of_inspect_tiff(os.fsencode(str(p_corrupt)), ctypes.byref(info)) == OF_STATUS_IO_ERROR
     assert len(c_api.of_last_error_message()) > 0
+
+
+@pytest.mark.parametrize("orientation", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_oriented_streamable_tiff_matches_python_orientation(c_api: ctypes.CDLL, tmp_path: Path, orientation: int, dtype):
+    rows, cols = 19, 13
+    peak = 255 if dtype == np.uint8 else 65535
+    yy, xx = np.mgrid[0:rows, 0:cols]
+    raw = np.stack([
+        (yy * 7 + xx * 3) % (peak + 1),
+        (yy * 5 + xx * 11 + 17) % (peak + 1),
+        (yy * 13 + xx * 2 + 29) % (peak + 1),
+    ], axis=-1).astype(dtype)
+    options = (
+        {"compression": None, "rowsperstrip": 4, "byteorder": ">"}
+        if orientation % 2 == 0
+        else {"compression": "packbits", "rowsperstrip": 4}
+    )
+    tagged = tmp_path / f"oriented_{orientation}_{dtype.__name__}.tif"
+    tifffile.imwrite(
+        tagged, raw, photometric="rgb",
+        extratags=[(274, "H", 1, orientation, False)],
+        resolution=(100, 100), resolutionunit="CENTIMETER", **options,
+    )
+
+    expected = _apply_orientation_value(raw, orientation)
+    reference = tmp_path / f"reference_{orientation}_{dtype.__name__}.tif"
+    tifffile.imwrite(reference, expected, photometric="rgb", compression=None)
+
+    info = OfTiffInfo()
+    assert c_api.of_inspect_tiff(os.fsencode(str(tagged)), ctypes.byref(info)) == OF_STATUS_OK
+    assert (info.width, info.height) == (cols, rows)
+    assert info.orientation == orientation
+    assert info.is_streamable == 1
+    um = ctypes.c_double()
+    assert c_api.of_detect_tiff_calibration_um(os.fsencode(str(tagged)), ctypes.byref(um)) == OF_STATUS_OK
+    assert um.value == pytest.approx(100.0)
+
+    outputs = []
+    for path in (tagged, reference):
+        c_paths, _keep = _make_c_paths([path, path])
+        opts = OfFuseOptions()
+        assert c_api.of_fuse_options_init_defaults(ctypes.byref(opts)) == OF_STATUS_OK
+        opts.method = OF_METHOD_C
+        opts.smoothing = 4.0
+        opts.num_threads = 2
+        out_ptr = ctypes.POINTER(OfImageBuffer)()
+        status = c_api.of_fuse_tiff_stack(
+            c_paths, 2, ctypes.byref(opts), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
+        )
+        assert status == OF_STATUS_OK, c_api.of_last_error_message().decode()
+        try:
+            outputs.append(_image_buffer_to_numpy(out_ptr))
+        finally:
+            c_api.of_image_buffer_destroy(out_ptr)
+    assert outputs[0].shape == expected.shape
+    assert outputs[0].dtype == expected.dtype
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+
+
+@pytest.mark.parametrize("dtype,compression,byteorder", [
+    (np.uint8, None, "<"),
+    (np.uint16, None, ">"),
+    (np.uint8, "packbits", "<"),
+    (np.uint16, "packbits", ">"),
+], ids=["u8_raw_le", "u16_raw_be", "u8_pb_le", "u16_pb_be"])
+@pytest.mark.parametrize("orientation", [1, 6])
+def test_grayscale_streamable_tiff_parity_with_python(
+    c_api: ctypes.CDLL, tmp_path: Path, dtype, compression, byteorder: str, orientation: int,
+):
+    from core.image_loader import decode_image
+
+    rows, cols = 23, 17
+    peak = 255 if dtype == np.uint8 else 65535
+    yy, xx = np.mgrid[0:rows, 0:cols]
+    frames = [
+        ((yy * 7 + xx * 11 + 13 * idx + (yy * xx + idx) * 3) % (peak + 1)).astype(dtype)
+        for idx in range(3)
+    ]
+    frame_paths = []
+    for idx, frame in enumerate(frames):
+        path = tmp_path / f"gray_{dtype.__name__}_{orientation}_{idx}.tif"
+        tifffile.imwrite(
+            path, frame, photometric="minisblack", compression=compression,
+            rowsperstrip=4, byteorder=byteorder,
+            resolution=(250, 250), resolutionunit="CENTIMETER",
+            extratags=[(274, "H", 1, orientation, False)],
+        )
+        frame_paths.append(path)
+
+    info = OfTiffInfo()
+    assert c_api.of_inspect_tiff(os.fsencode(str(frame_paths[0])), ctypes.byref(info)) == OF_STATUS_OK
+    assert (info.width, info.height, info.bits_per_sample, info.channels) == (
+        cols, rows, np.dtype(dtype).itemsize * 8, 1)
+    assert info.photometric == 1 and info.is_streamable == 1
+    um = ctypes.c_double()
+    assert c_api.of_detect_tiff_calibration_um(
+        os.fsencode(str(frame_paths[0])), ctypes.byref(um)) == OF_STATUS_OK
+    assert um.value == pytest.approx(40.0)
+
+    c_paths, _keep = _make_c_paths(frame_paths)
+    opts = OfFuseOptions()
+    assert c_api.of_fuse_options_init_defaults(ctypes.byref(opts)) == OF_STATUS_OK
+    opts.method = OF_METHOD_C
+    opts.smoothing = 4.0
+    opts.num_threads = 2
+    out_ptr = ctypes.POINTER(OfImageBuffer)()
+    status = c_api.of_fuse_tiff_stack(
+        c_paths, len(frame_paths), ctypes.byref(opts), None,
+        OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr))
+    assert status == OF_STATUS_OK, c_api.of_last_error_message().decode()
+    try:
+        actual = _image_buffer_to_numpy(out_ptr)
+    finally:
+        c_api.of_image_buffer_destroy(out_ptr)
+
+    rgb_frames = [
+        np.repeat(np.ascontiguousarray(decode_image(str(p), preserve_grayscale=True))[..., None], 3, axis=2)
+        for p in frame_paths
+    ]
+    expected = _run_python_reference(OF_METHOD_C, rgb_frames, radius=8, smoothing=4.0)
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_grayscale_unsupported_layout_diagnostics(c_api: ctypes.CDLL, tmp_path: Path):
+    cases = (
+        ("tiled", np.zeros((32, 32), dtype=np.uint8),
+         {"photometric": "minisblack", "tile": (16, 16)}, b"tiled TIFFs"),
+        ("miniswhite", np.zeros((32, 32), dtype=np.uint8),
+         {"photometric": "miniswhite", "compression": None}, b"photometric=1"),
+        ("int16", np.zeros((32, 32), dtype=np.int16),
+         {"photometric": "minisblack", "compression": None}, b"unsigned integer"),
+    )
+    info = OfTiffInfo()
+    for name, array, kwargs, needle in cases:
+        path = tmp_path / f"gray_{name}.tif"
+        tifffile.imwrite(path, array, **kwargs)
+        assert c_api.of_inspect_tiff(os.fsencode(str(path)), ctypes.byref(info)) == OF_STATUS_OK
+        assert info.channels == 1 and info.is_streamable == 0
+        c_paths, _keep = _make_c_paths([path, path])
+        out_ptr = ctypes.POINTER(OfImageBuffer)()
+        assert c_api.of_fuse_tiff_stack(
+            c_paths, 2, None, None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
+        ) == OF_STATUS_UNSUPPORTED
+        assert not bool(out_ptr)
+        assert needle in c_api.of_last_error_message()
+
+
+@pytest.mark.parametrize("orientation,dtype", [(6, np.uint8), (5, np.uint16)])
+def test_oriented_tiff_alignment_matches_python_orientation(c_api: ctypes.CDLL, tmp_path: Path, orientation: int, dtype):
+    rng = np.random.default_rng(20261227)
+    peak = 255 if dtype == np.uint8 else 65535
+    base = rng.integers(0, peak + 1, size=(48, 64, 3)).astype(dtype)
+    frames = [base, np.roll(base, 2, axis=1), np.roll(base, -2, axis=1)]
+    tagged_paths = []
+    reference_paths = []
+    for idx, frame in enumerate(frames):
+        tagged = tmp_path / f"align_tagged_{idx}.tif"
+        tifffile.imwrite(tagged, frame, photometric="rgb", compression=None,
+                         rowsperstrip=8, extratags=[(274, "H", 1, orientation, False)])
+        tagged_paths.append(tagged)
+        reference = tmp_path / f"align_reference_{idx}.tif"
+        tifffile.imwrite(reference, _apply_orientation_value(frame, orientation),
+                         photometric="rgb", compression=None)
+        reference_paths.append(reference)
+
+    outputs = []
+    for paths in (tagged_paths, reference_paths):
+        c_paths, _keep = _make_c_paths(paths)
+        opts = OfFuseOptions()
+        assert c_api.of_fuse_options_init_defaults(ctypes.byref(opts)) == OF_STATUS_OK
+        opts.method = OF_METHOD_B
+        opts.align_mode = OF_ALIGN_ECC
+        opts.radius = 6
+        opts.smoothing = 4.0
+        opts.num_threads = 2
+        out_ptr = ctypes.POINTER(OfImageBuffer)()
+        status = c_api.of_fuse_tiff_stack(
+            c_paths, len(paths), ctypes.byref(opts), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
+        )
+        assert status == OF_STATUS_OK, c_api.of_last_error_message().decode()
+        try:
+            outputs.append(_image_buffer_to_numpy(out_ptr))
+        finally:
+            c_api.of_image_buffer_destroy(out_ptr)
+    assert outputs[0].shape == outputs[1].shape == (64, 48, 3)
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+
+
+def test_oriented_tiff_tiled_and_invalid_diagnostics(c_api: ctypes.CDLL, tmp_path: Path):
+    raw = np.zeros((32, 48, 3), dtype=np.uint8)
+    tiled = tmp_path / "tiled_oriented.tif"
+    tifffile.imwrite(tiled, raw, photometric="rgb", tile=(16, 16), compression=None,
+                     extratags=[(274, "H", 1, 6, False)])
+    info = OfTiffInfo()
+    assert c_api.of_inspect_tiff(os.fsencode(str(tiled)), ctypes.byref(info)) == OF_STATUS_OK
+    assert info.is_tiled == 1 and info.orientation == 6 and info.is_streamable == 0
+
+    invalid = tmp_path / "invalid_oriented.tif"
+    tifffile.imwrite(invalid, raw, photometric="rgb", compression=None,
+                     extratags=[(274, "H", 1, 9, False)])
+    assert c_api.of_inspect_tiff(os.fsencode(str(invalid)), ctypes.byref(info)) == OF_STATUS_OK
+    assert info.orientation == 9 and info.is_streamable == 0
+
+    for path, needle in ((tiled, b"tiled TIFFs"), (invalid, b"orientation (9)")):
+        c_paths, _keep = _make_c_paths([path, path])
+        out_ptr = ctypes.POINTER(OfImageBuffer)()
+        assert c_api.of_fuse_tiff_stack(
+            c_paths, 2, None, None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
+        ) == OF_STATUS_UNSUPPORTED
+        assert not bool(out_ptr)
+        assert needle in c_api.of_last_error_message()
 
 
 @pytest.mark.parametrize("method", [OF_METHOD_A, OF_METHOD_B, OF_METHOD_C])
@@ -1231,8 +1606,11 @@ def test_fuse_and_write_error_codes_and_thread_local_errors(c_api: ctypes.CDLL, 
         c_paths, 2, ctypes.byref(opts), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
     ) == OF_STATUS_UNSUPPORTED
 
-    # Non-streamable grayscale TIFF -> OF_STATUS_UNSUPPORTED
-    c_gray, _k1 = _make_c_paths([f_gray, f_gray])
+    # Non-streamable tiled grayscale TIFF -> OF_STATUS_UNSUPPORTED
+    f_gray_tiled = tmp_path / "gray_tiled.tif"
+    tifffile.imwrite(f_gray_tiled, np.zeros((32, 32), dtype=np.uint8),
+                     photometric="minisblack", tile=(16, 16))
+    c_gray, _k1 = _make_c_paths([f_gray_tiled, f_gray_tiled])
     assert c_api.of_fuse_tiff_stack(
         c_gray, 2, None, None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
     ) == OF_STATUS_UNSUPPORTED
@@ -1338,7 +1716,8 @@ def _interior_psnr_mse(actual: np.ndarray, reference: np.ndarray, margin: int = 
 def test_v10_fuse_options_abi_backwards_compatibility(c_api: ctypes.CDLL, tmp_path: Path):
     """A binary compiled against C ABI 1.0.0 passes a 32-byte of_fuse_options_t and must keep working."""
     assert ctypes.sizeof(OfFuseOptionsV10) == 32
-    assert ctypes.sizeof(OfFuseOptions) == 40
+    assert ctypes.sizeof(OfFuseOptionsV15) == 40
+    assert ctypes.sizeof(OfFuseOptions) == 56
 
     frames = _make_synthetic_focus_stack(num_frames=3, height=64, width=80, dtype=np.dtype(np.uint8))
     paths = []
@@ -1363,11 +1742,34 @@ def test_v10_fuse_options_abi_backwards_compatibility(c_api: ctypes.CDLL, tmp_pa
     )
     assert st10 == OF_STATUS_OK, f"v1.0 struct failed: {c_api.of_last_error_message().decode()}"
 
+    v15 = OfFuseOptionsV15(
+        struct_size=ctypes.sizeof(OfFuseOptionsV15),
+        method=OF_METHOD_C,
+        radius=8,
+        feather=3,
+        smoothing=4.0,
+        num_threads=2,
+        flags=0,
+        align_mode=OF_ALIGN_NONE,
+        reserved_v11=0,
+    )
+    out_v15 = ctypes.POINTER(OfImageBuffer)()
+    st15 = c_api.of_fuse_tiff_stack(
+        c_paths, len(paths), ctypes.byref(v15), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_v15)
+    )
+    assert st15 == OF_STATUS_OK, f"v1.5 struct failed: {c_api.of_last_error_message().decode()}"
+    try:
+        np.testing.assert_array_equal(_image_buffer_to_numpy(out_v10), _image_buffer_to_numpy(out_v15))
+    finally:
+        c_api.of_image_buffer_destroy(out_v15)
+
     v11 = OfFuseOptions()
     assert c_api.of_fuse_options_init_defaults(ctypes.byref(v11)) == OF_STATUS_OK
     v11.method = OF_METHOD_C
     v11.num_threads = 2
     assert v11.align_mode == OF_ALIGN_NONE
+    assert v11.reverse_order == 0 and v11.base_frame_correct == 0
+    assert v11.sharpen_output == 0 and v11.sharpen_strength == 100
     out_v11 = ctypes.POINTER(OfImageBuffer)()
     st11 = c_api.of_fuse_tiff_stack(
         c_paths, len(paths), ctypes.byref(v11), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_v11)
@@ -1404,6 +1806,86 @@ def test_v10_fuse_options_abi_backwards_compatibility(c_api: ctypes.CDLL, tmp_pa
     assert c_api.of_fuse_tiff_stack(
         c_paths, len(paths), ctypes.byref(v11), None, OF_PROGRESS_CB(0), None, ctypes.byref(bad_out)
     ) == OF_STATUS_UNSUPPORTED
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16], ids=["u8", "u16"])
+def test_fuse_tiff_stack_render_options_parity(c_api: ctypes.CDLL, tmp_path: Path, dtype):
+    """Reverse, base-frame correction and output sharpening match Python within 2 LSBs.
+
+    Base-frame correction blurs the quantized public frame, so its parity tolerance is
+    documented as max 2 LSBs instead of bit-exact equality.
+    """
+    frames = _make_synthetic_focus_stack(num_frames=4, height=80, width=96, dtype=np.dtype(dtype))
+    frame_paths: list[Path] = []
+    for idx, frame in enumerate(frames):
+        p = tmp_path / f"opts_{dtype.__name__}_{idx}.tif"
+        tifffile.imwrite(p, frame, photometric="rgb", compression=None)
+        frame_paths.append(p)
+    c_paths, _keep = _make_c_paths(frame_paths)
+    combos = (
+        (True, False, False, 100),
+        (False, True, False, 100),
+        (False, False, True, 123),
+        (True, True, True, 60),
+    )
+    outputs = []
+    for reverse, base, sharpen, strength in combos:
+        opts = OfFuseOptions()
+        assert c_api.of_fuse_options_init_defaults(ctypes.byref(opts)) == OF_STATUS_OK
+        opts.method = OF_METHOD_B
+        opts.radius = 8
+        opts.feather = 3
+        opts.smoothing = 4.0
+        opts.num_threads = 2
+        opts.reverse_order = int(reverse)
+        opts.base_frame_correct = int(base)
+        opts.sharpen_output = int(sharpen)
+        opts.sharpen_strength = strength
+        out_ptr = ctypes.POINTER(OfImageBuffer)()
+        status = c_api.of_fuse_tiff_stack(
+            c_paths, len(frame_paths), ctypes.byref(opts), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
+        )
+        assert status == OF_STATUS_OK, c_api.of_last_error_message().decode()
+        try:
+            actual = _image_buffer_to_numpy(out_ptr)
+        finally:
+            c_api.of_image_buffer_destroy(out_ptr)
+        expected = _run_python_render_reference(
+            frames,
+            reverse=reverse,
+            base_frame_correct=base,
+            sharpen_output=sharpen,
+            sharpen_strength=strength,
+        )
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype
+        max_diff = int(np.max(np.abs(actual.astype(np.int32) - expected.astype(np.int32))))
+        assert max_diff <= 2, f"{dtype.__name__} {reverse=} {base=} {sharpen=} max_diff={max_diff}"
+        outputs.append(actual)
+    assert not np.array_equal(outputs[0], outputs[1])
+
+
+def test_fuse_options_render_validation(c_api: ctypes.CDLL, tmp_path: Path):
+    frames = _make_synthetic_focus_stack(num_frames=2, height=32, width=32, dtype=np.dtype(np.uint8))
+    paths = []
+    for idx, frame in enumerate(frames):
+        p = tmp_path / f"val_{idx}.tif"
+        tifffile.imwrite(p, frame, photometric="rgb", compression=None)
+        paths.append(p)
+    c_paths, _keep = _make_c_paths(paths)
+    for field, value in (
+        ("sharpen_strength", 201),
+        ("sharpen_strength", -1),
+        ("reverse_order", 2),
+        ("base_frame_correct", -1),
+        ("sharpen_output", 2),
+    ):
+        opts = OfFuseOptions()
+        assert c_api.of_fuse_options_init_defaults(ctypes.byref(opts)) == OF_STATUS_OK
+        setattr(opts, field, value)
+        out_ptr = ctypes.POINTER(OfImageBuffer)()
+        assert c_api.of_fuse_tiff_stack(
+            c_paths, len(paths), ctypes.byref(opts), None, OF_PROGRESS_CB(0), None, ctypes.byref(out_ptr)
+        ) == OF_STATUS_INVALID_ARG, f"{field}={value} should be rejected"
 
 
 @pytest.mark.parametrize("method", [OF_METHOD_A, OF_METHOD_B, OF_METHOD_C])

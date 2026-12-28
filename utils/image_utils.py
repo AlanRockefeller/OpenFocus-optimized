@@ -7,11 +7,9 @@ import struct
 import threading
 import zlib
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
 from typing import Iterable, Optional
 
-from utils.file_modes import atomic_temp_write
 from utils.logging_setup import get_logger
 
 class _Deferred:  # module stand-in importing its module on first attribute use
@@ -22,40 +20,32 @@ class _Deferred:  # module stand-in importing its module on first attribute use
 
 np, cv2, _export_guards = _Deferred("numpy"), _Deferred("cv2"), _Deferred("utils._export_guards")
 
-
 def _as_bgr(img: np.ndarray) -> np.ndarray:
     if img.ndim == 2:
         return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     return img[:, :, :3] if img.shape[2] == 4 else img
 
-
 def _parse_options(params) -> dict:
     return dict(zip((params or [])[::2], (params or [])[1::2]))
 
-
 def _rgb_code(samples: int) -> int:
     return cv2.COLOR_BGRA2RGBA if samples == 4 else cv2.COLOR_BGR2RGB
-
 
 def _is_bgr_rev(img: np.ndarray) -> bool:
     return (img.ndim == 3 and img.shape[2] == 3
             and not img.flags.c_contiguous and img[..., ::-1].flags.c_contiguous)
 
-
 def _ndarray_view(arr: np.ndarray) -> np.ndarray:
     return arr if type(arr) is np.ndarray else arr.view(np.ndarray)
 
-
 def _2d_view(arr: np.ndarray) -> np.ndarray:
     return arr if arr.ndim == 2 else arr.reshape(arr.shape[0], -1)
-
 
 def _to_pil_image(image: np.ndarray):
     from PIL import Image
     if image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8 and image.flags.c_contiguous:
         return Image.frombuffer('RGB', (image.shape[1], image.shape[0]), cv2.cvtColor(image, cv2.COLOR_BGR2RGB), 'raw', 'RGB', 0, 1)
     return Image.fromarray(cv2.cvtColor(image, _rgb_code(image.shape[2])) if image.ndim == 3 else image)
-
 
 def _pil_feature(name: str) -> bool:
     try:
@@ -65,13 +55,11 @@ def _pil_feature(name: str) -> bool:
         get_logger(__name__).debug(f"PIL feature check failed: {name}", exc_info=True)
         return False
 
-
 @lru_cache(maxsize=1)
 def srgb_icc_profile() -> bytes:
     """Return an ICC profile for pixels developed into sRGB."""
     from PIL import ImageCms
     return ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
-
 
 def imread_unicode(path, flags: int = -1):  # -1 is cv2.IMREAD_UNCHANGED; keeps the cv2 import lazy
     """Read an image file safely across non-ASCII Windows paths."""
@@ -96,10 +84,20 @@ def composite_transparent_for_display(image: np.ndarray, *, origin=(0, 0), scale
             raise ValueError('Separate alpha must match the BGR image dimensions')
         alpha = to_display_uint8(alpha)
     h, w = image.shape[:2]
-    rows = (np.floor((origin[1] + np.arange(h) * scale[1]) / 12).astype(np.int64) & 1).astype(np.uint16)
-    cols = (np.floor((origin[0] + np.arange(w) * scale[0]) / 12).astype(np.int64) & 1).astype(np.uint16)
     alpha = image[..., 3] if alpha is None else alpha
     out = np.empty((h, w, 3), dtype=np.uint8)
+    try:
+        from core._native import load_native
+        native = load_native()
+        fn = getattr(native, "of_composite_checkerboard_alpha", None) if native is not None else None
+        if fn is not None:
+            fn(image, out, alpha if image.shape[2] == 3 else None,
+               float(origin[0]), float(origin[1]), float(scale[0]), float(scale[1]))
+            return out
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        pass
+    rows = (np.floor((origin[1] + np.arange(h) * scale[1]) / 12).astype(np.int64) & 1).astype(np.uint16)
+    cols = (np.floor((origin[0] + np.arange(w) * scale[0]) / 12).astype(np.int64) & 1).astype(np.uint16)
     for top in range(0, h, 128):
         band = slice(top, top + 128)
         coverage = alpha[band].astype(np.uint16)
@@ -207,7 +205,7 @@ def to_display_uint8(img: np.ndarray) -> np.ndarray:
         if not img.ndim:
             return (np.clip(img, 0.0, 1.0) * 255.0).round().astype(np.uint8)
         out = np.empty_like(img, dtype=np.uint8, subok=False)
-        if img.size:
+        if img.size and not (_load_image_kernels() and _IMAGE_KERNELS.float_to_display_u8(img, out)):
             block = min(img.size, (256 * 1024) // img.dtype.itemsize)
             scratch = np.empty(block, dtype=img.dtype.newbyteorder('='))
             with np.nditer((img, out), flags=['external_loop', 'buffered'],
@@ -938,6 +936,8 @@ def _write_tiff_page(handle, image, exif, profile, params, should_cancel, bigtif
                 _check_write_cancelled(should_cancel)
                 write_strip(encode_strip(start))
         else:
+            from concurrent.futures import ThreadPoolExecutor, wait
+
             starts = iter(remaining_starts)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 window = deque()
@@ -1087,6 +1087,7 @@ def _write_streamed_tiff(path, image, should_cancel=None, exif=None, icc_profile
         return True
 
     from core.registration import RegistrationCancelled
+    from utils.file_modes import atomic_temp_write
     try:
         return atomic_temp_write(path, write_pages, prefix='tmp', suffix='.tif', mode='w+b',
                                  should_cancel=should_cancel, cancel_error=RegistrationCancelled)
@@ -1411,6 +1412,7 @@ def imwrite_auto(
             _export_guards.resave_webp_metadata(part, image, encoded_exif, profile)
         return True
 
+    from utils.file_modes import atomic_temp_write
     try:
         return atomic_temp_write(path, write_image, prefix='tmp', suffix=ext,
                                  should_cancel=should_cancel, cancel_error=RegistrationCancelled)
@@ -1424,14 +1426,8 @@ def imwrite_auto(
 
 def normalize_fuse_input(images):
     """Scale uint16 stacks down to float32 in the 0-255 range the back-ends use."""
-    if not any(f.dtype == np.uint16 for f in images):
-        return images, False
-    out = [
-        f.astype(np.float32) * (255.0 / 65535.0) if f.dtype == np.uint16
-        else (f if f.dtype == np.float32 else f.astype(np.float32))
-        for f in images
-    ]
-    return out, True
+    from core._fusion_helpers import _normalize_fuse_input
+    return _normalize_fuse_input(images)
 
 
 def prepare_fusion_input(images, should_cancel=None):

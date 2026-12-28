@@ -617,6 +617,34 @@ def _bayer_luma_proxy(
                float(blacks[0]), float(blacks[1]), float(blacks[2]), float(blacks[3]),
                float(white_val), float(wb_r), float(wb_b), float(exp_shift), srgb_lut, out, 0)
             return out
+    if full_res and vis.dtype == np.uint16 and out_dtype in (np.uint8, np.uint16):
+        (rr, rc), (g0r, g0c), (g1r, g1c), (br, bc) = layout
+        layout_ok = (
+            h > 0 and w > 0 and h % 2 == 0 and w % 2 == 0
+            and all(0 <= v <= 1 for pos in layout for v in pos)
+            and len({(rr, rc), (g0r, g0c), (g1r, g1c), (br, bc)}) == 4
+        )
+        if layout_ok:
+            from core._native import load_native
+            native = load_native()
+            prep = getattr(native, "of_raw_bayer_luma_full_prepare", None) if native is not None else None
+            apply = getattr(native, "of_raw_bayer_luma_full_apply", None) if native is not None else None
+            if prep is not None and apply is not None:
+                gh, gw = h // 2, w // 2
+                chroma_half = np.empty((gh, gw), dtype=np.int16)
+                g_full = np.empty((h, w), dtype=np.uint16)
+                lut_g0 = _luma_lut(float(blacks[1]), float(white_val), 1.0, 0.0, exp_shift, np.dtype(np.uint16).str)
+                lut_g1 = _luma_lut(float(blacks[2]), float(white_val), 1.0, 0.0, exp_shift, np.dtype(np.uint16).str)
+                prep(vis, chroma_half, g_full, lut_g0, lut_g1,
+                     rr, rc, g0r, g0c, g1r, g1c, br, bc,
+                     float(blacks[0]), float(blacks[1]), float(blacks[2]), float(blacks[3]),
+                     float(white_val), float(wb_r), float(wb_b), float(exp_shift), 0)
+                require_memory_fn(h * w * (4 + out_dtype.itemsize))
+                chroma_full = cv2.resize(chroma_half, (w, h), interpolation=cv2.INTER_LINEAR)
+                del chroma_half
+                out = np.empty((h, w), dtype=out_dtype)
+                apply(g_full, chroma_full, srgb_lut, out, 0)
+                return out
     r_lin, g0_lin, g1_lin, b_lin = (
         np.clip((vis[r::2, c::2].astype(np.float32) - np.float32(blk))
                 * np.float32(wb * exp_shift / max(1.0, white_val - blk)), 0.0, 1.0)
@@ -656,6 +684,32 @@ def _proxy_gamma_exp(source, cfg):
     from core.raw_develop import _COLOR_SPACE_GAMMA
     gamma_a, gamma_b = _COLOR_SPACE_GAMMA.get(cfg.output_color, (2.4, 12.92))
     return gamma_a, gamma_b, float(2.0 ** cfg.exposure_ev) if abs(cfg.exposure_ev) > 1e-6 else 1.0
+
+
+def _mono_luma_proxy(
+    mono: np.ndarray, black_val: float, white_val: float, exp_shift: float,
+    gamma_a: float, gamma_b: float, out_dtype,
+) -> np.ndarray:
+    """Rec.601 monochrome RAW proxy luma; native full-res path with NumPy fallback."""
+    out_dtype = np.dtype(out_dtype)
+    lut = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)
+    if (mono.dtype == np.uint16 and mono.ndim == 2 and mono.shape[0] > 0 and mono.shape[1] > 0
+            and out_dtype in (np.dtype(np.uint8), np.dtype(np.uint16))
+            and (mono.shape[0] <= 1 or mono.strides[0] != 0)
+            and (mono.shape[1] <= 1 or mono.strides[1] != 0)):
+        scale = exp_shift / max(1.0, white_val - black_val)
+        if (math.isfinite(black_val) and math.isfinite(white_val) and math.isfinite(exp_shift)
+                and math.isfinite(float(np.float32(scale)))):
+            from core._native import load_native
+            native = load_native()
+            fn = getattr(native, "of_io_mono_luma_full", None) if native is not None else None
+            if fn is not None:
+                out = np.empty(mono.shape, dtype=out_dtype)
+                fn(mono, lut, out, float(black_val), float(white_val), float(exp_shift), 0)
+                return out
+    linear = np.clip((mono.astype(np.float32) - np.float32(black_val))
+                     * np.float32(exp_shift / max(1.0, white_val - black_val)), 0.0, 1.0)
+    return lut[np.rint(linear * np.float32(65535.0)).astype(np.uint16)]
 
 
 def _xtrans_colors(raw) -> Optional[np.ndarray]:
@@ -821,11 +875,8 @@ def _decode_raw_proxy(
                     pre_h, pre_w = (out_w, out_h) if orientation in (5, 6, 7, 8) else (out_h, out_w)
                     mono = vis if pre_w > (int(sizes.width) // 2) else vis[::2, ::2]
                     require_memory(mono.size * 4)
-                    linear = np.clip((mono.astype(np.float32) - np.float32(black_val))
-                                     * np.float32(exp_shift / max(1.0, white_val - black_val)), 0.0, 1.0)
-                    mono = _luma_lut(0, 65535, gamma_a, gamma_b, 1.0, out_dtype.str)[
-                        np.rint(linear * np.float32(65535.0)).astype(np.uint16)]
-                    del linear
+                    mono = _mono_luma_proxy(
+                        mono, black_val, white_val, exp_shift, gamma_a, gamma_b, out_dtype)
                     if (mono.shape[0], mono.shape[1]) != (pre_h, pre_w):
                         mono = cv2.resize(mono, (pre_w, pre_h), interpolation=cv2.INTER_AREA)
                     if orientation != 1:

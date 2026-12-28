@@ -1,20 +1,28 @@
 #include "native_session.hpp"
 
 #include "native_ecc_align.hpp"
+#include "native_session_paths.hpp"
 #include "native_exposure.hpp"
 #include "native_openfocus_align.hpp"
+#include "compositing_kernels.hpp"
 #include "openfocus_a_weber.hpp"
 #include "openfocus_ab.hpp"
 #include "openfocus_c.hpp"
 #include "openfocus_pipeline.hpp"
+#include "thread_pool.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <new>
+#include <sstream>
 #include <utility>
 
 #ifndef OPENFOCUS_NATIVE_VERSION
@@ -25,26 +33,6 @@ namespace openfocus {
 namespace session {
 
 namespace {
-
-bool is_ascii_digit(char ch) noexcept {
-    return ch >= '0' && ch <= '9';
-}
-
-char lower_ascii_char(char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
-}
-
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) {
-        ch = lower_ascii_char(ch);
-    }
-    return s;
-}
-
-bool is_tiff_extension(const std::filesystem::path& p) {
-    const std::string ext = to_lower_ascii(p.extension().u8string());
-    return ext == ".tif" || ext == ".tiff";
-}
 
 bool check_cancelled(const std::function<bool()>& is_cancelled) {
     return static_cast<bool>(is_cancelled) && is_cancelled();
@@ -189,7 +177,9 @@ void fuse_openfocus_b_tiff_ring(
     int n_threads,
     const std::function<bool()>& is_cancelled,
     const std::function<void(int, int, const char*)>& on_progress,
-    uint8_t* out_bytes
+    uint8_t* out_bytes,
+    std::vector<uint16_t>* captured_depth,
+    uint16_t* captured_scale
 ) {
     const size_t count = specs.size();
     if (count < 2u || count > 65536u) {
@@ -339,39 +329,46 @@ void fuse_openfocus_b_tiff_ring(
     }
 
     if (use_votes) {
+        std::array<int64_t, 1024> bins{};
+        for (size_t i = 0; i < 65536u; ++i) {
+            bins[i >> 6u] += hist[i];
+        }
+        hist.clear();
+        hist.shrink_to_fit();
+
         const float size_f = static_cast<float>(half_elems);
-        const int64_t threshold = static_cast<int64_t>(size_f * 0.009999999776482582f);
+        const int64_t threshold = static_cast<int64_t>(size_f * 0.05f);
         int64_t lo = 0;
-        int64_t hi = 65535;
+        int64_t hi = 1023;
         if (threshold > 0) {
             int64_t acc = 0;
-            lo = 65536;
-            for (int64_t i = 0; i < 65536; ++i) {
-                acc += hist[static_cast<size_t>(i)];
+            lo = 1023;
+            for (int64_t i = 0; i < 1024; ++i) {
+                acc += bins[static_cast<size_t>(i)];
                 if (acc >= threshold) {
                     lo = i;
                     break;
                 }
             }
             acc = 0;
-            int64_t rev_idx = 65536;
-            for (int64_t i = 0; i < 65536; ++i) {
-                acc += hist[static_cast<size_t>(65535 - i)];
+            int64_t rev_idx = 1023;
+            for (int64_t i = 0; i < 1024; ++i) {
+                acc += bins[static_cast<size_t>(1023 - i)];
                 if (acc >= threshold) {
                     rev_idx = i;
                     break;
                 }
             }
-            hi = 65535 - rev_idx;
+            hi = 1023 - rev_idx;
         }
-        hist.clear();
-        hist.shrink_to_fit();
 
         std::vector<float> guide_lut(4096u);
-        const double span = static_cast<double>(std::max<int64_t>(hi - lo, 1));
+        const int64_t span_i = std::max<int64_t>(1, (hi - lo) * 64);
+        const double low_norm = static_cast<double>(static_cast<float>(lo * 64) / 65535.0f);
+        const double gain = static_cast<double>(65535.0f / static_cast<float>(span_i));
         for (size_t i = 0; i < 4096u; ++i) {
-            const double pos = static_cast<double>(i) * 65535.0 / 4095.0;
-            const double norm = std::clamp((pos - static_cast<double>(lo)) / span, 0.0, 1.0);
+            const double x = static_cast<double>(i) / 4095.0;
+            const double norm = std::clamp((x - low_norm) * gain, 0.0, 1.0);
             guide_lut[i] = static_cast<float>(65535.0 * std::sqrt(norm));
         }
         openfocus::of_depth_guide_parallel_cpp(best.data(), hw, guide_lut.data(), hh, hw, n_threads);
@@ -543,6 +540,11 @@ void fuse_openfocus_b_tiff_ring(
         openfocus::of_output_codes_parallel_cpp(
             acc_view, out_view, true, false, static_cast<float>(255.0 / 65535.0), n_threads);
     }
+
+    if (captured_depth != nullptr && captured_scale != nullptr) {
+        *captured_scale = static_cast<uint16_t>(step * static_cast<int64_t>(count - 1u));
+        *captured_depth = std::move(full_depth);
+    }
 }
 
 std::shared_ptr<const openfocus::canvas::DisplayPyramid> build_rgb_pyramid(
@@ -596,111 +598,223 @@ void validate_fuse_options(const FuseOptions& opts) {
         throw std::invalid_argument(
             "invalid align_mode (expected OF_ALIGN_NONE, OF_ALIGN_ECC, or OF_ALIGN_OPENFOCUS)");
     }
+    if ((opts.reverse_order != 0 && opts.reverse_order != 1)
+            || (opts.base_frame_correct != 0 && opts.base_frame_correct != 1)
+            || (opts.sharpen_output != 0 && opts.sharpen_output != 1)) {
+        throw std::invalid_argument("render flags must be 0 or 1");
+    }
+    if (opts.sharpen_strength < 0 || opts.sharpen_strength > 200) {
+        throw std::invalid_argument("sharpen_strength must be between 0 and 200");
+    }
 }
 
-bool natural_less(const std::string& a, const std::string& b) noexcept {
-    size_t ia = 0u;
-    size_t ib = 0u;
-    const size_t na = a.size();
-    const size_t nb = b.size();
-    while (ia < na && ib < nb) {
-        if (is_ascii_digit(a[ia]) && is_ascii_digit(b[ib])) {
-            const size_t start_a = ia;
-            const size_t start_b = ib;
-            while (ia < na && is_ascii_digit(a[ia])) {
-                ++ia;
-            }
-            while (ib < nb && is_ascii_digit(b[ib])) {
-                ++ib;
-            }
-            size_t nz_a = start_a;
-            while (nz_a < ia && a[nz_a] == '0') {
-                ++nz_a;
-            }
-            size_t nz_b = start_b;
-            while (nz_b < ib && b[nz_b] == '0') {
-                ++nz_b;
-            }
-            const size_t len_a = ia - nz_a;
-            const size_t len_b = ib - nz_b;
-            if (len_a != len_b) {
-                return len_a < len_b;
-            }
-            for (size_t k = 0u; k < len_a; ++k) {
-                if (a[nz_a + k] != b[nz_b + k]) {
-                    return a[nz_a + k] < b[nz_b + k];
-                }
-            }
-            const size_t raw_a = ia - start_a;
-            const size_t raw_b = ib - start_b;
-            if (raw_a != raw_b) {
-                return raw_a < raw_b;
-            }
-        } else {
-            const unsigned char ca = static_cast<unsigned char>(lower_ascii_char(a[ia]));
-            const unsigned char cb = static_cast<unsigned char>(lower_ascii_char(b[ib]));
-            if (ca != cb) {
-                return ca < cb;
-            }
-            ++ia;
-            ++ib;
-        }
+
+namespace {
+
+int reflect_border(int index, int size) {
+    if (size <= 1) return 0;
+    while (index < 0 || index >= size) {
+        if (index < 0) index = -index;
+        if (index >= size) index = 2 * size - 2 - index;
     }
-    if (ia != na || ib != nb) {
-        return ia == na;
-    }
-    return a < b;
+    return index;
 }
 
-std::vector<std::string> expand_tiff_paths(const std::vector<std::string>& raw_inputs) {
-    std::vector<std::string> expanded;
-    expanded.reserve(raw_inputs.size());
-    for (const std::string& arg : raw_inputs) {
-        if (arg.empty()) {
-            throw std::invalid_argument("frame path must be a non-empty string");
-        }
-        std::error_code ec;
-        const std::filesystem::path p = std::filesystem::u8path(arg);
-        if (std::filesystem::is_directory(p, ec) && !ec) {
-            std::vector<std::pair<std::string, std::string>> entries;
-            std::filesystem::directory_iterator it(p, ec);
-            if (ec) {
-                throw IoError("cannot read directory '" + arg + "': " + ec.message());
+void gaussian_blur_rgb(std::vector<float>& image, int height, int width, float sigma) {
+    if (sigma <= 0.0f || height <= 0 || width <= 0) return;
+    const int radius = std::max(1, static_cast<int>(std::ceil(4.0f * sigma)));
+    std::vector<float> kernel(static_cast<size_t>(2 * radius + 1));
+    double total = 0.0;
+    for (int i = -radius; i <= radius; ++i) {
+        const double value = std::exp(-0.5 * std::pow(static_cast<double>(i) / sigma, 2.0));
+        kernel[static_cast<size_t>(i + radius)] = static_cast<float>(value);
+        total += value;
+    }
+    for (float& value : kernel) value = static_cast<float>(value / total);
+    std::vector<float> temp(image.size());
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            for (int i = -radius; i <= radius; ++i) {
+                const int sx = reflect_border(x + i, width);
+                const size_t src = (static_cast<size_t>(y) * width + sx) * 3u;
+                const float weight = kernel[static_cast<size_t>(i + radius)];
+                for (int c = 0; c < 3; ++c) sum[c] += image[src + c] * weight;
             }
-            for (const auto& entry : it) {
-                std::error_code entry_ec;
-                if (!entry.is_regular_file(entry_ec) || entry_ec) {
-                    continue;
-                }
-                const std::filesystem::path ep = entry.path();
-                const std::string fname = ep.filename().u8string();
-                if (fname.empty() || fname[0] == '.') {
-                    continue;
-                }
-                if (!is_tiff_extension(ep)) {
-                    continue;
-                }
-                entries.emplace_back(fname, ep.u8string());
-            }
-            if (entries.empty()) {
-                throw IoError("no .tif/.tiff files found in directory '" + arg + "'");
-            }
-            std::sort(entries.begin(), entries.end(),
-                      [](const auto& lhs, const auto& rhs) {
-                          if (lhs.first != rhs.first) {
-                              return natural_less(lhs.first, rhs.first);
-                          }
-                          return lhs.second < rhs.second;
-                      });
-            for (auto& item : entries) {
-                expanded.push_back(std::move(item.second));
-            }
-        } else {
-            expanded.push_back(arg);
+            const size_t dst = (static_cast<size_t>(y) * width + x) * 3u;
+            for (int c = 0; c < 3; ++c) temp[dst + c] = sum[c];
         }
     }
-    return expanded;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            for (int i = -radius; i <= radius; ++i) {
+                const int sy = reflect_border(y + i, height);
+                const size_t src = (static_cast<size_t>(sy) * width + x) * 3u;
+                const float weight = kernel[static_cast<size_t>(i + radius)];
+                for (int c = 0; c < 3; ++c) sum[c] += temp[src + c] * weight;
+            }
+            const size_t dst = (static_cast<size_t>(y) * width + x) * 3u;
+            for (int c = 0; c < 3; ++c) image[dst + c] = sum[c];
+        }
+    }
 }
+
+void area_resize_rgb(const std::vector<float>& src, int h, int w, std::vector<float>& dst,
+                     int oh, int ow) {
+    std::vector<float> horizontal(static_cast<size_t>(h) * ow * 3u, 0.0f);
+    for (int y = 0; y < h; ++y) {
+        for (int dx = 0; dx < ow; ++dx) {
+            const double sx0 = static_cast<double>(dx) * w / ow;
+            const double sx1 = static_cast<double>(dx + 1) * w / ow;
+            const double span = sx1 - sx0;
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            for (int sx = static_cast<int>(std::floor(sx0)); sx < static_cast<int>(std::ceil(sx1)); ++sx) {
+                const double overlap = std::min(sx1, static_cast<double>(sx + 1))
+                    - std::max(sx0, static_cast<double>(sx));
+                if (overlap <= 0.0) continue;
+                const size_t index = (static_cast<size_t>(y) * w + sx) * 3u;
+                for (int c = 0; c < 3; ++c) sum[c] += src[index + c] * static_cast<float>(overlap / span);
+            }
+            const size_t index = (static_cast<size_t>(y) * ow + dx) * 3u;
+            for (int c = 0; c < 3; ++c) horizontal[index + c] = sum[c];
+        }
+    }
+    dst.assign(static_cast<size_t>(oh) * ow * 3u, 0.0f);
+    for (int dy = 0; dy < oh; ++dy) {
+        const double sy0 = static_cast<double>(dy) * h / oh;
+        const double sy1 = static_cast<double>(dy + 1) * h / oh;
+        const double span = sy1 - sy0;
+        for (int x = 0; x < ow; ++x) {
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            for (int sy = static_cast<int>(std::floor(sy0)); sy < static_cast<int>(std::ceil(sy1)); ++sy) {
+                const double overlap = std::min(sy1, static_cast<double>(sy + 1))
+                    - std::max(sy0, static_cast<double>(sy));
+                if (overlap <= 0.0) continue;
+                const size_t index = (static_cast<size_t>(sy) * ow + x) * 3u;
+                for (int c = 0; c < 3; ++c) sum[c] += horizontal[index + c] * static_cast<float>(overlap / span);
+            }
+            const size_t index = (static_cast<size_t>(dy) * ow + x) * 3u;
+            for (int c = 0; c < 3; ++c) dst[index + c] = sum[c];
+        }
+    }
+}
+
+void bilinear_upsample_rgb(const std::vector<float>& src, int sh, int sw,
+                           std::vector<float>& dst, int dh, int dw) {
+    dst.assign(static_cast<size_t>(dh) * dw * 3u, 0.0f);
+    for (int y = 0; y < dh; ++y) {
+        const float fy = (static_cast<float>(y) + 0.5f) * sh / dh - 0.5f;
+        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+        const int y1 = std::clamp(y0 + 1, 0, sh - 1);
+        const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+        for (int x = 0; x < dw; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) * sw / dw - 0.5f;
+            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+            const int x1 = std::clamp(x0 + 1, 0, sw - 1);
+            const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+            const size_t i00 = (static_cast<size_t>(y0) * sw + x0) * 3u;
+            const size_t i01 = (static_cast<size_t>(y0) * sw + x1) * 3u;
+            const size_t i10 = (static_cast<size_t>(y1) * sw + x0) * 3u;
+            const size_t i11 = (static_cast<size_t>(y1) * sw + x1) * 3u;
+            const size_t out = (static_cast<size_t>(y) * dw + x) * 3u;
+            for (int c = 0; c < 3; ++c) {
+                const float top = src[i00 + c] * (1.0f - wx) + src[i01 + c] * wx;
+                const float bottom = src[i10 + c] * (1.0f - wx) + src[i11 + c] * wx;
+                dst[out + c] = top * (1.0f - wy) + bottom * wy;
+            }
+        }
+    }
+}
+
+void apply_base_correction_output(
+        uint8_t* pixels, const TiffFrameSpec& base_spec, uint32_t width, uint32_t height,
+        uint16_t bits, const float* gains, int n_threads,
+        const std::function<bool()>& is_cancelled) {
+    if (!pixels || width == 0u || height == 0u) return;
+    const int itemsize = bits == 16u ? 2 : 1;
+    const size_t elem_count = static_cast<size_t>(width) * height * 3u;
+    std::vector<uint8_t> raw(elem_count * static_cast<size_t>(itemsize));
+    openfocus::read_rgb_tiff_into(
+        base_spec, raw.data(), raw.size(), itemsize,
+        static_cast<int64_t>(height), static_cast<int64_t>(width), n_threads, true);
+    if (check_cancelled(is_cancelled)) throw CancelledError();
+
+    std::vector<float> fused(elem_count);
+    std::vector<float> base(elem_count);
+    const float peak = bits == 16u ? 65535.0f : 255.0f;
+    const float to_255 = 255.0f / peak;
+    if (bits == 16u) {
+        const auto* raw16 = reinterpret_cast<const uint16_t*>(raw.data());
+        const auto* pix16 = reinterpret_cast<const uint16_t*>(pixels);
+        for (size_t i = 0; i < elem_count; ++i) {
+            fused[i] = static_cast<float>(pix16[i]) * to_255;
+            const float gain = gains ? gains[i % 3u] : 1.0f;
+            base[i] = std::clamp(static_cast<float>(raw16[i]) * to_255 * gain, 0.0f, 255.0f);
+        }
+    } else {
+        for (size_t i = 0; i < elem_count; ++i) {
+            fused[i] = static_cast<float>(pixels[i]);
+            const float gain = gains ? gains[i % 3u] : 1.0f;
+            base[i] = std::clamp(static_cast<float>(raw[i]) * gain, 0.0f, 255.0f);
+        }
+    }
+
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    std::vector<float> corrected = fused;
+    if (static_cast<int64_t>(w) * h < 65536) {
+        const std::vector<float> fused_original = fused;
+        gaussian_blur_rgb(fused, h, w, 32.0f);
+        gaussian_blur_rgb(base, h, w, 32.0f);
+        for (size_t i = 0; i < elem_count; ++i) {
+            corrected[i] = fused_original[i] + (base[i] - fused[i]);
+        }
+    } else {
+        const int sw = std::max(1, w / 8);
+        const int sh = std::max(1, h / 8);
+        std::vector<float> fused_small, base_small;
+        area_resize_rgb(fused, h, w, fused_small, sh, sw);
+        area_resize_rgb(base, h, w, base_small, sh, sw);
+        gaussian_blur_rgb(fused_small, sh, sw, 4.0f);
+        gaussian_blur_rgb(base_small, sh, sw, 4.0f);
+        std::vector<float> diff_small(fused_small.size());
+        for (size_t i = 0; i < fused_small.size(); ++i) diff_small[i] = base_small[i] - fused_small[i];
+        std::vector<float> diff;
+        bilinear_upsample_rgb(diff_small, sh, sw, diff, h, w);
+        corrected.assign(elem_count, 0.0f);
+        for (size_t i = 0; i < elem_count; ++i) corrected[i] = fused[i] + diff[i];
+    }
+    if (check_cancelled(is_cancelled)) throw CancelledError();
+    if (bits == 16u) {
+        auto* pix16 = reinterpret_cast<uint16_t*>(pixels);
+        for (size_t i = 0; i < elem_count; ++i) {
+            const float value = std::clamp(corrected[i], 0.0f, 255.0f);
+            pix16[i] = static_cast<uint16_t>(std::clamp<long>(std::lrint(value * (65535.0f / 255.0f)), 0, 65535));
+        }
+    } else {
+        for (size_t i = 0; i < elem_count; ++i) {
+            pixels[i] = static_cast<uint8_t>(std::clamp(corrected[i], 0.0f, 255.0f));
+        }
+    }
+}
+
+void apply_output_sharpen(uint8_t* pixels, uint32_t width, uint32_t height, uint16_t bits,
+                          int strength, int n_threads) {
+    if (!pixels || strength == 0) return;
+    const int itemsize = bits == 16u ? 2 : 1;
+    const size_t frame_bytes = static_cast<size_t>(width) * height * 3u * static_cast<size_t>(itemsize);
+    std::vector<uint8_t> dst(frame_bytes);
+    const int elem_kind = bits == 16u ? 1 : 0;
+    if (openfocus::of_unsharp_mask_sigma1(
+            pixels, dst.data(), static_cast<int>(height), static_cast<int>(width), 3,
+            elem_kind, static_cast<float>(strength) / 200.0f, n_threads) != 0) {
+        throw std::runtime_error("output sharpen kernel failed");
+    }
+    std::memcpy(pixels, dst.data(), frame_bytes);
+}
+
+}  // namespace
 
 OutputBuffer fuse_tiff_stack_specs(
     const std::vector<openfocus::TiffFrameSpec>& specs,
@@ -709,7 +823,10 @@ OutputBuffer fuse_tiff_stack_specs(
     uint16_t bits_per_sample,
     const FuseOptions& opts,
     const std::function<bool()>& is_cancelled,
-    const std::function<void(int, int, const char*)>& on_progress
+    const std::function<void(int, int, const char*)>& on_progress,
+    std::vector<uint16_t>* depth_codes,
+    uint16_t* depth_scale,
+    uint32_t* depth_frame_count
 ) {
     validate_fuse_options(opts);
     const size_t count = specs.size();
@@ -722,6 +839,14 @@ OutputBuffer fuse_tiff_stack_specs(
     if (check_cancelled(is_cancelled)) {
         throw CancelledError();
     }
+
+    std::vector<TiffFrameSpec> reversed_specs;
+    const std::vector<TiffFrameSpec>* ordered = &specs;
+    if (opts.reverse_order != 0 && count > 1u) {
+        reversed_specs.assign(specs.rbegin(), specs.rend());
+        ordered = &reversed_specs;
+    }
+    const std::vector<TiffFrameSpec>& active_specs = *ordered;
 
     const int num_frames = static_cast<int>(count);
     const int itemsize = static_cast<int>(bits_per_sample / 8u);
@@ -752,6 +877,10 @@ OutputBuffer fuse_tiff_stack_specs(
     std::vector<float> gains(count * 3u, 1.0f);
     const float dummy_wtab[1] = {0.0f};
     const void* wtab = dummy_wtab;
+    std::vector<uint16_t> captured_depth;
+    uint16_t captured_depth_scale = 0u;
+    const bool want_depth_capture = depth_codes != nullptr && depth_scale != nullptr
+        && depth_frame_count != nullptr;
 
     const bool want_exposure = (opts.flags & kSupportedFuseFlags) != 0u;
     const bool exposure_rgb = (opts.flags & kFuseFlagMatchExposureRgb) != 0u;
@@ -764,7 +893,7 @@ OutputBuffer fuse_tiff_stack_specs(
             emit_progress(on_progress, cur, tot, "align");
         };
         auto align_res = openfocus::native_align::solve_tiff_stack_ecc(
-            specs, itemsize, h, w, n_threads, align_cancel, align_progress,
+            active_specs, itemsize, h, w, n_threads, align_cancel, align_progress,
             want_exposure ? &collected_means : nullptr, exposure_rgb);
         if (align_res.cancelled || check_cancelled(is_cancelled)) {
             throw CancelledError();
@@ -779,7 +908,7 @@ OutputBuffer fuse_tiff_stack_specs(
         };
         openfocus::native_align::NativeOpenFocusAlignOptions of_opts{};
         auto align_res = openfocus::native_align::solve_tiff_stack_openfocus(
-            specs, itemsize, h, w, n_threads, of_opts, align_cancel, align_progress,
+            active_specs, itemsize, h, w, n_threads, of_opts, align_cancel, align_progress,
             want_exposure ? &collected_means : nullptr, exposure_rgb);
         if (align_res.cancelled || check_cancelled(is_cancelled)) {
             throw CancelledError();
@@ -801,7 +930,7 @@ OutputBuffer fuse_tiff_stack_specs(
                 emit_progress(on_progress, cur, tot, "exposure");
             };
             auto exp_res = openfocus::native_exposure::estimate_tiff_stack_exposure(
-                specs, itemsize, h, w, exposure_rgb, n_threads, exp_cancel, exp_progress);
+                active_specs, itemsize, h, w, exposure_rgb, n_threads, exp_cancel, exp_progress);
             if (exp_res.cancelled || check_cancelled(is_cancelled)) {
                 throw CancelledError();
             }
@@ -846,7 +975,7 @@ OutputBuffer fuse_tiff_stack_specs(
 
         if (opts.method == static_cast<int32_t>(FuseMethod::OpenFocusA)) {
             const auto summary = openfocus::of_fuse_openfocus_a_tiff_ring_cpp(
-                specs.data(), itemsize, count, h, w,
+                active_specs.data(), itemsize, count, h, w,
                 minv.data(), gains.data(), wtab, out_ptr, h, w,
                 opts.radius, opts.smoothing,
                 conf.num_slots, conf.producer_workers, conf.fuse_threads,
@@ -859,7 +988,7 @@ OutputBuffer fuse_tiff_stack_specs(
             }
         } else {
             const auto summary = openfocus::of_fuse_openfocus_c_tiff_ring_cpp(
-                specs.data(), itemsize, count, h, w,
+                active_specs.data(), itemsize, count, h, w,
                 minv.data(), gains.data(), wtab, out_ptr, nullptr, h, w,
                 opts.smoothing * 0.6,
                 conf.num_slots, conf.producer_workers, conf.fuse_threads,
@@ -883,12 +1012,31 @@ OutputBuffer fuse_tiff_stack_specs(
         }
     } else {
         fuse_openfocus_b_tiff_ring(
-            specs, itemsize, h, w, minv.data(), gains.data(), wtab,
+            active_specs, itemsize, h, w, minv.data(), gains.data(), wtab,
             any_non_identity_warp, any_non_unit_gain,
             opts.radius, opts.smoothing, opts.feather,
-            n_threads, is_cancelled, on_progress, pixel_storage.get());
+            n_threads, is_cancelled, on_progress, pixel_storage.get(),
+            want_depth_capture ? &captured_depth : nullptr,
+            want_depth_capture ? &captured_depth_scale : nullptr);
+        if (want_depth_capture && !captured_depth.empty()) {
+            *depth_codes = std::move(captured_depth);
+            *depth_scale = captured_depth_scale;
+            *depth_frame_count = static_cast<uint32_t>(count);
+        }
     }
 
+    if (check_cancelled(is_cancelled)) {
+        throw CancelledError();
+    }
+    if (opts.base_frame_correct != 0 && !active_specs.empty()) {
+        apply_base_correction_output(
+            pixel_storage.get(), active_specs.front(), width, height, bits_per_sample,
+            want_exposure ? gains.data() : nullptr, n_threads, is_cancelled);
+    }
+    if (opts.sharpen_output != 0) {
+        apply_output_sharpen(pixel_storage.get(), width, height, bits_per_sample,
+                             opts.sharpen_strength, n_threads);
+    }
     if (check_cancelled(is_cancelled)) {
         throw CancelledError();
     }
@@ -934,38 +1082,67 @@ void NativeSession::set_stack_paths(const std::vector<std::string>& raw_paths) {
         if (expanded.size() > 65536u) {
             throw std::invalid_argument("stack exceeds maximum of 65536 frames");
         }
-        infos.reserve(expanded.size());
+        infos.resize(expanded.size());
         specs.reserve(expanded.size());
+        std::vector<std::exception_ptr> inspect_errors(expanded.size());
+        const int inspect_threads = std::max(1, std::min(8, resolve_threads(0)));
+        openfocus::parallel_for(
+            static_cast<int64_t>(expanded.size()),
+            1,
+            inspect_threads,
+            [&](int64_t start, int64_t stop) {
+                for (int64_t index = start; index < stop; ++index) {
+                    const size_t i = static_cast<size_t>(index);
+                    try {
+                        infos[i] = openfocus::native_cli::inspect_tiff(expanded[i]);
+                    } catch (...) {
+                        inspect_errors[i] = std::current_exception();
+                    }
+                }
+            });
         for (size_t i = 0u; i < expanded.size(); ++i) {
-            const std::string& frame_path = expanded[i];
-            openfocus::native_cli::TiffImageInfo info;
-            try {
-                info = openfocus::native_cli::inspect_tiff(frame_path);
-            } catch (const std::runtime_error& exc) {
-                throw IoError(exc.what());
+            if (inspect_errors[i]) {
+                try {
+                    std::rethrow_exception(inspect_errors[i]);
+                } catch (const std::runtime_error& exc) {
+                    throw IoError(exc.what());
+                }
             }
-
+            const std::string& frame_path = expanded[i];
+            const openfocus::native_cli::TiffImageInfo& info = infos[i];
             std::string reason;
-            if (!openfocus::native_cli::is_streamable_rgb_tiff(info, &reason)) {
+            if (!openfocus::native_cli::is_streamable_tiff(info, &reason)) {
                 throw UnsupportedError("Unsupported TIFF '" + frame_path + "': " + reason);
             }
             auto spec = openfocus::native_cli::make_tiff_frame_spec(info, /*swap_rb=*/false);
+            const uint32_t frame_width = openfocus::native_cli::tiff_oriented_width(info);
+            const uint32_t frame_height = openfocus::native_cli::tiff_oriented_height(info);
             if (i == 0u) {
-                width = info.width;
-                height = info.height;
+                width = frame_width;
+                height = frame_height;
                 bps = info.bits_per_sample;
-            } else if (info.width != width || info.height != height || info.bits_per_sample != bps) {
+            } else if (frame_width != width || frame_height != height || info.bits_per_sample != bps) {
                 throw std::invalid_argument(
-                    "Frame '" + frame_path + "' (" + std::to_string(info.width) + "x"
-                    + std::to_string(info.height) + ", " + std::to_string(info.bits_per_sample)
+                    "Frame '" + frame_path + "' (" + std::to_string(frame_width) + "x"
+                    + std::to_string(frame_height) + ", " + std::to_string(info.bits_per_sample)
                     + "-bit) does not match first frame (" + std::to_string(width) + "x"
                     + std::to_string(height) + ", " + std::to_string(bps) + "-bit)");
             }
-            infos.push_back(std::move(info));
             specs.push_back(std::move(spec));
         }
     }
 
+    install_stack(std::move(expanded), std::move(infos), std::move(specs), width, height, bps);
+}
+
+void NativeSession::install_stack(
+    std::vector<std::string> paths,
+    std::vector<openfocus::native_cli::TiffImageInfo> infos,
+    std::vector<openfocus::TiffFrameSpec> specs,
+    uint32_t width,
+    uint32_t height,
+    uint16_t bps
+) {
     // Stage 2: cancel & deterministically join any in-flight render before replacing stack state.
     cancel_render();
     std::lock_guard<std::mutex> tlock(thread_mutex_);
@@ -975,12 +1152,13 @@ void NativeSession::set_stack_paths(const std::vector<std::string>& raw_paths) {
 
     // Stage 3: atomically install new stack and reset stale output / pyramids.
     std::lock_guard<std::mutex> lock(mutex_);
-    stack_paths_ = std::move(expanded);
+    stack_paths_ = std::move(paths);
     stack_infos_ = std::move(infos);
     stack_specs_ = std::move(specs);
     stack_width_ = width;
     stack_height_ = height;
     stack_bps_ = bps;
+    project_options_ = FuseOptions{};
 
     render_active_ = false;
     cancel_requested_.store(false, std::memory_order_release);
@@ -992,12 +1170,96 @@ void NativeSession::set_stack_paths(const std::vector<std::string>& raw_paths) {
     final_elapsed_ms_ = 0.0;
 
     output_buffer_.reset();
+    original_output_.reset();
+    depth_map_.reset();
     ++output_generation_;
     const uint64_t gen = output_generation_;
     {
         std::lock_guard<std::mutex> plock(pyramid_mutex_);
         clear_pyramids_locked(gen);
     }
+}
+
+void NativeSession::set_stack_rgb_frames(
+    const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& frames,
+    uint32_t width,
+    uint32_t height,
+    uint16_t bits_per_sample,
+    const std::vector<std::string>& source_paths
+) {
+    if (frames.empty()) {
+        if (!source_paths.empty()) {
+            throw std::invalid_argument("source paths require at least one RGB frame");
+        }
+        install_stack({}, {}, {}, 0u, 0u, 0u);
+        return;
+    }
+    if (frames.size() > 65536u) {
+        throw std::invalid_argument("stack exceeds maximum of 65536 frames");
+    }
+    if (width == 0u || height == 0u || width > 65536u || height > 65536u) {
+        throw std::invalid_argument("RGB frame dimensions must be in 1..65536");
+    }
+    if (bits_per_sample != 8u && bits_per_sample != 16u) {
+        throw std::invalid_argument("RGB frames must be 8-bit or 16-bit");
+    }
+    if (!source_paths.empty() && source_paths.size() != frames.size()) {
+        throw std::invalid_argument("source paths must be empty or match the RGB frame count");
+    }
+    const uint64_t itemsize = static_cast<uint64_t>(bits_per_sample / 8u);
+    const uint64_t row_bytes = static_cast<uint64_t>(width) * 3u * itemsize;
+    if (row_bytes == 0u
+            || static_cast<uint64_t>(height) > std::numeric_limits<uint64_t>::max() / row_bytes) {
+        throw std::invalid_argument("RGB frame byte size overflow");
+    }
+    const uint64_t expected_bytes = row_bytes * static_cast<uint64_t>(height);
+    if (expected_bytes > (uint64_t{2} << 30)) {
+        throw std::invalid_argument("RGB frame exceeds 2 GiB in-memory limit");
+    }
+
+    std::vector<std::string> paths;
+    std::vector<openfocus::native_cli::TiffImageInfo> infos;
+    std::vector<openfocus::TiffFrameSpec> specs;
+    paths.reserve(frames.size());
+    infos.reserve(frames.size());
+    specs.reserve(frames.size());
+    for (size_t i = 0u; i < frames.size(); ++i) {
+        if (!frames[i] || frames[i]->size() != expected_bytes) {
+            throw std::invalid_argument(
+                "RGB frame " + std::to_string(i) + " byte size mismatch");
+        }
+        const std::string label = source_paths.empty()
+            ? ("frame_" + std::to_string(i))
+            : source_paths[i];
+        if (label.empty()) {
+            throw std::invalid_argument("RGB source path entries must be non-empty strings");
+        }
+        openfocus::native_cli::TiffImageInfo info{};
+        info.path = label;
+        info.file_size = expected_bytes;
+        info.width = width;
+        info.height = height;
+        info.bits_per_sample = bits_per_sample;
+        info.uniform_bits_per_sample = true;
+        info.samples_per_pixel = 3u;
+        info.photometric = 2u;
+        info.compression = 1u;
+        info.planar_config = 1u;
+        info.predictor = 1u;
+        info.sample_format = 1u;
+        info.orientation = 1u;
+        info.rows_per_strip = height;
+        info.strip_offsets = {0u};
+        info.strip_byte_counts = {expected_bytes};
+        info.total_strip_bytes = expected_bytes;
+        auto spec = openfocus::native_cli::make_tiff_frame_spec(info, /*swap_rb=*/false);
+        spec.memory = frames[i];
+        paths.push_back(label);
+        infos.push_back(std::move(info));
+        specs.push_back(std::move(spec));
+    }
+    install_stack(std::move(paths), std::move(infos), std::move(specs),
+                  width, height, bits_per_sample);
 }
 
 size_t NativeSession::frame_count() const noexcept {
@@ -1039,6 +1301,7 @@ void NativeSession::start_render_async(const FuseOptions& opts) {
         if (stack_specs_.size() < 2u || stack_specs_.size() > 65536u) {
             throw std::invalid_argument("session requires between 2 and 65536 loaded frames to render");
         }
+        project_options_ = opts;
 
         auto specs_copy = stack_specs_;
         const uint32_t width = stack_width_;
@@ -1046,6 +1309,9 @@ void NativeSession::start_render_async(const FuseOptions& opts) {
         const uint16_t bps = stack_bps_;
 
         output_buffer_.reset();
+        original_output_.reset();
+        depth_map_.reset();
+        const bool capture_depth = depth_capture_;
         ++output_generation_;
         const uint64_t gen = output_generation_;
         {
@@ -1073,7 +1339,8 @@ void NativeSession::start_render_async(const FuseOptions& opts) {
                 width,
                 height,
                 bps,
-                opts);
+                opts,
+                capture_depth);
         } catch (...) {
             std::lock_guard<std::mutex> rlock(mutex_);
             render_active_ = false;
@@ -1092,7 +1359,8 @@ void NativeSession::run_render_worker(
     uint32_t width,
     uint32_t height,
     uint16_t bps,
-    FuseOptions opts
+    FuseOptions opts,
+    bool capture_depth
 ) noexcept {
     const auto is_cancelled = [this]() -> bool {
         return cancel_requested_.load(std::memory_order_acquire);
@@ -1107,8 +1375,14 @@ void NativeSession::run_render_worker(
     };
 
     try {
+        std::vector<uint16_t> depth_codes;
+        uint16_t depth_scale = 0u;
+        uint32_t depth_frame_count = 0u;
         OutputBuffer out = fuse_tiff_stack_specs(
-            specs, width, height, bps, opts, is_cancelled, on_progress);
+            specs, width, height, bps, opts, is_cancelled, on_progress,
+            capture_depth ? &depth_codes : nullptr,
+            capture_depth ? &depth_scale : nullptr,
+            capture_depth ? &depth_frame_count : nullptr);
         auto shared_out = std::make_shared<OutputBuffer>(std::move(out));
 
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1124,7 +1398,19 @@ void NativeSession::run_render_worker(
             return;
         }
 
-        output_buffer_ = std::move(shared_out);
+        if (capture_depth && depth_capture_ && !depth_codes.empty() && depth_scale != 0u) {
+            auto depth = std::make_shared<DepthMap>();
+            depth->width = width;
+            depth->height = height;
+            depth->frame_count = depth_frame_count;
+            depth->scale = depth_scale;
+            depth->codes = std::move(depth_codes);
+            depth_map_ = std::move(depth);
+        } else {
+            depth_map_.reset();
+        }
+        original_output_ = shared_out;
+        output_buffer_ = present_toned_output_locked(shared_out);
         ++output_generation_;
         const uint64_t gen = output_generation_;
         {
@@ -1427,6 +1713,23 @@ void NativeSession::render_output_viewport_bgra(
         *pyr, out_bgra, vw, vh, out_stride_bytes, vp, num_threads);
 }
 
+void NativeSession::render_source_viewport_bgra(
+    size_t frame_index,
+    uint8_t* out_bgra,
+    int32_t vw,
+    int32_t vh,
+    int64_t out_stride_bytes,
+    const openfocus::canvas::ViewportSpec& vp,
+    int32_t num_threads
+) {
+    if (num_threads < 0) {
+        throw std::invalid_argument("num_threads must be >= 0");
+    }
+    auto pyr = get_or_build_ref_pyramid(frame_index, num_threads);
+    openfocus::canvas::render_viewport_bgra(
+        *pyr, out_bgra, vw, vh, out_stride_bytes, vp, num_threads);
+}
+
 void NativeSession::render_wipe_viewport_bgra(
     size_t frame_index,
     uint8_t* out_bgra,
@@ -1446,7 +1749,100 @@ void NativeSession::render_wipe_viewport_bgra(
         *ref_pyr, *output_pyr, out_bgra, vw, vh, out_stride_bytes, vp, wipe, num_threads);
 }
 
+void NativeSession::set_output_calibration_um(double um_per_px) {
+    if (!std::isfinite(um_per_px) || um_per_px < 0.0 || (um_per_px > 0.0 && (um_per_px < 1e-4 || um_per_px > 1e3))) throw std::invalid_argument("calibration must be 0 or within 1e-4..1e3 um/px");
+    std::lock_guard<std::mutex> lock(mutex_); output_calibration_um_per_pixel_ = um_per_px;
+}
+double NativeSession::output_calibration_um() const { std::lock_guard<std::mutex> lock(mutex_); return output_calibration_um_per_pixel_; }
+
 void NativeSession::export_output_tiff(const std::string& output_path) const {
+    if (output_path.empty()) {
+        throw std::invalid_argument("output_path must be a non-empty string");
+    }
+    std::shared_ptr<const OutputBuffer> out;
+    double calibration_um = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!output_buffer_ || !output_buffer_->data) {
+            throw std::invalid_argument("no completed render output available to export");
+        }
+        out = output_buffer_;
+        calibration_um = output_calibration_um_per_pixel_;
+    }
+
+    const std::string sw_tag = std::string("OpenFocus ") + OPENFOCUS_NATIVE_VERSION;
+    try {
+        openfocus::native_cli::write_rgb_tiff_atomic(
+            output_path,
+            out->data.get(),
+            out->width,
+            out->height,
+            out->bits_per_sample,
+            sw_tag,
+            0u,
+            calibration_um);
+    } catch (const std::runtime_error& exc) {
+        throw IoError(exc.what());
+    }
+}
+
+void NativeSession::export_output_region_tiff(
+    const std::string& output_path, int32_t x, int32_t y, int32_t width, int32_t height) const {
+    export_output_region(output_path, x, y, width, height, false);
+}
+
+void NativeSession::export_output_region_png(
+    const std::string& output_path, int32_t x, int32_t y, int32_t width, int32_t height) const {
+    export_output_region(output_path, x, y, width, height, true);
+}
+
+void NativeSession::export_output_region(
+    const std::string& output_path, int32_t x, int32_t y, int32_t width, int32_t height,
+    bool as_png) const {
+    if (output_path.empty()) {
+        throw std::invalid_argument("output_path must be a non-empty string");
+    }
+    if (x < 0 || y < 0 || width <= 0 || height <= 0) {
+        throw std::invalid_argument("output region must have non-negative origin and positive dimensions");
+    }
+    std::shared_ptr<const OutputBuffer> out;
+    double calibration_um = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!output_buffer_ || !output_buffer_->data) {
+            throw std::invalid_argument("no completed render output available to export");
+        }
+        out = output_buffer_;
+        calibration_um = output_calibration_um_per_pixel_;
+    }
+    if (static_cast<uint64_t>(x) + static_cast<uint64_t>(width) > out->width
+            || static_cast<uint64_t>(y) + static_cast<uint64_t>(height) > out->height) {
+        throw std::invalid_argument("output region exceeds completed output bounds");
+    }
+    const size_t bytes_per_pixel = out->bits_per_sample == 16u ? 6u : 3u;
+    const size_t src_stride = out->row_stride_bytes != 0u
+        ? out->row_stride_bytes : static_cast<size_t>(out->width) * bytes_per_pixel;
+    const uint8_t* first_pixel = out->data.get()
+        + static_cast<size_t>(y) * src_stride
+        + static_cast<size_t>(x) * bytes_per_pixel;
+    try {
+        if (as_png) {
+            openfocus::native_cli::write_rgb_png_atomic(
+                output_path, first_pixel, static_cast<uint32_t>(width),
+                static_cast<uint32_t>(height), out->bits_per_sample, src_stride);
+        } else {
+            const std::string sw_tag = std::string("OpenFocus ") + OPENFOCUS_NATIVE_VERSION;
+            openfocus::native_cli::write_rgb_tiff_atomic(
+                output_path, first_pixel, static_cast<uint32_t>(width),
+                static_cast<uint32_t>(height), out->bits_per_sample, sw_tag, src_stride,
+                calibration_um);
+        }
+    } catch (const std::runtime_error& exc) {
+        throw IoError(exc.what());
+    }
+}
+
+void NativeSession::export_output_png(const std::string& output_path) const {
     if (output_path.empty()) {
         throw std::invalid_argument("output_path must be a non-empty string");
     }
@@ -1458,19 +1854,21 @@ void NativeSession::export_output_tiff(const std::string& output_path) const {
         }
         out = output_buffer_;
     }
-
-    const std::string sw_tag = std::string("OpenFocus ") + OPENFOCUS_NATIVE_VERSION;
     try {
-        openfocus::native_cli::write_rgb_tiff_atomic(
+        openfocus::native_cli::write_rgb_png_atomic(
             output_path,
             out->data.get(),
             out->width,
             out->height,
-            out->bits_per_sample,
-            sw_tag);
+            out->bits_per_sample);
     } catch (const std::runtime_error& exc) {
         throw IoError(exc.what());
     }
+}
+
+FuseOptions NativeSession::project_options() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return project_options_;
 }
 
 size_t NativeSession::pyramid_cache_bytes() const noexcept {

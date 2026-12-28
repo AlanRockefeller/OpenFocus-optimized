@@ -55,6 +55,7 @@ LAST_IMAGE_SAVE_TYPE_KEY = "ui/last_image_save_type"
 LAST_IMAGE_SAVE_FILTER_KEY = "ui/last_image_save_filter"
 _WIPE_DIVIDER_KEY = 'ui/wipe_divider_ratio'
 RETOUCH_FILMSTRIP_SIZE_KEY = 'retouch/filmstrip_size'
+SOURCE_LIST_THUMB_SIZE_KEY = 'ui/source_list_thumb_size'
 _MAGNIFIER_KEYS = {
     'source': ('ui/source_magnifier_size', 'ui/source_magnifier_zoom'),
     'result': ('ui/result_magnifier_size', 'ui/result_magnifier_zoom'),
@@ -100,7 +101,14 @@ _RESET_EXTRA_KEYS = frozenset(
     "ui/open_video_filter raw_develop/wb_mode raw_develop/wb_temp_shift "
     "raw_develop/wb_tint_shift raw_develop/highlight_mode raw_develop/demosaic "
     "raw_develop/exposure_ev raw_develop/auto_bright raw_develop/output_color "
-    "raw_develop/external_dng_converter_path".split()
+    "raw_develop/external_dng_converter_path "
+    "timeseries_compare/layout timeseries_compare/align_mode timeseries_compare/layer_mode "
+    "timeseries_compare/wipe_motion timeseries_compare/wipe_period timeseries_compare/timestamp_source "
+    "timeseries_compare/label_position timeseries_compare/label_size timeseries_compare/label_enabled "
+    "timeseries_compare/label_text timeseries_compare/badges_enabled timeseries_compare/badge_position "
+    "timeseries_compare/swap_sides timeseries_compare/container timeseries_compare/quality "
+    "timeseries_compare/resolution timeseries_compare/fps timeseries_compare/hold_frames "
+    "timeseries_compare/stride".split()
 )
 
 
@@ -234,10 +242,16 @@ def reset_settings_singleton() -> None:
         _settings_singleton = None
 
 
+def settings_write_ok(settings: Any) -> bool:
+    """Return whether a QSettings-compatible backend reported a clean write."""
+    status = settings.status()
+    no_error = getattr(getattr(settings, "Status", None), "NoError", 0)
+    return status == no_error or status == 0 or getattr(status, "value", None) == 0
+
+
 def _sync_checked(settings: Any) -> None:
     settings.sync()
-    status = settings.status()
-    if getattr(status, "value", status) != 0:
+    if not settings_write_ok(settings):
         raise OSError("Could not write OpenFocus settings")
 
 
@@ -514,7 +528,7 @@ def restore_default_settings(window) -> None:
         BRIGHTNESS_BY_METHOD_KEY, METHOD_PARAMETERS_KEY, REGISTRATION_PARAMETERS_KEY,
         SMOOTHING_BY_METHOD_KEY, KERNEL_BY_MODE_KEY, FUSION_METHOD_KEY, ALIGNMENT_METHOD_KEY,
         DRAG_FORMAT_KEY, CONVERTER_FORMAT_KEY, AI_CPU_WARNING_DISMISSED_KEY, _WIPE_DIVIDER_KEY,
-        RETOUCH_FILMSTRIP_SIZE_KEY, WATCH_FOLDER_METHODS_KEY, LAST_STACK_KEY,
+        RETOUCH_FILMSTRIP_SIZE_KEY, SOURCE_LIST_THUMB_SIZE_KEY, WATCH_FOLDER_METHODS_KEY, LAST_STACK_KEY,
     } | _RESET_EXTRA_KEYS | {k for pair in _MAGNIFIER_KEYS.values() for k in pair} | {
         k for k in settings.allKeys() if k.startswith('depthmap/calibration/')}
     previous = {key: settings.value(key) for key in keys if settings.contains(key)}
@@ -822,3 +836,19 @@ def add_recent_project(window, path: str) -> None:
     """Track a successfully opened project; dedupe, cap and persist."""
     _prepend_recent(window, "recent_projects", RECENT_PROJECTS_KEY, os.path.abspath(path),
                     MAX_RECENT_PROJECTS, lambda r: r, "rebuild_recent_projects_menu")
+
+
+def get_source_list_thumb_size(default: int = 40) -> int:
+    """Return persisted source-list thumbnail size clamped to [24, 160]."""
+    raw = get_settings().value(SOURCE_LIST_THUMB_SIZE_KEY, default)
+    try:
+        parsed = float(raw)
+        val = int(round(parsed)) if math.isfinite(parsed) else default
+    except (TypeError, ValueError, OverflowError):
+        val = default
+    return max(24, min(160, val))
+
+
+def set_source_list_thumb_size(size: int) -> None:
+    """Persist source-list thumbnail size clamped to [24, 160]."""
+    get_settings().setValue(SOURCE_LIST_THUMB_SIZE_KEY, max(24, min(160, int(round(size)))))

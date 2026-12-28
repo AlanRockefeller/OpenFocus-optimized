@@ -606,7 +606,7 @@ def _wrap_list_section(list_widget: QListWidget, *, object_name: str, tooltip_ke
         layout.addWidget(header_widget)
 
     list_widget.setIconSize(QSize(40, 40))
-    list_widget.setMinimumHeight(list_widget.iconSize().height() + 8)
+    list_widget.setMinimumHeight(48)
     list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
     list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
     list_widget.setObjectName(object_name)
@@ -741,6 +741,10 @@ def create_right_panel(*, window=None) -> RightPanelComponents:
     file_list = SourceListWidget()
     file_list.setUniformItemSizes(True)
     source_list_widget = _wrap_list_section(file_list, object_name="sourceList", tooltip_key="source_list_interaction_hint", header_widget=source_images_label)
+    from utils.settings_store import get_source_list_thumb_size
+    thumb_size = get_source_list_thumb_size()
+    if thumb_size != 40:
+        file_list.setIconSize(QSize(thumb_size, thumb_size))
     right_splitter.addWidget(source_list_widget)
 
     output_label = QLabel(trans.t("label_output").format(0))
@@ -852,9 +856,9 @@ def bind_right_panel(window, components: RightPanelComponents) -> None:
         (components.file_list.customContextMenuRequested, window.source_manager.show_source_context_menu),
         (components.file_list.currentRowChanged, window.source_manager.sync_slider_from_list),
         (components.file_list.itemChanged, window.source_manager.on_item_changed),
-        (components.output_list.customContextMenuRequested, window.output_manager.show_output_context_menu),
-        (components.output_list.currentRowChanged, window.output_manager.sync_output_slider_from_list),
-        (components.output_list.currentRowChanged, window.output_manager.display_current_output_row),
+        (components.output_list.customContextMenuRequested, lambda pos: window.output_manager.show_output_context_menu(pos)),
+        (components.output_list.currentRowChanged, lambda row: window.output_manager.sync_output_slider_from_list(row)),
+        (components.output_list.currentRowChanged, lambda row: window.output_manager.display_current_output_row(row)),
     ]
     def _open_command_finder():
         action = getattr(window, "ui_objs", {}).get("action_find_command")
@@ -869,11 +873,20 @@ def bind_right_panel(window, components: RightPanelComponents) -> None:
     if components.btn_reg_align_area is not None and hasattr(window, "toggle_alignment_area_mode"):
         connections.append((components.btn_reg_align_area.toggled, window.toggle_alignment_area_mode))
     if components.btn_reg_clear_align_area is not None and hasattr(window, "clear_alignment_roi"):
-        connections.append((components.btn_reg_clear_align_area.clicked, window.clear_alignment_roi))
+        connections.append((components.btn_reg_clear_align_area.clicked, lambda _=False: window.clear_alignment_roi()))
     if hasattr(components.file_list, "batchCheckRequested") and callable(batch_handler := getattr(window.source_manager, "on_batch_check_requested", None)):
         connections.append((components.file_list.batchCheckRequested, batch_handler))
     if callable(order_handler := getattr(window.source_manager, "apply_list_order", None)):
         connections.append((components.file_list.order_changed, order_handler))
+    if hasattr(components.file_list, "iconSizeChanged") and callable(thumb_handler := getattr(window, "_on_source_list_icon_size_changed", None)):
+        connections.append((components.file_list.iconSizeChanged, thumb_handler))
+    if callable(sched_thumbs := getattr(window, "_schedule_visible_source_thumbnails", None)):
+        if (vbar := components.file_list.verticalScrollBar()) is not None:
+            connections.append((vbar.valueChanged, sched_thumbs))
+        if (fl_model := components.file_list.model()) is not None:
+            connections.append((fl_model.rowsInserted, sched_thumbs))
+    if hasattr(components.file_list, "swipeFinished") and callable(finish_swipe := getattr(window, "_finish_source_slider_drag", None)):
+        connections.append((components.file_list.swipeFinished, finish_swipe))
 
     for sig, slot in connections:
         sig.connect(slot)
@@ -881,7 +894,7 @@ def bind_right_panel(window, components: RightPanelComponents) -> None:
     window.source_manager.bind_source_actions(components.file_list)
     delete_output_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), components.output_list)
     delete_output_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-    delete_output_shortcut.activated.connect(window.output_manager.delete_selected_output_images)
+    delete_output_shortcut.activated.connect(lambda _checked=False: window.output_manager.delete_selected_output_images())
     components.output_list._delete_output_shortcut = delete_output_shortcut
 
     window.refresh_algorithm_parameters()

@@ -5,7 +5,7 @@ import os
 import tempfile
 from typing import Any, Optional, Tuple
 
-from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 import PyQt6.QtWidgets as _qt_widgets
 from PyQt6.QtWidgets import (
@@ -20,6 +20,7 @@ from core.algorithms import (
 )
 from core.video_import import expand_batch_video_folders, is_video_file, video_file_dialog_filter
 from dialogs import batch_controls
+from dialogs.batch_frame_range import BatchFrameRangeControls
 from locales import trans
 from ui._qt_builders import button_bar, labeled_row, make_button, make_group, make_hbox, make_vbox
 from ui.algorithm_combo import apply_method_availability, fill_alignment_combo, fill_fusion_combo, selected_item_enabled
@@ -376,7 +377,9 @@ class BatchProcessingDialog(QDialog):
         strength_label = QLabel(trans.t('render_sharpen_strength'))
         strength_label.setBuddy(self.sharpen_strength_spin)
         self.sharpen_strength_row = self._indented_row(post_lay, strength_label, self.sharpen_strength_spin, stretch=True)
-        _add_all(adv_lay, order_card, post_card)
+        self.frame_range_controls = BatchFrameRangeControls(advanced)
+        self.frame_range_controls.btn_preview.clicked.connect(lambda: self.frame_range_controls.open_preview(self))
+        _add_all(adv_lay, order_card, post_card, self.frame_range_controls)
 
         if last_dir := self._last_pick_dir():
             self.path_input.setText(last_dir)
@@ -470,6 +473,8 @@ class BatchProcessingDialog(QDialog):
         placeholder.setVisible(empty)
         self.folder_list.setVisible(not empty)
         self._fit_folder_list()
+        if (ctrl := getattr(self, "frame_range_controls", None)) is not None:
+            ctrl.sync_for_dialog(self)
 
     def dragEnterEvent(self, event) -> None:
         event.acceptProposedAction() if self._dragged_folders(event) else event.ignore()
@@ -496,16 +501,6 @@ class BatchProcessingDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not getattr(self, "_import_module_ready", False):
-            self._import_module_ready = True
-            QTimer.singleShot(0, self._warm_import_module)
-
-    @staticmethod
-    def _warm_import_module() -> None:
-        try:
-            pass
-        except Exception as exc:
-            _logger.debug("BatchImportWorker warm import skipped: %s", exc)
 
     def add_path_from_field(self) -> None:
         if not (raw := self.path_input.text().strip()):
@@ -659,6 +654,8 @@ class BatchProcessingDialog(QDialog):
             series = [item for items in self._ome_series.values() for item in items]
             summary = trans.t('batch_ome_summary').format(files=len(self._ome_paths), series=len(series), groups=sum(i.group_count for i in series))
         self.ome_summary.setText(summary)
+        if (ctrl := getattr(self, "frame_range_controls", None)) is not None:
+            ctrl.sync_for_dialog(self)
 
     def _last_pick_dir(self) -> str:
         val = str(get_settings().value(BATCH_PICK_DIR_KEY, "") or "")
@@ -764,6 +761,8 @@ class BatchProcessingDialog(QDialog):
             self._update_ome_controls() if self.get_import_mode() == 'ome_tiff' else btn_start.setEnabled(not stack_busy)
         if (btn_single := getattr(self, "btn_add_single_folder", None)) is not None:
             btn_single.setEnabled(not stack_import_busy)
+        if (ctrl := getattr(self, "frame_range_controls", None)) is not None:
+            ctrl.sync_for_dialog(self)
         self._update_import_status_labels()
 
     def _cancel_adaptive_split(self) -> None:
@@ -996,10 +995,11 @@ class BatchProcessingDialog(QDialog):
 
     def update_single_folder_preview(self):
         self._cancel_adaptive_split()
+        ctrl = getattr(self, "frame_range_controls", None)
         if not self.single_folder_images_with_times:
             self.single_folder_stacks = []
             self.preview_label.setText(trans.t('batch_preview_no_folder'))
-            return
+            return ctrl.sync_for_dialog(self) if ctrl is not None else None
         split_method = self._current_split_method()
         from core.image_loader import ImageStackLoader
         from utils.sorting import natural_sort_key
@@ -1011,21 +1011,17 @@ class BatchProcessingDialog(QDialog):
         )
         if split_method == 'adaptive':
             if len(entries) <= 1:
-                self.single_folder_stacks = [entries] if entries else []
-                self.preview_label.setText(self._format_adaptive_preview(len(entries), self.single_folder_stacks))
-                return
-            keys = [self._adaptive_entry_key(e) for e in entries]
-            if all(k in self._adaptive_descriptor_cache for k in keys):
+                stacks = [entries] if entries else []
+            elif all(self._adaptive_entry_key(e) in self._adaptive_descriptor_cache for e in entries):
                 from core.adaptive_split import split_entries_adaptive
-                stacks, _d, _s = split_entries_adaptive(entries, descriptors=[self._adaptive_descriptor_cache[k] for k in keys])
-                self.single_folder_stacks = stacks
-                self.preview_label.setText(self._format_adaptive_preview(len(entries), stacks))
+                stacks, _d, _s = split_entries_adaptive(entries, descriptors=[self._adaptive_descriptor_cache[self._adaptive_entry_key(e)] for e in entries])
+            else:
+                self._start_adaptive_split(entries)
                 return
-            self._start_adaptive_split(entries)
-            return
-        if split_method == 'count':
+            label = self._format_adaptive_preview(len(entries), stacks)
+        elif split_method == 'count':
             p = int(self.param_spinbox.value())
-            stacks, label = loader.split_by_count(entries, p), trans.t('batch_preview_fmt_count').format(len(entries), 0, p)
+            stacks = loader.split_by_count(entries, p)
             label = trans.t('batch_preview_fmt_count').format(len(entries), len(stacks), p)
         elif split_method == 'time_threshold':
             p = float(self.param_spinbox.value())
@@ -1041,6 +1037,8 @@ class BatchProcessingDialog(QDialog):
             label = trans.t('batch_preview_fmt_exposure').format(len(entries), len(stacks), f"{ev_step:g}")
         self.preview_label.setText(label)
         self.single_folder_stacks = stacks
+        if ctrl is not None:
+            ctrl.sync_for_dialog(self)
 
     def add_single_folder(self):
         if fp := FileDialog.getExistingDirectory(self, trans.t('batch_btn_select_split'), ""):
@@ -1124,8 +1122,8 @@ class BatchProcessingDialog(QDialog):
         self.chk_sharpen_output.setChecked(bool(getattr(window, 'sharpen_output', False)))
         self.sharpen_strength_spin.setValue(getattr(window, 'sharpen_strength', DEFAULT_SHARPEN_STRENGTH))
         if callable(getter := getattr(window, 'brightness_option_for', None)):
-            if (cur := self.fusion_combo.currentData()) != 'none':
-                self.chk_exposure_match.setChecked(bool(getter('exposure_match', cur)))
+            cur = self.fusion_combo.currentData()
+            self.chk_exposure_match.setChecked(bool(getter('exposure_match', cur)))
             self.chk_base_correct.setChecked(bool(getter('base_correct', cur)))
 
     def _apply_fusion_availability(self) -> None:
@@ -1210,9 +1208,9 @@ class BatchProcessingDialog(QDialog):
 
         fusion_only_hint = trans.t('radio_no_fusion_hint')
         for box, hint_key in (('chk_exposure_match', 'chk_exposure_match_hint'), ('chk_base_correct', 'chk_base_correct_hint'), ('chk_sharpen_output', 'chk_sharpen_output_hint')):
-            w = getattr(self, box)
-            w.setEnabled(not fusion_off)
-            w.setToolTip(fusion_only_hint if fusion_off else trans.t(hint_key))
+            w, enabled = getattr(self, box), (box == 'chk_exposure_match' or not fusion_off)
+            w.setEnabled(enabled)
+            w.setToolTip(trans.t(hint_key) if enabled else fusion_only_hint)
         self._sync_sharpen_strength()
         locked = bool(spec is not None and spec.order_sensitive)
         self.chk_reverse_order.setEnabled(not fusion_off and not locked)
@@ -1223,13 +1221,14 @@ class BatchProcessingDialog(QDialog):
 
     def _sync_method_controls(self) -> None:
         method, previous = self.fusion_combo.currentData(), self._editing_method
-        if previous not in (None, 'none'):
+        if previous is not None:
             self._exposure_drafts[previous] = self.chk_exposure_match.isChecked()
-        if method not in (None, 'none'):
-            if method not in self._exposure_drafts:
-                getter = getattr(self.parent_window, 'brightness_option_for', None)
-                self._exposure_drafts[method] = bool(getter('exposure_match', method)) if callable(getter) else get_fusion(method).default_exposure_match
-            self.chk_exposure_match.setChecked(self._exposure_drafts[method])
+        if method not in self._exposure_drafts:
+            getter = getattr(self.parent_window, 'brightness_option_for', None)
+            self._exposure_drafts[method] = bool(
+                getter('exposure_match', method) if callable(getter) else
+                (getattr(self.parent_window, 'exposure_match', True) if method in (None, 'none') else get_fusion(method).default_exposure_match))
+        self.chk_exposure_match.setChecked(self._exposure_drafts[method])
         self._editing_method = method
         specs = () if method in (None, 'none') else get_fusion(method).parameters
         if method not in self._fusion_drafts:
@@ -1276,6 +1275,7 @@ class BatchProcessingDialog(QDialog):
             'output_filename_template': str(getattr(self.parent_window, 'output_filename_template', '') or ''),
             'output_name_prefix': str(getattr(self.parent_window, 'output_name_prefix', '') or ''),
             'frozen_stacks': [list(s) for s in self.single_folder_stacks],
+            'frame_range': self.frame_range_controls.frame_range_dict(),
         }
 
     def preload_single_folder(self, folder_path: str, scale_factor: float = 1.0) -> None:

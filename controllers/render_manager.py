@@ -41,7 +41,6 @@ from core.algorithms import (
 )
 from locales import trans
 from ui.display_profiles import display_profile_for as display_profile_for
-from ui.qt_image_utils import cv2_to_pixmap as cv2_to_pixmap
 from ui.ui_utils import show_message_box as show_message_box, show_warning_box as show_warning_box
 from utils import recovery as recovery
 from utils.logging_setup import get_logger, log_action as log_action
@@ -53,7 +52,9 @@ logger = get_logger(__name__)
 
 def __getattr__(name):
     """Keep render dependencies importable without loading them at GUI startup."""
-    if name == "RenderProcessWorker":
+    if name == "cv2_to_pixmap":
+        from ui.qt_image_utils import cv2_to_pixmap as dependency
+    elif name == "RenderProcessWorker":
         from ui.workers.render_process import RenderProcessWorker as dependency
     elif name == "ROIRenderOptionsDialog":
         from dialogs import ROIRenderOptionsDialog as dependency
@@ -116,7 +117,8 @@ class RenderManager(
         self._prepared_cache = self._prepared_cache_key = self._prepared_cache_source = None
 
     def _notify_queue(self, method: str, *args, **kwargs) -> None:
-        queue = getattr(self.window, "render_queue", None)
+        from ui._main_hooks import peek_lazy_attr
+        queue = peek_lazy_attr(self.window, "render_queue", "_render_queue_instance")
         if queue is not None:
             getattr(queue, method)(*args, **kwargs)
 
@@ -346,7 +348,8 @@ class RenderManager(
         self._notify_queue("notify_job_cancelled", active.job_id)
 
     def _notify_queue_idle(self) -> None:
-        queue = getattr(self.window, "render_queue", None)
+        from ui._main_hooks import peek_lazy_attr
+        queue = peek_lazy_attr(self.window, "render_queue", "_render_queue_instance")
         if queue is None or self._queue_idle_scheduled or not queue.pending_count():
             return
         self._queue_idle_scheduled = True
@@ -420,12 +423,18 @@ class RenderManager(
         return False
 
     def start_align_crop_stack(self) -> str:
-        if self._handle_active_or_queued_start(interactive=True):
+        if self.is_pipeline_busy():
+            self._start_status = "busy"
             return "busy"
-        frames, names, included = self.window.effective_stack()
-        self._start_status = "started"
-        _run_align_crop_render_impl(self, frames, names, included, None, None, True)
-        return self._start_status
+        self._render_pending = True
+        try:
+            frames, names, included = self.window.effective_stack()
+            self._start_status = "started"
+            _run_align_crop_render_impl(self, frames, names, included, None, None, True)
+            return self._start_status
+        finally:
+            self._render_pending = False
+            self._notify_queue_idle()
 
     def _run_crop_only_render(self, stack_images, stack_filenames, included_idx, restored, queue_item, interactive) -> None:
         _run_crop_only_render_impl(self, stack_images, stack_filenames, included_idx, restored, queue_item, interactive)
@@ -490,9 +499,12 @@ class RenderManager(
 
             aligned = reusable_aligned_slice if is_substack else window.aligned_images
             reusable = all(has_alignment_geometry(aligned[index]) for index in fusion_masks)
+        exposure_match = bool((queue_item.options or {}).get("exposure_match", True)) if queue_item is not None else (
+            False if need_fusion else _brightness_option(window, "exposure_match", method))
         publish_cached_alignment = (
-            not need_fusion and bool(requested_steps) and reusable and not collect_report and not is_substack
-            and not is_stack_outputs and frozen_roi is None and not getattr(window, "roi_mode_active", False) and not preview_requested
+            not need_fusion and not exposure_match and bool(requested_steps) and reusable and not collect_report
+            and not is_substack and not is_stack_outputs and frozen_roi is None
+            and not getattr(window, "roi_mode_active", False) and not preview_requested
         )
         return alignment_key, full_alignment_key, reusable, reusable_aligned_slice, cached_scale_recovery, cached_defect_repair, publish_cached_alignment
 

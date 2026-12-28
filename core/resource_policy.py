@@ -2,7 +2,9 @@
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+import atexit
 import math
+import os
 import sys
 import threading
 from typing import Any, Optional
@@ -17,6 +19,7 @@ from utils.platform_utils import cpu_limits
 
 _DEFAULT_FRAME_RAM_BUDGET_BYTES = FRAME_RAM_BUDGET_BYTES
 BUDGET_RATIO = 0.45
+MAX_AUTO_CPU_CAPACITY = 32
 RESERVE_BYTES = 1024 ** 3
 RESERVE_RATIO = 0.15
 RESERVE_CAP_BYTES = 1536 * 1024 * 1024  # available_ram already nets out running processes; 1.5 GiB cap avoids over-rejecting 16 GB+ machines with 3-4 GB free (<=10 GiB machines and the 1 GiB floor unchanged)
@@ -323,14 +326,33 @@ def _opencl_memory() -> tuple:
         pass
     return 0, 0
 
+def _native_opencl_memory() -> tuple:
+    """Built-in C++ OpenCL VRAM fallback when pyopencl is unavailable."""
+    try:
+        from core import _openfocus_native as native
+        info = native.stackmff_native_info()
+        total = int(info.get('gpu_vram_bytes') or 0)
+        if info.get('gpu_available') and total > 0:
+            free, probed_total = _gpu_memory('CUDA')
+            if free > 0 and probed_total > 0 and abs(probed_total - total) <= max(total // 8, 256 << 20):
+                return free, probed_total
+            return int(total * 0.8), total
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        pass
+    return 0, 0
+
 def probe_resources(device_kind: Optional[str] = None) -> ResourceSnapshot:
     """Read the machine once. Every field may be zero when unknowable."""
     cores, logical, limit, topology_known = cpu_limits()
     ram, kind = probe_memory(), str(device_kind or "CPU").upper()
-    free_vram, total_vram = (_directml_memory() if kind == 'DIRECTML'
-                             else _opencl_memory() if kind == 'OPENCL'
-                             else _gpu_memory(kind) if kind in ('CUDA', 'ROCM', 'XPU', 'OPENVINO', 'TENSORRT', 'TORCH_CUDA')
-                             else (0, 0))
+    if kind == 'OPENCL':
+        free_vram, total_vram = _opencl_memory()
+        if total_vram <= 0:
+            free_vram, total_vram = _native_opencl_memory()
+    else:
+        free_vram, total_vram = (_directml_memory() if kind == 'DIRECTML'
+                                 else _gpu_memory(kind) if kind in ('CUDA', 'ROCM', 'XPU', 'OPENVINO', 'TENSORRT', 'TORCH_CUDA')
+                                 else (0, 0))
     return replace(ram, physical_cores=max(1, int(cores)), logical_cpus=max(1, int(logical)),
                    free_vram=free_vram, total_vram=total_vram, device_kind=kind,
                    cpu_limit=limit, physical_cores_known=topology_known)
@@ -346,23 +368,31 @@ def _detected_ram_budget(snapshot: ResourceSnapshot) -> int:
     for headroom in (snapshot.commit_headroom, snapshot.process_commit_headroom):
         if headroom is not None:
             available = min(available, max(0, headroom))
-    return max(0, int(min(BUDGET_RATIO * available, _detected_ram_ceiling(snapshot))))
+    budget = max(0, int(min(BUDGET_RATIO * available, _detected_ram_ceiling(snapshot))))
+    if (peers := _effective_peer_divisor()) > 1:
+        budget = max(0, budget // peers)
+    return budget
 
 def vram_budget(snapshot: ResourceSnapshot) -> int:
     """Bytes of new VRAM allocation allowed, or 0 when there is no VRAM."""
     if not snapshot.vram_known:
         return 0
     reserve = max(VRAM_RESERVE_BYTES, int(VRAM_RESERVE_RATIO * snapshot.total_vram))
-    return max(0, int(min(VRAM_BUDGET_RATIO * snapshot.free_vram, snapshot.free_vram - reserve)))
+    budget = max(0, int(min(VRAM_BUDGET_RATIO * snapshot.free_vram, snapshot.free_vram - reserve)))
+    if (peers := _effective_peer_divisor()) > 1:
+        budget = max(0, budget // peers)
+    return budget
 
 def cpu_capacity(snapshot: ResourceSnapshot, preference: str) -> int:
     """Usable capacity, retaining at least one spare core in balanced mode."""
-    cores = min(max(1, snapshot.physical_cores), max(1, snapshot.logical_cpus))
+    cores = min(max(1, snapshot.physical_cores), max(1, snapshot.logical_cpus),
+                MAX_AUTO_CPU_CAPACITY)
     if snapshot.cpu_limit > 0:
         cores = min(cores, max(1, math.floor(snapshot.cpu_limit)))
-    if preference == PREFERENCE_MAXIMUM:
-        return cores
-    return max(1, math.floor(cores * 0.5)) if preference == PREFERENCE_RESPONSIVE else max(1, min(cores - 1, math.floor(cores * 0.8)))
+    cap = cores if preference == PREFERENCE_MAXIMUM else (max(1, math.floor(cores * 0.5)) if preference == PREFERENCE_RESPONSIVE else max(1, min(cores - 1, math.floor(cores * 0.8))))
+    if (peers := _effective_peer_divisor()) > 1:
+        return max(1, cap // peers)
+    return cap
 
 def native_thread_ceiling(preference=PREFERENCE_DEFAULT, user_threads=0):
     """CPU allowance for a serial owner independent of outer task count."""
@@ -848,6 +878,123 @@ def fits_in_budget(required_bytes: int, budget: int) -> bool:
 _HEAVY_JOB_LOCK = threading.RLock()
 _HEAVY_JOB_WAIT_LOCK = threading.Lock()
 _HEAVY_JOB_FOREGROUND_WAITERS = 0
+_LEASE_LOCK = threading.Lock()
+_LEASE_DEPTH = 0
+_LEASE_HANDLE = None
+_LEASE_PATH: Optional[str] = None
+_WINDOWS_LEASE_OFFSET = 0x7FFFFFF0
+
+def _lease_dir():
+    from utils.app_paths import user_data_dir
+    return user_data_dir() / "active-jobs"
+
+def _try_lock_lease(handle) -> bool:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(_WINDOWS_LEASE_OFFSET)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+def _unlock_close_lease(handle) -> None:
+    if handle is None:
+        return
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(_WINDOWS_LEASE_OFFSET)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (OSError, ValueError):
+        pass
+    try:
+        handle.close()
+    except OSError:
+        pass
+
+def _acquire_cross_process_lease() -> None:
+    global _LEASE_DEPTH, _LEASE_HANDLE, _LEASE_PATH
+    with _LEASE_LOCK:
+        _LEASE_DEPTH += 1
+        if _LEASE_DEPTH > 1:
+            return
+        try:
+            directory = _lease_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            path = str(directory / f"{os.getpid()}.lease")
+            handle = open(path, "a+b")
+            if _try_lock_lease(handle):
+                _LEASE_HANDLE, _LEASE_PATH = handle, path
+            else:
+                handle.close()
+        except OSError:
+            pass
+
+def _release_cross_process_lease(*, force: bool = False) -> None:
+    global _LEASE_DEPTH, _LEASE_HANDLE, _LEASE_PATH
+    with _LEASE_LOCK:
+        if not force:
+            _LEASE_DEPTH = max(0, _LEASE_DEPTH - 1)
+            if _LEASE_DEPTH > 0:
+                return
+        else:
+            _LEASE_DEPTH = 0
+        handle, path = _LEASE_HANDLE, _LEASE_PATH
+        _LEASE_HANDLE = _LEASE_PATH = None
+    _unlock_close_lease(handle)
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+atexit.register(_release_cross_process_lease, force=True)
+
+def active_process_heavy_jobs() -> int:
+    """Count distinct live OpenFocus processes currently holding a heavy-job lease."""
+    try:
+        directory = _lease_dir()
+        if not directory.is_dir():
+            return 1 if _LEASE_DEPTH > 0 else 0
+        own = os.path.normcase(os.path.abspath(_LEASE_PATH)) if _LEASE_PATH else None
+        live = 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.is_file() or not entry.name.endswith(".lease"):
+                    continue
+                abspath = os.path.abspath(entry.path)
+                if own is not None and os.path.normcase(abspath) == own:
+                    live += 1
+                    continue
+                try:
+                    h = open(abspath, "r+b")
+                except OSError:
+                    live += 1
+                    continue
+                if _try_lock_lease(h):
+                    _unlock_close_lease(h)
+                    try:
+                        os.remove(abspath)
+                    except OSError:
+                        pass
+                else:
+                    h.close()
+                    live += 1
+        return live
+    except OSError:
+        return 1 if _LEASE_DEPTH > 0 else 0
+
+def _effective_peer_divisor() -> int:
+    if _LEASE_DEPTH <= 0:
+        return 1
+    return max(1, active_process_heavy_jobs())
 
 
 def heavy_job_waiting() -> bool:
@@ -856,7 +1003,7 @@ def heavy_job_waiting() -> bool:
 
 
 @contextmanager
-def heavy_job(should_cancel=None, *, preempt_background: bool = True):
+def heavy_job(should_cancel=None, *, preempt_background: bool = True, acquire_lease: bool = True):
     """Serialize heavy job lifetimes, allowing same-thread nested stages."""
     global _HEAVY_JOB_FOREGROUND_WAITERS
 
@@ -885,10 +1032,14 @@ def heavy_job(should_cancel=None, *, preempt_background: bool = True):
             if preempt_background:
                 with _HEAVY_JOB_WAIT_LOCK:
                     _HEAVY_JOB_FOREGROUND_WAITERS -= 1
+    if acquire_lease:
+        _acquire_cross_process_lease()
     try:
         if waited:
             log_debug('heavy_job.waited', waited_ms=waited * 50)
         check_cancel()
         yield
     finally:
+        if acquire_lease:
+            _release_cross_process_lease()
         _HEAVY_JOB_LOCK.release()

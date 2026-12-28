@@ -442,7 +442,16 @@ loading scale, the selected files form a new stack in natural filename order.
 
 The Windows installer can add **Import into OpenFocus** to File Explorer. Select
 a folder or multiple image files and choose the command; on Windows 11 it may
-appear under **Show more options**. Imports append to an existing stack.
+appear under **Show more options**. Imports append to an existing stack. The
+installed native GUI executable registers the Explorer OLE drop server
+(`--shell-server`) before loading any Qt GUI platform plugin: it serves the
+COM drop activation for up to 60 seconds, writes the selected paths to a
+unique `openfocus-shell-*.json` request in the user temp directory, and launches
+the same executable with `--shell-import <request.json>`. The native GUI accepts
+that handoff through a bounded request file, forwards decoded paths to the
+running primary, removes the consumed request, and rejects malformed, empty,
+oversized, symlinked, or non-temp request files with a nonzero exit. The Python
+shell server remains available as a fallback.
 
 ### Opening Video Files
 
@@ -1144,20 +1153,22 @@ Each method remembers its own settings. For example, use `--method openfocus_b
 --param radius=8 --param smoothing=4 --param feather=3` in the CLI. Existing
 saved values are converted to the new units when read.
 
-**Match exposure before fusion** remembers its on/off setting for each method.
-All methods use the first included frame in processing order by default. Move
-the input slider to a different frame and right-click the preview or its source
-list entry to set the reference. The preview shows an **Exposure matching
-reference** badge on the active frame. Projects save an explicit selection. If
-the selected frame is outside the current render, the first processed frame
-is used. Use the same menu to return to automatic selection.
+**Match exposure** remembers its on/off setting for each method and applies
+before fusion as well as before align-only output. All methods use the first
+included frame in processing order by default. Move the input slider to a
+different frame and right-click the preview or its source list entry to set
+the reference. The preview shows an **Exposure matching reference** badge on
+the active frame. Projects save an explicit selection. If the selected frame
+is outside the current render, the first processed frame is used. Use the same
+menu to return to automatic selection.
 
 **Inter-frame RGB balancing** in Render Settings is off by default. When
 exposure matching is on, this option matches each color channel's mean to the
-same reference. The default uses one gain per frame and maintains the channel
-ratios. The optional **Remove brightness drift** option adjusts the result's
-low frequencies after fusion. OpenFocus A/B/C use the first processed frame
-for that correction. Other methods use the last.
+same reference, for fusion and align-only output alike. The default uses one
+gain per frame and maintains the channel ratios. The optional **Remove
+brightness drift** option adjusts the result's low frequencies after fusion.
+OpenFocus A/B/C use the first processed frame for that correction. Other
+methods use the last.
 
 **Automatic defect repair** in Render Settings is off by default. It looks
 for isolated bright or dark pixels that recur at fixed coordinates and replaces
@@ -1178,9 +1189,13 @@ Batch processing also offers both controls. The CLI equivalents are
 
 Select **Alignment only (no fusion)** to add a registered stack to the output
 list. OpenFocus reuses the stack from a completed render if the frames and
-registration settings match. The mode initially carries over the current
-exposure matching option. If you change it here, the mode remembers that
-choice. Frames are available for review and are written on export.
+registration settings match. When **Match exposure** is on, the aligned
+frames are brightness-matched to the exposure reference before they are shown
+or exported; the cached alignment keeps the unmatched geometric frames. The
+mode initially carries over the current exposure matching option. If you
+change it here, the mode remembers that choice. Frames are available for
+review and are written on export. Matching also applies when Image
+Registration is set to **Align and crop**.
 Save the entry to create one folder inside your chosen destination. Original
 filename stems are retained, with the extension of the format you select.
 
@@ -2100,7 +2115,7 @@ with either form; the subcommands below are:
 ```bash
 openfocus version                       # print the version
 openfocus describe                      # JSON: methods, parameters, capabilities, control commands
-openfocus gui [--control] [--socket NAME] [paths…]   # start the desktop app
+openfocus gui [--control] [--socket NAME] [--native-gui] [paths…]   # start the desktop app
 openfocus ctl <command> [flags]          # drive a running window (see AGENT_CONTROL_SPEC.md)
 openfocus recipe create FILE --input … --output … [processing flags]
 openfocus recipe run FILE [--dry-run] [--experimental] [--legacy]
@@ -2108,7 +2123,122 @@ openfocus retouch replay CHECKPOINT --base BASE --sources … --output RESULT
 ```
 
 `openfocus gui` launches detached; `--control` waits for the control channel and
-prints its connection JSON. `openfocus describe` and `version` need no input.
+prints its connection JSON. `--native-gui` launches the optional native Qt6 C++
+frontend when available; with `--control` or `--socket NAME` it starts the
+native read-only status subset (`ping`, `app.info`, `app.state`,
+`stack.frames`, `render.state`, `output.list`, `batch.state`, `app.quit`),
+waits for it, and answers other documented commands with `unsupported`.
+Native project save/load writes Python v4 defaults and rejects non-default
+project fields it cannot preserve (including retouch/recovery data) instead of
+silently dropping them; `native_gui_tone`/`native_gui_brush` settings are
+native-only and are ignored by the PyQt desktop.
+Native GUI export also offers **PSD** (Ctrl+E, Outputs export, export-all, and
+batch snapshots): a flat 8-bit RGB Adobe PSD v1 with one visible merged layer
+and PackBits/RLE layer and merged composite data. Active brush, label, watermark,
+and scale-bar overlays are composed before writing; invalid/grayscale outputs are
+rejected. This native subset intentionally omits the Python exporter's
+multi-layer winner masks, per-layer feathered masks, ICC/EXIF/XMP resources,
+and PSB output.
+The native scale-bar dialog's **From metadata** button reads OME `PhysicalSizeX`,
+ImageJ `unit=`/XResolution, or ResolutionUnit=3 calibration from the first stack
+frame's TIFF metadata, fills the manual µm/px field, and enables the scale bar;
+it does not persist a metadata mode, and project/QSettings formats remain
+manual-only.
+Normal native GUI launches are single-instance by default: launching the app
+again with files or folders forwards them to the running window (which raises
+itself and opens the stack) and exits 0 without opening a second window.
+Smoke/shot/help/version runs bypass instance handling; `--control` launches
+skip forwarding so they stay independent, and `--no-single-instance` or
+`OPENFOCUS_NATIVE_GUI_NO_SINGLE_INSTANCE=1` fully opts out for testing.
+The native File menu also provides **Save Processing Template...** and **Apply
+Processing Template...** (Ctrl+Alt+S / Ctrl+Alt+O) using Python-compatible
+`.oftemplate` v2 JSON. Templates store only the supported native subset of
+processing settings and never source paths, tone, scale bar, brush, or
+watermark state. Applying a template updates the current controls, marks the
+project dirty, and preserves the loaded sources; the picker also accepts a
+project `.ofproj` or recipe `.json` with project settings. Unknown fields,
+unsupported algorithms/options, malformed JSON, and non-default unsupported
+values are rejected with a clear localized error without changing current
+settings.
+Native text watermarks keep the legacy single-position mode by default and
+add an incremental **Tiled** mode with rotation angle −60..60° and
+sparse/standard/dense density, modeled on the Python watermark layout. Single
+mode also supports **Custom** position with normalized X/Y coordinates
+(0–1, default 0.95) that place the stamp at `custom_x * (width - stamp_w)`
+and `custom_y * (height - stamp_h)`, plus an optional **Font family** field
+(empty uses the Qt default font; missing families fall back through Qt).
+Single mode with default angle 0 and empty font family keeps existing bytes
+and legacy QSettings defaults, and non-macro tiled mode keeps the existing
+tiled layout and bytes. Single and Tiled modes both support a bounded EXIF/file
+macro subset (`{value}`, `{filename}`, `{date}`, `{date_compact}`, `{time}`,
+`{time_short}`, `{time_ms}`, `{datetime}`, `{camera}`, `{lens}`, `{aperture}`,
+`{shutter}`, `{iso}`, `{focal_length}`, `{method}`, `{frames}`) expanded from
+the first included stack frame's TIFF/EXIF tags, a filename timestamp subset,
+the included frame count, and the fusion method, with empty values falling back
+to the literal token. Wrong-case token spellings, copyright prefix/suffix, and
+source/registered scopes remain unsupported and are rejected fail-closed,
+including out-of-range custom coordinates and unknown project fields.
+Native TIFF exports carry output microscopy calibration when a positive plausible
+value (1e-4..1e3 µm/px) is known: an enabled or disabled scale-bar calibration
+(manual or filled by **From metadata**) takes precedence, otherwise the first
+frame's TIFF calibration metadata is detected, otherwise no tags are written.
+Tags use IFD0 `ResolutionUnit=3` (cm) with `XResolution`/`YResolution =
+1e4 / µm_per_px`, so Python and the native detector recover the same pixel size.
+Tags apply to selected/all TIFF exports, cropped/region exports, overlay-annotated
+TIFF and batch TIFF jobs; PNG and other formats are unchanged, and a disabled/0
+calibration preserves exact baseline TIFF bytes and tags.
+Batch output names can optionally use a template in the **Batch / Watch Queue**
+dialog: enter tokens such as `[FIRST_FILE]_[METHOD]_[PARAMS]` in **Output
+filename template**; the field previews an example and **Reset template**
+returns to default naming. Supported tokens are `[SOURCE_FILE_NAME]`,
+`[FIRST_FILE]`, `[LAST_FILE]`, `[FOLDER]`, `[METHOD]`, `[ALIGN]`, `[FRAMES]`,
+`[DATE]`, `[TIME]`, `[WIDTH]`, `[HEIGHT]`, `[RADIUS]`, `[SMOOTHING]`, and
+`[PARAMS]`; unknown tokens expand to empty. Resulting stems replace illegal or
+control characters, collapse separator runs, trim leading/trailing separators,
+are limited to 180 characters, and rename Windows reserved device names with a
+`_file` suffix. An empty template keeps the exact existing `<stem>_fused`
+naming, and duplicate output names receive `_2`, `_3`, and so on; the template
+applies to newly queued stack, folder, and watch-folder jobs and persists in
+settings.
+Native output labels are available from **Render → Labels...** and support the
+bounded output-target subset of Python `labels_v2`: ordered labels with enable,
+literal text, `{value}` (the output value is `starting_value`), and the bounded
+EXIF/file macro subset shared with the native watermark (`{filename}`, date/time,
+TIFF/EXIF camera tags, `{method}`, `{frames}`), output-pixel X/Y and font size,
+font family, font color, transparent or solid background color, starting value,
+and interval. Input-target labels use the same macro subset on the source
+preview/canvas; macros resolve from the first included stack frame's TIFF/EXIF
+tags and filename timestamp, and `{value}` keeps per-frame label range semantics.
+The dialog edits labels in a list with Add/Remove, previews them live on the
+canvas, and applies or cancels as a group. Labels are drawn before watermark and
+scale-bar overlays in previews, selected and all exports, output history, and
+batch jobs; disabled labels or labels with empty text leave exact baseline
+export bytes unchanged, and non-macro labels take an early unchanged path.
+Preferences persist raw label templates under QSettings `native-gui/labels`, and
+projects save/load Python-compatible root `labels`
+`{"version":2,"labels_v2":[...]}`. Labels targeting registered stacks, non-All
+frame ranges, per-output `output_id`, non-empty `frame_ids`, unsupported or
+wrong-case macro tokens, unknown fields, and malformed numbers or colors are
+rejected fail-closed instead of being silently changed.
+The native **Open...** / drag-drop / control `stack.load` paths accept TIFF,
+PNG, JPEG, BMP, and (when the Qt runtime provides its WebP image plugin) WebP
+stacks with 8-bit RGB or grayscale input, plus exact 16-bit RGB/grayscale
+images when Qt decodes them cleanly; all frames must share dimensions and bit
+depth, alpha/transparent images and unsupported/corrupt formats are rejected
+with clear errors, and folder scans include TIFF and these raster formats in
+natural order. Mixed TIFF+raster stacks are decoded via Qt only when its TIFF
+plugin is available and are rejected clearly otherwise (the bundled Qt
+runtime supplies PNG/JPEG/BMP; WebP and TIFF plugins may be absent). Raster
+stacks use the in-memory `of_session_set_stack_rgb` path without temp TIFF
+files and work with render/export/exclusions/batch jobs. Native projects save
+and reload raster stacks as well as TIFF stacks, preserving exclusions, render
+options, ROI crop, watermark, scale-bar, brush, output-label, and tone settings; absolute and
+relative source paths resolve from `sources`/`source_folders`, and invalid,
+missing, corrupt, or unsupported projects fail closed. The watch folder accepts
+TIFF and raster stacks (flat files or child stack folders) in natural order,
+ignores derived `*_fused` outputs and unsettled/temp files, and queues raster
+jobs for batch rendering.
+`openfocus describe` and `version` need no input.
 The agent-facing workflow is documented in
 [AGENT_CONTROL_SPEC.md](./AGENT_CONTROL_SPEC.md) and
 `skills/openfocus-control/SKILL.md`.

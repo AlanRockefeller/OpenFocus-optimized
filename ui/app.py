@@ -8,7 +8,6 @@ from PyQt6.QtCore import QEvent, QObject, QPointF, QTimer, Qt, QUrl
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QMenu, QSystemTrayIcon, QWidget
 
-from ui.file_dialogs import native_picker_active
 
 def _warn(window, title_key: str, text: str) -> None:
     from locales import trans
@@ -190,6 +189,7 @@ class OpenFocusApplication(QApplication):
 
     def _create_tray_menu(self, window):
         from locales import trans
+        from ui.file_dialogs import native_picker_active
         menu = QMenu(window)
         visibility = menu.addAction('')
         visibility.triggered.connect(self._toggle_tray_window)
@@ -227,6 +227,7 @@ class OpenFocusApplication(QApplication):
         return w if w is not None and not sip.isdeleted(w) and not getattr(w, '_shutting_down', False) else None
 
     def _toggle_tray_window(self) -> None:
+        from ui.file_dialogs import native_picker_active
         if native_picker_active():
             return
         window = self._tray_window()
@@ -245,6 +246,7 @@ class OpenFocusApplication(QApplication):
             self._restore_from_tray()
 
     def _restore_from_tray(self) -> bool:
+        from ui.file_dialogs import native_picker_active
         if native_picker_active() or (window := self._tray_window()) is None:
             return False
         modal = self.activeModalWidget()
@@ -334,7 +336,14 @@ def _serve_instance_request(connection, handle_request):
         except UnicodeDecodeError:
             connection.disconnectFromServer()
             return
-        if handle_request(request):
+        outcome = handle_request(request)
+        if isinstance(outcome, (bytes, str)):
+            wire = outcome.encode('utf-8') if isinstance(outcome, str) else outcome
+            if not wire.endswith(b'\n'):
+                wire += b'\n'
+            connection.write(wire)
+            connection.flush()
+        elif outcome:
             connection.write(b'OK\n')
             connection.flush()
         else:
