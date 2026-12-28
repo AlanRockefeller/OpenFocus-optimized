@@ -153,13 +153,16 @@ class SourcePreviewMixin:
                     self._remember_bounded_source_preview(self.raw_images[index], preview_img, score)
                     br[index] = (res_id, None, score)
             item = self.file_list.item(index)
+            recovered = getattr(self.raw_images[index], "_preview_recovered", False)
+            if recovered:  # a larger icon cached for this row may still be the crossed box
+                self.__dict__.get("_source_icon_resolutions", {}).pop(index, None)
             if item is not None and (getattr(self, "linear_dng_metadata", None) is None or item.icon().isNull()):
                 target_px_fn = getattr(self, "_source_list_target_thumb_px", None)
                 if callable(target_px_fn) and target_px_fn() > 40 and self._upgrade_source_item_icon(index):
                     pass
                 else:
                     item.setIcon(QIcon(cv2_to_pixmap(thumb)))
-            if getattr(self.raw_images[index], "_preview_recovered", False) and index < len(self.stack_images):
+            if recovered and index < len(self.stack_images):
                 self.stack_images[index] = None  # it may have been drawn from the crossed box
             if (index == getattr(self, "current_display_index", -1) and index not in self.excluded_frames
                     and (selected_index is None or key[3] == getattr(self, "_source_display_key", None))
