@@ -588,10 +588,6 @@ def _add_edge_detail(output, frames, img_resize, should_cancel, progress_callbac
     return add_edge_detail(output, sharp, None if metadata is None else LinearTones(metadata),
                            lambda: _check_cancel(should_cancel), _row_workers())
 
-def add_edge_detail_tiled(output, frames, should_cancel, use_gpu):
-    """The same after a merge in tiles; it always works on the whole picture."""
-    return _add_edge_detail(output, frames, None, should_cancel, use_gpu=use_gpu)
-
 def _recover_detail(output, depth, frames, img_resize, should_cancel, progress_callback=None, done=0, total=0):
     """Add the background's fine detail that a near object's blur hides beside it."""
     from core import source_frames
@@ -607,6 +603,18 @@ def _recover_detail(output, depth, frames, img_resize, should_cancel, progress_c
         def progress(share):
             progress_callback(done + int(share * (total - 1 - done)), total)
     return recover_detail(output, depth, frames, photo, lambda: _check_cancel(should_cancel), progress)
+
+def add_detail_tiled(output, depth, frames, photo, steps, should_cancel, use_gpu):
+    """The steps that add detail, after a merge in tiles; they always work on the whole picture.
+
+    ``photo(index)`` gives a photo with its exposure matched.
+    """
+    if 'edge_detail' in steps:
+        output = _add_edge_detail(output, [photo(index) for index in range(len(frames))], None, should_cancel, use_gpu=use_gpu)
+    if 'recover_detail' in steps:
+        from fusion_methods._openfocus_recover import recover_tiled
+        output = recover_tiled(output, depth, frames, photo, should_cancel)
+    return output
 
 @execution_job
 def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, thread_count: int = None,
