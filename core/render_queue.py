@@ -24,6 +24,7 @@ _SHORT_PARAM_NAMES = {
     "radius": "r", "smoothing": "s", "feather": "f",
     "kernel_size": "k", "levels": "L", "mode": "mode", "reference": "ref",
     "edge_detail": "edges",
+    "recover_detail": "detail",
 }
 
 
@@ -52,7 +53,7 @@ def format_queue_job_label(
             ordered = list(params.keys())
         keys = [*[k for k in ordered if k in params], *[k for k in params if k not in ordered]]
         parts = [f"{_SHORT_PARAM_NAMES.get(k, k)}={f'{v:g}' if isinstance(v, float) else v}"
-                 for k in keys if (v := params[k]) is not None and not (k == "edge_detail" and v)]
+                 for k in keys if (v := params[k]) is not None and v is not (k == "edge_detail")]    # on or off as usual
     title = f"{base} ({', '.join(parts)})" if parts else base
     suffixes = []
     if frame_count is not None and frame_count > 0:

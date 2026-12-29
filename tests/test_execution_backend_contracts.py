@@ -175,8 +175,9 @@ def test_cli_stream_guard_accepts_clean_stack(monkeypatch):
     ({'_fusion_color_plan': object()}, 0, False),
     ({}, 2, False),
     ({'method': 'openfocus_b', '_fusion_parameters': {}}, 0, False),
+    ({'method': 'openfocus_b', '_fusion_parameters': {'edge_detail': False, 'recover_detail': True}}, 0, False),
 ], ids=['auto_defect_repair', 'defect_mask_path', 'dust_map', 'transparent', 'fusion_color', 'reference_index',
-        'edge_detail'])
+        'edge_detail', 'recover_detail'])
 def test_cli_stream_guard_rejects(overrides, reference_index, transparent):
     result = _stream_fusion_eligible(_cli_args(**overrides), _frames(), _STEPS, 'asc',
                                      reference_index, transparent=transparent)
@@ -201,7 +202,8 @@ def test_watch_stream_guard_accepts_clean_stack(monkeypatch):
     {'defect_mask_path': 'm.png'},
     {'exposure_reference_index': 2},
     {'fusion_method': 'openfocus_b'},
-], ids=['auto_defect_repair', 'defect_mask_path', 'exposure_reference_index', 'edge_detail'])
+    {'fusion_method': 'openfocus_b', 'fusion_parameters': {'edge_detail': False, 'recover_detail': True}},
+], ids=['auto_defect_repair', 'defect_mask_path', 'exposure_reference_index', 'edge_detail', 'recover_detail'])
 def test_watch_stream_guard_rejects(overrides):
     assert _watch_stream_eligible(_watch_config(**overrides), _frames(), _STEPS) is False
 
@@ -257,8 +259,9 @@ def test_batch_stream_bridge_streaming_path_when_eligible(monkeypatch):
     ('openfocus_a', _STEPS, None, {'exposure_reference_index': 2}, 'u8'),
     ('openfocus_a', _STEPS, None, None, 'u16'),
     ('openfocus_b', _STEPS, None, None, 'u8'),
+    ('openfocus_b', _STEPS, {'fusion_params': {'edge_detail': False, 'recover_detail': True}}, None, 'u8'),
 ], ids=['method_none', 'no_steps', 'auto_defect_repair', 'defect_mask_path', 'flat_field_path',
-        'exposure_reference_index', 'uint16_frames', 'edge_detail'])
+        'exposure_reference_index', 'uint16_frames', 'edge_detail', 'recover_detail'])
 def test_batch_stream_bridge_rejects(method, steps, settings, worker, frames):
     result = try_stream_batch_align_fuse(
         _BatchWorker(**(worker or {})), _frames(dtype=np.uint16 if frames == 'u16' else np.uint8),
@@ -291,8 +294,9 @@ def _render_worker(**overrides):
     {'exposure_match_rgb': True},
     {'exposure_reference_index': 1},
     {'algorithm': 'openfocus_b'},
+    {'algorithm': 'openfocus_b', 'fusion_parameters': {'edge_detail': False, 'recover_detail': True}},
 ], ids=['preview', 'need_fusion', 'algorithm_none', 'auto_defect_repair', 'defect_mask_path',
-        'exposure_match_rgb', 'exposure_reference_index', 'edge_detail'])
+        'exposure_match_rgb', 'exposure_reference_index', 'edge_detail', 'recover_detail'])
 def test_render_stream_bridge_rejects(overrides):
     worker = _render_worker(**overrides)
     assert try_stream_render_align_fuse(worker, manual_cleanup=False) is None

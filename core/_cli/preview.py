@@ -132,6 +132,8 @@ def _run_preview_command(argv: List[str]) -> int:
             facade()._say("warning: edge_detail needs a full render; the preview does not show it", file=sys.stderr)
         if "edge_detail" in declared:
             params["edge_detail"] = False
+        if params.pop("recover_detail", False):
+            facade()._say("warning: recover_detail needs a full render; the preview does not show it", file=sys.stderr)
 
         req = LivePreviewRequest(
             method=args.method,

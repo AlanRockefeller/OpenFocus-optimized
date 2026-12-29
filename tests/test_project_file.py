@@ -808,24 +808,25 @@ def test_project_file_defaults_omitted_thread_count_to_auto(tmp_path):
 
 @pytest.mark.parametrize('document', ['project', 'template'])
 @pytest.mark.parametrize('kept', [True, False])
-def test_detail_at_edges_in_saved_settings(tmp_path, document, kept):
+@pytest.mark.parametrize('step', ['edge_detail', 'recover_detail'])
+def test_added_detail_in_saved_settings(tmp_path, document, kept, step):
     """Off is saved by leaving the setting out, as older versions do and need, and still replaces the window's own."""
     paths, method = _make_stack(str(tmp_path / 'sources'), n=1), 'openfocus_b'
     source, target = _window(paths, str(tmp_path)), _window(paths, str(tmp_path))
     source.set_fusion_method(method)
-    source.set_fusion_parameters(method, {'edge_detail': kept})
-    path = tmp_path / ('edges.ofproj' if document == 'project' else 'edges.oftemplate')
+    source.set_fusion_parameters(method, {step: kept})
+    path = tmp_path / ('detail.ofproj' if document == 'project' else 'detail.oftemplate')
     if document == 'project':
         assert project_file.save_project(source, str(path))[0]
     else:
         project_file.save_template(source, str(path))
     saved = json.loads(path.read_text(encoding='utf-8'))['settings']['method_parameters'][method]
-    assert saved.get('edge_detail') is (True if kept else None)
-    target.set_fusion_parameters(method, {'edge_detail': not kept})
+    assert saved.get(step) is (True if kept else None)
+    target.set_fusion_parameters(method, {step: not kept})
     if document == 'project':
         ok, error, state = project_file.validate_project(str(path))
         assert ok, error
         project_file._apply_after_load(target, state)
     else:
         project_file.apply_template(target, project_file.load_template(str(path)))
-    assert target.fusion_parameters_for(method)['edge_detail'] is kept
+    assert target.fusion_parameters_for(method)[step] is kept

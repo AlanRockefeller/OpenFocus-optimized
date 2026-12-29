@@ -2089,7 +2089,8 @@ def test_selected_render_exports_roi_depth_without_measuring(depth_dialog, monke
         metadata = json.loads(saved.tag_v2[270])
     assert metadata['focus_source'] == 'render'
     assert metadata['domain'] == {'offset': [x, y], 'shape': [h, w]}
-    parameters = {key: value for key, value in worker.fusion_parameters.items() if key != 'edge_detail'}   # not part of the depth
+    steps = 'edge_detail', 'recover_detail'     # not part of the depth
+    parameters = {key: value for key, value in worker.fusion_parameters.items() if key not in steps}
     assert metadata['parameters'] == {**parameters, 'reverse_order': True}
     assert metadata['source_indices'] == [8, 5, 2]
     assert metadata['roi_rect'] == list(roi)

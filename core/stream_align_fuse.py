@@ -108,8 +108,11 @@ def check_streaming_eligibility(steps, algorithm, use_gpu, frames, *,
         return StreamingEligibility(False, 'exposure_reference_non_zero')
     if mask_regions:
         return StreamingEligibility(False, 'mask_regions')
-    if algorithm in _STREAM_ALGORITHMS and resolve_fusion_parameters(algorithm, fusion_parameters).get('edge_detail'):
-        return StreamingEligibility(False, 'edge_detail')       # it reads the photos a second time
+    if algorithm in _STREAM_ALGORITHMS:
+        parameters = resolve_fusion_parameters(algorithm, fusion_parameters)
+        for step in ('edge_detail', 'recover_detail'):
+            if parameters.get(step):
+                return StreamingEligibility(False, step)        # it reads the photos a second time
     if img_resize is not None:
         return StreamingEligibility(False, 'img_resize')
     if save_aligned:

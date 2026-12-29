@@ -221,10 +221,11 @@ def atomic_json_write(path, data, *, should_cancel=None, indent=2, suffix='.tmp'
 
 
 def _leave_out_unused(settings):
-    """A missing edge_detail means off, so it is written only when it is on; older versions refuse the unknown name."""
+    """A missing optional step means off, so it is written only when it is on; older versions refuse the unknown name."""
     values = settings["method_parameters"].get("openfocus_b", {})
-    if not values.get("edge_detail"):
-        values.pop("edge_detail", None)
+    for step in ("edge_detail", "recover_detail"):
+        if not values.get(step):
+            values.pop(step, None)
     return settings
 
 
@@ -447,13 +448,14 @@ def _multipage_container_for(name: str, folder: str) -> str:
 def _owned_sidecars(project_path, *, should_cancel=None, reference=False):
     root = os.path.abspath(str(project_path) + ".sources")
     try:
-        manifest = _read_project_json(project_path, should_cancel=should_cancel, reference=reference).get("owned_sidecars", [])
+        state = _read_project_json(project_path, should_cancel=should_cancel, reference=reference)
+        manifests = state.get("owned_sidecars", []), state.get("optional_sidecars", [])
     except (OSError, ValueError, AttributeError, MemoryError, RecursionError):
         return set()
-    if not isinstance(manifest, list):
+    if not all(isinstance(manifest, list) for manifest in manifests):
         return set()
     owned = set()
-    for relative in manifest:
+    for relative in (*manifests[0], *manifests[1]):
         _check_project_cancel(should_cancel)
         if not isinstance(relative, str) or os.path.isabs(relative):
             continue

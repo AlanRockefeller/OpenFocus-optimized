@@ -286,10 +286,10 @@ def test_parameter_cards_stack_headers_and_wrap(dialog, qapp):
         assert title.font().bold()
         assert title.geometry().bottom() < panel.geometry().top()
         assert title.width() >= title.fontMetrics().horizontalAdvance(title.text())
-        editors = [editor for key, editor in panel.editors.items() if key != 'edge_detail']
+        editors = [editor for key, editor in panel.editors.items() if key not in ('edge_detail', 'recover_detail')]
         numeric_count = sum(1 for spec in panel._specs if not spec.choices)
         for key, editor in panel.editors.items():
-            if key == 'edge_detail':        # a checkbox has its label in itself
+            if key in ('edge_detail', 'recover_detail'):    # a checkbox has its label in itself
                 assert key not in panel._labels and editor.text()
                 assert editor.width() >= editor.sizeHint().width()
                 continue

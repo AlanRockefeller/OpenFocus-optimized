@@ -188,6 +188,8 @@ _KEYED_FEATURE_PACKS = (
     "batch_frame_range",
     "multi_instance",
     "edge_detail",
+    "recover_detail",
+    "retouch_detail",
 )
 
 
