@@ -42,6 +42,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the JPEG files among them, were measured in full color and the others from a
   gray thumbnail, so in strongly colored scenes some were merged much too dark
   or too bright.
+- **OpenFocus B keeps out-of-focus areas steadier.** Where nothing is in focus,
+  its picks jumped from photo to photo and left patches, rings and outlined edges,
+  most of all when the camera moved during the stack. Such an area now stays on
+  the photo that shows it best. Focused detail keeps its photo. Live previews and
+  depth maps show the change too; the standalone C++ renderer does not have it.
+  Comparing a region or rendering with masks takes longer with OpenFocus B,
+  because it now reads the whole picture.
 - **Auto background keeps smooth subjects and blurry near foreground** as they
   were stacked, instead of painting the background photo over them.
 - **Automatic in Auto background uses the far-focus frame when the subject
