@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -368,6 +370,37 @@ def test_native_gui_control_workflow_roundtrip(tmp_path: Path):
         assert bad_include.value.code == "invalid_argument"
         assert call("stack.frames")["included"] == [0, 2]
         assert call("stack.include", indices=[1], include=True)["included"] == [0, 1, 2]
+
+        multi = tmp_path / "multi.tif"
+        with tifffile.TiffWriter(multi) as writer:
+            writer.write(np.full((64, 80, 3), 1000, dtype=np.uint16), photometric="rgb")
+            writer.write(np.full((64, 80, 3), 5000, dtype=np.uint16), photometric="rgb")
+        started_multi = call("stack.load", files=[str(multi)])
+        assert started_multi["loading"] is True
+        for _ in range(100):
+            frames = call("stack.frames")
+            if frames["load"]["finished"]:
+                break
+            time.sleep(0.05)
+        assert frames["count"] == 2 and frames["included"] == [0, 1]
+        assert frames["shape"] == [64, 80, 3] and frames["dtype"] == "uint16"
+        multi_project = tmp_path / "multipage.ofproj"
+        assert call("project.save", path=str(multi_project))["saved"] is True
+        project_data = json.loads(multi_project.read_text(encoding="utf-8"))
+        assert [frame["page"] for frame in project_data["frame_order"]] == [0, 1]
+        assert len(project_data["sources"]) == 1
+        project_data["frame_order"] = [project_data["frame_order"][1], project_data["frame_order"][0]]
+        swapped_project = tmp_path / "multipage-swapped.ofproj"
+        swapped_project.write_text(json.dumps(project_data), encoding="utf-8")
+        opened_multi = call("project.open", path=str(swapped_project), force=True)
+        assert opened_multi["loading"] is True
+        for _ in range(100):
+            frames = call("stack.frames")
+            if frames["load"]["finished"]:
+                break
+            time.sleep(0.05)
+        assert frames["count"] == 2 and frames["included"] == [0, 1]
+        assert frames["load"]["finished"] is True and not frames["load"].get("error")
         assert call("stack.clear") == {"cleared": True}
         frames = call("stack.frames")
         assert frames["count"] == 0 and frames["names"] == [] and frames["included"] == []
@@ -457,9 +490,9 @@ def test_native_gui_control_ui_actions_and_dialog_windows(tmp_path: Path):
         info = call("app.info")
         commands = set(info["control"]["commands"])
         assert {"ui.actions", "ui.trigger", "dialog.list", "dialog.close",
-                "ui.tree", "ui.find", "ui.context", "ui.click"} <= commands
+                "ui.tree", "ui.find", "ui.context", "ui.click", "ui.set"} <= commands
         assert "dialog.open" not in commands
-        assert "ui.set" not in commands
+        assert "ui.grab" not in commands
         assert call("dialog.list") == {"dialogs": []}
 
         initial_actions = call("ui.actions")["actions"]
@@ -477,6 +510,13 @@ def test_native_gui_control_ui_actions_and_dialog_windows(tmp_path: Path):
                 break
             time.sleep(0.03)
         assert any("Save Processing Template" in action["text"] for action in actions)
+        language_menu = next(action for action in actions
+                             if action["text"] == "System"
+                             and action["menu"].endswith("Language"))
+        language_items = [action["text"] for action in actions
+                          if action["menu"] == language_menu["menu"]]
+        assert language_items == ["System", "English", "简体中文", "日本語", "한국어",
+                                  "Français", "Deutsch", "Español"]
         japanese = next(action for action in actions if action["text"] == "日本語")
         assert call("ui.trigger", key=japanese["key"]) == {"scheduled": True}
         deadline = time.monotonic() + 5
@@ -486,6 +526,9 @@ def test_native_gui_control_ui_actions_and_dialog_windows(tmp_path: Path):
                 break
             time.sleep(0.03)
         assert any(action["text"] == "処理テンプレートを保存…" for action in actions)
+        assert any("プロジェクトを保存" in action["text"]
+                   and action["menu"].startswith("ファイル") for action in actions)
+        assert any(action["text"] == "システム設定に従う" for action in actions)
         assert any(action["text"] == "English" and action["menu"] == "View / 言語"
                    for action in actions)
         assert any(action["text"] == "&Start Render" for action in actions)
@@ -658,8 +701,8 @@ def test_native_gui_control_ui_tree_find_and_context(tmp_path: Path):
         call = lambda cmd, **args: require_ok(request(cmd, args or None, timeout=10, discovery=payload))
 
         commands = set(call("app.info")["control"]["commands"])
-        assert {"ui.tree", "ui.find", "ui.context", "ui.click"} <= commands
-        assert "ui.set" not in commands
+        assert {"ui.tree", "ui.find", "ui.context", "ui.click", "ui.set"} <= commands
+        assert "ui.grab" not in commands
         english = next(action for action in call("ui.actions")["actions"]
                        if action["text"] == "English")
         assert call("ui.trigger", key=english["key"]) == {"scheduled": True}
@@ -824,11 +867,8 @@ def test_native_gui_control_ui_click(tmp_path: Path):
         call = lambda cmd, **args: require_ok(request(cmd, args or None, timeout=10, discovery=payload))
 
         commands = set(call("app.info")["control"]["commands"])
-        assert {"ui.actions", "ui.trigger", "ui.tree", "ui.find", "ui.click"} <= commands
-        assert {"ui.set", "ui.grab", "ui.focus", "ui.mouse", "ui.key", "ui.type"}.isdisjoint(commands)
-        with pytest.raises(ControlError) as set_unsupported:
-            call("ui.set", path="main", value=True)
-        assert set_unsupported.value.code == "unsupported"
+        assert {"ui.actions", "ui.trigger", "ui.tree", "ui.find", "ui.click", "ui.set"} <= commands
+        assert {"ui.grab", "ui.focus", "ui.mouse", "ui.key", "ui.type"}.isdisjoint(commands)
 
         english = next(action for action in call("ui.actions")["actions"]
                        if action["text"] == "English")
@@ -899,6 +939,190 @@ def test_native_gui_control_ui_click(tmp_path: Path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="native control integration is currently validated on Windows")
+def test_native_gui_control_ui_set(tmp_path: Path):
+    executable = _native_executable()
+    discovery = tmp_path / "control-set.json"
+    socket_name = f"OpenFocus-control-set-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    env = _single_instance_env(executable, tmp_path, discovery)
+    process = subprocess.Popen(
+        [str(executable), "--control", "--socket", socket_name],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    try:
+        payload = _wait_for_discovery(discovery, socket_name, process)
+        call = lambda cmd, **args: require_ok(request(cmd, args or None, timeout=10, discovery=payload))
+
+        commands = set(call("app.info")["control"]["commands"])
+        assert "ui.set" in commands
+        assert {"ui.grab", "ui.focus", "ui.mouse", "ui.key", "ui.type"}.isdisjoint(commands)
+
+        english = next(action for action in call("ui.actions")["actions"]
+                       if action["text"] == "English")
+        assert call("ui.trigger", key=english["key"]) == {"scheduled": True}
+        deadline = time.monotonic() + 5
+        actions = []
+        while time.monotonic() < deadline:
+            actions = call("ui.actions")["actions"]
+            if any("Save Processing Template" in action["text"] for action in actions):
+                break
+            time.sleep(0.03)
+        assert any("Save Processing Template" in action["text"] for action in actions)
+
+        # QCheckBox: strict JSON boolean, synchronous effect.
+        checkbox = call("ui.find", window="main", text="show source",
+                        **{"class": "QCheckBox"})["matches"]
+        assert len(checkbox) == 1
+        checkbox_path = checkbox[0]["path"]
+        assert checkbox[0]["enabled"] and checkbox[0]["visible"]
+        assert checkbox[0]["checkable"] and checkbox[0]["checked"] is False
+        assert call("ui.set", path=checkbox_path, value=True) == {
+            "path": checkbox_path, "value": True}
+        assert call("ui.find", window="main", text="show source",
+                    **{"class": "QCheckBox"})["matches"][0]["checked"] is True
+        assert call("ui.set", path=checkbox_path, value=False) == {
+            "path": checkbox_path, "value": False}
+        assert call("ui.find", window="main", text="show source",
+                    **{"class": "QCheckBox"})["matches"][0]["checked"] is False
+
+        # QComboBox: integer index or exact item text/data.
+        combos = call("ui.find", window="main", **{"class": "QComboBox"})["matches"]
+        method_combo = next(match for match in combos if match["text"] == "B")
+        method_path = method_combo["path"]
+        assert call("ui.set", path=method_path, value=2) == {
+            "path": method_path, "value": 2, "text": "C"}
+        assert call("app.state")["method"]["id"] == "openfocus_c"
+        assert call("ui.set", path=method_path, value="A") == {
+            "path": method_path, "value": 0, "text": "A"}
+        assert call("app.state")["method"]["id"] == "openfocus_a"
+        method_now = next(match for match in combos if match["path"] == method_path)
+        assert method_now["text"] == "B"
+        method_now = next(match for match in call("ui.find", window="main",
+                                                  **{"class": "QComboBox"})["matches"]
+                          if match["path"] == method_path)
+        assert method_now["text"] == "A"
+        format_combo = next(match for match in combos if match["text"] == "TIFF")
+        assert call("ui.set", path=format_combo["path"], value="PSD") == {
+            "path": format_combo["path"], "value": 4, "text": "PSD"}
+        assert call("ui.set", path=format_combo["path"], value=0) == {
+            "path": format_combo["path"], "value": 0, "text": "TIFF"}
+
+        # Dropdown and checkbox reject malformed/unsupported values.
+        for bad_args in (
+            {}, {"value": True}, {"path": None, "value": True}, {"path": 5, "value": True},
+            {"path": " ", "value": True}, {"path": checkbox_path},
+            {"path": checkbox_path, "value": None}, {"path": checkbox_path, "value": 1},
+            {"path": checkbox_path, "value": "true"}, {"path": checkbox_path, "value": {}},
+            {"path": method_path, "value": -1}, {"path": method_path, "value": 3},
+            {"path": method_path, "value": 1.5}, {"path": method_path, "value": True},
+            {"path": method_path, "value": ""}, {"path": method_path, "value": "nope"},
+            {"path": method_path, "value": None}, {"path": method_path, "value": []},
+            {"path": "main//child", "value": True}, {"path": "main/", "value": True},
+            {"path": "/main", "value": True},
+            {"path": "main/" + "/".join(["x"] * 64), "value": True},
+            {"path": "x" * 4097, "value": True},
+        ):
+            with pytest.raises(ControlError) as invalid:
+                call("ui.set", **bad_args)
+            assert invalid.value.code == "invalid_argument", bad_args
+        assert call("ui.find", window="main", **{"class": "QComboBox"})["matches"]
+        assert next(match for match in call("ui.find", window="main", **{"class": "QComboBox"})["matches"]
+                    if match["path"] == method_path)["text"] == "A"
+        assert call("ui.find", window="main", text="show source",
+                    **{"class": "QCheckBox"})["matches"][0]["checked"] is False
+        with pytest.raises(ControlError) as missing_path:
+            call("ui.set", path="main/doesNotExist", value=True)
+        assert missing_path.value.code == "not_found"
+        with pytest.raises(ControlError) as missing_root:
+            call("ui.set", path="dialog[99]/x", value=True)
+        assert missing_root.value.code == "not_found"
+
+        labels = call("ui.find", window="main", **{"class": "QLabel"})["matches"]
+        assert labels
+        with pytest.raises(ControlError) as bad_class:
+            call("ui.set", path=labels[0]["path"], value="x")
+        assert bad_class.value.code == "invalid_argument"
+        render_button = call("ui.find", window="main", text="render",
+                             **{"class": "QPushButton"})["matches"]
+        assert len(render_button) == 1 and render_button[0]["enabled"] is False
+        with pytest.raises(ControlError) as disabled_button:
+            call("ui.set", path=render_button[0]["path"], value=True)
+        assert disabled_button.value.code == "busy"
+
+        # Dialog controls: QLineEdit text and disabled checkable -> busy.
+        batch_action = next(action for action in actions if "Watch Queue" in action["text"])
+        assert call("ui.trigger", key=batch_action["key"]) == {"scheduled": True}
+        deadline = time.monotonic() + 10
+        root = None
+        while time.monotonic() < deadline:
+            dialogs = call("dialog.list")["dialogs"]
+            if len(dialogs) == 1:
+                root = dialogs[0]["root"]
+                break
+            time.sleep(0.03)
+        assert root == "dialog[0]"
+        watch_check = call("ui.find", window=root, text="watch for new stacks",
+                           **{"class": "QCheckBox"})["matches"]
+        assert len(watch_check) == 1
+        assert watch_check[0]["enabled"] is False and watch_check[0]["visible"] is True
+        with pytest.raises(ControlError) as disabled_check:
+            call("ui.set", path=watch_check[0]["path"], value=True)
+        assert disabled_check.value.code == "busy"
+        assert call("ui.find", window=root, text="watch for new stacks",
+                    **{"class": "QCheckBox"})["matches"][0]["checked"] is False
+
+        template = call("ui.find", window=root, object_name="batchFilenameTemplate")["matches"]
+        assert len(template) == 1 and template[0]["class"] == "QLineEdit"
+        template_path = template[0]["path"]
+        assert template[0]["enabled"] and template[0]["visible"] and template[0]["value"] == ""
+        assert call("ui.set", path=template_path, value="run_{index}.tif") == {
+            "path": template_path, "value": "run_{index}.tif"}
+        assert call("ui.find", window=root, object_name="batchFilenameTemplate")["matches"][0][
+            "value"] == "run_{index}.tif"
+        assert call("ui.set", path=template_path, value="") == {
+            "path": template_path, "value": ""}
+        for bad_value in (5, True, None, [], {}):
+            with pytest.raises(ControlError) as bad_text:
+                call("ui.set", path=template_path, value=bad_value)
+            assert bad_text.value.code == "invalid_argument"
+        with pytest.raises(ControlError) as too_long:
+            call("ui.set", path=template_path, value="x" * 40000)
+        assert too_long.value.code == "invalid_argument"
+        assert call("ui.find", window=root, object_name="batchFilenameTemplate")["matches"][0][
+            "value"] == ""
+
+        # Enabled non-checkable buttons must use ui.click.
+        noncheck = call("ui.find", window=root, object_name="primary")["matches"]
+        assert noncheck and all(match["class"] == "QPushButton" and match["enabled"] is False
+                               for match in noncheck)
+        plain_button = next(match for match in call("ui.find", window=root, text="same as input",
+                                                    **{"class": "QPushButton"})["matches"]
+                            if match["enabled"])
+        with pytest.raises(ControlError) as not_checkable:
+            call("ui.set", path=plain_button["path"], value=True)
+        assert not_checkable.value.code == "invalid_argument"
+
+        assert call("dialog.close", root=root) == {"closed": True}
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if call("dialog.list")["dialogs"] == []:
+                break
+            time.sleep(0.03)
+        assert call("dialog.list")["dialogs"] == []
+        assert call("app.quit", force=True)["quitting"] is True
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        if process.stderr:
+            process.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native control integration is currently validated on Windows")
 def test_native_gui_control_raster_stack_render_export_and_errors(tmp_path: Path):
     executable = _native_executable()
     stack = tmp_path / "raster_stack"
@@ -949,6 +1173,42 @@ def test_native_gui_control_raster_stack_render_export_and_errors(tmp_path: Path
                 assert "alpha" in error.lower()
             else:
                 assert "Unsupported stack frame format" in error
+
+        def png_chunk(kind: bytes, payload: bytes) -> bytes:
+            crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+            return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+        huge_png = tmp_path / "huge_16bit.png"
+        huge_png.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 16384, 16384, 16, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(b"\x00"))
+            + png_chunk(b"IEND", b""))
+        call("stack.load", files=[str(huge_png)])
+        frames = call("stack.frames")
+        assert frames["count"] == 0
+        assert frames["load"]["finished"] is True
+        assert "too large" in (frames["load"]["error"] or "")
+
+        width16, height16 = 40, 32
+        raw16 = bytearray()
+        for y in range(height16):
+            raw16.append(0)
+            for x in range(width16):
+                raw16 += struct.pack(">HHH", (x * 1500) % 65536, (y * 2000) % 65536,
+                                     ((x + y) * 700) % 65536)
+        rgb16_png = tmp_path / "rgb16.png"
+        rgb16_png.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width16, height16, 16, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(bytes(raw16)))
+            + png_chunk(b"IEND", b""))
+        call("stack.load", files=[str(rgb16_png)])
+        frames = call("stack.frames")
+        assert frames["count"] == 1
+        assert frames["dtype"] == "uint16"
+        assert frames["shape"] == [height16, width16, 3]
+        assert frames["load"]["finished"] is True and not frames["load"]["error"]
 
         started = call("stack.load", files=[str(p) for p in frame_paths])
         assert started["loading"] is True
@@ -1350,6 +1610,154 @@ def test_native_gui_control_raster_stack_render_export_and_errors(tmp_path: Path
         frames = call("stack.frames")
         assert frames["count"] == 3 and frames["dtype"] == "uint8"
         assert frames["load"]["finished"] is True and not frames["load"]["error"]
+        assert call("app.quit", force=True)["quitting"] is True
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        if process.stderr:
+            process.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native control integration is currently validated on Windows")
+def test_native_gui_control_method_limits_and_failed_project_open(tmp_path: Path):
+    executable = _native_executable()
+    stack = tmp_path / "stack"
+    stack.mkdir()
+    frame_paths = []
+    for index in range(2):
+        path = stack / f"f{index:02d}.png"
+        Image.fromarray(np.full((16, 20, 3), 80 + index * 60, dtype=np.uint8), mode="RGB").save(path)
+        frame_paths.append(path)
+    bad_png = tmp_path / "bad.png"
+    bad_png.write_bytes(b"not a png")
+
+    discovery = tmp_path / "control-loadfix.json"
+    socket_name = f"OpenFocus-control-loadfix-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    env = _single_instance_env(executable, tmp_path, discovery)
+    process = subprocess.Popen(
+        [str(executable), "--control", "--socket", socket_name],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    try:
+        payload = _wait_for_discovery(discovery, socket_name, process)
+        call = lambda cmd, **args: require_ok(request(cmd, args or None, timeout=12, discovery=payload))
+        started = call("stack.load", files=[str(p) for p in frame_paths])
+        assert started["loading"] is True
+        frames = call("stack.frames")
+        assert frames["count"] == 2 and frames["load"]["finished"] is True and not frames["load"]["error"]
+
+        method = call("method.set", id="openfocus_b",
+                      parameters={"radius": 42, "smoothing": 34.0, "feather": 7})
+        assert method["parameters"] == {"radius": 42, "smoothing": 34.0, "feather": 7}
+        method = call("method.set", id="openfocus_a")
+        assert method["id"] == "openfocus_a"
+        assert method["parameters"] == {"radius": 42, "smoothing": pytest.approx(10.0)}
+        saved_a = tmp_path / "clamped_a.ofproj"
+        assert call("project.save", path=str(saved_a))["saved"] is True
+        saved_a_params = json.loads(saved_a.read_text(encoding="utf-8"))[
+            "settings"]["method_parameters"]["openfocus_a"]
+        assert saved_a_params["radius"] == 42
+        assert saved_a_params["smoothing"] == pytest.approx(10.0)
+
+        call("method.set", id="openfocus_b", parameters={"smoothing": 34.0})
+        method = call("method.set", id="openfocus_c")
+        assert method["id"] == "openfocus_c"
+        assert method["parameters"] == {"smoothing": pytest.approx(14.0)}
+        saved_c = tmp_path / "clamped_c.ofproj"
+        assert call("project.save", path=str(saved_c))["saved"] is True
+        saved_c_params = json.loads(saved_c.read_text(encoding="utf-8"))[
+            "settings"]["method_parameters"]["openfocus_c"]
+        assert saved_c_params["smoothing"] == pytest.approx(14.0)
+
+        call("method.set", id="openfocus_a", parameters={"radius": 12, "smoothing": 4.0})
+        with pytest.raises(ControlError) as bad_smoothing:
+            call("method.set", id="openfocus_a", parameters={"smoothing": 10.5})
+        assert bad_smoothing.value.code == "invalid_argument"
+        assert call("method.parameters")["parameters"] == {"radius": 12, "smoothing": 4.0}
+
+        call("method.set", id="openfocus_b", parameters={"radius": 8, "smoothing": 4.0, "feather": 3})
+        baseline_path = tmp_path / "baseline.ofproj"
+        assert call("project.save", path=str(baseline_path))["saved"] is True
+        baseline_root = json.loads(baseline_path.read_text(encoding="utf-8"))
+
+        def snapshot_ui(data: dict) -> dict:
+            settings = data["settings"]
+            return {
+                "labels": data["labels"],
+                "watermark": settings["watermark"],
+                "scalebar": {key: settings.get(key) for key in (
+                    "scale_bar_enabled", "scale_um_per_px_manual", "scale_bar_position",
+                    "scale_bar_color", "scale_bar_font_size", "scale_bar_font_bold",
+                    "scale_bar_calibration_mode", "scale_bar_target",
+                )},
+                "brush": settings["native_gui_brush"],
+                "tone": settings["native_gui_tone"],
+                "method_parameters": settings["method_parameters"],
+            }
+
+        baseline_ui = snapshot_ui(baseline_root)
+        dirty_root = json.loads(json.dumps(baseline_root))
+        watermark = dirty_root["settings"]["watermark"]
+        style = {key: watermark[key] for key in (
+            "text", "font_family", "size_percent", "opacity", "color", "angle",
+            "density", "copyright_enabled", "copyright_position", "mode",
+            "position", "custom_x", "custom_y",
+        )}
+        style["text"] = "Dirty watermark"
+        watermark.update({
+            "text": "Dirty watermark", "enabled": True, "targets": ["output"], "output": style,
+        })
+        dirty_root["labels"] = {
+            "version": 2,
+            "labels_v2": [{
+                "label_id": "dirty-label",
+                "enabled": True,
+                "target": "output",
+                "format": "Dirty {value}",
+            }],
+        }
+        dirty_root["settings"]["scale_bar_enabled"] = True
+        dirty_root["settings"]["scale_um_per_px_manual"] = 0.25
+        dirty_root["settings"]["native_gui_brush"]["diameter"] = 0.12
+        dirty_root["settings"]["native_gui_tone"]["exposure"] = 0.5
+
+        def write_project(name: str, root: dict) -> Path:
+            path = tmp_path / f"{name}.ofproj"
+            path.write_text(json.dumps(root), encoding="utf-8")
+            return path
+
+        def reject_without_mutation(name: str, path: Path) -> None:
+            with pytest.raises(ControlError) as exc:
+                call("project.open", path=str(path), force=True)
+            assert exc.value.message
+            assert call("stack.frames")["count"] == 2
+            current_path = tmp_path / f"current_{name}.ofproj"
+            assert call("project.save", path=str(current_path))["saved"] is True
+            current = snapshot_ui(json.loads(current_path.read_text(encoding="utf-8")))
+            assert current == baseline_ui
+
+        bad_method = json.loads(json.dumps(dirty_root))
+        bad_method["settings"]["fusion_method"] = "openfocus_z"
+        reject_without_mutation("bad_method", write_project("bad_method", bad_method))
+
+        corrupt_source = json.loads(json.dumps(dirty_root))
+        corrupt_source["sources"][0] = str(bad_png)
+        reject_without_mutation("corrupt_source", write_project("corrupt_source", corrupt_source))
+
+        bad_tone = json.loads(json.dumps(dirty_root))
+        bad_tone["settings"]["native_gui_tone"]["exposure"] = "bad"
+        reject_without_mutation("bad_tone", write_project("bad_tone", bad_tone))
+
+        bad_roi = json.loads(json.dumps(dirty_root))
+        bad_roi["roi_selection"] = {"active": True, "size": [99, 99], "rect": [0, 0, 10, 10]}
+        reject_without_mutation("bad_roi", write_project("bad_roi", bad_roi))
+
         assert call("app.quit", force=True)["quitting"] is True
         assert process.wait(timeout=10) == 0
     finally:
@@ -1865,6 +2273,63 @@ def test_native_gui_control_watermark_tiff_macros(tmp_path: Path):
         label_literal_png = tmp_path / "labels_literal_tagged.png"
         assert call("output.export", index=0, path=str(label_literal_png))["written"] is True
         assert label_literal_png.read_bytes() == label_macro_png.read_bytes()
+
+        # Filename timestamp layout from the frame name plus per-label opt-out.
+        timestamp_stack = tmp_path / "timestamp_stack"
+        timestamp_stack.mkdir()
+        timestamp_frame = timestamp_stack / "2026-12-03_133634.tif"
+        timestamp_second = timestamp_stack / "second.tif"
+        for index, path in enumerate((timestamp_frame, timestamp_second)):
+            tifffile.imwrite(path, np.full((64, 80, 3), 100 + index * 20, dtype=np.uint8),
+                             photometric="rgb")
+        assert call("stack.load", files=[str(timestamp_frame), str(timestamp_second)])[
+            "loading"] is True
+        render_done()
+        timestamp_base = tmp_path / "timestamp_base.ofproj"
+        assert call("project.save", path=str(timestamp_base))["saved"] is True
+        timestamp_root = json.loads(timestamp_base.read_text(encoding="utf-8"))
+        timestamp_root["labels"] = {"version": 2, "labels_v2": []}
+        timestamp_base.write_text(json.dumps(timestamp_root), encoding="utf-8")
+        assert call("project.open", path=str(timestamp_base), force=True)["loading"] is True
+        render_done()
+        timestamp_base_png = tmp_path / "timestamp_base.png"
+        assert call("output.export", index=0, path=str(timestamp_base_png))["written"] is True
+        timestamp_base_bytes = timestamp_base_png.read_bytes()
+        timestamp_label = {
+            "label_id": "filename-time-label", "enabled": True, "target": "output",
+            "target_stack": 1, "format": "{date_compact} {time_short}", "starting_value": 1,
+            "interval": 1, "x_location": 4, "y_location": 40, "font_size": 14,
+            "font_family": "Arial", "text": "", "range": "All", "frame_ids": None,
+            "output_id": "", "transparent_bg": False, "bg_color": [12, 34, 56],
+            "font_color": [230, 220, 40], "extract_time_from_filename": True,
+        }
+        timestamp_macro_root = json.loads(json.dumps(timestamp_root))
+        timestamp_macro_root["labels"] = {"version": 2, "labels_v2": [timestamp_label]}
+        timestamp_macro_project = tmp_path / "timestamp_macro.ofproj"
+        timestamp_macro_project.write_text(json.dumps(timestamp_macro_root), encoding="utf-8")
+        assert call("project.open", path=str(timestamp_macro_project), force=True)["loading"] is True
+        render_done()
+        timestamp_macro_png = tmp_path / "timestamp_macro.png"
+        assert call("output.export", index=0, path=str(timestamp_macro_png))["written"] is True
+        timestamp_literal_root = json.loads(json.dumps(timestamp_macro_root))
+        timestamp_literal_root["labels"]["labels_v2"][0]["format"] = "20261203 13:36"
+        timestamp_literal_project = tmp_path / "timestamp_literal.ofproj"
+        timestamp_literal_project.write_text(json.dumps(timestamp_literal_root), encoding="utf-8")
+        assert call("project.open", path=str(timestamp_literal_project), force=True)["loading"] is True
+        render_done()
+        timestamp_literal_png = tmp_path / "timestamp_literal.png"
+        assert call("output.export", index=0, path=str(timestamp_literal_png))["written"] is True
+        assert timestamp_macro_png.read_bytes() == timestamp_literal_png.read_bytes()
+        assert timestamp_macro_png.read_bytes() != timestamp_base_bytes
+        timestamp_optout_root = json.loads(json.dumps(timestamp_macro_root))
+        timestamp_optout_root["labels"]["labels_v2"][0]["extract_time_from_filename"] = False
+        timestamp_optout_project = tmp_path / "timestamp_optout.ofproj"
+        timestamp_optout_project.write_text(json.dumps(timestamp_optout_root), encoding="utf-8")
+        assert call("project.open", path=str(timestamp_optout_project), force=True)["loading"] is True
+        render_done()
+        timestamp_optout_png = tmp_path / "timestamp_optout.png"
+        assert call("output.export", index=0, path=str(timestamp_optout_png))["written"] is True
+        assert timestamp_optout_png.read_bytes() == timestamp_base_bytes
     finally:
         if process.poll() is None:
             if payload is not None:

@@ -5,11 +5,9 @@ import math
 from math import isfinite
 import os
 import re
-import tempfile
 import threading
 from time import monotonic
 from typing import Any, Optional
-import uuid
 import weakref
 
 from PyQt6 import sip
@@ -448,6 +446,7 @@ class OutputRecord:
 
     @classmethod
     def create(cls, image, label: str, *, context=None, kind: str = "fusion", parent_id: Optional[str] = None, exported: bool = False, fusion_details=None, registration_details=None):
+        import uuid
         return cls(
             output_id=uuid.uuid4().hex, image=image, label=label, context=context, kind=kind,
             parent_id=parent_id, exported=exported,
@@ -631,14 +630,14 @@ class OutputManager:
         record = self.record_for_item(item)
         if record is None:
             return
-        name = item.text().strip()
-        name = name if name != record.label else ""
+        name = "" if item.text().strip() == record.label else item.text().strip()
         if name == record.display_name and item.text() == record.display_label:
             return
         record.display_name = name
         with QSignalBlocker(self.window.output_list):
             item.setText(record.display_label)
             self._refresh_output_tooltip(self.window.output_list.row(item))
+        refresh_wipe(self.window)  # its lists and titles show output names
 
     def move_output_rows(self, first: int, last: int, destination: int) -> None:
         results, count = self.window.fusion_results, last - first + 1
@@ -1367,6 +1366,7 @@ class OutputManager:
             path = original.label
             try:
                 if not self._share_temp_dir or not os.path.isdir(self._share_temp_dir):
+                    import tempfile
                     from core.frame_storage import storage_directory
 
                     parent = storage_directory()

@@ -739,10 +739,6 @@ OptInt read_tiff_int(const FdReader& reader, const std::map<uint16_t, RawTag>& t
     return result;
 }
 
-bool has_tag(const std::map<uint16_t, RawTag>& tags, uint16_t tag_id) {
-    return tags.find(tag_id) != tags.end();
-}
-
 bool is_exif_tag(uint16_t tag) noexcept {
     switch (tag) {
         case 270u:
@@ -851,8 +847,13 @@ ScanStatus scan_tiff(const FdReader& reader, uint64_t file_size, bool want_metad
     };
 
     bool ok = true;
-    const int64_t photometric = defaulted(262u, 0, ok);
-    if (!ok || !(photometric == 0 || photometric == 1 || photometric == 2)) {
+    const OptInt photometric_opt = read_tiff_int(reader, tags, 262u, be, file_size, status);
+    if (status != ScanStatus::Ok) return status;
+    if (!photometric_opt.present || !photometric_opt.valid) {
+        return ScanStatus::Unsupported;
+    }
+    const int64_t photometric = photometric_opt.value;
+    if (!(photometric == 0 || photometric == 1 || photometric == 2)) {
         return ScanStatus::Unsupported;
     }
     const int64_t samples = defaulted(277u, 1, ok);

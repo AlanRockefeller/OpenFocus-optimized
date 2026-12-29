@@ -52,11 +52,6 @@ char lower_ascii_char(char ch) noexcept {
     return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
 }
 
-std::string lower_ascii(std::string text) {
-    for (char& ch : text) ch = lower_ascii_char(ch);
-    return text;
-}
-
 bool natural_less(const std::string& a, const std::string& b) noexcept {
     size_t ia = 0u, ib = 0u;
     const size_t na = a.size(), nb = b.size();
@@ -166,6 +161,54 @@ bool resolve_stack_frames(const QStringList& inputs, QStringList* originalPaths,
     if (originalPaths->isEmpty()) {
         set_error(error, QStringLiteral("No TIFF or raster frames were provided."));
         return false;
+    }
+    return true;
+}
+
+bool expand_stack_pages(
+        const QStringList& resolvedPaths,
+        QStringList* framePaths,
+        QList<int>* framePages,
+        QString* error) {
+    if (!framePaths || !framePages) return false;
+    framePaths->clear();
+    framePages->clear();
+    for (const QString& path : resolvedPaths) {
+        if (!is_tiff_stack_path(path)) {
+            framePaths->append(path);
+            framePages->append(0);
+            continue;
+        }
+        const QByteArray utf8 = QFileInfo(path).absoluteFilePath().toUtf8();
+        int32_t count = 0;
+        if (of_tiff_source_pages(utf8.constData(), nullptr, 0, &count) != OF_STATUS_OK) {
+            const char* msg = of_last_error_message();
+            set_error(error, QStringLiteral("Could not inspect TIFF pages of '%1': %2")
+                .arg(path).arg(QString::fromUtf8(msg ? msg : "unsupported TIFF")));
+            return false;
+        }
+        if (count <= 0) {
+            set_error(error, QStringLiteral("TIFF '%1' contains no readable source pages.").arg(path));
+            return false;
+        }
+        QList<int> pages;
+        pages.resize(count);
+        int32_t filled = 0;
+        if (of_tiff_source_pages(utf8.constData(), pages.data(), count, &filled) != OF_STATUS_OK
+                || filled != count) {
+            const char* msg = of_last_error_message();
+            set_error(error, QStringLiteral("Could not enumerate TIFF pages of '%1': %2")
+                .arg(path).arg(QString::fromUtf8(msg ? msg : "unsupported TIFF")));
+            return false;
+        }
+        if (framePaths->size() + count > 65536) {
+            set_error(error, QStringLiteral("Stack exceeds the maximum of 65536 frames."));
+            return false;
+        }
+        for (int page : pages) {
+            framePaths->append(path);
+            framePages->append(page);
+        }
     }
     return true;
 }

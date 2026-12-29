@@ -52,6 +52,8 @@ constexpr uint16_t kTagImageLength = 257;
 constexpr uint16_t kTagBitsPerSample = 258;
 constexpr uint16_t kTagCompression = 259;
 constexpr uint16_t kTagPhotometric = 262;
+constexpr uint16_t kTagNewSubfileType = 254;
+constexpr uint16_t kTagSubfileType = 255;
 constexpr uint16_t kTagStripOffsets = 273;
 constexpr uint16_t kTagXResolution = 282;
 constexpr uint16_t kTagYResolution = 283;
@@ -325,7 +327,7 @@ void replace_file_atomic(const std::filesystem::path& src, const std::filesystem
 
 }  // namespace
 
-TiffImageInfo inspect_tiff(const std::string& path) {
+TiffImageInfo inspect_tiff_page(const std::string& path, uint32_t page_index) {
     const std::filesystem::path fs_path = std::filesystem::u8path(path);
     std::error_code ec;
     if (!std::filesystem::exists(fs_path, ec) || ec) {
@@ -383,9 +385,37 @@ TiffImageInfo inspect_tiff(const std::string& path) {
     const uint64_t count_bytes = info.is_bigtiff ? 8u : 2u;
     const uint64_t entry_bytes = info.is_bigtiff ? 20u : 12u;
     const uint64_t next_bytes = info.is_bigtiff ? 8u : 4u;
-    if (ifd_offset < (info.is_bigtiff ? 16u : 8u) || ifd_offset > file_size
+    const uint64_t first_ifd = info.is_bigtiff ? 16u : 8u;
+    for (uint32_t step = 0u; step < page_index; ++step) {
+        if (ifd_offset < first_ifd || ifd_offset > file_size
+                || count_bytes > file_size - ifd_offset) {
+            throw std::runtime_error("TIFF IFD offset out of bounds: '" + path + "'");
+        }
+        uint8_t walk_cnt[8]{};
+        read_exact(in, ifd_offset, walk_cnt, static_cast<size_t>(count_bytes), path);
+        const uint64_t walk_entries = info.is_bigtiff
+            ? read_u64(walk_cnt, info.big_endian)
+            : static_cast<uint64_t>(read_u16(walk_cnt, info.big_endian));
+        if (walk_entries == 0u || walk_entries > 4096u) {
+            throw std::runtime_error("TIFF IFD entry count invalid: '" + path + "'");
+        }
+        const uint64_t next_pos = ifd_offset + count_bytes + walk_entries * entry_bytes;
+        if (next_pos > file_size || next_bytes > file_size - next_pos) {
+            throw std::runtime_error("TIFF IFD extends past end of file: '" + path + "'");
+        }
+        uint8_t walk_next[8]{};
+        read_exact(in, next_pos, walk_next, static_cast<size_t>(next_bytes), path);
+        const uint64_t next_offset = info.is_bigtiff
+            ? read_u64(walk_next, info.big_endian)
+            : static_cast<uint64_t>(read_u32(walk_next, info.big_endian));
+        if (next_offset == 0u) {
+            throw std::runtime_error("TIFF page index out of range: '" + path + "'");
+        }
+        ifd_offset = next_offset;
+    }
+    if (ifd_offset < first_ifd || ifd_offset > file_size
             || count_bytes > file_size - ifd_offset) {
-        throw std::runtime_error("TIFF IFD0 offset out of bounds: '" + path + "'");
+        throw std::runtime_error("TIFF IFD offset out of bounds: '" + path + "'");
     }
 
     uint8_t cnt_buf[8]{};
@@ -394,11 +424,11 @@ TiffImageInfo inspect_tiff(const std::string& path) {
         ? read_u64(cnt_buf, info.big_endian)
         : static_cast<uint64_t>(read_u16(cnt_buf, info.big_endian));
     if (n_entries == 0u || n_entries > 4096u) {
-        throw std::runtime_error("TIFF IFD0 entry count invalid: '" + path + "'");
+        throw std::runtime_error("TIFF IFD entry count invalid: '" + path + "'");
     }
     const uint64_t table_bytes = n_entries * entry_bytes + next_bytes;
     if (table_bytes > file_size - (ifd_offset + count_bytes)) {
-        throw std::runtime_error("TIFF IFD0 extends past end of file: '" + path + "'");
+        throw std::runtime_error("TIFF IFD extends past end of file: '" + path + "'");
     }
 
     std::vector<uint8_t> table(static_cast<size_t>(table_bytes));
@@ -457,6 +487,9 @@ TiffImageInfo inspect_tiff(const std::string& path) {
     }
     info.width = static_cast<uint32_t>(w64);
     info.height = static_cast<uint32_t>(h64);
+    const uint64_t new_subfile = read_single(kTagNewSubfileType, 0u, false);
+    const uint64_t old_subfile = read_single(kTagSubfileType, 0u, false);
+    info.is_reduced = ((new_subfile & 1u) != 0u) || old_subfile == 2u;
     info.samples_per_pixel = static_cast<uint16_t>(read_single(kTagSamplesPerPixel, 1u, false));
     info.compression = static_cast<uint16_t>(read_single(kTagCompression, 1u, false));
     info.photometric = static_cast<uint16_t>(read_single(kTagPhotometric, 0u, false));
@@ -521,6 +554,48 @@ TiffImageInfo inspect_tiff(const std::string& path) {
     }
 
     return info;
+}
+
+TiffImageInfo inspect_tiff(const std::string& path) {
+    return inspect_tiff_page(path, 0u);
+}
+
+std::vector<uint32_t> tiff_source_page_indices(const std::string& path) {
+    std::vector<uint32_t> pages;
+    bool have_primary = false;
+    uint32_t primary_w = 0u;
+    uint32_t primary_h = 0u;
+    for (uint32_t index = 0u; index < 65536u; ++index) {
+        const TiffImageInfo info = inspect_tiff_page(path, index);
+        bool auxiliary = info.is_reduced;
+        if (!auxiliary && have_primary && info.width < primary_w && info.height < primary_h) {
+            if (info.compression == 6u) {
+                auxiliary = true;
+            } else if (std::max(info.width, info.height) <= 512u
+                    && static_cast<uint64_t>(info.width) * 4u <= primary_w
+                    && static_cast<uint64_t>(info.height) * 4u <= primary_h) {
+                auxiliary = true;
+            } else if (static_cast<uint64_t>(info.width) * 2u <= primary_w
+                    && static_cast<uint64_t>(info.height) * 2u <= primary_h) {
+                const double lhs = static_cast<double>(info.width) * primary_h;
+                const double rhs = static_cast<double>(info.height) * primary_w;
+                const double tolerance = static_cast<double>(std::max(primary_w, primary_h)) * 2.0;
+                auxiliary = std::abs(lhs - rhs) <= tolerance;
+            }
+        }
+        if (!auxiliary) {
+            if (!have_primary) {
+                have_primary = true;
+                primary_w = info.width;
+                primary_h = info.height;
+            }
+            pages.push_back(index);
+        }
+        if (!info.multi_page) {
+            return pages;
+        }
+    }
+    throw std::runtime_error("TIFF page count exceeds maximum of 65536: '" + path + "'");
 }
 
 bool is_streamable_tiff(const TiffImageInfo& info, std::string* reason) {
@@ -665,15 +740,27 @@ void write_rgb_tiff_atomic(
     }
     const uint64_t itemsize = static_cast<uint64_t>(bits_per_sample / 8u);
     const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 3u * itemsize;
+    if (row_bytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+            || row_bytes64 > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(height)) {
+        throw std::runtime_error("Image too large for TIFF export");
+    }
     const uint64_t pixel_bytes = row_bytes64 * static_cast<uint64_t>(height);
+    if (pixel_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw std::runtime_error("Image too large for TIFF export");
+    }
     if (row_stride_bytes == 0u) {
         row_stride_bytes = static_cast<size_t>(row_bytes64);
     } else if (row_stride_bytes < row_bytes64) {
         throw std::runtime_error("TIFF row stride is smaller than one packed RGB row");
     }
+    if (row_stride_bytes != static_cast<size_t>(row_bytes64) && height > 1u
+            && row_stride_bytes > std::numeric_limits<size_t>::max() / (height - 1u)) {
+        throw std::runtime_error("Image too large for TIFF export");
+    }
 
     const std::string software_z = software_tag + '\0';
-    const bool use_bigtiff = (pixel_bytes + 4096u > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()));
+    const bool use_bigtiff =
+        pixel_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 4096u;
     const bool be = host_is_big_endian();
 
     std::vector<uint8_t> header;
@@ -938,12 +1025,18 @@ void write_rgb_png_atomic(
     } else if (row_stride_bytes < row_bytes) {
         throw std::runtime_error("PNG row stride is smaller than one packed RGB row");
     }
+    if (height > 1u && row_stride_bytes > std::numeric_limits<size_t>::max() / (height - 1u)) {
+        throw std::runtime_error("Image too large for PNG export");
+    }
     if (row_bytes64 + 1u > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(height)) {
         throw std::runtime_error("Image too large for PNG export");
     }
     const uint64_t raw_bytes64 = (row_bytes64 + 1u) * static_cast<uint64_t>(height);
     if (raw_bytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         throw std::runtime_error("Image too large for PNG export");
+    }
+    if (raw_bytes64 > 0x7fffffffu) {
+        throw std::runtime_error("PNG IDAT payload exceeds the PNG 2 GiB chunk limit");
     }
     const uint64_t block_count = (raw_bytes64 + 65534u) / 65535u;
     const uint64_t zlib_bytes64 = 2u + 5u * block_count + raw_bytes64 + 4u;
@@ -1217,42 +1310,86 @@ bool read_calibration_tag_bytes(
 }  // namespace
 
 TiffCalibrationInfo detect_tiff_calibration(const std::string& path) {
-    const TiffImageInfo info = inspect_tiff(path);
+    inspect_tiff(path);  // reject non-TIFFs and structurally invalid IFD0 before re-parsing
     std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
     if (!in) {
         throw std::runtime_error("Cannot open TIFF file: '" + path + "'");
     }
+    in.seekg(0, std::ios::end);
+    const std::streamoff end_off = in.tellg();
+    if (!in || end_off < 8) {
+        throw std::runtime_error("Invalid or empty TIFF file: '" + path + "'");
+    }
+    const uint64_t file_size = static_cast<uint64_t>(end_off);
     uint8_t header[16]{};
     read_exact(in, 0u, header, 8u, path);
-    uint64_t ifd_offset = 0u;
-    if (info.is_bigtiff) {
-        read_exact(in, 8u, header + 8, 8u, path);
-        ifd_offset = read_u64(header + 8, info.big_endian);
+    bool big_endian = false;
+    if (header[0] == 'I' && header[1] == 'I') {
+        big_endian = false;
+    } else if (header[0] == 'M' && header[1] == 'M') {
+        big_endian = true;
     } else {
-        ifd_offset = static_cast<uint64_t>(read_u32(header + 4, info.big_endian));
+        throw std::runtime_error("Not a TIFF file (invalid byte-order signature): '" + path + "'");
     }
-    const uint64_t count_bytes = info.is_bigtiff ? 8u : 2u;
-    const uint64_t entry_bytes = info.is_bigtiff ? 20u : 12u;
+    const uint16_t magic = read_u16(header + 2, big_endian);
+    bool is_bigtiff = false;
+    uint64_t ifd_offset = 0u;
+    if (magic == 42u) {
+        ifd_offset = static_cast<uint64_t>(read_u32(header + 4, big_endian));
+    } else if (magic == 43u) {
+        if (file_size < 16u) {
+            throw std::runtime_error("Truncated BigTIFF header: '" + path + "'");
+        }
+        read_exact(in, 8u, header + 8, 8u, path);
+        if (read_u16(header + 4, big_endian) != 8u
+                || read_u16(header + 6, big_endian) != 0u) {
+            throw std::runtime_error("Unsupported BigTIFF offset size: '" + path + "'");
+        }
+        is_bigtiff = true;
+        ifd_offset = read_u64(header + 8, big_endian);
+    } else {
+        throw std::runtime_error(
+            "Not a TIFF file (unexpected magic " + std::to_string(magic) + "): '" + path + "'");
+    }
+    const uint64_t count_bytes = is_bigtiff ? 8u : 2u;
+    const uint64_t entry_bytes = is_bigtiff ? 20u : 12u;
+    if (ifd_offset < (is_bigtiff ? 16u : 8u) || ifd_offset > file_size
+            || count_bytes > file_size - ifd_offset) {
+        throw std::runtime_error("TIFF IFD0 offset out of bounds: '" + path + "'");
+    }
     uint8_t cnt_buf[8]{};
     read_exact(in, ifd_offset, cnt_buf, static_cast<size_t>(count_bytes), path);
-    const uint64_t n_entries = info.is_bigtiff
-        ? read_u64(cnt_buf, info.big_endian)
-        : static_cast<uint64_t>(read_u16(cnt_buf, info.big_endian));
-    std::vector<uint8_t> table(static_cast<size_t>(n_entries * entry_bytes));
+    const uint64_t n_entries = is_bigtiff
+        ? read_u64(cnt_buf, big_endian)
+        : static_cast<uint64_t>(read_u16(cnt_buf, big_endian));
+    if (n_entries == 0u || n_entries > 4096u
+            || n_entries > std::numeric_limits<uint64_t>::max() / entry_bytes) {
+        throw std::runtime_error("TIFF IFD0 entry count invalid: '" + path + "'");
+    }
+    const uint64_t table_bytes = n_entries * entry_bytes;
+    if (table_bytes > file_size - ifd_offset - count_bytes
+            || table_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw std::runtime_error("TIFF IFD0 extends past end of file: '" + path + "'");
+    }
+    std::vector<uint8_t> table(static_cast<size_t>(table_bytes));
     read_exact(in, ifd_offset + count_bytes, table.data(), table.size(), path);
 
     std::unordered_map<uint16_t, RawTag> tags;
     for (uint64_t i = 0; i < n_entries; ++i) {
-        const uint8_t* ep = table.data() + static_cast<size_t>(i * entry_bytes);
-        const uint16_t tag_id = read_u16(ep, info.big_endian);
+        const uint64_t entry_off = i * entry_bytes;
+        if (entry_off > table.size() || entry_bytes > table.size() - entry_off) {
+            throw std::runtime_error("TIFF IFD0 entry out of bounds: '" + path + "'");
+        }
+        const uint8_t* ep = table.data() + static_cast<size_t>(entry_off);
+        const uint16_t tag_id = read_u16(ep, big_endian);
         if (tag_id != 270u && tag_id != 282u && tag_id != 296u) continue;
         RawTag raw{};
-        raw.ftype = read_u16(ep + 2, info.big_endian);
-        if (info.is_bigtiff) {
-            raw.count = read_u64(ep + 4, info.big_endian);
+        raw.ftype = read_u16(ep + 2, big_endian);
+        if (is_bigtiff) {
+            raw.count = read_u64(ep + 4, big_endian);
             std::memcpy(raw.inline_bytes, ep + 12, 8u);
         } else {
-            raw.count = static_cast<uint64_t>(read_u32(ep + 4, info.big_endian));
+            raw.count = static_cast<uint64_t>(read_u32(ep + 4, big_endian));
             std::memcpy(raw.inline_bytes, ep + 8, 4u);
         }
         tags[tag_id] = raw;
@@ -1262,8 +1399,8 @@ TiffCalibrationInfo detect_tiff_calibration(const std::string& path) {
     const auto desc_it = tags.find(270u);
     if (desc_it != tags.end() && desc_it->second.ftype == kTypeAscii) {
         std::vector<uint8_t> bytes;
-        if (read_calibration_tag_bytes(in, desc_it->second, info.big_endian, info.is_bigtiff,
-                                       info.file_size, 1u << 20, &bytes)) {
+        if (read_calibration_tag_bytes(in, desc_it->second, big_endian, is_bigtiff,
+                                       file_size, 1u << 20, &bytes)) {
             size_t len = 0;
             while (len < bytes.size() && bytes[len] != 0u) ++len;
             description.assign(reinterpret_cast<const char*>(bytes.data()), len);
@@ -1275,10 +1412,10 @@ TiffCalibrationInfo detect_tiff_calibration(const std::string& path) {
     const auto xres_it = tags.find(282u);
     if (xres_it != tags.end() && xres_it->second.ftype == kTypeRational) {
         std::vector<uint8_t> bytes;
-        if (read_calibration_tag_bytes(in, xres_it->second, info.big_endian, info.is_bigtiff,
-                                       info.file_size, 16u, &bytes) && bytes.size() >= 8u) {
-            const uint32_t num = read_u32(bytes.data(), info.big_endian);
-            const uint32_t den = read_u32(bytes.data() + 4, info.big_endian);
+        if (read_calibration_tag_bytes(in, xres_it->second, big_endian, is_bigtiff,
+                                       file_size, 16u, &bytes) && bytes.size() >= 8u) {
+            const uint32_t num = read_u32(bytes.data(), big_endian);
+            const uint32_t den = read_u32(bytes.data() + 4, big_endian);
             if (den != 0u) {
                 xres = static_cast<double>(num) / static_cast<double>(den);
                 has_xres = std::isfinite(xres) && xres > 0.0;
@@ -1289,8 +1426,12 @@ TiffCalibrationInfo detect_tiff_calibration(const std::string& path) {
     uint16_t resunit = 2u;
     const auto unit_it = tags.find(296u);
     if (unit_it != tags.end() && unit_it->second.ftype == kTypeShort
-            && unit_it->second.count >= 1u) {
-        resunit = read_u16(unit_it->second.inline_bytes, info.big_endian);
+            && unit_it->second.count == 1u) {
+        std::vector<uint8_t> bytes;
+        if (read_calibration_tag_bytes(in, unit_it->second, big_endian, is_bigtiff,
+                                       file_size, 1u, &bytes) && bytes.size() >= 2u) {
+            resunit = read_u16(bytes.data(), big_endian);
+        }
     }
 
     TiffCalibrationInfo result;

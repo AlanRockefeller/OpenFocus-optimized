@@ -11,6 +11,32 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
+- **Native Qt6 GUI progress toward PyQt retirement**: in-memory raster
+  stacks and raster project/watch-folder support, output history with
+  select/rename/remove/export and stored-output compare, processing templates
+  (`.oftemplate` v2), tiled/rotated/custom-position watermarks with EXIF/file
+  macros, output and input label overlays with macros and input preview,
+  TIFF calibration metadata detection/export, batch output filename templates,
+  Explorer OLE drop target server (`--shell-server`), scheduled native control
+  commands (`ui.actions`, `ui.trigger`, `ui.tree`, `ui.find`, `ui.context`,
+  `ui.click`, bounded synchronous `ui.set` widget writes, `dialog.*`, output,
+  batch and project controls), and catalog-backed Japanese/Korean/French/
+  German/Spanish localization with translated top-level menu mnemonics.
+- **Native C++ file/CLI coverage**: JPEG/TIFF/PNG/DNG fast header scanning,
+  streamable RGB and grayscale TIFF frames with orientations 1–8, native CLI
+  PNG output (`--format` override), and native CLI inspect/doctor diagnostics.
+- **Multi-page TIFF stacks (C ABI 1.10.0)**: `of_tiff_source_pages` /
+  `of_session_set_stack_tiff_pages` plus native GUI frame expansion, project
+  `frame_order[].page` mapping/persistence, exclusions and batch propagation.
+- **Packaging controls**: safe payload pruning rules (standalone ONNX Runtime,
+  redundant Pillow/rawpy/Windows runtime payloads, dangling symlinks,
+  host-runner OpenSSL x64 DLLs, generic Qt input/egldevice plugins, NumPy
+  test extension and pyopencl stubs) and a release packaging budget gate with
+  a published v2.2.3 baseline; native GUI shares the PyQt6/Qt6 runtime to
+  remove the duplicate Qt payload.
+- **Linux desktop file picker fallback** (#1084): uses Qt's bundled
+  `xdgdesktopportal` theme when the desktop-requested platform theme plugin is
+  unavailable and restores `QT_QPA_PLATFORMTHEME` after startup.
 
 ### Changed
 - Retouch decodes a selected source frame's file in the background once the
@@ -39,14 +65,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame already finds it ground-level, instead of switching to the far frame.
   On a 6-frame grass stack the far frame had put the subject just under the
   90 % limit and darkened the gaps between the blades.
+- **Fusion memory and throughput**: per-row-band OpenFocus B/C fusion and
+  row-level Gaussian/OpenFocus C scratch with exact output parity; OpenFocus C
+  4K uint8 peak RSS −28.5% and uint16 −25.9% (and 4K −84–90 MiB / 8K −647 MiB
+  for the later per-row scratch); restored OpenFocus C disk-TIFF ring priority
+  and OpenFocus B inactive-frame skipping in native merge; automatic native CLI
+  thread caps (A 32, B 16, C 32 up to 12 MP, uncapped for larger frames) with
+  identical output hashes.
+- **Export and startup paths**: word-level PSD PackBits encoding, gray-plane
+  reuse, and bounded PSD plane prefetch; SourceFrame lazy lifetime keys; lazy
+  render-queue/managers and deferred standard-library imports in GUI startup.
+- **Fallback cleanup**: removed redundant Python-only fallback loops, unused
+  helper aliases, dead C++ native helpers/locals, and unused migration
+  leftovers; retained controlled NumPy/cv2 fallbacks for native-absent
+  environments with native-vs-fallback parity tests.
 
 ### Fixed
-- OpenFocus no longer aborts when Python garbage collection deletes a closed
-  dialog with fullscreen controls (F11): Batch Processing, RAW Develop, depth
-  map, scale bar, watermark or labels. The dialog and its fullscreen
-  controller refer to each other, and collecting them could clear the
-  controller first; the dialog's last events then raised an error inside a Qt
-  event filter, which ends the process.
 - OpenFocus no longer fails to start when its saved alignment settings hold
   the single shift limit used before it was split into horizontal and
   vertical limits. The saved limit now restores both.
@@ -61,6 +95,34 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   otherwise. Processing still makes its own reduced image of such frames, so
   renders do not change. On a 15-frame 20-megapixel 16-bit PNG stack each
   thumbnail took 0.56 s, one at a time, with 244 MiB more peak memory.
+- **Fullscreen dialog close abort**: OpenFocus no longer aborts when Python
+  garbage collection deletes a closed dialog with fullscreen controls (F11),
+  such as Batch Processing, RAW Develop, depth map, scale bar, watermark or
+  labels. The dialog and its fullscreen controller refer to each other, and
+  collecting them could clear the controller first; the dialog's last events
+  then raised an error inside a Qt event filter, which ends the process
+  (0xC0000409 on Windows).
+- **Native GUI and I/O safety**: PSD export accepts neutral RGB content but
+  rejects grayscale formats/overflowing dimensions; raster frames check
+  advertised size and decode allocation bounds before reading; TIFF/PNG
+  parser/writer arithmetic, missing PhotometricInterpretation, and offset-stored
+  ResolutionUnit tags fail closed; project open commits settings atomically;
+  `method.set` clamps retained parameters; label/watermark validation and
+  filename timestamp patterns match Python.
+- **Release and runtime regressions**: imagecodecs dylib pruning now preserves
+  Mach-O dependencies required by surviving codec extensions; neural device
+  selection falls back to the built-in CPU StackMFF engine when ONNX Runtime is
+  absent; Explorer import/native shortcuts use stable root launcher paths that
+  survive in-app updates; `build_native_gui.py --clean` refuses unsafe targets;
+  native GUI `--help`/`--version` exit before QApplication; the shared C API
+  library version matches 1.10.0.
+- **Lifecycle and DNG correctness**: lazy render/export/output/analytics
+  managers stay unmaterialized during status, close, and shutdown checks;
+  locked legacy/experimental project and template selections refresh Render
+  availability before the lazy render manager is created; watermark EXIF macro
+  helpers remain exported through `utils.watermark` for lazy callers; rotating
+  logs count encoded bytes; DNG LinearRaw gain maps honor crop origins,
+  replicate monochrome gain across BGR, and map CMY/White CFA codes.
 
 ## [2.2.3] - 2026-12-24
 

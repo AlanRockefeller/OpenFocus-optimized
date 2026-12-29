@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -64,6 +65,28 @@ SHIPPED_RESOURCES = ("LICENSE", "NOTICE", "COPYING", "weights/stackmff_final.onn
 def _write(path: Path, content: str = "payload") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _macho_with_dylibs(*dependencies: str) -> bytes:
+    """Minimal little-endian Mach-O 64-bit image loading ``dependencies``."""
+    commands = bytearray()
+    for dependency in dependencies:
+        payload = dependency.encode("utf-8") + b"\x00"
+        name_offset = 24
+        cmdsize = (name_offset + len(payload) + 7) & ~7
+        commands += struct.pack(
+            "<IIIIII", 0x0C, cmdsize, name_offset, 2, 0x10000, 0x10000)
+        commands += payload.ljust(cmdsize - name_offset, b"\x00")
+    header = struct.pack(
+        "<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(dependencies),
+        len(commands), 0, 0)
+    return header + bytes(commands)
+
+
+def _write_macho(path: Path, *dependencies: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_macho_with_dylibs(*dependencies))
     return path
 
 
@@ -215,10 +238,13 @@ def _build_bundle(tmp_path: Path, platform: str):
 
     _write(payload / "numpy" / "__init__.py")
     _write(payload / "numpy" / "linalg" / "__init__.py")
+    _write(payload / "numpy" / "_core" / "_multiarray_tests.pyd")
+    _write(payload / "numpy" / "_core" / "_multiarray_umath.pyd")
     _write(payload / "imagecodecs" / "_avif.pyd")
     _write(payload / "imagecodecs" / "_jpeg8.pyd")
     extension = "_cl.pyd" if platform == "windows" else "_cl.so"
     _write(payload / "pyopencl" / extension)
+    _write(payload / "pyopencl" / "_cl.pyi", "type stub")
     _write(payload / "pyopencl" / "cl" / "pyopencl-complex.h", "// kernel header")
     _write(payload / "pyopencl" / "cl" / "pyopencl-random123" / "array.h", "// header")
     _write(payload / "pyopencl" / "cl" / "pyopencl-airy.cl", "kernel __kernel void f() {}")
@@ -232,6 +258,11 @@ def _build_bundle(tmp_path: Path, platform: str):
 
 def test_windows_only_removals(tmp_path):
     root, payload = _build_bundle(tmp_path, "windows")
+    # Host-runner OpenSSL x64 copies are pruned; Python's own SSL pair stays.
+    for host_copy in ("libssl-3-x64.dll", "libcrypto-3-x64.dll"):
+        _write(payload / host_copy)
+    for python_copy in ("libssl-3.dll", "libcrypto-3.dll"):
+        _write(payload / python_copy)
     prune(root, "windows")
     qt_bin = payload / "PyQt6" / "Qt6" / "bin"
     for name in ("opengl32sw.dll", "Qt6DBus.dll"):
@@ -246,6 +277,10 @@ def test_windows_only_removals(tmp_path):
         assert (qt_bin / name).exists(), name
     for name in ("Qt6WebSockets.dll", "Qt6Bluetooth.dll", "Qt6Xml.dll"):
         assert not (qt_bin / name).exists(), name
+    for host_copy in ("libssl-3-x64.dll", "libcrypto-3-x64.dll"):
+        assert not (payload / host_copy).exists(), host_copy
+    for python_copy in ("libssl-3.dll", "libcrypto-3.dll"):
+        assert (payload / python_copy).exists(), python_copy
     platforms = payload / "PyQt6" / "Qt6" / "plugins" / "platforms"
     assert (platforms / "qoffscreen.dll").exists()
     assert (platforms / "qwindows.dll").exists()
@@ -389,10 +424,12 @@ def test_stray_dev_files_pruned_but_runtime_headers_kept(tmp_path, platform):
         assert not (stray / name).exists(), name
     # Every file of the synthetic package was stray, so the emptied tree goes.
     assert not stray.exists()
-    # pyopencl's OpenCL kernels #include their .h headers at runtime.
+    # pyopencl's OpenCL kernels #include their .h headers at runtime; its
+    # type stub is still a stray source and goes.
     assert (payload / "pyopencl" / "cl" / "pyopencl-complex.h").exists()
     assert (payload / "pyopencl" / "cl" / "pyopencl-random123" / "array.h").exists()
     assert (payload / "pyopencl" / "cl" / "pyopencl-airy.cl").exists()
+    assert not (payload / "pyopencl" / "_cl.pyi").exists()
     for name in SHIPPED_RESOURCES:
         assert (payload / name).exists(), name
     assert (payload / "numpy" / "linalg" / "__init__.py").exists()
@@ -420,20 +457,45 @@ def test_qt_ffmpeg_and_shadertools_pruned_only_inside_qt(tmp_path, platform):
     assert keeper.exists()
 
 
-def test_onnxruntime_unused_dll_pruned_on_windows(tmp_path):
-    root, payload = _build_bundle(tmp_path, "windows")
-    capi = payload / "onnxruntime" / "capi"
-    unused = _write(capi / "onnxruntime.dll")
-    kept = (
-        _write(capi / "onnxruntime_pybind11_state.pyd"),
-        _write(capi / "onnxruntime_providers_shared.dll"),
-        _write(capi / "DirectML.dll"),
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_numpy_test_only_extension_pruned_while_math_extensions_survive(
+        tmp_path, platform):
+    root, payload = _build_bundle(tmp_path, platform)
+    summary = prune(root, platform)
+    core = payload / "numpy" / "_core"
+    assert not (core / "_multiarray_tests.pyd").exists()
+    assert (core / "_multiarray_umath.pyd").exists()
+    assert summary["unused-python-modules"][0] == 1
+
+
+def test_qt_non_desktop_platforms_and_generic_input_plugins_pruned(tmp_path):
+    root, payload = _build_bundle(tmp_path, "linux")
+    qt = payload / "PyQt6" / "Qt6"
+    lib_dir = qt / "lib"
+    plugins = qt / "plugins"
+    pruned = (
+        _write(lib_dir / "libQt6EglFSDeviceIntegration.so.6"),
+        _write(plugins / "platforms" / "libqeglfs.so"),
+        _write(plugins / "platforms" / "libqlinuxfb.so"),
+        _write(plugins / "platforms" / "libqminimalegl.so"),
+        _write(plugins / "platforms" / "libqvkkhrdisplay.so"),
+        _write(plugins / "platforms" / "libqvnc.so"),
+        _write(plugins / "egldeviceintegrations" / "libqeglfs-emu-integration.so"),
+        _write(plugins / "generic" / "libqevdevkeyboardplugin.so"),
+        _write(plugins / "generic" / "libqtuiotouchplugin.so"),
     )
-    summary = prune(root, "windows")
-    assert not unused.exists()
+    kept = (
+        _write(plugins / "platforms" / "libqxcb.so"),
+        _write(plugins / "platforms" / "libqwayland.so"),
+        _write(plugins / "platforms" / "libqoffscreen.so"),
+        _write(plugins / "platforms" / "libqminimal.so"),
+    )
+    summary = prune(root, "linux")
+    for path in pruned:
+        assert not path.exists(), path.name
     for path in kept:
         assert path.exists(), path.name
-    assert summary["windows-only"][0] > 0
+    assert summary["qt-unused-modules"][0] >= len(pruned)
 
 
 def test_imagecodecs_unused_codecs_pruned_while_required_codecs_survive(tmp_path):
@@ -451,27 +513,6 @@ def test_imagecodecs_unused_codecs_pruned_while_required_codecs_survive(tmp_path
     for name in kept:
         assert (codecs / name).exists(), name
     assert summary["imagecodecs-unused"][0] == len(pruned)
-
-
-@pytest.mark.parametrize("platform,library_name", [
-    ("linux", "libonnxruntime.so.1.23.2"),
-    ("macos", "libonnxruntime.1.23.2.dylib"),
-])
-def test_standalone_onnxruntime_library_pruned_while_pybind_state_survives(
-        tmp_path, platform, library_name):
-    root, payload = _build_bundle(tmp_path, platform)
-    capi = payload / "onnxruntime" / "capi"
-    unused = _write(capi / library_name)
-    extension = {"linux": ".so", "macos": ".dylib"}[platform]
-    kept = (
-        _write(capi / f"onnxruntime_pybind11_state{extension}"),
-        _write(capi / f"onnxruntime_providers_shared{extension}"),
-    )
-    summary = prune(root, platform)
-    assert not unused.exists()
-    for path in kept:
-        assert path.exists(), path.name
-    assert summary["unused-package-libs"][0] == 1
 
 
 def test_pil_unused_libavif_pruned_but_opencv_libavif_survives(tmp_path):
@@ -504,12 +545,24 @@ def test_macos_imagecodecs_orphan_dylibs_pruned_while_lcms_and_modules_survive(
         _write(libs / "libaom.3.15.3.dylib"),
         _write(libs / "libjxl.0.13.0.dylib"),
         _write(libs / "libtiff.6.3.0.dylib"),
+        _write(libs / "libpng16.16.59.0.dylib"),
+        _write_macho(
+            payload / "imagecodecs" / "_avif.abi3.so",
+            "@loader_path/.dylibs/libaom.3.15.3.dylib"),
     )
     kept = (
         _write(libs / "liblcms2.2.dylib"),
+        _write_macho(libs / "libjpeg.8.3.2.dylib"),
+        _write_macho(libs / "libspng.0.7.2.dylib",
+                     "@loader_path/libz.1.4.dylib"),
+        _write_macho(libs / "libz.1.4.dylib"),
         _write(libs / "LICENSE"),
         _write(payload / "imagecodecs" / "_cms.abi3.so"),
         _write(payload / "imagecodecs" / "_imcd.abi3.so"),
+        _write_macho(payload / "imagecodecs" / "_jpeg8.abi3.so",
+                     "@loader_path/.dylibs/libjpeg.8.3.2.dylib"),
+        _write_macho(payload / "imagecodecs" / "_spng.abi3.so",
+                     "@loader_path/.dylibs/libspng.0.7.2.dylib"),
         _write(payload / "imagecodecs.libs" / "liblcms2-03c3bb3d.so.2.0.20"),
     )
     summary = prune(root, "macos")

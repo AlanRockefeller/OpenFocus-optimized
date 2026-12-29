@@ -24,10 +24,17 @@
 #include "native_gui_scalebar.hpp"
 #include "native_gui_templates.hpp"
 #include "native_gui_theme.hpp"
+#include "native_gui_tone.hpp"
 
+#include <memory>
 #include <vector>
 
 namespace openfocus::native_gui {
+
+struct SessionDeleter {
+    void operator()(of_session_t* session) const noexcept { of_session_destroy(session); }
+};
+using SessionPtr = std::unique_ptr<of_session_t, SessionDeleter>;
 
 inline int export_format_code(const QComboBox* combo) {
     if (!combo) return 0;
@@ -91,6 +98,17 @@ inline QList<QStringList> parse_recent_stacks(const QString& value, int limit = 
     return stacks;
 }
 
+inline QString output_format_suffix(int index) {
+    switch (index) {
+        case 1: return QString("png");
+        case 2: return QString("jpg");
+        case 3: return QString("bmp");
+        case 4: return QString("webp");
+        case 5: return QString("psd");
+        default: return QString("tif");
+    }
+}
+
 inline QString fusion_method_name(int index) {
     switch (index) {
         case 0: return QString("openfocus_a");
@@ -120,15 +138,58 @@ inline int alignment_method_index(const QString& name) {
     return -1;
 }
 
-inline std::vector<const char*> utf8_pointers(
-    const QStringList& items, std::vector<QByteArray>& storage) {
-    storage.clear();
-    storage.reserve(items.size());
-    for (const QString& item : items) storage.push_back(item.toUtf8());
-    std::vector<const char*> pointers;
-    pointers.reserve(storage.size());
-    for (const QByteArray& encoded : storage) pointers.push_back(encoded.constData());
-    return pointers;
+struct NativeProjectUiSettings {
+    LabelsSettings labels;
+    AnnotationSettings watermark;
+    ScaleBarSettings scalebar;
+    BrushSettings brush;
+    of_tone_settings_t tone{};
+};
+
+inline bool parse_native_project_ui_settings(
+        const QJsonObject& root, NativeProjectUiSettings* out, QString* error) {
+    if (!out) return false;
+    const QJsonObject settings = root.value(QStringLiteral("settings")).toObject();
+    QString labelsError;
+    if (!parse_labels_project_json(root.value(QStringLiteral("labels")).toObject(),
+                                   &out->labels, &labelsError)) {
+        if (error) {
+            *error = labelsError.isEmpty()
+                ? QStringLiteral("Native GUI does not support this label project configuration.")
+                : labelsError;
+        }
+        return false;
+    }
+    if (!parse_annotation_project_settings(settings.value(QStringLiteral("watermark")).toObject(),
+                                           &out->watermark)) {
+        if (error) *error = QStringLiteral("Native GUI does not support this watermark project configuration.");
+        return false;
+    }
+    if (!parse_scalebar_project_settings(settings, &out->scalebar)) {
+        if (error) *error = QStringLiteral("Native GUI does not support this scale-bar project configuration.");
+        return false;
+    }
+    if (!parse_brush_project_settings(settings, &out->brush)) {
+        if (error) *error = QStringLiteral("Native GUI does not support this retouch brush project configuration.");
+        return false;
+    }
+    if (!parse_tone_project_settings(settings, &out->tone)) {
+        if (error) *error = QStringLiteral("Project tone settings are invalid.");
+        return false;
+    }
+    return true;
+}
+
+inline bool apply_native_project_ui_settings(
+        QWidget* parent, of_session_t* session, const NativeProjectUiSettings& settings) {
+    if (!session || of_session_set_tone_settings(session, &settings.tone) != OF_STATUS_OK) {
+        return false;
+    }
+    set_labels_settings(parent, settings.labels);
+    set_annotation_settings(parent, settings.watermark);
+    set_scalebar_settings(parent, settings.scalebar);
+    set_brush_settings(parent, settings.brush);
+    return true;
 }
 
 }  // namespace openfocus::native_gui

@@ -244,8 +244,6 @@ ControlCommandResult success(const QJsonObject& result) {
 
 }  // namespace
 
-QJsonObject control_stack_info(const ControlSnapshot& snap) { return stack_info_for(snap); }
-
 QJsonValue control_option_value(const ControlSnapshot& snap, const QString& name) {
     if (name == QStringLiteral("base_correct")) return snap.baseCorrect;
     if (name == QStringLiteral("exposure_match")) return snap.exposureMatch;
@@ -299,6 +297,8 @@ bool control_apply_method(QComboBox* method, QSpinBox* radius, QSpinBox* feather
         if (error) *error = QStringLiteral("Unsupported native fusion method: %1").arg(id);
         return false;
     }
+    const double maxSmoothing = id == QStringLiteral("openfocus_a") ? 10.0
+        : id == QStringLiteral("openfocus_b") ? 34.0 : 14.0;
     int nextRadius = radius ? radius->value() : 8;
     int nextFeather = feather ? feather->value() : 3;
     double nextSmoothing = smoothing ? smoothing->value() : 4.0;
@@ -318,9 +318,7 @@ bool control_apply_method(QComboBox* method, QSpinBox* radius, QSpinBox* feather
             }
             nextFeather = static_cast<int>(value.toDouble());
         } else if (key == QStringLiteral("smoothing")) {
-            const double maximum = id == QStringLiteral("openfocus_a") ? 10.0
-                : id == QStringLiteral("openfocus_b") ? 34.0 : 14.0;
-            if (!is_number_value(value) || value.toDouble() < 1.0 || value.toDouble() > maximum) {
+            if (!is_number_value(value) || value.toDouble() < 1.0 || value.toDouble() > maxSmoothing) {
                 if (error) *error = QStringLiteral("smoothing is out of range for %1").arg(id);
                 return false;
             }
@@ -330,6 +328,10 @@ bool control_apply_method(QComboBox* method, QSpinBox* radius, QSpinBox* feather
             return false;
         }
     }
+    if (!std::isfinite(nextSmoothing)) nextSmoothing = 4.0;
+    nextSmoothing = std::clamp(nextSmoothing, 1.0, maxSmoothing);
+    nextRadius = std::clamp(nextRadius, 1, 50);
+    nextFeather = std::clamp(nextFeather, 0, 10);
     if (method) method->setCurrentIndex(index);
     if (radius) radius->setValue(nextRadius);
     if (feather) feather->setValue(nextFeather);
