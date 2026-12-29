@@ -27,7 +27,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from core.algorithms import classical_opencl_fusion_ids
+from core.algorithms import classical_opencl_fusion_ids, fusion_supports_opencl
 from core.registration import RegistrationCancelled
 
 _MIN_STREAM_PIXELS = 1_000_000  # below this the streaming overhead is not worth it
@@ -75,7 +75,7 @@ def check_streaming_eligibility(steps, algorithm, use_gpu, frames, *,
                                 manual_cleanup=False, reverse_registration=False,
                                 alignment_report=None, allow_uint16=True,
                                 allow_exposure_match_rgb=True, allow_alignment_roi=True,
-                                ) -> StreamingEligibility:
+                                fusion_parameters=None) -> StreamingEligibility:
     """Classify a stack for the single-pass streaming path.
 
     Guards run in a deterministic order and the first failure becomes the
@@ -141,6 +141,8 @@ def check_streaming_eligibility(steps, algorithm, use_gpu, frames, *,
     from core.multi_focus_fusion import ensure_openfocus_gpu_available
     if not use_gpu:
         return StreamingEligibility(False, 'gpu_disabled')
+    if not fusion_supports_opencl(algorithm, fusion_parameters):
+        return StreamingEligibility(False, 'cpu_only_parameters')
     if not ensure_openfocus_gpu_available():
         return StreamingEligibility(False, 'gpu_unavailable')
     return StreamingEligibility(True, 'ok')

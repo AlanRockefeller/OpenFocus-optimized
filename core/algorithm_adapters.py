@@ -108,7 +108,8 @@ def dct_resources(height, width, parameters, frames):
 
 def dtcwt_resources(height, width, parameters, frames):
     from fusion_methods.dtcwt import estimate_working_set
-    return estimate_working_set(height, width, parameters['N'], frames)
+    return estimate_working_set(height, width, parameters['N'], frames,
+                                directional=parameters.get('selection') == 'directional')
 
 
 def _openfocus_needs_tiles(frames, threshold, *, height=None, width=None, **_kwargs):

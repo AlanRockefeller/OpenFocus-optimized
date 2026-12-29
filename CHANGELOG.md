@@ -6,6 +6,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- DTCWT can pick a frame separately for each of its six wavelet directions
+  (**Frame choice: One per direction**, or `--param selection='"directional"'`).
+  The default still takes all six directions from one frame, with unchanged
+  output. On simulated stacks with known ground truth, separate choices raised
+  PSNR within 12 pixels of foreground edges by 0.8 to 2.8 dB; the gain shrinks
+  when frames are misaligned. It runs on the CPU only. On 2 threads, ten
+  24-megapixel frames took 18.7 s instead of 12.0 s, with a peak of 1.5 GiB
+  instead of 0.8 GiB above the loaded frames.
 - Add developer tooling for sample focus stacks published outside OpenFocus:
   a versioned manifest, a verified download cache, a packer with a metadata
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).

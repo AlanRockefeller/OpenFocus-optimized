@@ -68,6 +68,7 @@ def _stream_fusion_eligible(args, images, steps, fusion_order, reference_index, 
     from core.stream_align_fuse import check_streaming_eligibility
     return bool(check_streaming_eligibility(
         steps=steps, algorithm=args.method, use_gpu=not args.cpu, frames=images,
+        fusion_parameters=getattr(args, '_fusion_parameters', None),
         reg_params=args._registration_parameters, sort_mode=fusion_order,
         base_frame=getattr(args, "base_frame", "none"), save_aligned=False,
         tile_enabled=getattr(args, "tile_enabled", True),

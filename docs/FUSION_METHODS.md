@@ -97,6 +97,13 @@ depth processing requires sufficient host and verified device memory; otherwise
 bounded GPU activity and merging can still run. A compatible GPU driver and
 compiler are required. Unavailable devices and device failures fall back to CPU.
 See [GPU support](GPU_SUPPORT.md).
+DTCWT scores each position and level by the combined activity of its six
+wavelet directions and takes all six from the winning frame. With
+`--param selection='"directional"'`, each direction is scored and voted on its
+own, so crossing structures can come from different frames. Color channels still
+share every decision, and the lowpass band still follows the combined activity
+of the coarsest level. Directional selection runs on the CPU only and needs
+about 1.8 times the memory. Its depth map is the same as for the default.
 With GPU acceleration enabled, OpenFocus A, OpenFocus C, Guided Filter,
 GFG-FGF, DCT and DTCWT can run full-image fusion on a compatible OpenCL GPU.
 Insufficient memory, an unavailable device or a device failure can cause CPU

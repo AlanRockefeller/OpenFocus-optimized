@@ -48,13 +48,16 @@ def pyramid_shape_envelope(height: int, width: int, nlevels: int) -> tuple:
 
 
 def estimate_working_set(height: int, width: int, nlevels: int, n_frames: int, channels: int = 3,
-                         new_source_bytes: int = 0) -> tuple:
+                         new_source_bytes: int = 0, *, directional: bool = False) -> tuple:
     height, width, channels = max(1, int(height)), max(1, int(width)), max(1, int(channels))
     shapes, (low_h, low_w) = pyramid_shape_envelope(height, width, nlevels)
     plane = height * width * 4
     activity = sum(rh * rw * 4 for rh, rw in shapes)
     pyramid = sum(rh * rw * 6 * 8 for rh, rw in shapes) + low_h * low_w * 4
     fixed = int(new_source_bytes) + 2 * activity + 3 * (low_h * low_w * 4) + pyramid + (3 + channels) * plane
+    if directional:
+        # Six score and winner maps per level instead of one, plus one frame's dense bands.
+        fixed += 10 * activity + pyramid
     return int(fixed), int(2 * plane + activity)
 
 
@@ -127,13 +130,17 @@ def _iter_forward(transform, planes, nlevels, workers=None, should_cancel=None, 
 
 def _dtcwt_impl(input_source, img_resize, N, use_gpu, thread_count=None,
                 should_cancel=None, execution_plan=None, progress_callback=None, device_callback=None,
-                device_ingest=None, device_epilogue=None):
+                device_ingest=None, device_epilogue=None, selection='shared'):
+    if selection not in ('shared', 'directional'):
+        raise ValueError(f'Unknown DTCWT selection: {selection!r}')
+    use_gpu = use_gpu and selection == 'shared'
     progress = monotonic_progress(progress_callback)
     if execution_plan is not None:
         check_cancel(should_cancel)
         return _dtcwt_impl_planned(_load_images(input_source, img_resize, should_cancel), N, thread_count,
                                    should_cancel, execution_plan, use_gpu=use_gpu,
-                                   progress_callback=progress, device_callback=device_callback, device_ingest=device_ingest)
+                                   progress_callback=progress, device_callback=device_callback, device_ingest=device_ingest,
+                                   selection=selection)
     from core import resource_policy as policy
 
     with policy.heavy_job(should_cancel):
@@ -146,7 +153,7 @@ def _dtcwt_impl(input_source, img_resize, N, use_gpu, thread_count=None,
         require_streaming_device_path(device_ingest, False, 'DTCWT')
         height, width = images[0].shape[:2]
         frames = len(images)
-        fixed, per_worker = estimate_working_set(height, width, N, frames)
+        fixed, per_worker = estimate_working_set(height, width, N, frames, directional=selection == 'directional')
         from core.source_frames import frame_resolution_bytes, source_cache_growth_bytes
         fixed += source_cache_growth_bytes(images)
         per_worker += max(frame_resolution_bytes(frame) for frame in images)
@@ -159,7 +166,8 @@ def _dtcwt_impl(input_source, img_resize, N, use_gpu, thread_count=None,
             logger.info("resource plan: %s", reason)
         check_cancel(should_cancel)
         return _dtcwt_impl_planned(images, N, thread_count, should_cancel, plan,
-                                   use_gpu=False, progress_callback=progress, device_callback=device_callback)
+                                   use_gpu=False, progress_callback=progress, device_callback=device_callback,
+                                   selection=selection)
 
 
 def _try_gpu(images, nlevels, should_cancel, progress, device_callback, device_ingest=None, device_epilogue=None):
@@ -622,7 +630,8 @@ def _resolve_native_row_workers(h: int, w: int, cap: int, execution_plan, thread
 
 
 def _dtcwt_impl_planned(images, N, thread_count, should_cancel, execution_plan,
-                        use_gpu=False, progress_callback=None, device_callback=None, device_ingest=None):
+                        use_gpu=False, progress_callback=None, device_callback=None, device_ingest=None,
+                        selection='shared'):
     if dtcwt is None or maximum_filter is None or convolve is None:
         raise RuntimeError("DTCWT fusion requires the built-in fusion_methods._dtcwt_transform transform")
     progress = progress_callback
@@ -640,6 +649,10 @@ def _dtcwt_impl_planned(images, N, thread_count, should_cancel, execution_plan,
     if execution_plan is not None:
         cap = max(1, min(cap, int(execution_plan.workers)))
 
+    if selection == 'directional':
+        from fusion_methods._dtcwt_directional import fuse_directional
+        return fuse_directional(images, N, should_cancel, execution_plan, progress, device_callback, _use_native_cpu(N),
+                                _resolve_native_row_workers(h, w, cap, execution_plan, thread_count))
     if (engine := _use_native_cpu(N)) is not None:
         return _dtcwt_native_cpu(engine, images, N, max(1, min(_DTCWT_MAX_WORKERS, cap, n_frames)),
                                  should_cancel, execution_plan, progress, device_callback,

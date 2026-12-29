@@ -253,6 +253,7 @@ def _watch_stream_eligible(config: WatchFolderConfig, frames, steps) -> bool:
     from core.stream_align_fuse import check_streaming_eligibility
     return bool(check_streaming_eligibility(
         steps=steps, algorithm=config.fusion_method, use_gpu=config.use_gpu, frames=frames,
+        fusion_parameters=config.fusion_parameters,
         reg_params=config.registration_parameters, sort_mode=config.sort_mode,
         base_frame=config.base_frame, save_aligned=False,
         tile_enabled=config.tile_enabled, tile_threshold=config.tile_threshold,

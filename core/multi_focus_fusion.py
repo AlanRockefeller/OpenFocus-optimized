@@ -13,7 +13,7 @@ import numpy as np
 from constants import FRAME_RAM_BUDGET_BYTES, TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD, RESOURCE_PREFERENCE_DEFAULT
 from core import exposure_proxy, frame_resolution_cache as _frc, frame_storage as _fs, image_loader, raw_proxy, resource_policy as policy, source_frames
 from core.algorithm_adapters import _stack_footprint_exceeds as _stack_footprint_exceeds
-from core.algorithms import FUSION_DEFAULT, _NEURAL_TILE_RUNNERS, fusion_family_ids, get_fusion, native_u16_fusion_ids, resolve_fusion_parameters, resolve_runner
+from core.algorithms import FUSION_DEFAULT, _NEURAL_TILE_RUNNERS, fusion_family_ids, fusion_supports_opencl, get_fusion, native_u16_fusion_ids, resolve_fusion_parameters, resolve_runner
 from core.execution_backends import plan_classical_device_route
 from core.frame_storage import capture_scratch, create_frame, create_transient_frame, is_mapped_frame, run_with_scratch, store_frame
 from core.registration import RegistrationCancelled, _check_cancel, carry_warp_accelerator
@@ -430,6 +430,9 @@ class MultiFocusFusion:
 
     def _validate_transform_environment(self) -> None:
         from fusion_methods import _dtcwt_transform  # noqa: F401
+        if self.use_gpu and not fusion_supports_opencl(self.algorithm, self.fusion_parameters):
+            logger.info("%s with these settings runs on CPU only; switching to CPU mode.", self.descriptor.display_name)
+            self.use_gpu = False
 
     def _validate_spatial_environment(self) -> None:
         if self.use_gpu and not self.descriptor.opencl:
@@ -901,7 +904,8 @@ class MultiFocusFusion:
         _check_cancel(should_cancel)
         source_all_uint8 = all(dtype == np.uint8 for _, dtype in frame_specs)
         device_ingest, device_epilogue_plan, route = plan_classical_device_route(
-            algorithm=self.algorithm, use_gpu=self.use_gpu, tiling=tiling, mask_regions=mask_regions,
+            algorithm=self.algorithm, use_gpu=self.use_gpu and fusion_supports_opencl(self.algorithm, parameters),
+            tiling=tiling, mask_regions=mask_regions,
             img_resize=img_resize, height=height, width=width, min_pixels=self.BASE_CORRECTION_DOWNSAMPLE_MIN_PIXELS,
             count=count, base_frame=self.base_frame, base_sigma=self.BASE_CORRECTION_SIGMA,
             base_scale=self.BASE_CORRECTION_DOWNSAMPLE, sharpen_strength=sharpen_strength,
@@ -992,9 +996,9 @@ class MultiFocusFusion:
             raise ValueError("DCT fusion does not support dynamic resizing. Resize images before processing.")
         return dct_focus_stack_fusion(input_source, output_path=None, block_size=block_size, kernel_size=kernel_size, **self._classical_kwargs(kwargs))
 
-    def _fuse_dtcwt(self, input_source, img_resize=None, N: int = 4, **kwargs) -> np.ndarray:
+    def _fuse_dtcwt(self, input_source, img_resize=None, N: int = 4, selection: str = 'shared', **kwargs) -> np.ndarray:
         from fusion_methods.dtcwt import _dtcwt_impl
-        return _dtcwt_impl(input_source, img_resize, N, self.use_gpu, execution_plan=kwargs.get('execution_plan'),
+        return _dtcwt_impl(input_source, img_resize, N, self.use_gpu, selection=selection, execution_plan=kwargs.get('execution_plan'),
                            **self._classical_kwargs(kwargs, with_gpu=False))
 
     def _fuse_stackmffv4(self, input_source, img_resize=None, model_path='weights/stackmff_v4_flash.onnx', mode='soft',

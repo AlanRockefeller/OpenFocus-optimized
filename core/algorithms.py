@@ -21,6 +21,7 @@ class ParameterSpec:
     hint_key: str | None = None
     choice_labels: tuple = ()
     whole_level_editor: bool = False
+    cpu_only_choices: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,8 @@ def _parameters(specs: object) -> None:
         if not isinstance(spec.whole_level_editor, bool) or (
                 spec.whole_level_editor and (spec.choices or spec.step != 1)):
             raise ValueError(f'Invalid whole-level editor: {spec.key}')
+        if not isinstance(spec.cpu_only_choices, tuple) or any(v not in spec.choices for v in spec.cpu_only_choices):
+            raise ValueError(f'CPU-only choices must be listed choices: {spec.key}')
         if spec.choices:
             if any(not isinstance(v, (str, int, float, bool))
                    or (isinstance(v, float) and not math.isfinite(v)) for v in spec.choices):
@@ -341,6 +344,12 @@ def live_preview_fusion_ids() -> tuple[str, ...]:
 def classical_opencl_fusion_ids() -> tuple[str, ...]:
     """Return ordered non-neural fusion algorithm IDs with OpenCL execution support."""
     return tuple(spec.id for spec in _FUSION.values() if not spec.neural and spec.opencl)
+
+
+def fusion_supports_opencl(id: str, values: Mapping[str, object] | None = None) -> bool:
+    """Return whether a fusion algorithm can use OpenCL with these parameter values."""
+    spec, values = get_fusion(id), values or {}
+    return spec.opencl and not any(values.get(p.key, p.default) in p.cpu_only_choices for p in spec.parameters)
 
 
 def device_epilogue_fusion_ids() -> tuple[str, ...]:
@@ -506,6 +515,7 @@ _S_B = ParameterSpec('smoothing', 'label_of_smoothing', 4., 1, 34, decimals=6, w
 _S_C = ParameterSpec('smoothing', 'label_of_smoothing', 4., 1, 14, decimals=6, whole_level_editor=True)
 _FEATHER_B = ParameterSpec('feather', 'label_of_feather', 3, 0, 10)
 _LEVELS = ParameterSpec('N', 'compare_levels', 4, 1, 6)
+_DTCWT_SELECTION = ParameterSpec('selection', 'label_dtcwt_selection', 'shared', choices=('shared', 'directional'), hint_key='label_dtcwt_selection_hint', choice_labels=('dtcwt_selection_shared', 'dtcwt_selection_directional'), cpu_only_choices=('directional',))
 _MODE = ParameterSpec('mode', 'label_ai_mode', 'soft', choices=('soft', 'hard'), choice_labels=('radio_ai_soft', 'radio_ai_hard'))
 _V3_SCALE = ParameterSpec('inference_scale', 'label_ai_inference_scale', 'single', choices=('single', 'dual'), hint_key='label_ai_inference_scale_hint', choice_labels=('ai_inference_scale_single', 'ai_inference_scale_dual'))
 _ADAPTER = 'core.algorithm_adapters:'
@@ -541,7 +551,7 @@ register_fusion(FusionAlgorithm('guided_filter', 'radio_guided_filter', 'Guided 
 register_fusion(FusionAlgorithm('gfgfgf', 'radio_gfg', 'GFG-FGF', 'GFGFGF', _FUSION_CLASS + '_fuse_gfgfgf', (_K_GFG,), DepthSpec(_ADAPTER + 'depth_gfg', (_K_GFG,), streaming_sources=True), hint_key='radio_gfg_hint', environment=_FUSION_CLASS + '_validate_spatial_environment', resource_estimator=_ADAPTER + 'gfg_resources', parallel_frames=True, roi=_ADAPTER + 'roi_gfg', promotes_color=True, tile_decider=_ADAPTER + 'gfg_needs_tiles', category='spatial', external_tiling_default=False, streaming_sources=True, experimental=False, opencl=True, native_u16=True, tile_on_memory_pressure=True, supports_live_preview=True))
 register_fusion(FusionAlgorithm('openfocus_c', 'radio_openfocus_c', 'OpenFocus C', 'OpenFocusC', _FUSION_CLASS + '_fuse_openfocus_c', (_S_C,), DepthSpec(_ADAPTER + 'depth_openfocus_c', (_S_C,), render_attached=True, streaming_sources=True), hint_key='radio_openfocus_c_hint', sort_frames=True, environment=_FUSION_CLASS + '_validate_spatial_environment', resource_estimator=_ADAPTER + 'openfocus_c_resources', roi=_ADAPTER + 'roi_openfocus_c', category='transform', family='openfocus', resize_interpolation='area', external_tiling_default=False, external_tiling_supported=False, streaming_sources=True, experimental=False, opencl=True, device_epilogue=True, base_frame_side='first', supports_live_preview=True, manual_tiling_supported=False, depth_ready_label_key='depth_rendered_c_ready'))
 register_fusion(FusionAlgorithm('dct', 'radio_dct', 'DCT', 'DCT', _FUSION_CLASS + '_fuse_dct', (_K_DCT,), DepthSpec(_ADAPTER + 'depth_dct', (_K_DCT,), streaming_sources=True), environment=_FUSION_CLASS + '_validate_dct_environment', resource_estimator=_ADAPTER + 'dct_resources', parallel_frames=True, hint_key='radio_dct_hint', roi=_ADAPTER + 'roi_dct', promotes_color=True, tile_decider=_ADAPTER + 'dct_needs_tiles', category='transform', external_tiling_default=False, streaming_sources=True, experimental=False, opencl=True, native_u16=True, tile_on_memory_pressure=True, supports_live_preview=True, supports_resize=False))
-register_fusion(FusionAlgorithm('dtcwt', 'radio_dtcwt', 'DTCWT', 'DTCWT', _FUSION_CLASS + '_fuse_dtcwt', (_LEVELS,), DepthSpec(_ADAPTER + 'depth_dtcwt', (_LEVELS,), streaming_sources=True), environment=_FUSION_CLASS + '_validate_transform_environment', hint_key='radio_dtcwt_hint', resource_estimator=_ADAPTER + 'dtcwt_resources', parallel_frames=True, ordered_plan=True, roi=_ADAPTER + 'roi_dtcwt', promotes_color=True, tile_decider=_ADAPTER + 'dtcwt_needs_tiles', category='transform', external_tiling_default=False, streaming_sources=True, experimental=False, opencl=True, native_u16=True, tile_on_memory_pressure=True, tile_threshold_configurable=False, supports_live_preview=True, optional_packages=(), unavailable_key='env_dtcwt_unavailable'))
+register_fusion(FusionAlgorithm('dtcwt', 'radio_dtcwt', 'DTCWT', 'DTCWT', _FUSION_CLASS + '_fuse_dtcwt', (_LEVELS, _DTCWT_SELECTION), DepthSpec(_ADAPTER + 'depth_dtcwt', (_LEVELS,), streaming_sources=True), environment=_FUSION_CLASS + '_validate_transform_environment', hint_key='radio_dtcwt_hint', resource_estimator=_ADAPTER + 'dtcwt_resources', parallel_frames=True, ordered_plan=True, roi=_ADAPTER + 'roi_dtcwt', promotes_color=True, tile_decider=_ADAPTER + 'dtcwt_needs_tiles', category='transform', external_tiling_default=False, streaming_sources=True, experimental=False, opencl=True, native_u16=True, tile_on_memory_pressure=True, tile_threshold_configurable=False, supports_live_preview=True, optional_packages=(), unavailable_key='env_dtcwt_unavailable'))
 register_registration(RegistrationAlgorithm('none', 'check_align_none', '', hint_key='check_align_none_hint', experimental=False))
 register_registration(RegistrationAlgorithm('homography', 'check_align_homography', 'Homography', _ADAPTER + 'registration_homography', _PERSPECTIVE_ALIGN_PARAMS, hint_key='check_align_homography_hint', experimental=False, legacy=True))
 register_registration(RegistrationAlgorithm('ecc', 'check_align_ecc', 'ECC', _ADAPTER + 'registration_ecc', _PERSPECTIVE_ALIGN_PARAMS + _ECC_CONVERGENCE_PARAMS, hint_key='check_align_ecc_hint', experimental=False))

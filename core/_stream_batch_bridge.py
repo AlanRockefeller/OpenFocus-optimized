@@ -18,6 +18,7 @@ def try_stream_batch_align_fuse(worker, frames, method, settings, runtime, *, st
     reg_params = worker.registration_parameters
     if not check_streaming_eligibility(
             steps=steps, algorithm=method, use_gpu=worker.use_gpu, frames=frames,
+            fusion_parameters=settings.get('fusion_params'),
             reg_params=reg_params, sort_mode=runtime.get('sort_mode', 'asc'),
             base_frame=runtime.get('base_frame', 'none'),
             save_aligned=bool(settings.get('save_aligned', False)), allow_uint16=False,

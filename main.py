@@ -154,7 +154,7 @@ from constants import (
 )
 from core.algorithms import (
     ALIGN_CROP_ALIGNMENT, CROP_ONLY_ALIGNMENT, FUSION_DEFAULT, STACK_CROP_ALIGNMENTS,
-    desktop_registration_parameters, fusion_algorithms, fusion_defaults,
+    desktop_registration_parameters, fusion_algorithms, fusion_defaults, fusion_supports_opencl,
     get_fusion, get_fusion_or_none, get_registration, registration_algorithms,
     registration_parameter_specs, resolve_fusion_parameters,
 )
@@ -872,7 +872,7 @@ class OpenFocus(
             if getattr(self, 'use_gpu', True):
                 if result and result.get('method') == method:
                     device, state = result['device'], 'actual'
-                elif method not in (None, 'none') and get_fusion(method).opencl:
+                elif method not in (None, 'none') and fusion_supports_opencl(method, self.fusion_parameters_for(method)):
                     device, state = (opencl_name, 'ready') if opencl else (('…', 'pending') if opencl is None else (device, state))
                 elif self._ai_method_selected():
                     if neural_runtime.is_accelerator(capability):

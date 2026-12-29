@@ -27,6 +27,7 @@ def try_stream_render_align_fuse(worker, *, manual_cleanup: bool):
     tile_kw = worker._tile_kwargs(worker.algorithm)
     if not check_streaming_eligibility(
         steps=worker.alignment, algorithm=worker.algorithm, use_gpu=worker.use_gpu, frames=frames,
+        fusion_parameters=getattr(worker, 'fusion_parameters', None),
         reg_params=worker.registration_parameters, sort_mode=worker.sort_mode,
         base_frame=worker.base_frame, tile_enabled=bool(tile_kw['tile_enabled']),
         tile_threshold=tile_kw['tile_threshold'], preview=worker.preview,
