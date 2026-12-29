@@ -479,6 +479,7 @@ class RightPanelComponents:
     chk_exposure_match: QCheckBox
     chk_exposure_match_rgb: QCheckBox
     chk_auto_defect_repair: QCheckBox
+    chk_neighbor_average: QCheckBox
     chk_sharpen_output: QCheckBox
     chk_reverse_order: QCheckBox
     fusion_parameter_panel: object
@@ -722,7 +723,8 @@ def create_right_panel(*, window=None) -> RightPanelComponents:
     chks = {}
     for key, checked in (
         ("chk_reverse_order", False), ("chk_exposure_match", True), ("chk_exposure_match_rgb", False),
-        ("chk_auto_defect_repair", False), ("chk_base_correct", False), ("chk_sharpen_output", False),
+        ("chk_auto_defect_repair", False), ("chk_neighbor_average", False), ("chk_base_correct", False),
+        ("chk_sharpen_output", False),
     ):
         box = ElidingCheckBox(trans.t(key), trans.t(key + "_hint"), right_panel)
         box.setChecked(checked)
@@ -841,6 +843,7 @@ def bind_right_panel(window, components: RightPanelComponents) -> None:
         (components.chk_exposure_match.toggled, window.set_exposure_match),
         (components.chk_exposure_match_rgb.toggled, window.set_exposure_match_rgb),
         (components.chk_auto_defect_repair.toggled, window.set_auto_defect_repair),
+        (components.chk_neighbor_average.toggled, window.set_neighbor_average),
         (components.chk_sharpen_output.toggled, window.set_sharpen_output),
         (components.chk_reverse_order.toggled, window.set_reverse_order),
         (components.btn_render.clicked, lambda: window.render_manager.start_render()),

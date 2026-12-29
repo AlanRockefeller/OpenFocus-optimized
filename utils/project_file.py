@@ -29,6 +29,7 @@ TEMPLATE_SETTINGS = (
     "tile_block_size", "tile_overlap", "tile_threshold", "reg_downscale_width",
     "ai_batch_size", "method_parameters", "registration_parameters", "brightness_by_method",
     "sharpen_output", "sharpen_strength", "sensor_denoise", "auto_defect_repair",
+    "neighbor_average",
 )
 
 _PROJECT_JSON_LIMIT = 64 * 1024 * 1024
@@ -46,7 +47,7 @@ _SIMPLE_SETTINGS = (
     ("stack_reverse_order", False, bool), ("sharpen_output", False, bool),
     ("sharpen_strength", DEFAULT_SHARPEN_STRENGTH, None), ("sensor_denoise", False, bool),
     ("exposure_match_rgb", False, bool), ("exposure_reference_index", None, None),
-    ("auto_defect_repair", False, bool), ("thread_count", DEFAULT_THREAD_COUNT, None),
+    ("auto_defect_repair", False, bool), ("neighbor_average", False, bool), ("thread_count", DEFAULT_THREAD_COUNT, None),
     ("tile_enabled", True, None), ("tile_block_size", TILE_BLOCK_SIZE, None),
     ("tile_overlap", TILE_OVERLAP, None), ("tile_threshold", TILE_THRESHOLD, None),
     ("reg_downscale_width", None, None), ("ai_batch_size", 2, None),
@@ -54,6 +55,7 @@ _SIMPLE_SETTINGS = (
 _RESTORE_CASTS = {
     "stack_reverse_order": (False, bool), "sharpen_output": (False, bool),
     "exposure_match_rgb": (False, bool), "auto_defect_repair": (False, bool),
+    "neighbor_average": (False, bool),
     "tile_enabled": (True, bool), "tile_block_size": (TILE_BLOCK_SIZE, int),
     "tile_overlap": (TILE_OVERLAP, int), "tile_threshold": (TILE_THRESHOLD, int),
 }
@@ -61,6 +63,7 @@ _CHECKED_BOXES = (
     ("stack_reverse_order", "chk_reverse_order"), ("sharpen_output", "chk_sharpen_output"),
     ("base_frame_correct", "chk_base_correct"), ("exposure_match", "chk_exposure_match"),
     ("exposure_match_rgb", "chk_exposure_match_rgb"), ("auto_defect_repair", "chk_auto_defect_repair"),
+    ("neighbor_average", "chk_neighbor_average"),
 )
 
 
@@ -166,8 +169,9 @@ def validate_template_settings(settings, *, old_parameters=False):
     settings = json.loads(json.dumps(settings, allow_nan=False))
     settings.setdefault("exposure_match_rgb", False)
     settings.setdefault("auto_defect_repair", False)
+    settings.setdefault("neighbor_average", False)
     for key in ("stack_reverse_order", "base_frame_correct", "exposure_match", "exposure_match_rgb",
-                "tile_enabled", "sharpen_output", "sensor_denoise", "auto_defect_repair"):
+                "tile_enabled", "sharpen_output", "sensor_denoise", "auto_defect_repair", "neighbor_average"):
         if key in settings and type(settings[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
     settings["sharpen_strength"] = validate_sharpen_strength(
@@ -706,6 +710,7 @@ def _validate_project_body(path: str, state: Any, source_root: Optional[str],
     settings = state.setdefault("settings", {})
     for key, msg in (("exposure_match_rgb", "invalid inter-frame RGB balancing setting"),
                      ("auto_defect_repair", "invalid automatic defect repair setting"),
+                     ("neighbor_average", "invalid neighbor averaging setting"),
                      ("sharpen_output", "invalid output sharpening setting")):
         if key != "sharpen_output":
             settings.setdefault(key, False)

@@ -12,7 +12,7 @@ VERSION = 2
 _FIELDS = (
     "native_raw", "native_batch_format", "method", "align", "base_frame", "exposure_match", "sort",
     "dust_map", "exposure_reference_frame", "defect_mask_path", "sensor_denoise",
-    "auto_defect_repair", "exposure_match_rgb", "threads", "resource_preference", "batch_size",
+    "auto_defect_repair", "exposure_match_rgb", "neighbor_average", "threads", "resource_preference", "batch_size",
     "cpu", "downscale", "tile_size", "tile_enabled", "tile_overlap", "tile_threshold",
     "scale_bar", "scale_um", "depth_map", "depth_colormap", "sharpen_output", "sharpen_strength",
     "group_size", "group_overlap", "frame_order", "auto_background", "background_mode",
@@ -31,7 +31,7 @@ _INTEGER_LIMITS = {
 _NULLABLE_INTS = frozenset(("downscale", "tile_size", "tile_overlap", "tile_threshold", "exposure_reference_frame"))
 _BOOL_FIELDS = frozenset((
     "cpu", "scale_bar", "exposure_match", "tile_enabled", "sharpen_output",
-    "sensor_denoise", "auto_defect_repair", "exposure_match_rgb", "keep_soft_parts", "native_raw",
+    "sensor_denoise", "auto_defect_repair", "exposure_match_rgb", "neighbor_average", "keep_soft_parts", "native_raw",
 ))
 
 
@@ -409,7 +409,7 @@ def capture_project_recipe(path, project_path, argv):
         "--exposure-match" if exposure else "--no-exposure-match",
         "--frame-order", "name",
     ]
-    for key in ("auto_defect_repair", "exposure_match_rgb"):
+    for key in ("auto_defect_repair", "exposure_match_rgb", "neighbor_average"):
         if settings.get(key, False):
             processing.append("--" + key.replace("_", "-"))
     project_settings = state.get("settings", {})

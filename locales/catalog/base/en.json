@@ -835,6 +835,8 @@
   "chk_exposure_match_rgb_hint": "Matches the red, green, and blue channels of color frames separately to the exposure reference. Applies when exposure matching is enabled. Off by default.",
   "chk_auto_defect_repair": "Automatic defect repair",
   "chk_auto_defect_repair_hint": "Finds isolated hot or dead pixels that recur at the same coordinates across the input stack and repairs them before alignment. No calibration image is required.",
+  "chk_neighbor_average": "Average matching neighbor frames",
+  "chk_neighbor_average_hint": "Reduces sensor noise before stacking. Each frame is averaged with up to two frames on each side, but only where they show the same thing. Helps noisy stacks and changes clean ones very little. Adds processing time. Off by default.",
   "chk_reverse_order": "Reverse stack order (far-to-near sweep)",
   "chk_reverse_order_hint": "Reverse a far-to-near stack to use the near end as the OpenFocus A/B/C reference. For B, first arrange the frames in one continuous focus sweep. Reversing only changes the direction of that list.",
   "radio_no_fusion": "Alignment only (no fusion)",

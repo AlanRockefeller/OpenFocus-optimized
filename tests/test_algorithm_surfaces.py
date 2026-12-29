@@ -26,7 +26,7 @@ def algorithm_host(qapp, extension, monkeypatch):
     for name in ("combo_fusion", "combo_align", "fusion_parameter_panel",
                  "registration_parameter_panel", "chk_base_correct",
                  "chk_exposure_match", "chk_exposure_match_rgb", "chk_auto_defect_repair",
-                 "chk_reverse_order", "chk_sharpen_output"):
+                 "chk_neighbor_average", "chk_reverse_order", "chk_sharpen_output"):
         setattr(host, name, getattr(parts, name))
     host.raw_images = [np.full((48, 64, 3), value, np.uint8) for value in (20, 100)]
     host.image_filenames = ["near.png", "far.png"]

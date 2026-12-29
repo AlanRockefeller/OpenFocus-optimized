@@ -38,7 +38,7 @@ _EXEC_INT_BOUNDS = (
 _EXEC_BOOL_REQUIRED = ('exposure_match', 'sharpen_output', 'cpu', 'keep_soft_parts')
 
 
-_EXEC_BOOL_OPTIONAL = ('exposure_match_rgb', 'auto_defect_repair', 'prefer_raw')
+_EXEC_BOOL_OPTIONAL = ('exposure_match_rgb', 'auto_defect_repair', 'neighbor_average', 'prefer_raw')
 
 
 _EXEC_CHOICE_FIELDS = (

@@ -43,7 +43,7 @@ class RenderSettingsDialog(QDialog):
         self.setProperty("controlId", "render_settings_dialog")
         self._window = window
         sections = (
-            ("render_section_workflow", "reverse_order", "auto_defect_repair"),
+            ("render_section_workflow", "reverse_order", "auto_defect_repair", "neighbor_average"),
             ("render_section_brightness", "exposure_match", "exposure_match_rgb", "base_correct"),
             ("render_section_output", "sharpen_output"),
             ("sensor_section",),

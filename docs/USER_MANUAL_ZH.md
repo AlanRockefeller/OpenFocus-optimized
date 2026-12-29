@@ -1676,6 +1676,7 @@ openfocus retouch replay edits.ofretouch --base fused.png --sources frame1.png f
 | `--exposure-reference-frame N` | 以输入堆栈的第 `N` 帧为曝光参考。按 `--sort` 处理前的顺序从 1 编号。要求开启曝光匹配且未使用分组融合。 |
 | `--exposure-match-rgb` | 曝光匹配开启时分别匹配 RGB 三个通道。默认关闭。 |
 | `--auto-defect-repair` | 在非分组图像栈配准前修复持续出现的孤立亮点和暗点。默认关闭。 |
+| `--neighbor-average` | 在堆叠前降低传感器噪点。每一帧会与前后各最多两帧取平均，但仅限画面内容一致的区域。适合噪点较多的图像栈，对干净的图像栈影响很小。会增加处理时间。默认关闭。 |
 | `--base-frame` | 可选的后融合步骤：把输出低频对齐到 `last`/`first` 帧（默认 `none`） |
 | `--sharpen-output` | 开启融合后、量化前的结果锐化，默认关闭 |
 | `--sharpen-strength PERCENT` | 整数强度 0 至 200（默认 100），与 `--sharpen-output` 同用。0 保留原图。 |

@@ -395,7 +395,7 @@ def _render_settings_window():
     window.sharpen_strength = 100
     window.defect_mask_path, window.sensor_denoise = '', False
     for name in ('chk_reverse_order', 'chk_exposure_match', 'chk_exposure_match_rgb',
-                 'chk_auto_defect_repair', 'chk_base_correct', 'chk_sharpen_output'):
+                 'chk_auto_defect_repair', 'chk_neighbor_average', 'chk_base_correct', 'chk_sharpen_output'):
         setattr(window, name, QCheckBox(window))
     return window
 
@@ -1484,7 +1484,7 @@ def test_sharpening_controls_and_risk_are_reachable_in_small_render_dialog(qapp)
     window = QWidget()
     window.sharpen_strength = 85
     for name in ('chk_reverse_order', 'chk_exposure_match',
-                 'chk_exposure_match_rgb', 'chk_auto_defect_repair',
+                 'chk_exposure_match_rgb', 'chk_auto_defect_repair', 'chk_neighbor_average',
                  'chk_base_correct', 'chk_sharpen_output'):
         setattr(window, name, ElidingCheckBox(trans.t(name), trans.t(name + '_hint'), window))
     dialog = RenderSettingsDialog(window)
@@ -1543,6 +1543,7 @@ def test_render_settings_apply_and_discard_workspace_draft(qapp, tmp_path, monke
         settings = {
             "reverse_order": "stack_reverse_order",
             "auto_defect_repair": "auto_defect_repair",
+            "neighbor_average": "neighbor_average",
             "exposure_match": "exposure_match",
             "exposure_match_rgb": "exposure_match_rgb",
             "base_correct": "base_frame_correct",

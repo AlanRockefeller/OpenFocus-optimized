@@ -2180,6 +2180,7 @@ an input or another output. Batch, grouped and dry-run modes reject this option.
 | `--exposure-reference-frame N` | Match exposure to frame `N` of the input stack, numbered from 1 before `--sort`. Requires exposure matching and an ungrouped stack. |
 | `--exposure-match-rgb` | Match each RGB channel independently when exposure matching is on. Off by default. |
 | `--auto-defect-repair` | Repair persistent isolated hot and dead pixels before alignment in ungrouped stacks. Off by default. |
+| `--neighbor-average` | Reduces sensor noise before stacking. Each frame is averaged with up to two frames on each side, but only where they show the same thing. Helps noisy stacks and changes clean ones very little. Adds processing time. Off by default. |
 | `--base-frame` | Optional post-fusion step: match the output's low frequencies to the `last`/`first` frame (`none` default) |
 | `--sort` | Frame order for `openfocus_a/b/c`: `asc` (default, file order), `desc` (reverse a far-to-near sweep), `off` |
 | `--frame-order` | Folder input: `auto` (default) orders frames near to far by EXIF focus steps when every frame has them (OM SYSTEM focus bracketing starts mid-depth), otherwise by name; `name` always sorts by filename. Explicit file lists keep their order |

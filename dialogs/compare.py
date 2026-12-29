@@ -237,9 +237,7 @@ class CompareDialog(QDialog):
                 self._source_indices.index(reference_row)
                 if reference_row is not None and reference_row in self._source_indices else None
             ),
-            "exposure_match_rgb": bool(getattr(window, "exposure_match_rgb", False)),
-            "auto_defect_repair": bool(getattr(window, "auto_defect_repair", False)),
-            "sharpen_output": bool(getattr(window, "sharpen_output", False)),
+            **{key: bool(getattr(window, key, False)) for key in ("exposure_match_rgb", "auto_defect_repair", "neighbor_average", "sharpen_output")},
             "sharpen_strength": getattr(window, "sharpen_strength", DEFAULT_SHARPEN_STRENGTH),
             "sort_mode": "desc" if getattr(window, "stack_reverse_order", False) else "asc",
         }
@@ -1033,6 +1031,8 @@ class CompareDialog(QDialog):
             if ((first if saved_ref is None else saved_ref) != (first if reference is None else reference)
                     or saved_rgb != self._shared["exposure_match_rgb"]):
                 return None
+        if bool(details_options.get("neighbor_average", options.get("neighbor_average", False))) != self._shared["neighbor_average"]:
+            return None
         saved = options.get("fusion_parameters")
         if saved is None and ctx.fusion_details is not None:
             saved = dict(ctx.fusion_details.parameters)

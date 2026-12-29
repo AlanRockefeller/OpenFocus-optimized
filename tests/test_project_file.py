@@ -101,9 +101,10 @@ class _DirtyHost:
         self.chk_base_correct, self.chk_reverse_order, self.chk_sharpen_output, self.btn_preview_roi = _Check(), _Check(), _Check(), _Check()
         self.chk_exposure_match_rgb = _Check(self.set_exposure_match_rgb)
         self.chk_auto_defect_repair = _Check(self.set_auto_defect_repair)
+        self.chk_neighbor_average = _Check(self.set_neighbor_average)
         self.defect_mask_path, self.sensor_denoise = "", False
         self.base_frame_correct = self.exposure_match = self.exposure_match_rgb = False
-        self.auto_defect_repair = self.stack_reverse_order = self.sharpen_output = False
+        self.auto_defect_repair = self.neighbor_average = self.stack_reverse_order = self.sharpen_output = False
         self.sharpen_strength, self.raw_images, self.stack_images = 100, [], []
         self.lbl_source_img = SimpleNamespace(reset_view=lambda: None, setText=lambda _: None, setFont=lambda _: None)
         self.lbl_result_img = self.lbl_source_img
@@ -119,6 +120,7 @@ class _DirtyHost:
     _set_bool_option = main.OpenFocus._set_bool_option
     set_exposure_match_rgb = main.OpenFocus.set_exposure_match_rgb
     set_auto_defect_repair = main.OpenFocus.set_auto_defect_repair
+    set_neighbor_average = main.OpenFocus.set_neighbor_average
     _invalidate_aligned_preview = lambda self, *, refresh: None  # noqa: E731
     refresh_algorithm_parameters = refresh_registration_parameters = lambda self: None  # noqa: E731
 
@@ -215,7 +217,7 @@ def test_project_round_trip_settings_and_scale_bar(tmp_path):
     w.base_frame_correct = True
     w.exposure_reference_index = 1
     w.excluded_frames = {1}
-    w.exposure_match_rgb = w.auto_defect_repair = True
+    w.exposure_match_rgb = w.auto_defect_repair = w.neighbor_average = True
     w.sharpen_output, w.sharpen_strength = True, 165
     w.scale_bar_enabled, w.scale_um_per_px_manual = True, 0.5
     w.scale_bar_target, w.scale_bar_position, w.scale_bar_font_family = "source", "custom", "Arial"
@@ -235,7 +237,7 @@ def test_project_round_trip_settings_and_scale_bar(tmp_path):
     restored.source_manager = SimpleNamespace(decorate_source_items=lambda: None)
     project_file._apply_after_load(restored, state)
     assert restored.base_frame_correct is True and restored.exposure_reference_index == 1 and restored.excluded_frames == {1}
-    assert restored.exposure_match_rgb is True and restored.auto_defect_repair is True
+    assert restored.exposure_match_rgb is True and restored.auto_defect_repair is True and restored.neighbor_average is True
     assert restored.sharpen_output is True and restored.sharpen_strength == 165
     assert (restored.scale_bar_target, restored.scale_bar_position, restored.scale_bar_font_family) == ("source", "custom", "Arial")
     assert restored.scale_bar_font_size == pytest.approx(18.0) and restored.scale_bar_font_bold is True
@@ -244,14 +246,16 @@ def test_project_round_trip_settings_and_scale_bar(tmp_path):
 
     template = project_file.template_from_state(state)
     assert template["exposure_match_rgb"] is True and template["auto_defect_repair"] is True and "exposure_reference_index" not in template
+    assert template["neighbor_average"] is True
 
-    for key in ("exposure_reference_index", "exposure_match_rgb", "auto_defect_repair", "sharpen_strength"):
+    for key in ("exposure_reference_index", "exposure_match_rgb", "auto_defect_repair", "neighbor_average", "sharpen_strength"):
         del state["settings"][key]
     project_file.atomic_json_write(path, state)
     ok, error, state = project_file.validate_project(path)
     assert ok, error
     project_file._apply_after_load(restored, state)
     assert restored.exposure_reference_index is None and not restored.exposure_match_rgb and not restored.auto_defect_repair
+    assert not restored.neighbor_average
     assert restored.sharpen_output is True and restored.sharpen_strength == 100
 
     del state["settings"]["sharpen_output"]

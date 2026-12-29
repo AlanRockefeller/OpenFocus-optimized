@@ -807,6 +807,8 @@
   "chk_exposure_match_rgb_hint": "Gleicht die Rot-, Grün- und Blaukanäle von Farbbildern separat an das Referenzbild an. Wirkt bei aktivem Belichtungsabgleich. Standardmäßig aus.",
   "chk_auto_defect_repair": "Automatische Pixeldefektkorrektur",
   "chk_auto_defect_repair_hint": "Erkennt isolierte helle oder tote Pixel, die im Quellstapel an denselben Koordinaten wiederkehren, und korrigiert sie vor der Ausrichtung. Ein Kalibrierbild ist nicht erforderlich.",
+  "chk_neighbor_average": "Übereinstimmende Nachbarbilder mitteln",
+  "chk_neighbor_average_hint": "Verringert das Sensorrauschen vor dem Stacking. Jedes Bild wird mit bis zu zwei Bildern auf jeder Seite gemittelt, aber nur dort, wo sie dasselbe zeigen. Hilft bei verrauschten Stapeln und verändert rauscharme kaum. Verlängert die Verarbeitung. Standardmäßig aus.",
   "chk_reverse_order": "Stack-Reihenfolge umkehren (Fern-nach-Nah)",
   "chk_reverse_order_hint": "Für von fern nach nah aufgenommene Stacks: kehrt die Bilder um, damit Basisreferenz, Prior des letzten Bildes und Tiefenkarten-Beschriftung von OpenFocus A/B/C am gewünschten Ende liegen. Andernfalls bleibt die Dateireihenfolge erhalten.",
   "radio_no_fusion": "Nur Ausrichtung (keine Fusion)",

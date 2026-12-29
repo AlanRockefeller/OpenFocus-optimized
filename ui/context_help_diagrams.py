@@ -217,7 +217,8 @@ def render_help_diagram(kind: str, theme: str = "light") -> QImage:
                 box(x, 82 - s, s, s, accent_soft if active else surface, accent if active else border_strong, 3.0)
                 label(x, 84, s, 16, txt, accent_text if active else muted, 8, active)
         elif kind in ("render_settings", "opt_reverse_order", "opt_exposure_match",
-                      "opt_exposure_match_rgb", "opt_base_correct", "opt_auto_defect_repair", "opt_sharpen_output"):
+                      "opt_exposure_match_rgb", "opt_base_correct", "opt_auto_defect_repair", "opt_neighbor_average",
+                      "opt_sharpen_output"):
             box(32, 16, 216, 80, surface, border_strong, 4.0)
             for i, (txt, on) in enumerate((("Reverse Order", False), ("Exposure Match", True), ("Output Sharpen", True))):
                 ry = 25 + i * 23

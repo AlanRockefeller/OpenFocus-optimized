@@ -69,6 +69,7 @@ class BatchWorker(_BaseWorker):
             exposure_match=self.runtime_settings.get('exposure_match', exposure_match),
             exposure_reference_index=self.runtime_settings.get('exposure_reference_index'),
             exposure_match_rgb=self.runtime_settings.get('exposure_match_rgb', False),
+            neighbor_average=self.runtime_settings.get('neighbor_average', False),
             resource_preference=resource_preference, thread_count=thread_count, min_batch=2)
 
     def _registration_width(self, images) -> int | None:

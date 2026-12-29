@@ -53,6 +53,17 @@ The stable Python fusion backends require at least two source frames. A valid
 DCT frame smaller than the transform block is padded before processing and
 cropped back to its original dimensions.
 
+Optional neighbor averaging (`--neighbor-average`) is off by default. It runs
+after alignment and before fusion, for every method. Each frame is averaged
+with up to two frames on each side. A neighbor's weight at a pixel depends on
+the mean squared difference over a 7x7 patch, relative to the difference noise
+alone would cause at that brightness, so changes in focus or in the subject are
+left out. The noise level is measured from the first frames of the stack.
+Exposure gains are applied for the comparison when exposure matching is on, and
+each frame keeps its own exposure. Averaged frames are recomputed for every
+render. Single-pass GPU alignment is not used while the option is on; depth maps
+computed separately use the original frames.
+
 Optional base correction is off by default. When enabled, it adjusts the fused
 result toward the first processed frame for OpenFocus A/B/C and the last for
 other methods. Reversing the stack changes processing order and the reference.

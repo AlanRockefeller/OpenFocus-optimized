@@ -306,6 +306,7 @@ class PreviewWorker(_CancellableWorker):
             'sort_mode': shared.get('sort_mode', 'asc'), 'exposure_match': bool(options.get('exposure_match', False)),
             'exposure_reference_index': shared.get('exposure_reference_index'),
             'exposure_match_rgb': bool(shared.get('exposure_match_rgb', False)),
+            'neighbor_average': bool(shared.get('neighbor_average', False)),
             **{k: shared[k] for k in ('tile_block_size', 'tile_overlap', 'tile_threshold') if shared.get(k) is not None},
         }
         return constructor, {'thread_count': max(0, int(shared.get('thread_count', 0)))}

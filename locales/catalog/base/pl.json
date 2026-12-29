@@ -807,6 +807,8 @@
   "chk_exposure_match_rgb_hint": "Dopasowuje osobno kanały czerwony, zielony i niebieski kolorowych klatek do klatki odniesienia ekspozycji. Działa, gdy dopasowanie ekspozycji jest włączone. Domyślnie wyłączone.",
   "chk_auto_defect_repair": "Automatyczna naprawa uszkodzonych pikseli",
   "chk_auto_defect_repair_hint": "Wykrywa pojedyncze gorące lub martwe piksele powtarzające się na tych samych współrzędnych w stosie źródłowym i naprawia je przed wyrównaniem. Nie wymaga obrazu kalibracyjnego.",
+  "chk_neighbor_average": "Uśredniaj zgodne sąsiednie klatki",
+  "chk_neighbor_average_hint": "Zmniejsza szum matrycy przed składaniem. Każda klatka jest uśredniana z najwyżej dwiema klatkami z każdej strony, ale tylko tam, gdzie pokazują to samo. Pomaga przy zaszumionych stosach, a czyste zmienia bardzo nieznacznie. Wydłuża przetwarzanie. Domyślnie wyłączone.",
   "chk_reverse_order": "Odwróć kolejność stosu (przemiatanie od dalekich do bliskich)",
   "chk_reverse_order_hint": "Dla stosów przemiatanych od dalekich do bliskich: odwraca klatki, aby referencja bazowa OpenFocus A/B/C, prior ostatniej klatki i etykiety mapy głębi były zakotwiczone na właściwym końcu. W przeciwnym razie zachowywana jest kolejność plików.",
   "radio_no_fusion": "Tylko wyrównanie (bez fuzji)",

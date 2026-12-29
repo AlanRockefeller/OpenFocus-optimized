@@ -394,6 +394,7 @@ class WatchFolderDialog(QDialog):
             sort_mode="desc" if getattr(w, "stack_reverse_order", False) else "asc",
             exposure_match=bool(exposure_match), exposure_reference_index=None,
             exposure_match_rgb=bool(getattr(w, "exposure_match_rgb", False)),
+            neighbor_average=bool(getattr(w, "neighbor_average", False)),
             tile_enabled=((fusion_spec is None or fusion_spec.manual_tiling_supported) and bool(getattr(w, "tile_enabled", True))),
             tile_block_size=getattr(w, "tile_block_size", TILE_BLOCK_SIZE),
             tile_overlap=getattr(w, "tile_overlap", TILE_OVERLAP), tile_threshold=getattr(w, "tile_threshold", TILE_THRESHOLD),

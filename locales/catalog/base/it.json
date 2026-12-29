@@ -807,6 +807,8 @@
   "chk_exposure_match_rgb_hint": "Allinea separatamente i canali rosso, verde e blu dei fotogrammi a colori al riferimento per l’esposizione. Si applica quando la corrispondenza dell’esposizione è attiva. Disattivato per impostazione predefinita.",
   "chk_auto_defect_repair": "Correzione automatica dei pixel difettosi",
   "chk_auto_defect_repair_hint": "Individua i pixel chiari o morti isolati che ricorrono alle stesse coordinate nello stack sorgente e li corregge prima dell’allineamento. Non occorre un’immagine di calibrazione.",
+  "chk_neighbor_average": "Media dei fotogrammi vicini corrispondenti",
+  "chk_neighbor_average_hint": "Riduce il rumore del sensore prima dello stacking. Ogni fotogramma viene mediato con al massimo due fotogrammi per lato, ma solo dove mostrano la stessa cosa. Aiuta con le serie rumorose e cambia pochissimo quelle pulite. Aumenta il tempo di elaborazione. Disattivato per impostazione predefinita.",
   "chk_reverse_order": "Inverti l'ordine dello stack (scansione da lontano a vicino)",
   "chk_reverse_order_hint": "Per stack acquisiti da lontano a vicino: inverte i frame così il riferimento base di OpenFocus A/B/C, il prior dell'ultimo frame e le etichette della mappa di profondità si ancorano all'estremità prevista. Altrimenti viene mantenuto l'ordine dei file.",
   "radio_no_fusion": "Solo allineamento (nessuna fusione)",

@@ -78,7 +78,7 @@ class RenderManager(
 
     _RENDER_SETTING_NAMES = (
         "chk_exposure_match", "chk_base_correct", "chk_exposure_match_rgb",
-        "chk_auto_defect_repair", "chk_reverse_order", "chk_sharpen_output", "btn_render_settings",
+        "chk_auto_defect_repair", "chk_neighbor_average", "chk_reverse_order", "chk_sharpen_output", "btn_render_settings",
     )
 
     @classmethod
@@ -249,7 +249,7 @@ class RenderManager(
             values["exposure_match"] = window.brightness_option_for("exposure_match", method)
             values["base_correct"] = window.brightness_option_for("base_correct", method)
             reference_row = getattr(window, "exposure_reference_index", None)
-        for key, default in (("exposure_match_rgb", False), ("auto_defect_repair", False), ("sharpen_output", False), ("sharpen_strength", DEFAULT_SHARPEN_STRENGTH)):
+        for key, default in (("exposure_match_rgb", False), ("auto_defect_repair", False), ("neighbor_average", False), ("sharpen_output", False), ("sharpen_strength", DEFAULT_SHARPEN_STRENGTH)):
             raw_val = opts.get(key, getattr(window, key, default))
             values[key] = raw_val if key == "sharpen_strength" else bool(raw_val)
         fusion_spec = None if not method or method == "none" else get_fusion(method)
@@ -992,7 +992,7 @@ class RenderManager(
 
             preparation_key += (method, storage_override or storage_directory())
         retain_preparation = bool(
-            not is_substack and not independent_stack and descriptor and descriptor.streaming_sources
+            not is_substack and not independent_stack and descriptor and descriptor.streaming_sources and not processing["neighbor_average"]
             and (native_preparation or (descriptor.neural and setting("tile_enabled") is not False and not (descriptor.sort_frames and processing["stack_reverse_order"])))
             and not self._preview_mode and roi_rect is None and not use_roi_aligned_images and not collect_report and not cleanup
             and all(isinstance(f, _lazy("core.source_frames", "SourceFrame")) and not (f.ndim == 3 and f.shape[2] == 4) for f in stack_images)
@@ -1014,7 +1014,7 @@ class RenderManager(
         if live_preview:
             self._render_context["live_source_rows"] = tuple(reversed(included_idx) if processing["stack_reverse_order"] else included_idx)
 
-        worker_kwargs = {k: processing[k] for k in ("base_frame", "exposure_match", "exposure_reference_index", "exposure_match_rgb", "sharpen_output", "sharpen_strength")}
+        worker_kwargs = {k: processing[k] for k in ("base_frame", "exposure_match", "exposure_reference_index", "exposure_match_rgb", "neighbor_average", "sharpen_output", "sharpen_strength")}
         for key, default in (("tile_block_size", None), ("tile_overlap", None), ("tile_threshold", None), ("thread_count", 0), ("resource_preference", RESOURCE_PREFERENCE_DEFAULT), ("ai_batch_size", 2), ("use_gpu", True)):
             worker_kwargs[key] = setting(key, default)
         worker_cls = globals().get("RenderProcessWorker") or __getattr__("RenderProcessWorker")

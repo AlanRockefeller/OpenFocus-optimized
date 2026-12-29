@@ -6,6 +6,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Average matching neighbor frames** (Render Settings, or
+  `--neighbor-average`) reduces sensor noise before fusion, with any method.
+  Each frame is averaged with up to two frames on each side, only where a
+  small patch differs no more than measured noise would explain. Off by
+  default. On a simulated textured stack with high noise (standard deviation 13
+  of 255), PSNR rose by 2.4 dB for OpenFocus B, 4.6 dB for C, 2.3 dB for DTCWT
+  and 0.7 dB for A. With low noise the same stack changed by -0.2 to +0.6 dB;
+  the worst case tried, an almost noise-free one, lost 0.7 dB with GFG-FGF. On
+  2 threads it takes 0.3 s per 6-megapixel frame and 1.4 s per 24-megapixel one.
 - Add developer tooling for sample focus stacks published outside OpenFocus:
   a versioned manifest, a verified download cache, a packer with a metadata
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).

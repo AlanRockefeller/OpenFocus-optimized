@@ -270,7 +270,7 @@ _RIGHT_PANEL_ATTRS = (
     ("right_splitter", "splitter"), "btn_reset", "btn_render", "btn_live_preview", "btn_enqueue",
     "btn_render_queue", "btn_render_more", ("btn_compare_all", "btn_compare"),
     "btn_find_command", "btn_context_help", "combo_fusion", "combo_align", "chk_base_correct",
-    "chk_exposure_match", "chk_exposure_match_rgb", "chk_auto_defect_repair", "chk_sharpen_output",
+    "chk_exposure_match", "chk_exposure_match_rgb", "chk_auto_defect_repair", "chk_neighbor_average", "chk_sharpen_output",
     "chk_reverse_order", "fusion_parameter_panel", "registration_parameter_panel",
     "lbl_reg_align_area", "btn_reg_align_area", "btn_reg_clear_align_area", "source_images_label",
     "file_list", "output_label", "output_list", "lbl_status_loaded", "lbl_status_resolution",
@@ -471,7 +471,7 @@ class OpenFocus(
         self.tile_enabled = self.use_gpu = self.exposure_match = self.enable_ui_icc_preview = True
         self.tile_block_size, self.tile_overlap, self.tile_threshold = TILE_BLOCK_SIZE, TILE_OVERLAP, TILE_THRESHOLD
         self.reg_downscale_width, self.resource_preference, self.ai_batch_size = REG_DOWNSCALE_WIDTH, RESOURCE_PREFERENCE_DEFAULT, AI_BATCH_SIZE
-        for attr in ("_gpu_pending_enable", "base_frame_correct", "exposure_match_rgb", "auto_defect_repair",
+        for attr in ("_gpu_pending_enable", "base_frame_correct", "exposure_match_rgb", "auto_defect_repair", "neighbor_average",
                      "_alignment_choice_explicit", "_applying_alignment_default", "profile_performance",
                      "strip_exif_on_export", "legacy_features", "_undo_guard",
                      "_update_manager_signals_connected", "_mouse_in_source_preview", "_mouse_in_result_preview"):
@@ -645,6 +645,7 @@ class OpenFocus(
                 combo.setCurrentIndex(index)
         self.chk_exposure_match_rgb.setChecked(self.exposure_match_rgb)
         self.chk_auto_defect_repair.setChecked(self.auto_defect_repair)
+        self.chk_neighbor_average.setChecked(self.neighbor_average)
         self.source_manager.bind_preview_stepping()
         for attr, control_id in _CONTROL_ID_ATTRS:
             if (widget := getattr(self, attr, None)) is not None:
@@ -986,8 +987,7 @@ class OpenFocus(
         return {
             "method": self.current_fusion_method(), "alignment": self.combo_align.currentData(),
             "stack_reverse_order": self.stack_reverse_order,
-            "exposure_match_rgb": getattr(self, "exposure_match_rgb", False),
-            "auto_defect_repair": getattr(self, "auto_defect_repair", False),
+            **{key: getattr(self, key, False) for key in ("exposure_match_rgb", "auto_defect_repair", "neighbor_average")},
             "fusion_parameters": {s.id: self.fusion_parameters_for(s.id) for s in fusion_algorithms()},
             "registration_parameters": {s.id: self.registration_parameters_for(s.id) for s in registration_algorithms()},
             "brightness": dict(getattr(self, "_brightness_by_method", {})),
@@ -1007,6 +1007,7 @@ class OpenFocus(
             self.chk_reverse_order.setChecked(saved["stack_reverse_order"])
             self.chk_exposure_match_rgb.setChecked(saved.get("exposure_match_rgb", False))
             self.chk_auto_defect_repair.setChecked(saved.get("auto_defect_repair", False))
+            self.chk_neighbor_average.setChecked(saved.get("neighbor_average", False))
             self.refresh_algorithm_parameters()
             self.refresh_registration_parameters()
         self.persist_settings()
@@ -1115,7 +1116,7 @@ class OpenFocus(
             self._preferred_fusion_method, self._preferred_alignment_method = FUSION_DEFAULT, ALIGN_DEFAULT
             self._alignment_choice_explicit = False
             for chk in (self.chk_base_correct, self.chk_reverse_order, self.chk_sharpen_output,
-                        self.chk_exposure_match_rgb, self.chk_auto_defect_repair):
+                        self.chk_exposure_match_rgb, self.chk_auto_defect_repair, self.chk_neighbor_average):
                 chk.setChecked(False)
             self.sharpen_strength, self.defect_mask_path, self.sensor_denoise = DEFAULT_SHARPEN_STRENGTH, "", False
             self.reset_parameter_memories()
@@ -1458,6 +1459,9 @@ class OpenFocus(
 
     def set_exposure_match_rgb(self, enabled: bool) -> None:
         self._set_bool_option("exposure_match_rgb", enabled)
+
+    def set_neighbor_average(self, enabled: bool) -> None:
+        self._set_bool_option("neighbor_average", enabled)
 
     def set_auto_defect_repair(self, enabled: bool) -> None:
         enabled = bool(enabled)

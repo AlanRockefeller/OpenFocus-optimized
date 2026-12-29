@@ -291,19 +291,20 @@ class _BasePipelineMixin:
     def _init_pipeline_options(self, *, reg_downscale_width, tile_enabled, tile_block_size, tile_overlap,
                                tile_threshold, ai_batch_size, use_gpu, exposure_match,
                                exposure_reference_index, exposure_match_rgb, resource_preference,
-                               thread_count, min_batch=1):
+                               thread_count, min_batch=1, neighbor_average=False):
         self.reg_downscale_width, self.resource_preference = reg_downscale_width, resource_preference
         self.tile_enabled, self.tile_block_size = tile_enabled, tile_block_size
         self.tile_overlap, self.tile_threshold = tile_overlap, tile_threshold
         self.ai_batch_size = max(1, int(ai_batch_size)) if ai_batch_size else min_batch
         self.use_gpu, self.exposure_match = bool(use_gpu), bool(exposure_match)
         self.exposure_reference_index, self.exposure_match_rgb = exposure_reference_index, bool(exposure_match_rgb)
+        self.neighbor_average = bool(neighbor_average)
         self.thread_count = self._clamp_thread_count(thread_count)
 
     def _pipeline_log_fields(self):
         return {k: getattr(self, k) for k in (
             'reg_downscale_width', 'thread_count', 'resource_preference', 'use_gpu', 'tile_enabled',
-            'tile_block_size', 'tile_overlap', 'tile_threshold', 'ai_batch_size', 'exposure_match')}
+            'tile_block_size', 'tile_overlap', 'tile_threshold', 'ai_batch_size', 'exposure_match', 'neighbor_average')}
 
     def _tile_kwargs(self, algorithm=None, runtime=None):
         rt = runtime or {}
@@ -335,7 +336,8 @@ class _BasePipelineMixin:
             ai_batch_size=tile_kw.get('ai_batch_size', self.ai_batch_size),
             base_frame=base_frame, sort_mode=sort_mode, exposure_match=self.exposure_match,
             exposure_reference_index=tile_kw.get('exposure_reference_index', self.exposure_reference_index),
-            exposure_match_rgb=self.exposure_match_rgb, resource_preference=self.resource_preference)
+            exposure_match_rgb=self.exposure_match_rgb, neighbor_average=self.neighbor_average,
+            resource_preference=self.resource_preference)
 
     def _run_guard(self, fn, *, heavy=True, on_cancel=None, on_error=None, on_finally=None):
         try:

@@ -97,6 +97,7 @@ class QueueBatchBridgeMixin:
                 "exposure_reference_index": getattr(self, "exposure_reference_index", None),
                 "exposure_match_rgb": bool(getattr(self, "exposure_match_rgb", False)),
                 "auto_defect_repair": bool(getattr(self, "auto_defect_repair", False)),
+                "neighbor_average": bool(getattr(self, "neighbor_average", False)),
                 "base_correct": bool(self.brightness_option_for("base_correct", resolved_method)),
                 "reverse_order": bool(getattr(self, "stack_reverse_order", False)),
                 "sharpen_output": bool(getattr(self, "sharpen_output", False)),

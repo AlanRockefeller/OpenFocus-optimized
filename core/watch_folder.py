@@ -48,6 +48,7 @@ class WatchFolderConfig:
     sort_mode: str = "asc"
     exposure_match: bool = True
     exposure_match_rgb: bool = False
+    neighbor_average: bool = False
     tile_enabled: bool = True
     tile_block_size: int = TILE_BLOCK_SIZE
     tile_overlap: int = TILE_OVERLAP
@@ -253,6 +254,7 @@ def _watch_stream_eligible(config: WatchFolderConfig, frames, steps) -> bool:
     from core.stream_align_fuse import check_streaming_eligibility
     return bool(check_streaming_eligibility(
         steps=steps, algorithm=config.fusion_method, use_gpu=config.use_gpu, frames=frames,
+        neighbor_average=config.neighbor_average,
         reg_params=config.registration_parameters, sort_mode=config.sort_mode,
         base_frame=config.base_frame, save_aligned=False,
         tile_enabled=config.tile_enabled, tile_threshold=config.tile_threshold,
@@ -385,7 +387,8 @@ def _render_stack_body(
                         algorithm=config.fusion_method, use_gpu=config.use_gpu, resource_preference=config.resource_preference,
                         fusion_parameters=config.fusion_parameters, base_frame=config.base_frame, sort_mode=config.sort_mode,
                         exposure_match=config.exposure_match, exposure_reference_index=config.exposure_reference_index,
-                        exposure_match_rgb=config.exposure_match_rgb, tile_enabled=config.tile_enabled,
+                        exposure_match_rgb=config.exposure_match_rgb, neighbor_average=config.neighbor_average,
+                        tile_enabled=config.tile_enabled,
                         tile_block_size=config.tile_block_size, tile_overlap=config.tile_overlap,
                         tile_threshold=config.tile_threshold, ai_batch_size=config.ai_batch_size)
                     fusion_input, is_16bit = prepare_fusion_input(processed, should_cancel)

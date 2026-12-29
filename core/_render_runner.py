@@ -44,7 +44,7 @@ class _RenderPipelineMixin:
                  auto_defect_repair=False, roi_preprocessed=False, roi_defect_repair=None, aligned_defect_repair=None,
                  load_scale_factor=1.0, source_paths=None, collect_alignment_report=False, prepared_cache=None,
                  retain_preparation=False, profile_performance=False, retain_aligned_pixels=False,
-                 alignment_roi=None, fusion_masks=None, fusion_color=None):
+                 alignment_roi=None, fusion_masks=None, fusion_color=None, neighbor_average=False):
         super().__init__()
         if algorithm is None:
             if need_fusion or fusion_parameters:
@@ -64,7 +64,8 @@ class _RenderPipelineMixin:
             reg_downscale_width=reg_downscale_width, tile_enabled=tile_enabled, tile_block_size=tile_block_size,
             tile_overlap=tile_overlap, tile_threshold=tile_threshold, ai_batch_size=ai_batch_size, use_gpu=use_gpu,
             exposure_match=exposure_match, exposure_reference_index=exposure_reference_index,
-            exposure_match_rgb=exposure_match_rgb, resource_preference=resource_preference, thread_count=thread_count)
+            exposure_match_rgb=exposure_match_rgb, resource_preference=resource_preference, thread_count=thread_count,
+            neighbor_average=neighbor_average)
         self.base_frame, self.sort_mode = base_frame, sort_mode
         self._reverse_registration = _w._ordered_openfocus_registration(self.alignment, algorithm, sort_mode)
         self.sharpen_output, self.sharpen_strength = bool(sharpen_output), validate_sharpen_strength(sharpen_strength)

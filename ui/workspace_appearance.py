@@ -223,6 +223,7 @@ class WorkspaceAppearanceMixin:
             ("chk_exposure_match", "chk_exposure_match", "chk_exposure_match_hint"),
             ("chk_exposure_match_rgb", "chk_exposure_match_rgb", "chk_exposure_match_rgb_hint"),
             ("chk_auto_defect_repair", "chk_auto_defect_repair", "chk_auto_defect_repair_hint"),
+            ("chk_neighbor_average", "chk_neighbor_average", "chk_neighbor_average_hint"),
             ("chk_sharpen_output", "chk_sharpen_output", "chk_sharpen_output_hint"),
             ("chk_reverse_order", "chk_reverse_order", "chk_reverse_order_hint"),
         ):

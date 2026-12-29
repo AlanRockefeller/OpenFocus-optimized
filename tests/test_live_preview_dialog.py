@@ -274,6 +274,7 @@ def test_render_settings_workflow_and_standalone_live_preview(qapp, tmp_path, mo
                             if group.title() == trans.t("render_section_workflow"))
             assert set(workflow.findChildren(QCheckBox)) == {
                 settings._options["reverse_order"], settings._options["auto_defect_repair"],
+                settings._options["neighbor_average"],
             }
         finally:
             settings.close()

@@ -159,7 +159,8 @@ class MultiFocusFusion:
                  tile_block_size: int = TILE_BLOCK_SIZE, tile_overlap: int = TILE_OVERLAP,
                  tile_threshold: int = TILE_THRESHOLD, ai_batch_size: int = 2, base_frame: str = "none",
                  sort_mode: str = "asc", exposure_match: bool = True, resource_preference: str = RESOURCE_PREFERENCE_DEFAULT,
-                 fusion_parameters=None, *, exposure_reference_index: int | None = None, exposure_match_rgb: bool = False):
+                 fusion_parameters=None, *, exposure_reference_index: int | None = None, exposure_match_rgb: bool = False,
+                 neighbor_average: bool = False):
         self._ensure_supported_algorithm(algorithm)
         self.algorithm, self.use_gpu = algorithm, bool(use_gpu)
         self.fusion_parameters = resolve_fusion_parameters(algorithm, fusion_parameters)
@@ -173,6 +174,7 @@ class MultiFocusFusion:
         self.sort_mode = sort_mode if sort_mode in ("asc", "desc", "off") else "asc"
         self.exposure_match, self.exposure_reference_index = bool(exposure_match), exposure_reference_index
         self.exposure_match_rgb, self.deferred_alignment_seconds = bool(exposure_match_rgb), 0.0
+        self.neighbor_average = bool(neighbor_average)
         self.retain_aligned_pixels = self.retain_preparation = False
         from core.resource_policy import PREFERENCES
         self.resource_preference = resource_preference if resource_preference in PREFERENCES else RESOURCE_PREFERENCE_DEFAULT
@@ -788,6 +790,11 @@ class MultiFocusFusion:
         streaming_sources = spec.streaming_sources
         input_source, frame_specs, native_neural_tiles = self._resolve_lease_input(
             input_source, img_resize, streaming_sources, should_cancel, kwargs.get('thread_count', 0))
+        if self.neighbor_average and len(input_source) > 1:
+            from fusion_methods.neighbor_average import average_for_fusion
+            with _profile().stage('neighbor_average', resources=True):
+                input_source, native_neural_tiles = average_for_fusion(
+                    self, input_source, streaming_ingest, should_cancel, progress_callback, kwargs.get('thread_count')), False
         first, count = input_source[0], len(input_source)
         h, w = first.shape[:2]
         exposure_reference = self.exposure_reference_for(count)
@@ -965,6 +972,8 @@ class MultiFocusFusion:
                                                    thread_count=kwargs.get('thread_count'))
         result = result if is_mapped_frame(result) else store_frame(result)
         options = [('exposure_match', self.exposure_match), ('base_frame', self.base_frame)]
+        if self.neighbor_average:
+            options.append(('neighbor_average', True))
         if exposure_reference is not None:
             options.extend((('exposure_reference_index', exposure_reference), ('exposure_match_rgb', self.exposure_match_rgb)))
         if spec.sort_frames:

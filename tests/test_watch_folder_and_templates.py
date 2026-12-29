@@ -755,7 +755,7 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
     host.registration_parameters_for = lambda method: registration_parameters if method == 'ecc' else {}
     host.brightness_option_for = lambda option, method: method == 'dct'
     host.exposure_reference_index = 1
-    host.exposure_match_rgb = True
+    host.exposure_match_rgb = host.neighbor_average = True
     host.stack_reverse_order = True
     host.reg_downscale_width = 512
     host.tile_block_size = 256
@@ -846,7 +846,7 @@ def test_watch_dialog_applies_a_frozen_desktop_render_snapshot(qapp, tmp_path, m
             'algorithm': 'dct', 'use_gpu': False, 'resource_preference': RESOURCE_PREFERENCE_DEFAULT,
             'fusion_parameters': {'kernel_size': 25}, 'base_frame': 'last', 'sort_mode': 'desc',
             'exposure_match': True, 'exposure_reference_index': None, 'exposure_match_rgb': True,
-            'tile_enabled': True,
+            'neighbor_average': True, 'tile_enabled': True,
             'tile_block_size': 256, 'tile_overlap': 16, 'tile_threshold': 320, 'ai_batch_size': 3,
         }
     finally:

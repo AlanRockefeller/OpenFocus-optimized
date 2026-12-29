@@ -74,6 +74,8 @@ _PIPELINE_OPTIONS = (
                                        "help": "Use input frame N for exposure matching (1-based, before --sort)"}),
     (("--exposure-match-rgb",), {"action": "store_true",
                                  "help": "Use separate RGB gains when exposure matching is enabled"}),
+    (("--neighbor-average",), {"action": "store_true",
+                               "help": "Reduce noise before fusion by averaging each frame with neighbors where they match"}),
     (("--base-frame",), {"default": "none", "choices": ["none", "last", "first"],
                          "help": "Optional post-fusion base correction (default: none)"}),
     (("--sort",), {"default": "asc", "choices": ["asc", "desc", "off"],
@@ -186,7 +188,7 @@ _PARSER_OPTIONS = (
 OVERRIDE_KEYS = frozenset({
     "method", "align", "kernel", "radius", "smoothing", "feather", "ai_mode",
     "base_frame", "sort", "frame_order", "exposure_match", "exposure_match_rgb",
-    "auto_defect_repair", "exposure_reference_frame", "sharpen_output", "sharpen_strength",
+    "auto_defect_repair", "neighbor_average", "exposure_reference_frame", "sharpen_output", "sharpen_strength",
     "cpu", "threads", "batch_size", "downscale", "tile_size", "tile_overlap",
     "align_shift_limit", "resource_preference", "fusion_parameters", "registration_parameters",
     "auto_background", "background_mode", "keep_soft_parts",

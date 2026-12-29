@@ -185,6 +185,11 @@
       "Matches the red, green, and blue channels of color frames separately to the exposure reference.",
       "• This option takes effect when exposure matching is enabled."
     ],
+    "opt_neighbor_average": [
+      "Average matching neighbor frames",
+      "Averages each frame with up to two frames on each side before stacking, only where they show the same thing.",
+      "• Reduces sensor noise in high-ISO stacks.\n• Clean stacks change very little.\n• Adds processing time."
+    ],
     "opt_auto_defect_repair": [
       "Automatic defect repair",
       "Finds isolated hot and dead pixels that recur at the same coordinates across the input stack and repairs them before alignment.",
@@ -656,6 +661,11 @@
       "帧间 RGB 均衡",
       "将彩色帧的红、绿、蓝通道分别匹配到曝光参考帧。",
       "• 开启曝光匹配时生效。"
+    ],
+    "opt_neighbor_average": [
+      "平均内容一致的相邻帧",
+      "在堆叠前，将每一帧与前后各最多两帧取平均，仅限画面内容一致的区域。",
+      "• 降低高 ISO 图像栈的传感器噪点。\n• 对干净的图像栈影响很小。\n• 会增加处理时间。"
     ],
     "opt_auto_defect_repair": [
       "自动坏点修复",

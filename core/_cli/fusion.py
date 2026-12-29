@@ -68,6 +68,7 @@ def _stream_fusion_eligible(args, images, steps, fusion_order, reference_index, 
     from core.stream_align_fuse import check_streaming_eligibility
     return bool(check_streaming_eligibility(
         steps=steps, algorithm=args.method, use_gpu=not args.cpu, frames=images,
+        neighbor_average=getattr(args, 'neighbor_average', False),
         reg_params=args._registration_parameters, sort_mode=fusion_order,
         base_frame=getattr(args, "base_frame", "none"), save_aligned=False,
         tile_enabled=getattr(args, "tile_enabled", True),
@@ -177,6 +178,7 @@ def _fuse_stack_admitted_body(images, args):
         base_frame=getattr(args, "base_frame", "none"), sort_mode=fusion_order,
         exposure_match=getattr(args, "exposure_match", True), exposure_reference_index=reference_index,
         exposure_match_rgb=getattr(args, "exposure_match_rgb", False), ai_batch_size=args.batch_size,
+        neighbor_average=getattr(args, "neighbor_average", False),
     )
     for attr, dest in (("tile_size", "tile_block_size"), ("tile_overlap", "tile_overlap"),
                        ("tile_threshold", "tile_threshold")):

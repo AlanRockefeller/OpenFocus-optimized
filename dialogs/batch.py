@@ -140,7 +140,7 @@ class BatchProcessingDialog(QDialog):
                 ('reg_downscale_width', None), ('tile_enabled', True), ('tile_block_size', None),
                 ('tile_overlap', None), ('tile_threshold', None), ('thread_count', 4),
                 ('resource_preference', RESOURCE_PREFERENCE_DEFAULT), ('ai_batch_size', 2), ('use_gpu', True),
-                ('exposure_match_rgb', False),
+                ('exposure_match_rgb', False), ('neighbor_average', False),
             )
         }
         self._import_worker = self._import_mode = self._adaptive_worker = self._last_split_method = None
