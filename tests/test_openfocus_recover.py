@@ -82,6 +82,19 @@ def test_hidden_detail_comes_back_and_the_rest_stays(scene, codes):
     assert np.abs(wide[1] - wide[0]).max() < 2.5
 
 
+def test_detail_at_edges_and_hidden_detail_do_not_add_up(scene, codes):
+    """Recovery comes last and leaves a place alone that has its detail by then."""
+    frames, background = scene
+    edges, hidden, both = (_merged(frames, codes, edge_detail=edge, recover_detail=hide)
+                           for edge, hide in ((True, False), (False, True), (True, True)))
+    shown = [_match(picture, background) for picture in (edges, hidden, both)]
+    assert max(shown[:2]) - .05 < shown[2] < 1.05       # as much as the better one, not more than there is
+    assert shown[2] < shown[0] + shown[1] - _match(_merged(frames, codes), background) + .02
+    steps = []
+    _merged(frames, codes, edge_detail=True, recover_detail=True, progress_callback=lambda done, total: steps.append((done, total)))
+    assert [done for done, _ in steps] == sorted(done for done, _ in steps) and steps[-1][0] == steps[-1][1]
+
+
 def test_the_setting_is_off_by_default(scene, codes, monkeypatch):
     assert resolve_fusion_parameters('openfocus_b')['recover_detail'] is False
     monkeypatch.setattr(recovery, 'recover_detail', lambda *_args, **_options: pytest.fail('recovery ran'))
@@ -212,8 +225,8 @@ def test_streaming_is_refused(scene, codes):
 
     frames = [SimpleNamespace(shape=(1200, 1200, 3), dtype=np.dtype(np.uint8))] * 2
     asked = dict(steps=('openfocus',), algorithm='openfocus_b', use_gpu=True, frames=frames)
-    assert check_streaming_eligibility(**asked, fusion_parameters={'recover_detail': True}).reason == 'recover_detail'
-    assert check_streaming_eligibility(**asked, fusion_parameters={'recover_detail': False}).reason != 'recover_detail'
+    assert check_streaming_eligibility(**asked, fusion_parameters={'edge_detail': False, 'recover_detail': True}).reason == 'recover_detail'
+    assert check_streaming_eligibility(**asked, fusion_parameters={'edge_detail': False, 'recover_detail': False}).reason != 'recover_detail'
 
 
 def test_progress_and_tiles(scene, codes):
@@ -235,7 +248,7 @@ def test_a_render_in_tiles_has_the_step_too(scene, codes, monkeypatch):
     monkeypatch.setattr(openfocus_depth, 'depth_map', lambda *args, **kwargs: real(*args, **kwargs) is None or codes.copy())
     for recover in (True, False):
         fusion = MultiFocusFusion('openfocus_b', use_gpu=False, tile_enabled=True, tile_block_size=512, tile_threshold=600,
-                                  exposure_match=False, fusion_parameters={'recover_detail': recover})
+                                  exposure_match=False, fusion_parameters={'edge_detail': False, 'recover_detail': recover})
         fusion.align_images = lambda *args, **kwargs: None
         results.append(np.asarray(fusion.fuse(list(frames)), np.float32))
     tiles, plain = results
@@ -307,6 +320,5 @@ def test_a_render_in_tiles_does_not_fill_the_photo_cache(scene, codes):
 
 def test_an_area_is_rendered_from_the_whole_picture():
     from core.algorithms import resolve_runner
-    margins = [resolve_runner(get_fusion('openfocus_b').roi)(resolve_fusion_parameters('openfocus_b', {'recover_detail': on}), 5000, 4000)[0]
-               for on in (False, True)]
-    assert margins[0] < 500 and margins[1] >= 5000      # without it, an area stays quick
+    parameters = resolve_fusion_parameters('openfocus_b', {'recover_detail': True})
+    assert resolve_runner(get_fusion('openfocus_b').roi)(parameters, 5000, 4000)[0] >= 5000

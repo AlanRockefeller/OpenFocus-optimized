@@ -511,7 +511,7 @@ def test_pending_queue_restores_order_settings_and_tiff_pages(tmp_path, wait_unt
     assert restored.is_paused() and not launched and [it.job_id for it in restored.items()] == [second, first]
     assert restored.get_job(running) is None and restored.get_job(cancelled) is None
     assert restored.get_job(first).frame_indices == chosen and restored.get_job(first).options == options
-    assert restored.get_job(first).method_params == {"radius": 5, "edge_detail": False} and restored.get_job(second).align_params == {"interpolation": "lanczos"}
+    assert restored.get_job(first).method_params == {"radius": 5, "edge_detail": False, "recover_detail": False} and restored.get_job(second).align_params == {"interpolation": "lanczos"}
     assert restored.get_job(first).source_reference.project == source.project
     restored.resume()
     assert wait_until(lambda: bool(launched))
