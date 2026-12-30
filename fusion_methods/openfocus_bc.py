@@ -512,16 +512,22 @@ def _iter_active_merge_sources(frames, active, max_slots: int, prepare_fn, threa
             should_cancel=should_cancel, timing_pipeline=timing_pipeline, on_yield=hint_next, use_native_limit=False,
         )
 
-def _add_edge_detail(output, frames, img_resize, should_cancel, progress_callback=None, done=0, total=0, **options):
+def _add_edge_detail(output, frames, img_resize, should_cancel, progress_callback=None, done=0, total=0, *, prepare=None,
+                     **options):
     """Add the detail beside near objects that OpenFocus C keeps and B loses."""
     from fusion_methods._openfocus_edges import add_edge_detail
     from fusion_methods.openfocus_ab import _check_cancel
     from utils._linear_tones import LinearTones, linear_metadata
+    from utils._repaired_photos import repaired_photos
 
     progress = None
     if progress_callback is not None:
         def progress(index, count):
             progress_callback(done + index * len(frames) // max(1, count), total)
+    # C would show every photo's shifted copy of a hot pixel, a row of dots; B shows at most a few of them.
+    frames = repaired_photos(frames, should_cancel)
+    if prepare is not None:
+        frames = [prepare(index, frame) for index, frame in enumerate(frames)]
     sharp = openfocus_c_impl(frames, img_resize, should_cancel=should_cancel, progress_callback=progress, **options)
     metadata = linear_metadata(frames[0]) if output.ndim == 3 and output.dtype != np.uint8 else None
     return add_edge_detail(output, sharp, None if metadata is None else LinearTones(metadata),
@@ -543,16 +549,16 @@ def _recover_detail(output, depth, frames, img_resize, should_cancel, progress_c
             progress_callback(done + int(share * (total - 1 - done)), total)
     return recover_detail(output, depth, frames, photo, lambda: _check_cancel(should_cancel), progress)
 
-def add_detail_tiled(output, depth, frames, photo, steps, should_cancel, use_gpu):
+def add_detail_tiled(output, depth, frames, prepare, steps, should_cancel, use_gpu):
     """The steps that add detail, after a merge in tiles; they always work on the whole picture.
 
-    ``photo(index)`` gives a photo with its exposure matched.
+    ``prepare(index, frame)`` gives a photo with its exposure matched.
     """
     if 'edge_detail' in steps:
-        output = _add_edge_detail(output, [photo(index) for index in range(len(frames))], None, should_cancel, use_gpu=use_gpu)
+        output = _add_edge_detail(output, frames, None, should_cancel, prepare=prepare, use_gpu=use_gpu)
     if 'recover_detail' in steps:
         from fusion_methods._openfocus_recover import recover_tiled
-        output = recover_tiled(output, depth, frames, photo, should_cancel)
+        output = recover_tiled(output, depth, frames, lambda index: prepare(index, frames[index]), should_cancel)
     return output
 
 @execution_job
