@@ -85,6 +85,7 @@ class BackgroundPick:
         self._fine = self._medium = self._gray = None
         self._pool, self._pending = None, deque()
         self._evidence = {}
+        self.surfaces = self.blend = None       # other grids measured from the same planes
         self.look = None        # for camera-linear photos: how bright each 16-bit value of a plane looks
 
     @classmethod
@@ -104,9 +105,14 @@ class BackgroundPick:
         return cls.for_stack(count, plane_shape, scale=min(1.0, max(plane_shape[:2]) / max(1.0, working)))
 
     @property
+    def companions(self):
+        return tuple(grids for grids in (self.surfaces, self.blend) if grids is not None)
+
+    @property
     def nbytes(self):
         """Bytes held in RAM for the whole stack; past the shared cap the grids move to scratch storage."""
-        return min(6 * self.count * self.grid_shape[0] * self.grid_shape[1], FRAME_RAM_BUDGET_BYTES)
+        return min(6 * self.count * self.grid_shape[0] * self.grid_shape[1]
+                   + sum(companion.nbytes for companion in self.companions), FRAME_RAM_BUDGET_BYTES)
 
     @property
     def arrays(self):
@@ -116,12 +122,12 @@ class BackgroundPick:
     @property
     def measure_bytes(self):
         """Temporary bytes of one ``measure`` call."""
-        return 12 * self.plane_shape[0] * self.plane_shape[1]
+        return (12 + 8 * len(self.companions)) * self.plane_shape[0] * self.plane_shape[1]
 
     @property
     def host_bytes(self):
         """Peak host bytes when the planes are read back from a GPU."""
-        return self.nbytes + (self._reader_count() * 14 + 4) * self.plane_shape[0] * self.plane_shape[1]
+        return self.nbytes + (self._reader_count() * (14 + 8 * len(self.companions)) + 4) * self.plane_shape[0] * self.plane_shape[1]
 
     @staticmethod
     def _reader_count():
@@ -141,6 +147,8 @@ class BackgroundPick:
     def begin(self):
         """Prepare storage; call before measuring from several threads."""
         self._allocate()
+        for companion in self.companions:
+            companion.begin()
         self._evidence.clear()
 
     def measure(self, index, plane):
@@ -170,6 +178,14 @@ class BackgroundPick:
         fine = _blur(plane, 1.0)
         np.subtract(plane, fine, out=fine)
         np.multiply(fine, fine, out=fine)
+        if self.companions:
+            # They cover the plane to the last even working pixel, which can lie past the grid measured here.
+            height, width = (side // (2 * reduce) * 2 for side in self.plane_shape)
+            if reduced.shape[0] < height or reduced.shape[1] < width:
+                reduced = cv2.resize(plane[:height * reduce, :width * reduce], (width, height), interpolation=cv2.INTER_AREA)
+                wide = _blur(reduced, 3.0 * self._scale)
+            for companion in self.companions:
+                companion.measure(index, plane, fine, reduced, wide)
         del plane, reduced, wide
         fine = cv2.resize(fine[:rows, :columns], grid, interpolation=cv2.INTER_AREA)
         self._fine[index] = np.sqrt(_blur(fine, self._sigma(_FINE_WINDOW)))
