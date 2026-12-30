@@ -63,7 +63,12 @@ def openfocus_b_resources(height, width, parameters, frames):
     half_planes = 6 * ((height + 1) // 2) * ((width + 1) // 2) * 2
     from fusion_methods._openfocus_background import BackgroundPick
     background = BackgroundPick.for_stack(int(frames), (height // 2, width // 2))
-    return fixed + (0 if background is None else background.nbytes), max(height * width * 8, half_planes)
+    recovery = 0
+    if parameters.get('recover_detail'):
+        # It runs after the merge, next to the result and the depth.
+        from fusion_methods._openfocus_recover import DetailRecovery
+        recovery = height * width * 8 + DetailRecovery.estimate(height, width)
+    return fixed + (0 if background is None else background.nbytes), max(height * width * 8, half_planes, recovery)
 
 
 def openfocus_c_resources(height, width, parameters, frames):
