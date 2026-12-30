@@ -332,7 +332,7 @@ def test_no_photo_is_still_being_read_after_an_error():
         raise RuntimeError('canceled')
 
     with pytest.raises(RuntimeError, match='canceled') as error:
-        PhotosTwice(read, 9, 4).in_turn(range(9), 12, lambda: None, use)
+        PhotosTwice(read, 9, 4).in_turn(range(9), lambda: None, use)
     assert error.tb is not None and not reading      # the traceback keeps the step's variables alive
 
 
@@ -358,6 +358,93 @@ def test_small_blocks_fill_what_whole_tiles_fill(scene, codes, monkeypatch):
     assert wanted[0][:128, :128].any() and wanted[0][384:, 384:].any() and not wanted[0][384:, :128].any()
 
 
+def test_blocks_are_filled_alike_where_cells_do_not_divide_them(scene, codes, monkeypatch):
+    """Cells are 6 pixels wide in pictures of 45 megapixels, for example."""
+    monkeypatch.setattr(recovery, '_WORKING_EXTENT', WIDTH / 6)
+    # Depth that rises slowly, so that every pixel mixes two photos.
+    slope, covers = np.linspace(0, 4, 340)[None, :], []
+    ramp = codes.copy()
+    ramp[:, :340] = np.rint(slope * STEP)
+    for block in (recovery._TILE, 128):
+        monkeypatch.setattr(recovery, '_BLOCK', block)
+        step = recovery.DetailRecovery.for_stack(ramp, STEP, COUNT)
+        assert step.cell == 6
+        step._channels = 3
+        near = step._cells(ramp).astype(np.float32) / STEP
+        covers.append(step._covering(near, np.ones(step.grid_shape, bool), step.photos(lambda index: (scene[0][index], 256)), lambda: None).copy())
+    np.testing.assert_array_equal(*covers)
+
+
+def test_a_kept_part_of_a_larger_photo_does_not_keep_all_of_it():
+    from fusion_methods._openfocus_recover_photos import PhotosTwice
+    whole = np.arange(64 * 64 * 3, dtype=np.uint16).reshape(64, 64, 3)
+    photos = PhotosTwice(lambda index: (whole[8:16, 8:16], 1), 2, 1, room=1 << 20)
+    photos.first(1)
+    kept, _scale = photos.again(1)
+    assert kept.base is None and kept.nbytes == 8 * 8 * 6
+    np.testing.assert_array_equal(kept, whole[8:16, 8:16])
+
+
+def test_only_photos_that_are_needed_again_are_kept():
+    from fusion_methods._openfocus_recover_photos import PhotosTwice
+    reads = []
+
+    def read(index):
+        reads.append(index)
+        return np.zeros((8, 8, 3), np.uint8), 256
+
+    photos = PhotosTwice(read, 12, 1, room=4 * 8 * 8 * 3, start=5)
+    photos.in_turn(range(12), lambda: None, lambda *_: None)
+    assert sorted(photos.kept) == [5, 6, 7, 8]
+    reads.clear()
+    groups = photos.groups(7, 1)
+    next(groups)
+    assert not photos.kept and reads == [9, 10, 11]
+
+
+def test_photos_of_one_group_are_gone_before_the_next_is_read():
+    from weakref import WeakSet
+    from fusion_methods._openfocus_recover_photos import AT_ONCE, PhotosTwice
+
+    class Photo(np.ndarray):
+        __hash__ = object.__hash__
+
+    alive, most = WeakSet(), []
+
+    def read(index):
+        photo = np.zeros((4, 4, 3), np.uint8).view(Photo)
+        alive.add(photo)
+        most.append(len(alive))
+        return photo, 256
+
+    for _group, held in PhotosTwice(read, 5 * AT_ONCE, 1).groups(0, 1):
+        assert held
+    assert len(most) == 5 * AT_ONCE and max(most) <= AT_ONCE + 2
+
+
+def test_a_render_reads_no_more_photos_at_once_than_its_limits_allow(scene, codes, monkeypatch):
+    from core import multi_focus_fusion
+    from fusion_methods import _frame_prefetch
+    from fusion_methods._openfocus_recover_photos import AHEAD, readers_for
+    frames, busy, most, lock = scene[0], [0], [0], Lock()
+    monkeypatch.setattr(_frame_prefetch.os, 'cpu_count', lambda: 24)
+    assert 1 <= readers_for(frames, frames[0], 0) <= AHEAD
+    monkeypatch.setattr(multi_focus_fusion, 'memory_budget_bytes', lambda: 5 * frames[0].nbytes)
+    assert readers_for(frames, frames[0], 0) == 1
+
+    def photo(index):
+        with lock:
+            busy[0] += 1
+            most[0] = max(most[0], busy[0])
+        sleep(.01)
+        with lock:
+            busy[0] -= 1
+        return frames[index], 256
+
+    recovery.recover_detail(_merged(frames, codes), codes, frames, photo)
+    assert most == [1]
+
+
 def test_photos_on_disk_are_not_kept_in_memory():
     from core.frame_storage import create_frame
     from fusion_methods._openfocus_recover_photos import PhotosTwice
@@ -369,7 +456,8 @@ def test_photos_on_disk_are_not_kept_in_memory():
 
 def test_kept_photos_leave_memory_for_the_rest():
     codes = np.zeros((3888, 5184), np.uint16)
-    step, needed = recovery.DetailRecovery(codes, STEP, 50), recovery.DetailRecovery.estimate(3888, 5184)
+    step = recovery.DetailRecovery(codes, STEP, 50)
+    needed = step.estimate(3888, 5184)
     rooms = []
     for free in (0, needed, needed + (2 << 30), 1 << 40):
         step.keep_photos(free)

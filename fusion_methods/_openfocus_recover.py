@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 
 from core.frame_storage import create_transient_frame, frame_region
-from fusion_methods._openfocus_recover_photos import AT_ONCE, HELD_BYTES, KEPT_BYTES, PhotosTwice
+from fusion_methods._openfocus_recover_photos import AT_ONCE, HELD_BYTES, KEPT_BYTES, PhotosTwice, readers_for
 from utils.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -120,7 +120,7 @@ class DetailRecovery:
     """
 
     _judged = None
-    readers = None              # photos read at the same time, when more may be than in a render
+    readers = 3                 # photos read at the same time
     room = 0                    # bytes of photos that may be kept until they are needed again
     keeps_setting = False       # whether what was found out about the area is kept for a second look
     setting = None
@@ -145,8 +145,9 @@ class DetailRecovery:
 
     @staticmethod
     def estimate(height, width):
-        """Bytes held for a color picture, besides the photos."""
-        return height * width * 25 + min(HELD_BYTES, (AT_ONCE + 2) * height * width * 3)
+        """Bytes held for a color picture, with the photos searched together and their cell grids."""
+        pixels = height * width
+        return pixels * 25 + AT_ONCE * 16 * pixels // cell_size(height, width) ** 2 + min(HELD_BYTES, (AT_ONCE + 2) * pixels * 3)
 
     # -- grids ---------------------------------------------------------------------------------
 
@@ -238,24 +239,26 @@ class DetailRecovery:
         """The picture as the near photos show it."""
         shown = create_transient_frame((*self.shape, self._channels), np.uint8)
         shown[...] = 0              # places that no photo is read for are looked at next to the others
-        # Whole tiles are filled, not only the blocks that are wanted: blurs reach a little beyond those.
-        areas = [tuple(slice(start, min(start + _BLOCK, side.stop)) for start, side in zip(corner, area))
-                 for area in self._tiles(wanted) for corner in product(*(range(side.start, side.stop, _BLOCK) for side in area))]
-        spans = [(int(np.floor(part.min())), int(np.ceil(part.max()))) for part in (self._part(near, area) for area in areas)]
-        sums = {}
+        # Whole tiles are filled, not only the wanted blocks, because blurs reach a little beyond those. The depth of
+        # a block is cut out of its tile's: worked out from another start, it would be rounded differently.
+        tiles = self._tiles(wanted)
+        blocks = [(tuple(slice(side.start + start, min(side.start + start + _BLOCK, side.stop)) for side, start in zip(tile, corner)),
+                   wide[corner[0]:corner[0] + _BLOCK, corner[1]:corner[1] + _BLOCK])
+                  for tile, wide in zip(tiles, self._each(lambda tile: self._enlarge(near, tile), tiles))
+                  for corner in product(*(range(0, side, _BLOCK) for side in wide.shape))]
+        spans, sums = [(int(np.floor(part.min())), int(np.ceil(part.max()))) for part in (self._part(near, area) for area, _ in blocks)], {}
 
         def add(index, held, done):
             def some(places):
                 with frame_region(held[0]) as view:
                     for place in places:
-                        (low, high), area = spans[place], areas[place]
+                        (low, high), (area, wide) = spans[place], blocks[place]
                         part = self._in_levels(view[area], held[1])
                         if low < high:
-                            sum_, wide = sums.pop(place, None) or (0, self._enlarge(near, area))
                             part = _times(part, np.maximum(1 - np.abs(wide - np.float32(index)), 0))
-                            part += sum_
+                            part += sums.pop(place, 0)
                             if index < high:
-                                sums[place] = part, wide
+                                sums[place] = part
                                 continue
                         shown[area] = np.clip(np.rint(part, out=part), 0, 255, out=part)
 
@@ -264,7 +267,7 @@ class DetailRecovery:
             progress(done / len(needed))
 
         needed = sorted({index for low, high in spans for index in range(low, high + 1)})
-        photos.in_turn(needed, shown.size * 2, cancel, add)
+        photos.in_turn(needed, cancel, add)
         # Tiles have even sides, so an odd last row or column is still missing.
         if self.shape[0] % 2:
             shown[-1] = shown[-2]
@@ -281,8 +284,8 @@ class DetailRecovery:
         if not (jump > 0).any():
             return output
         self._channels = _color(output[:1, :1]).shape[2]
-        photos = self.photos(photo)
         near_by = cv2.dilate((jump > 0).view(np.uint8), np.ones((2 * int(4 * _AROUND) + 1,) * 2, np.uint8)) > 0
+        photos = self.photos(photo, int(min((self._part(middle, area).min() for area in self._tiles(near_by)), default=0)) - 1)
         cover = self._covering(near, near_by, photos, cancel, lambda share: progress(.3 * share))
         progress(.3)
         setting = self._setting(cover, depth, near, middle, far, jump, near_by)
@@ -300,10 +303,10 @@ class DetailRecovery:
         self.add(output, correction, share, setting)
         return output
 
-    def photos(self, photo):
-        """Reads the photos that ``photo(index)`` gives, counted from the near end."""
+    def photos(self, photo, start=0):
+        """Reads the photos that ``photo(index)`` gives, counted from the near end; from ``start`` on they are needed twice."""
         scope = copy_context()      # reading threads align photos with the merge's threads, not with one
-        return PhotosTwice(lambda index: scope.copy().run(photo, self.from_near(index)), self.count, self._workers, self.room, self.readers)
+        return PhotosTwice(lambda index: scope.copy().run(photo, self.from_near(index)), self.count, self.readers, self.room, start)
 
     def from_near(self, index):
         """A photo's number counted from the near end, or back."""
@@ -465,7 +468,7 @@ class DetailRecovery:
             views = dict(zip(group, self._each(lambda index: self._view(held[index], setting), group)))
             self._each(lambda place: search(place, group, held, views), range(len(lowest)),
                        lambda places: reached(group.stop - (len(group) - len(group) * places / len(lowest)) / 2))
-            done = group.stop
+            views, done = None, group.stop
             reached(done)
         return total, weight, strength
 
@@ -651,6 +654,7 @@ def recover_detail(output, codes, frames, photo, cancel=lambda: None, progress=N
     if recovery is None:
         return output
     recovery.keep_photos(ram_budget(probe_memory()))
+    recovery.readers = readers_for(frames, output, recovery.estimate(*recovery.shape))
     if near_last is None:
         logger.info('Detail recovery: the files do not tell which end of the stack is near, so the first photo is taken to be the nearest')
     more = () if progress is None else (progress,)

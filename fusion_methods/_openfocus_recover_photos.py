@@ -7,51 +7,74 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-import os
 from threading import Lock
+
+import numpy as np
 
 from core.frame_storage import is_mapped_frame
 
 AT_ONCE = 8                 # photos held together
-KEPT_AT_ONCE = 24           # the same when they were kept since they were read before
-AHEAD = 3, 6                # photos read ahead, at least and at most
+AHEAD = 6                   # most photos read at the same time in a render
 HELD_BYTES = 1 << 30
 KEPT_BYTES = 8 << 30        # most bytes of photos kept from the first time they are needed for the second
+
+
+def readers_for(frames, output, held_bytes):
+    """How many photos a render may read at the same time, by the limits that merging them has."""
+    from core.multi_focus_fusion import memory_budget_bytes
+    from core.resource_policy import probe_memory, ram_ceiling
+    from core.source_frames import frame_resolution_bytes
+    from fusion_methods._frame_prefetch import prefetch_window
+
+    def needed(frame):
+        plain = frame.shape[:2] == output.shape[:2] and frame.dtype in (np.uint8, np.uint16)
+        return frame_resolution_bytes(frame, metadata_only=True) + (2 * frame.nbytes if plain else 8 * (frame.size + output.size))
+
+    each, budget = max(map(needed, frames)), min(memory_budget_bytes(), ram_ceiling(probe_memory()))
+    return max(1, prefetch_window(budget, each + held_bytes, each, len(frames), max_slots=AHEAD))
+
+
+def _alone(pixels):
+    """``pixels`` in memory of their own; a part of a larger picture would keep all of it."""
+    whole = pixels
+    while isinstance(whole.base, np.ndarray):
+        whole = whole.base
+    return pixels if whole.base is None and whole.nbytes == pixels.nbytes else pixels.copy()
 
 
 class PhotosTwice:
     """The photos that ``read(index)`` gives, first one after the other and then in groups.
 
-    ``room`` is how many bytes of them may be kept in between, and ``readers`` how many are read at the
-    same time, when more may be than in a render.
+    ``room`` is how many bytes of them may be kept in between, ``readers`` how many are read at the
+    same time, and ``start`` the first photo that is needed a second time.
     """
 
-    def __init__(self, read, count, workers, room=0, readers=None):
-        self._read, self._count, self._workers, self._readers = read, count, workers, readers
-        self._room, self._lock, self.kept = room, Lock(), {}
+    def __init__(self, read, count, readers, room=0, start=0):
+        self._read, self._count, self._readers = read, count, readers
+        self._room, self._start, self._lock, self.kept = room, start, Lock(), {}
 
     def first(self, index):
-        """A photo that is needed again later."""
-        held = self._read(index)
+        """A photo, for the first time."""
+        pixels, scale = self._read(index)
         with self._lock:
-            if held[0].nbytes <= self._room and not is_mapped_frame(held[0]):
-                self._room -= held[0].nbytes
-                self.kept[index] = held
-        return held
+            keep = index >= self._start and pixels.nbytes <= self._room and not is_mapped_frame(pixels)
+            if keep:
+                self._room -= pixels.nbytes
+        if keep:
+            pixels = _alone(pixels)
+            self.kept[index] = pixels, scale
+        return pixels, scale
 
     def again(self, index):
         """A photo that is not needed after this."""
         return self.kept.pop(index, None) or self._read(index)
 
-    def in_turn(self, needed, frame_bytes, cancel, use):
+    def in_turn(self, needed, cancel, use):
         """``use(index, photo, how many)`` for the photos in ``needed``, for the first time.
 
         No photo is still being read when this ends, also when ``cancel`` or ``use`` raises.
         """
         ahead = self._readers
-        if ahead is None:           # one photo keeps about four processors busy
-            fit = min((os.cpu_count() or 1) // 4, HELD_BYTES // max(1, frame_bytes) - 2)
-            ahead = min(self._workers, max(AHEAD[0], min(AHEAD[1], fit)))
         with ThreadPoolExecutor(ahead) as pool:
             waiting = deque(pool.submit(self.first, index) for index in needed[:ahead])
             for place, index in enumerate(needed):
@@ -65,13 +88,14 @@ class PhotosTwice:
         """Photos from ``first`` to the far end, in groups with one more photo on either side; ``told`` gets the last one read."""
         size = max(1, min(AT_ONCE, HELD_BYTES // max(1, frame_bytes) - 2))
         held, stop, count = {}, first, self._count
-        with ThreadPoolExecutor(self._readers or min(4, self._workers)) as pool:
+        for index in [index for index in self.kept if index < first - 1]:
+            del self.kept[index]
+        with ThreadPoolExecutor(self._readers) as pool:
             while stop < count:
                 start, stop = stop, min(stop + size, count)
-                while stop < min(start + KEPT_AT_ONCE, count) and (stop + 1 in self.kept or stop + 1 == count):
-                    stop += 1
                 wanted = range(max(0, start - 1), min(count, stop + 1))
-                held = {index: held[index] for index in wanted if index in held}
+                for index in [index for index in held if index not in wanted]:
+                    del held[index]         # the user of the group before has the same ``held``
                 missing = [index for index in wanted if index not in held]
                 for index, photo in zip(missing, pool.map(self.again, missing)):
                     held[index] = photo

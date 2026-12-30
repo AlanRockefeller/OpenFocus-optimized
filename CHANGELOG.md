@@ -80,8 +80,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Aligned GPU renders on ARM computers**: the OpenCL Lanczos4 warp inside GPU
   fusion can now round like OpenCV's ARM builds, so it passes its check against
   OpenCV instead of sending aligned renders to the slower fallback. The OpenCL
-  warp for photos that are aligned one at a time does the same, which other
-  methods and **Recover hidden detail** use.
+  warp for photos that are aligned one at a time does the same, which saves
+  CPU time with Homography → ECC alignment, defect repair and Auto background.
 
 ## [2.2.4] - 2026-12-29
 
