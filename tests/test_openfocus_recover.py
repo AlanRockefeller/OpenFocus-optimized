@@ -1,4 +1,6 @@
 """OpenFocus B can bring back background detail that a near object's blur hides."""
+from threading import Event, Lock
+from time import sleep
 from unittest.mock import patch
 
 import cv2
@@ -288,6 +290,91 @@ def test_the_result_does_not_depend_on_what_was_in_memory_before(scene, codes, m
         step = recovery.DetailRecovery.for_stack(codes, STEP, COUNT)
         results.append(step.apply(plain.copy(), lambda index: (frames[index], 256)))
     np.testing.assert_array_equal(*results)
+
+
+@pytest.mark.parametrize('kept', [0, 4, COUNT])
+def test_photos_are_read_once_while_there_is_room(scene, codes, kept):
+    """The result does not depend on how many photos fit in memory, or on how many are searched together."""
+    frames, reads = scene[0], []
+    plain, lock = _merged(frames, codes), Lock()
+
+    def photo(index):
+        with lock:
+            reads.append(index)
+        return frames[index].copy(), 256
+
+    def recovered(room):
+        reads.clear()
+        step = recovery.DetailRecovery.for_stack(codes, STEP, COUNT)
+        step.room = room
+        return step.apply(plain.copy(), photo)
+
+    expected, twice = recovered(0), len(reads)
+    np.testing.assert_array_equal(recovered(kept * frames[0].nbytes), expected)
+    assert (expected != plain).any()
+    assert len(set(reads)) == COUNT and twice > COUNT and len(reads) == max(COUNT, twice - kept)
+
+
+def test_no_photo_is_still_being_read_after_an_error():
+    from fusion_methods._openfocus_recover_photos import PhotosTwice
+    reading, started = [], Event()
+
+    def read(index):
+        reading.append(index)
+        if index:
+            started.set()
+            sleep(.2)
+        reading.remove(index)
+        return np.zeros((2, 2, 3), np.uint8), 256
+
+    def use(*_):
+        assert started.wait(10)
+        raise RuntimeError('canceled')
+
+    with pytest.raises(RuntimeError, match='canceled') as error:
+        PhotosTwice(read, 9, 4).in_turn(range(9), 12, lambda: None, use)
+    assert error.tb is not None and not reading      # the traceback keeps the step's variables alive
+
+
+def test_small_blocks_fill_what_whole_tiles_fill(scene, codes, monkeypatch):
+    """Blurs reach a little beyond the wanted places, which only a result in floating point shows."""
+    frames, wanted, covers, results = scene[0], [], [], []
+    # An L on its head, so that the lower left block of the first tile holds no wanted place.
+    corner = np.full_like(codes, FAR * STEP)
+    corner[:24, :512] = corner[:, 448:512] = NEAR * STEP
+    plain, real = _merged(frames, corner).astype(np.float32), recovery.DetailRecovery._covering
+
+    def covering(self, near, near_by, *args):
+        wanted.append(self._enlarge(near_by.astype(np.float32), np.s_[0:512, 0:512]) > 0)
+        covers.append(real(self, near, near_by, *args))
+        return covers[-1]
+
+    monkeypatch.setattr(recovery.DetailRecovery, '_covering', covering)
+    for block in (recovery._TILE, recovery._BLOCK):
+        monkeypatch.setattr(recovery, '_BLOCK', block)
+        results.append(recovery.DetailRecovery.for_stack(corner, STEP, COUNT).apply(plain.copy(), lambda index: (frames[index], 256)))
+    np.testing.assert_array_equal(*covers)
+    np.testing.assert_array_equal(*results)
+    assert wanted[0][:128, :128].any() and wanted[0][384:, 384:].any() and not wanted[0][384:, :128].any()
+
+
+def test_photos_on_disk_are_not_kept_in_memory():
+    from core.frame_storage import create_frame
+    from fusion_methods._openfocus_recover_photos import PhotosTwice
+    pictures = [np.zeros((8, 8, 3), np.uint8), create_frame((8, 8, 3), np.uint8)]
+    photos = PhotosTwice(lambda index: (pictures[index], 256), 2, 1, room=1 << 20)
+    assert all(photos.first(index)[0] is pictures[index] for index in range(2)) and list(photos.kept) == [0]
+    assert all(photos.again(index)[0] is pictures[index] for index in range(2)) and not photos.kept
+
+
+def test_kept_photos_leave_memory_for_the_rest():
+    codes = np.zeros((3888, 5184), np.uint16)
+    step, needed = recovery.DetailRecovery(codes, STEP, 50), recovery.DetailRecovery.estimate(3888, 5184)
+    rooms = []
+    for free in (0, needed, needed + (2 << 30), 1 << 40):
+        step.keep_photos(free)
+        rooms.append(step.room)
+    assert rooms == [0, 0, 1 << 30, recovery.KEPT_BYTES]
 
 
 def test_looking_up_the_near_end_can_be_canceled(scene, codes, monkeypatch):

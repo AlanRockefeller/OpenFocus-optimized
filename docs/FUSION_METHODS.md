@@ -171,7 +171,9 @@ focus position, the first photo is taken to be the nearest; if that is wrong, al
 nothing is added. It reads and aligns the photos a second time, so it cannot use the
 single-pass GPU pipeline that aligns and merges together, and a render takes roughly
 two to five times as long. It needs about 25 bytes per pixel more memory, plus up to
-1 GiB of photos. The exported depth map does not change. The live preview and the
+1 GiB of photos. When more memory is free, it also keeps up to 8 GiB of photos, because it
+needs most of them twice and decoding and aligning them again takes longer than the step's
+own work. The exported depth map does not change. The live preview and the
 standalone C++ renderer do not have this step.
 
 With both settings on, detail at edges is added first. Recovery then fills only places that
