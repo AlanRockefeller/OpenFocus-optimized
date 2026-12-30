@@ -74,9 +74,9 @@ class _Recorder(gpu.ExactPerspectiveGpu):
 
 @pytest.fixture
 def warp_gpu(monkeypatch):
-    """Admit a real OpenCL device with FP64 on the audited OpenCV build."""
-    if not gpu._cpu_contract() or cv2.ipp.useIPP_NotExact():
-        pytest.skip('requires the audited OpenCV Windows warp path')
+    """Admit a real OpenCL device with FP64 on the audited OpenCV build or an ARM one."""
+    if gpu._host_options() is None or cv2.ipp.useIPP_NotExact():
+        pytest.skip('requires the audited OpenCV Windows warp path or an ARM host')
     cl = pytest.importorskip('pyopencl')
     from fusion_methods import _openfocus_gpu
 
@@ -84,7 +84,7 @@ def warp_gpu(monkeypatch):
     if (device is None or not device.endian_little
             or 'cl_khr_fp64' not in device.extensions.split()
             or not device.double_fp_config & cl.device_fp_config.ROUND_TO_NEAREST
-            or not _openfocus_gpu._free_vram(device)):
+            or not (device.host_unified_memory or _openfocus_gpu._free_vram(device))):
         pytest.skip('requires an admitted OpenCL GPU with FP64')
     # Exactness must not depend on the memory other processes leave free.
     from core import resource_policy
@@ -152,11 +152,26 @@ def test_ineligible_warps_never_probe_the_device(monkeypatch, image, matrix, dsi
 def test_unaudited_host_declines_without_probing_the_device_again(monkeypatch):
     monkeypatch.setattr(gpu, '_MIN_PIXELS', 0)
     probes = []
-    monkeypatch.setattr(gpu, '_cpu_contract', lambda: probes.append(1) or False)
+    monkeypatch.setattr(gpu, '_host_options', lambda: probes.append(1))
     backend = gpu.ExactPerspectiveGpu()
     for _ in range(2):
         assert backend.warp(_textured_rgb(64, 80), _MATRICES[0], (80, 64), None) is None
     assert probes == [1]
+
+
+@pytest.mark.parametrize('audited,machine,fma,admitted', [
+    (True, 'AMD64', False, True), (False, 'x86_64', True, False), (False, 'aarch64', True, True), (False, 'arm64', False, False)])
+def test_arm_hosts_need_a_device_that_fuses_like_their_opencv(monkeypatch, audited, machine, fma, admitted):
+    cl = pytest.importorskip('pyopencl')
+    config = cl.device_fp_config
+    fused = config.FMA if fma else 0
+    monkeypatch.delenv('PYOPENCL_BUILD_OPTIONS', raising=False)
+    monkeypatch.setattr(gpu, '_cpu_contract', lambda: audited)
+    monkeypatch.setattr(gpu.platform, 'machine', lambda: machine)
+    monkeypatch.setattr(gpu, '_device', lambda _cl: SimpleNamespace(
+        endian_little=True, extensions='cl_khr_fp64', single_fp_config=fused, double_fp_config=config.ROUND_TO_NEAREST | fused))
+    assert gpu.ExactPerspectiveGpu()._initialize() is admitted
+    assert gpu._host_options() == ([] if audited else gpu._FUSED_OPTIONS if machine in ('aarch64', 'arm64') else None)
 
 
 @pytest.mark.parametrize('build_options', ['', '-cl-fast-relaxed-math'])
