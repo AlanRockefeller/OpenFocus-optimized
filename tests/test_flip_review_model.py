@@ -190,6 +190,75 @@ def test_blind_shuffle_attaches_ratings_to_true_candidates(tmp_path):
     assert again.label(shown_c) == f"cand{true_index}.png"
 
 
+def _blind_record(tmp_path):
+    review_set, identities = _set_and_identities(tmp_path, [b"a", b"b", b"c"])
+    record = model.ReviewRecord.open(str(tmp_path / "review.json"), review_set, identities)
+    record.start_blind(random.Random(3))
+    reopen = lambda: model.ReviewRecord.open(record.save(), review_set, identities)  # noqa: E731
+    return record, reopen
+
+
+def test_best_mark_tells_whether_the_names_were_known(tmp_path):
+    record, reopen = _blind_record(tmp_path)
+    first, second, _ = record.set_ids
+    assert record.best_blind is None
+    record.set_best(second)
+    record.set_best(first)
+    assert record.best_blind is True and record.blind_best == first
+    record.reveal()
+    again = reopen()
+    assert again.best_blind is True and again.blind_best == first
+    # A change after the reveal is told apart, and the blind pick is kept.
+    again.set_best(second)
+    assert again.best_blind is False and again.blind_best == first
+    exported = again.export_dict()
+    assert exported["best_blind"] is False
+    assert exported["blind_best"] == again.label(first)
+    assert f"the blind pick was {again.label(first)}" in model.export_markdown(exported)
+    again.toggle_best(second)
+    assert again.best is None and again.best_blind is None and again.blind_best == first
+    again.set_best(first)       # back to the blind pick
+    assert again.best_blind is True
+    assert "Best mark: picked blind." in model.export_markdown(again.export_dict())
+
+
+def test_best_mark_made_only_after_the_reveal(tmp_path):
+    record, reopen = _blind_record(tmp_path)
+    record.reveal()
+    record.set_best(record.set_ids[0])
+    again = reopen()
+    assert again.best_blind is False and again.blind_best is None
+    assert "Best mark: picked with names shown." in model.export_markdown(again.export_dict())
+
+
+def test_leaving_blind_mode_shows_the_names_too(tmp_path):
+    record, reopen = _blind_record(tmp_path)
+    first, second, _ = record.set_ids
+    record.set_best(first)
+    record.stop_blind()
+    record.start_blind(random.Random(4))
+    again = reopen()
+    assert again.blind_active and again.best_blind is True
+    again.set_best(second)
+    again.set_rating(second, 4)
+    assert again.best_blind is False and again.blind_best == first
+    assert again.candidate(second)["rated_blind"] is False
+
+
+def test_older_record_does_not_claim_how_it_was_picked(tmp_path):
+    record, reopen = _blind_record(tmp_path)
+    record.set_best(record.set_ids[0])
+    record.reveal()
+    path = tmp_path / "review.json"
+    record.save()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["best_blind"], data["blind_best"], data["blind"]["names_shown"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    old = model.ReviewRecord.read(str(path))
+    assert old.best == record.best and old.best_blind is None and old.blind_best is None
+    assert "Best mark:" not in model.export_markdown(old.export_dict())
+
+
 def test_blind_letters_continue_past_z():
     assert [model.blind_letter(i) for i in (0, 25, 26, 27, 51, 52)] == \
         ["A", "Z", "AA", "AB", "AZ", "BA"]

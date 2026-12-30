@@ -11,6 +11,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
 - Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
   Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
+  A new pin's note can be dictated or typed at once, and the best mark tells whether it was picked blind.
 
 ### Changed
 - Retouch decodes a selected source frame's file in the background once the

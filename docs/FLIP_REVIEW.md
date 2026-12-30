@@ -62,7 +62,7 @@ after reveal each picture keeps the colour it had.
 | H | hide or show labels and pin markers |
 | D / Shift+D | amplified absolute difference to the reference / cycle the gain (x4, x16, x64) |
 | R | use the current candidate as the difference reference |
-| P, then click; or Ctrl+click | pin a note to that pixel |
+| P, then click; or Ctrl+click | pin a note to that pixel; dictate or type its note, or go on with Left / Right, Space or P. While you type, or once you click in the note, Space and P are text. Text pasted over the image, as dictation does, goes to the note of the selected pin |
 | Shift+P | hide or show the pin markers (the pins and their notes stay) |
 | N | show or hide the notes panel |
 | C | edit the comment of the current candidate |
@@ -101,6 +101,15 @@ attach to the true candidates and carry a `rated_blind` flag. **Reveal**
 (click twice to confirm) shows the real labels and restores the original
 order. An export always uses the real labels.
 
+The best mark also tells whether it was made blind: the label and the candidate
+list show `best (picked blind)` or `best (picked with names shown)`. When the
+mark changes after the reveal, the earlier choice stays marked as `earlier blind
+pick`. Going back to that choice counts as blind again. Leaving blind mode with
+the checkbox shows the names too, so marks and ratings made after that do not
+count as blind, even in a second blind round. In the record, `best_blind` is
+`true`, `false`, or `null` without a mark or when an older viewer wrote it, and
+`blind_best` is the last blind choice. The export has both.
+
 ## Review record
 
 The record is JSON (`"format": "openfocus/flip-review"`, `"version": 1`),
@@ -132,11 +141,12 @@ to start a new record that keeps the old file as
      "path": "before.tif", "metadata": {},
      "rating": 4, "criteria": {"halos": 3}, "comment": "", "rated_blind": false}
   ],
-  "reference": null, "best": "c1", "set_comment": "",
+  "reference": null, "best": "c1", "best_blind": false, "blind_best": null,
+  "set_comment": "",
   "pins": [{"id": "p1", "x": 2310, "y": 2605, "candidate": "c1",
             "text": "halo at the stem", "created": "2026-11-11T12:03:00Z"}],
   "next_pin": 2,
-  "blind": {"enabled": false, "revealed": false, "order": []}
+  "blind": {"enabled": false, "revealed": false, "names_shown": false, "order": []}
 }
 ```
 
@@ -191,6 +201,7 @@ A runner can hand over a set as JSON. Paths are relative to the manifest.
   parent=...)`, a `QWidget` with signals `loaded`, `loadFailed`,
   `recordMismatch`, `saved`, `saveFailed` and `currentChanged`; call
   `shutdown()` before discarding it.
+- `widgets/flip_review_fields.py`: small input widgets of its panel.
 - `widgets/flip_review_text.py`: every user-visible English string, ready to
   move into the translation tables.
 - `tools/flip_review.py`: the command line.

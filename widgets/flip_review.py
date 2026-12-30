@@ -30,8 +30,8 @@ from typing import List, Optional
 import cv2
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen,
-                         QPixmap)
+from PyQt6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
+                         QPen, QPixmap)
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBox,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QPlainTextEdit, QPushButton,
@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBo
                              QWidget)
 
 from core import flip_review as model
+from widgets.flip_review_fields import PinNoteEdit, Section
 from widgets.flip_review_text import TEXT, text
 
 # Zoom ladder used by keys and the wheel, so 100/200/400/800 % are exact.
@@ -705,31 +706,6 @@ class FlipCanvas(QWidget):
 # Notes panel
 # ---------------------------------------------------------------------------
 
-class _Section(QWidget):
-    """A header button that shows or hides its body (collapsed by default)."""
-
-    def __init__(self, title: str, body: QWidget, parent=None, *, expanded=False, tip=""):
-        super().__init__(parent)
-        self.button = QToolButton(self)
-        self.button.setText(title)
-        self.button.setCheckable(True)
-        self.button.setChecked(expanded)
-        self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.button.setToolTip(tip)
-        self.body = body
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.button)
-        layout.addWidget(body)
-        self.button.toggled.connect(self._toggle)
-        self._toggle(expanded)
-
-    def _toggle(self, expanded):
-        self.button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-        self.body.setVisible(expanded)
-
-
 class ReviewPanel(QScrollArea):
     """Side panel for ratings and notes. It only edits the viewer's record."""
 
@@ -822,8 +798,8 @@ class ReviewPanel(QScrollArea):
                 lambda _index, n=name, c=combo: self._criterion_changed(n, c))
             criteria_form.addRow(TEXT.get(f"criterion_{name}", name), combo)
             self.criteria_combos[name] = combo
-        self.criteria_section = _Section(text("criteria_toggle"), criteria_body,
-                                         tip=text("criteria_tip"))
+        self.criteria_section = Section(text("criteria_toggle"), criteria_body,
+                                        tip=text("criteria_tip"))
         current.addWidget(self.criteria_section)
         layout.addWidget(self.current_box)
 
@@ -836,11 +812,12 @@ class ReviewPanel(QScrollArea):
         self.pin_list.itemClicked.connect(
             lambda item: viewer.select_pin(item.data(Qt.ItemDataRole.UserRole), jump=True))
         pins_layout.addWidget(self.pin_list)
-        self.pin_edit = QLineEdit()
+        self.pin_edit = PinNoteEdit()
         self.pin_edit.setObjectName("flipReviewPinText")
         self.pin_edit.setPlaceholderText(text("pin_placeholder"))
         self.pin_edit.textEdited.connect(self._pin_text_changed)
         self.pin_edit.returnPressed.connect(viewer.focus_canvas)
+        self.pin_edit.flipKey.connect(viewer.flip_from_note)
         pins_layout.addWidget(self.pin_edit)
         pin_buttons = QHBoxLayout()
         self.pin_add_button = QPushButton(text("pin_add"))
@@ -992,10 +969,9 @@ class ReviewPanel(QScrollArea):
                 self.pin_list.setCurrentItem(item)
         self.pin_edit.setEnabled(selected is not None)
         self.pin_remove_button.setEnabled(selected is not None)
-        if selected is not None and not self.pin_edit.hasFocus():
-            self.pin_edit.setText(viewer.record.pin(selected)["text"])
-        elif selected is None:
-            self.pin_edit.clear()
+        note = viewer.record.pin(selected)["text"] if selected is not None else ""
+        if self.pin_edit.text() != note:    # leave the text cursor alone while typing
+            self.pin_edit.setText(note)
         self.pin_add_button.blockSignals(True)
         self.pin_add_button.setChecked(viewer.canvas.pin_mode)
         self.pin_add_button.blockSignals(False)
@@ -1156,11 +1132,19 @@ class FlipReviewViewer(QWidget):
             return label
         rating = self.record.rating(cid)
         parts = [label, "★" * rating if rating else "-"]
-        if self.record.best == cid:
-            parts.append(text("best_marker"))
+        parts += self._best_markers(cid)
         if self.record.reference == cid:
             parts.append(text("reference_tag"))
         return "   ".join(parts)
+
+    def _best_markers(self, cid: str) -> List[str]:
+        """The best mark and whether it was made before the names were shown."""
+        record = self.record
+        if record.best != cid:
+            return [text("blind_best_marker")] if record.blind_best == cid else []
+        if record.best_blind is None or not (record.blind_used or record.blind_best):
+            return [text("best_marker")]
+        return [text("best_marker_blind" if record.best_blind else "best_marker_named")]
 
     def _record_is_blind(self) -> bool:
         try:
@@ -1447,8 +1431,7 @@ class FlipReviewViewer(QWidget):
             rating = self.record.rating(cid)
             if rating:
                 details.append("★" * rating + "☆" * (model.RATING_MAX - rating))
-            if self.record.best == cid:
-                details.append(text("best_marker"))
+            details += self._best_markers(cid)
         self.canvas.hud_lines = [self._label(cid), "   ".join(details)]
         self.canvas.hud_color = self.candidate_color(cid)
 
@@ -1556,8 +1539,13 @@ class FlipReviewViewer(QWidget):
         self._record_changed()
         if not self.panel.isVisible():
             self.panel.show()
-        self.panel.pin_edit.setFocus()
+        self.panel.pin_edit.start_note()
         return pid
+
+    def flip_from_note(self, event) -> None:
+        """A key for the image right after placing a pin: back to the image, and act on it."""
+        self.focus_canvas()
+        self.handle_key(event)
 
     def select_pin(self, pid: Optional[str], *, jump: bool = False) -> None:
         self.selected_pin = pid
@@ -1729,6 +1717,10 @@ class FlipReviewViewer(QWidget):
             number = digits[key]
             if 1 <= number <= len(self.order):
                 self.show_position(number - 1)
+            return True
+        if event.matches(QKeySequence.StandardKey.Paste) and self.selected_pin is not None:
+            # Dictation is pasted, and belongs to the note even after flipping on.
+            self.panel.pin_edit.add_text(QGuiApplication.clipboard().text())
             return True
         if ctrl or modifiers & Qt.KeyboardModifier.AltModifier:
             return False

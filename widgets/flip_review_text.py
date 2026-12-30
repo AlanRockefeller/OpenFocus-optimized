@@ -16,6 +16,9 @@ TEXT = {
     "zoom_fit": "Fit {percent} %",
     "zoom_percent": "{percent} %",
     "best_marker": "best",
+    "best_marker_blind": "best (picked blind)",
+    "best_marker_named": "best (picked with names shown)",
+    "blind_best_marker": "earlier blind pick",
     "blind_letter": "Candidate {letter}",
     "diff_badge": "|difference| x{gain} vs {reference}",
     "diff_same": "Difference: this is the reference",
@@ -30,6 +33,7 @@ TEXT = {
         "drag  pan    F or F11  fullscreen (hides notes)    Esc  leave fullscreen\n"
         "H  hide labels    D  difference    Shift+D  difference gain\n"
         "R  use as difference reference    P or Ctrl+click  pin a note\n"
+        "after a new pin: dictate or type its note, or go on with Left / Right, Space, P\n"
         "Shift+P  hide or show pins    N  notes panel    C  comment\n"
         "? or F1  this help"),
 
