@@ -419,6 +419,7 @@ class ReviewRecord:
                 "path": _relative_path(candidate.path, path) if path else candidate.path,
                 "metadata": dict(candidate.metadata),
                 "rating": None, "criteria": {}, "comment": "", "rated_blind": False,
+                "done": False,
             })
         now = utc_now()
         data = {
@@ -430,8 +431,10 @@ class ReviewRecord:
             "candidates": candidates,
             "reference": (candidates[review_set.reference]["id"]
                           if review_set.reference is not None else None),
-            "best": None, "set_comment": "", "pins": [], "next_pin": 1,
-            "blind": {"enabled": False, "revealed": False, "order": []},
+            "best": None, "best_blind": None, "blind_best": None,
+            "worst": None, "worst_blind": None, "blind_worst": None,
+            "set_comment": "", "pins": [], "next_pin": 1,
+            "blind": {"enabled": False, "revealed": False, "names_shown": False, "order": []},
         }
         return cls(data, path)
 
@@ -477,12 +480,21 @@ class ReviewRecord:
             candidate.setdefault("metadata", {})
             candidate["comment"] = str(candidate.get("comment") or "")
             candidate["rated_blind"] = bool(candidate.get("rated_blind", False))
+            candidate["done"] = bool(candidate.get("done", False))
         data.setdefault("title", "")
         data["reviewer"] = str(data.get("reviewer") or "")
         data.setdefault("tool", {"name": TOOL_NAME, "version": _app_version()})
         data["criteria"] = [str(c) for c in data.get("criteria") or CRITERIA]
-        if data.get("best") is not None and data["best"] not in ids:
-            raise ReviewError(f"{name}: best mark names an unknown candidate")
+        for mark in ("best", "worst"):
+            if data.setdefault(mark, None) is not None and data[mark] not in ids:
+                raise ReviewError(f"{name}: {mark} mark names an unknown candidate")
+            # Records from before these fields do not tell how the mark was made.
+            if data[mark] is None or not isinstance(data.setdefault(f"{mark}_blind", None), bool):
+                data[f"{mark}_blind"] = None
+            if data.setdefault(f"blind_{mark}", None) not in ids:
+                data[f"blind_{mark}"] = None
+        if data["best"] is not None and data["best"] == data["worst"]:
+            raise ReviewError(f"{name}: one candidate is marked both best and worst")
         if data.get("reference") is not None and data["reference"] not in ids:
             data["reference"] = None
         data["set_comment"] = str(data.get("set_comment") or "")
@@ -505,7 +517,8 @@ class ReviewRecord:
         if blind.get("enabled") and sorted(order) != sorted(ids):
             raise ReviewError(f"{name}: blind order does not cover every candidate")
         data["blind"] = {"enabled": bool(blind.get("enabled")),
-                         "revealed": bool(blind.get("revealed")), "order": order}
+                         "revealed": bool(blind.get("revealed")),
+                         "names_shown": bool(blind.get("names_shown")), "order": order}
         return data
 
     def bind(self, review_set: ReviewSet, identities: Sequence[CandidateIdentity]) -> None:
@@ -601,6 +614,37 @@ class ReviewRecord:
         return self._data["best"]
 
     @property
+    def best_blind(self) -> Optional[bool]:
+        """Whether the best mark was made without knowing the names.
+
+        ``None`` without a mark, or when an older record does not tell.
+        """
+        return self._data["best_blind"]
+
+    @property
+    def blind_best(self) -> Optional[str]:
+        """The last best mark made without knowing the names, kept after the reveal."""
+        return self._data["blind_best"]
+
+    @property
+    def worst(self) -> Optional[str]:
+        return self._data["worst"]
+
+    @property
+    def worst_blind(self) -> Optional[bool]:
+        """Like ``best_blind``, for the worst mark."""
+        return self._data["worst_blind"]
+
+    @property
+    def blind_worst(self) -> Optional[str]:
+        """Like ``blind_best``, for the worst mark."""
+        return self._data["blind_worst"]
+
+    def done(self, cid: str) -> bool:
+        """Whether the reviewer has finished with this candidate."""
+        return self._by_id[cid]["done"]
+
+    @property
     def reference(self) -> Optional[str]:
         return self._data["reference"]
 
@@ -631,6 +675,11 @@ class ReviewRecord:
         return blind["enabled"] and not blind["revealed"]
 
     @property
+    def names_unknown(self) -> bool:
+        """True while blind, unless blind mode was left once and the names were seen."""
+        return self.blind_active and not self._data["blind"]["names_shown"]
+
+    @property
     def blind_used(self) -> bool:
         return self._data["blind"]["enabled"]
 
@@ -657,7 +706,7 @@ class ReviewRecord:
         """Shuffle the viewing order and hide labels until ``reveal()``."""
         order = self.set_ids
         (rng or random.SystemRandom()).shuffle(order)
-        self._data["blind"] = {"enabled": True, "revealed": False, "order": order}
+        self._data["blind"].update(enabled=True, revealed=False, order=order)
         self._changed()
 
     def reveal(self) -> None:
@@ -668,7 +717,8 @@ class ReviewRecord:
     def stop_blind(self) -> None:
         """Leave blind mode before any reveal (ratings keep their flag)."""
         if self._data["blind"]["enabled"]:
-            self._data["blind"] = {"enabled": False, "revealed": False, "order": []}
+            self._data["blind"] = {"enabled": False, "revealed": False, "names_shown": True,
+                                   "order": []}
             self._changed()
 
     # -- mutations ---------------------------------------------------------
@@ -684,7 +734,7 @@ class ReviewRecord:
         if entry["rating"] != value:
             entry["rating"] = value
             if value is not None:
-                entry["rated_blind"] = self.blind_active
+                entry["rated_blind"] = self.names_unknown
             self._changed()
 
     def set_criterion(self, cid: str, name: str, value: Optional[int]) -> None:
@@ -702,16 +752,42 @@ class ReviewRecord:
             self._by_id[cid]["comment"] = str(text)
             self._changed()
 
-    def set_best(self, cid: Optional[str]) -> None:
-        """One best mark per set; ``None`` clears it."""
+    def _set_mark(self, mark: str, cid: Optional[str]) -> None:
         if cid is not None and cid not in self._by_id:
             raise KeyError(cid)
-        if self._data["best"] != cid:
-            self._data["best"] = cid
+        if self._data[mark] != cid:
+            self._data[mark] = cid
+            if self.names_unknown:
+                self._data[f"blind_{mark}"] = cid
+            # Going back to the blind choice after the reveal does not make it less blind.
+            self._data[f"{mark}_blind"] = (None if cid is None else self.names_unknown
+                                           or cid == self._data[f"blind_{mark}"])
             self._changed()
+
+    def set_best(self, cid: Optional[str]) -> None:
+        """One best mark per set; ``None`` clears it. The best cannot also be the worst."""
+        self._set_mark("best", cid)
+        if cid is not None and self.worst == cid:
+            self._set_mark("worst", None)
 
     def toggle_best(self, cid: str) -> None:
         self.set_best(None if self.best == cid else cid)
+
+    def set_worst(self, cid: Optional[str]) -> None:
+        """One worst mark per set; ``None`` clears it. The worst cannot also be the best."""
+        self._set_mark("worst", cid)
+        if cid is not None and self.best == cid:
+            self._set_mark("best", None)
+
+    def toggle_worst(self, cid: str) -> None:
+        self.set_worst(None if self.worst == cid else cid)
+
+    def set_done(self, cid: str, done: bool) -> None:
+        """Finished candidates are skipped when stepping through the set."""
+        entry = self._by_id[cid]
+        if entry["done"] != bool(done):
+            entry["done"] = bool(done)
+            self._changed()
 
     def set_reference(self, cid: Optional[str]) -> None:
         if cid is not None and cid not in self._by_id:
@@ -791,7 +867,7 @@ class ReviewRecord:
         to their file name unless paths are requested.
         """
         clean = (lambda value: value) if include_paths else _scrub
-        best = self.best
+        best, worst = self.best, self.worst
         candidates = []
         for cid in self.set_ids:
             entry = self._by_id[cid]
@@ -803,6 +879,7 @@ class ReviewRecord:
                 "criteria": {k: v for k, v in entry["criteria"].items()},
                 "comment": _scrub_text(entry["comment"]),
                 "best": cid == best,
+                "worst": cid == worst,
                 "rated_blind": entry["rated_blind"],
             }
             if include_paths:
@@ -821,7 +898,10 @@ class ReviewRecord:
             "criteria": self.criteria,
             "blind": {"used": self.blind_used, "revealed": self._data["blind"]["revealed"]},
             "reference": labels.get(self.reference),
-            "best": labels.get(best),
+            "best": labels.get(best), "best_blind": self.best_blind,
+            "blind_best": labels.get(self.blind_best),
+            "worst": labels.get(worst), "worst_blind": self.worst_blind,
+            "blind_worst": labels.get(self.blind_worst),
             "set_comment": _scrub_text(self.overall_comment),
             "candidates": candidates,
             "pins": [{"x": pin["x"], "y": pin["y"],
@@ -910,12 +990,12 @@ def export_markdown(data: dict) -> str:
     lines = [f"## Flip review: {_md(data['title'] or 'untitled set')}", ""]
     stars = lambda value: "-" if value is None else f"{value}/5"
     criteria = data["criteria"]
-    header = ["Candidate", "Rating", "Best", *criteria, "Comment"]
+    header = ["Candidate", "Rating", "Best", "Worst", *criteria, "Comment"]
     lines.append("| " + " | ".join(header) + " |")
     lines.append("|" + "---|" * len(header))
     for item in data["candidates"]:
         row = [_md(item["label"]), stars(item["rating"]), "yes" if item["best"] else "",
-               *(stars(item["criteria"].get(c)) for c in criteria), _md(item["comment"])]
+               "yes" if item.get("worst") else "", *(stars(item["criteria"].get(c)) for c in criteria), _md(item["comment"])]
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
     if data.get("set_comment"):
@@ -930,6 +1010,14 @@ def export_markdown(data: dict) -> str:
     blind = data["blind"]
     if blind["used"]:
         lines += [f"Rated blind: {'revealed' if blind['revealed'] else 'not revealed'}.", ""]
+    for mark in ("best", "worst"):
+        earlier = data.get(f"blind_{mark}")
+        if data.get(f"{mark}_blind") is not None and (blind["used"] or earlier):
+            how = ("picked blind." if data[f"{mark}_blind"] else "picked with names shown"
+                   + (f"; the blind pick was {_md(earlier)}." if earlier else "."))
+            lines += [f"{mark.capitalize()} mark: {how}", ""]
+        elif earlier and not data.get(mark):    # cleared after the reveal
+            lines += [f"{mark.capitalize()} mark: none now; the blind pick was {_md(earlier)}.", ""]
     lines.append("<details><summary>Candidate files</summary>")
     lines.append("")
     for item in data["candidates"]:

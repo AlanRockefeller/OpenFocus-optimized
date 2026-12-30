@@ -30,8 +30,8 @@ from typing import List, Optional
 import cv2
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen,
-                         QPixmap)
+from PyQt6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
+                         QPen, QPixmap)
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBox,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QPlainTextEdit, QPushButton,
@@ -39,157 +39,15 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBo
                              QWidget)
 
 from core import flip_review as model
+from widgets.flip_review_fields import Composition, PinNoteEdit, Section
 from widgets.flip_review_text import TEXT, text
+from widgets.flip_review_view import EPS as _EPS
+from widgets.flip_review_view import MAX_ZOOM, ViewState  # noqa: F401
 
-# Zoom ladder used by keys and the wheel, so 100/200/400/800 % are exact.
-ZOOM_STEPS = (0.125, 1 / 6, 0.25, 1 / 3, 0.5, 2 / 3, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
-MAX_ZOOM = 8.0
 DIFF_GAINS = (4, 16, 64)
 PREVIEW_FACTOR = 4          # levels at 1/4 and smaller are always kept
 MIN_LEVEL_SIDE = 384        # stop the pyramid below this longest side
 DEFAULT_BUDGET_CAP = 2 << 30
-_EPS = 1e-9
-
-
-# ---------------------------------------------------------------------------
-# View geometry (no Qt types, unit-testable)
-# ---------------------------------------------------------------------------
-
-class ViewState:
-    """Shared zoom/pan of all candidates.
-
-    ``scale`` is screen pixels per image pixel; ``center`` is the image point
-    at the middle of the viewport. In fit mode the scale follows the viewport.
-    """
-
-    def __init__(self, image_size=(1, 1), viewport=(1, 1)):
-        self.image_w, self.image_h = (max(1, int(v)) for v in image_size)
-        self.view_w, self.view_h = (max(1, int(v)) for v in viewport)
-        self.fit = True
-        self.scale = self.fit_scale()
-        self.cx, self.cy = self.image_w / 2, self.image_h / 2
-
-    # -- limits --
-    def fit_scale(self) -> float:
-        return min(MAX_ZOOM, self.view_w / self.image_w, self.view_h / self.image_h)
-
-    def min_scale(self) -> float:
-        return min(self.fit_scale(), 1.0)
-
-    def steps(self) -> List[float]:
-        """Zoom ladder from the minimum up to 800 %, including the fit scale."""
-        low, fit = self.min_scale(), self.fit_scale()
-        steps = [low] + [s for s in ZOOM_STEPS if s > low + _EPS]
-        if all(abs(fit - s) > _EPS for s in steps):
-            steps.append(fit)
-        return sorted(steps)
-
-    # -- updates --
-    def set_image_size(self, width, height) -> None:
-        self.image_w, self.image_h = max(1, int(width)), max(1, int(height))
-        self.set_fit()
-
-    def set_viewport(self, width, height) -> None:
-        self.view_w, self.view_h = max(1, int(width)), max(1, int(height))
-        if self.fit:
-            self.set_fit()
-        else:
-            self.scale = max(self.min_scale(), self.scale)
-            self._clamp()
-
-    def set_fit(self) -> None:
-        self.fit = True
-        self.scale = self.fit_scale()
-        self.cx, self.cy = self.image_w / 2, self.image_h / 2
-
-    def zoom_to(self, scale: float, anchor=None) -> None:
-        """Zoom keeping the image point under ``anchor`` (view coords) fixed."""
-        scale = max(self.min_scale(), min(MAX_ZOOM, float(scale)))
-        if anchor is None:
-            anchor = (self.view_w / 2, self.view_h / 2)
-        # The unsnapped mapping keeps repeated zooms free of drift.
-        ix, iy = self.view_to_image(*anchor, exact=True)
-        self.scale = scale
-        self.fit = abs(scale - self.fit_scale()) < _EPS
-        if self.fit:
-            self.set_fit()
-            return
-        self.cx = ix - (anchor[0] - self.view_w / 2) / scale
-        self.cy = iy - (anchor[1] - self.view_h / 2) / scale
-        self._clamp()
-
-    def zoom_in(self, anchor=None) -> None:
-        for step in self.steps():
-            if step > self.scale + _EPS:
-                self.zoom_to(step, anchor)
-                return
-
-    def zoom_out(self, anchor=None) -> None:
-        lower = [step for step in self.steps() if step < self.scale - _EPS]
-        if lower:
-            self.zoom_to(lower[-1], anchor)
-
-    def toggle_actual(self, anchor=None) -> None:
-        """Fit <-> 100 %."""
-        if abs(self.scale - 1.0) < _EPS:
-            self.set_fit()
-        else:
-            self.zoom_to(1.0, anchor)
-
-    def pan(self, dx: float, dy: float) -> None:
-        self.cx -= dx / self.scale
-        self.cy -= dy / self.scale
-        if not self.fit or self._overflows():
-            self.fit = False
-        self._clamp()
-
-    def center_on(self, x: float, y: float) -> None:
-        self.cx, self.cy = float(x), float(y)
-        self.fit = False
-        self._clamp()
-
-    def _overflows(self) -> bool:
-        return (self.image_w * self.scale > self.view_w + _EPS
-                or self.image_h * self.scale > self.view_h + _EPS)
-
-    def _clamp(self) -> None:
-        for axis in ("x", "y"):
-            size = self.image_w if axis == "x" else self.image_h
-            view = self.view_w if axis == "x" else self.view_h
-            half = view / 2 / self.scale
-            value = self.cx if axis == "x" else self.cy
-            value = size / 2 if size * self.scale <= view else max(half, min(size - half, value))
-            if axis == "x":
-                self.cx = value
-            else:
-                self.cy = value
-
-    # -- mapping --
-    def origin(self, exact: bool = False):
-        """View position of image pixel (0, 0); whole pixels from 100 % up."""
-        ox = self.view_w / 2 - self.cx * self.scale
-        oy = self.view_h / 2 - self.cy * self.scale
-        if self.scale >= 1.0 - _EPS and not exact:
-            ox, oy = round(ox), round(oy)
-        return ox, oy
-
-    def image_to_view(self, x: float, y: float):
-        ox, oy = self.origin()
-        return ox + x * self.scale, oy + y * self.scale
-
-    def view_to_image(self, x: float, y: float, exact: bool = False):
-        ox, oy = self.origin(exact)
-        return (x - ox) / self.scale, (y - oy) / self.scale
-
-    def visible_image_rect(self):
-        """(x0, y0, x1, y1) of the image area on screen, clipped to the image."""
-        x0, y0 = self.view_to_image(0, 0)
-        x1, y1 = self.view_to_image(self.view_w, self.view_h)
-        return (max(0.0, x0), max(0.0, y0), min(float(self.image_w), x1),
-                min(float(self.image_h), y1))
-
-    def percent(self) -> float:
-        return self.scale * 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -705,31 +563,6 @@ class FlipCanvas(QWidget):
 # Notes panel
 # ---------------------------------------------------------------------------
 
-class _Section(QWidget):
-    """A header button that shows or hides its body (collapsed by default)."""
-
-    def __init__(self, title: str, body: QWidget, parent=None, *, expanded=False, tip=""):
-        super().__init__(parent)
-        self.button = QToolButton(self)
-        self.button.setText(title)
-        self.button.setCheckable(True)
-        self.button.setChecked(expanded)
-        self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.button.setToolTip(tip)
-        self.body = body
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.button)
-        layout.addWidget(body)
-        self.button.toggled.connect(self._toggle)
-        self._toggle(expanded)
-
-    def _toggle(self, expanded):
-        self.button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-        self.body.setVisible(expanded)
-
-
 class ReviewPanel(QScrollArea):
     """Side panel for ratings and notes. It only edits the viewer's record."""
 
@@ -767,8 +600,12 @@ class ReviewPanel(QScrollArea):
         self.candidate_list.setObjectName("flipReviewCandidates")
         self.candidate_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.candidate_list.setMaximumHeight(150)
-        self.candidate_list.itemClicked.connect(
-            lambda item: viewer.show_position(self.candidate_list.row(item)))
+        self.candidate_list.setToolTip(text("candidates_tip"))
+        # A click on a check box changes the item before it is reported as a click.
+        self._box_clicked = False
+        self.candidate_list.itemPressed.connect(self._candidate_pressed)
+        self.candidate_list.itemChanged.connect(self._candidate_changed)
+        self.candidate_list.itemClicked.connect(self._candidate_clicked)
         candidates_layout.addWidget(self.candidate_list)
         layout.addWidget(candidates_box)
 
@@ -799,7 +636,13 @@ class ReviewPanel(QScrollArea):
         self.best_box.setToolTip(text("best_tip"))
         self.best_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.best_box.clicked.connect(lambda _checked: viewer.toggle_best())
+        self.worst_box = QCheckBox(text("worst_checkbox"))
+        self.worst_box.setObjectName("flipReviewWorst")
+        self.worst_box.setToolTip(text("worst_tip"))
+        self.worst_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.worst_box.clicked.connect(lambda _checked: viewer.toggle_worst())
         current.addWidget(self.best_box)
+        current.addWidget(self.worst_box)
         self.comment_edit = QPlainTextEdit()
         self.comment_edit.setObjectName("flipReviewComment")
         self.comment_edit.setPlaceholderText(text("comment_placeholder"))
@@ -822,8 +665,8 @@ class ReviewPanel(QScrollArea):
                 lambda _index, n=name, c=combo: self._criterion_changed(n, c))
             criteria_form.addRow(TEXT.get(f"criterion_{name}", name), combo)
             self.criteria_combos[name] = combo
-        self.criteria_section = _Section(text("criteria_toggle"), criteria_body,
-                                         tip=text("criteria_tip"))
+        self.criteria_section = Section(text("criteria_toggle"), criteria_body,
+                                        tip=text("criteria_tip"))
         current.addWidget(self.criteria_section)
         layout.addWidget(self.current_box)
 
@@ -836,11 +679,12 @@ class ReviewPanel(QScrollArea):
         self.pin_list.itemClicked.connect(
             lambda item: viewer.select_pin(item.data(Qt.ItemDataRole.UserRole), jump=True))
         pins_layout.addWidget(self.pin_list)
-        self.pin_edit = QLineEdit()
+        self.pin_edit = PinNoteEdit()
         self.pin_edit.setObjectName("flipReviewPinText")
         self.pin_edit.setPlaceholderText(text("pin_placeholder"))
         self.pin_edit.textEdited.connect(self._pin_text_changed)
         self.pin_edit.returnPressed.connect(viewer.focus_canvas)
+        self.pin_edit.flipKey.connect(viewer.flip_from_note)
         pins_layout.addWidget(self.pin_edit)
         pin_buttons = QHBoxLayout()
         self.pin_add_button = QPushButton(text("pin_add"))
@@ -927,6 +771,8 @@ class ReviewPanel(QScrollArea):
         layout.addStretch(1)
         self.setWidget(body)
         self._editors = [self.current_box, pins_box, set_box, export_box]
+        self.composition = Composition((self.comment_edit, self.pin_edit, self.set_comment_edit,
+                                        self.reviewer_edit), self)
         self._reveal_timer = QTimer(self)
         self._reveal_timer.setSingleShot(True)
         self._reveal_timer.timeout.connect(self._disarm_reveal)
@@ -950,6 +796,9 @@ class ReviewPanel(QScrollArea):
                     swatch = QPixmap(12, 12)
                     swatch.fill(QColor(colour))
                     item.setIcon(QIcon(swatch))
+                if enabled:
+                    item.setCheckState(Qt.CheckState.Unchecked if record.done(cid)
+                                       else Qt.CheckState.Checked)
                 self.candidate_list.addItem(item)
             if viewer.order:
                 self.candidate_list.setCurrentRow(viewer.position)
@@ -960,6 +809,7 @@ class ReviewPanel(QScrollArea):
             for button in self.rating_buttons:
                 button.setChecked(rating is not None and int(button.text()) == rating)
             self.best_box.setChecked(record.best == cid)
+            self.worst_box.setChecked(record.worst == cid)
             if self.comment_edit.toPlainText() != record.comment(cid):
                 self.comment_edit.setPlainText(record.comment(cid))
             for name, combo in self.criteria_combos.items():
@@ -992,10 +842,9 @@ class ReviewPanel(QScrollArea):
                 self.pin_list.setCurrentItem(item)
         self.pin_edit.setEnabled(selected is not None)
         self.pin_remove_button.setEnabled(selected is not None)
-        if selected is not None and not self.pin_edit.hasFocus():
-            self.pin_edit.setText(viewer.record.pin(selected)["text"])
-        elif selected is None:
-            self.pin_edit.clear()
+        note = viewer.record.pin(selected)["text"] if selected is not None else ""
+        if self.pin_edit.text() != note:    # leave the text cursor alone while typing
+            self.pin_edit.setText(note)
         self.pin_add_button.blockSignals(True)
         self.pin_add_button.setChecked(viewer.canvas.pin_mode)
         self.pin_add_button.blockSignals(False)
@@ -1008,6 +857,26 @@ class ReviewPanel(QScrollArea):
         self.mismatch_label.setText(message or "")
 
     # -- widgets -> record --
+    def _candidate_pressed(self, _item):
+        self._box_clicked = False
+
+    def _candidate_changed(self, item):
+        viewer = self._viewer
+        if self._updating or viewer.record is None:
+            return
+        cid = viewer.order[self.candidate_list.row(item)]
+        done = item.checkState() != Qt.CheckState.Checked
+        if done != viewer.record.done(cid):     # not just a new text
+            self._box_clicked = True
+            viewer.set_done(cid, done)
+
+    def _candidate_clicked(self, item):
+        if self._box_clicked:
+            self._box_clicked = False
+            self.candidate_list.setCurrentRow(self._viewer.position)
+        else:
+            self._viewer.show_position(self.candidate_list.row(item))
+
     def _comment_changed(self):
         if not self._updating and self._viewer.record is not None:
             self._viewer.record.set_comment(self._viewer.current_cid,
@@ -1156,11 +1025,26 @@ class FlipReviewViewer(QWidget):
             return label
         rating = self.record.rating(cid)
         parts = [label, "★" * rating if rating else "-"]
-        if self.record.best == cid:
-            parts.append(text("best_marker"))
+        parts += self._mark_texts(cid)
         if self.record.reference == cid:
             parts.append(text("reference_tag"))
         return "   ".join(parts)
+
+    def _mark_texts(self, cid: str) -> List[str]:
+        """The best or worst mark and whether it was made before the names were shown."""
+        record = self.record
+        parts = []
+        for mark, holder, blind, earlier in (
+                ("best", record.best, record.best_blind, record.blind_best),
+                ("worst", record.worst, record.worst_blind, record.blind_worst)):
+            if holder != cid:
+                if earlier == cid:
+                    parts.append(text(f"blind_{mark}_marker"))
+            elif blind is None or not (record.blind_used or earlier):
+                parts.append(text(f"{mark}_marker"))
+            else:
+                parts.append(text(f"{mark}_marker_blind" if blind else f"{mark}_marker_named"))
+        return parts
 
     def _record_is_blind(self) -> bool:
         try:
@@ -1344,11 +1228,14 @@ class FlipReviewViewer(QWidget):
         if self._partner:
             wanted.append(self._partner)
         count = len(self.order)
-        for step in range(1, count):
-            wanted.append(self.order[(self.position + step) % count])
-            wanted.append(self.order[(self.position - step) % count])
-            if step == 1 and self.diff_enabled and self.record and self.record.reference:
-                wanted.append(self.record.reference)
+        ring = [self.order[(self.position + sign * step) % count]
+                for step in range(1, count) for sign in (1, -1)]
+        # The arrow keys skip finished candidates, so those come last.
+        ring.sort(key=lambda cid: self.record is not None and self.record.done(cid))
+        wanted += ring[:2]
+        if self.diff_enabled and self.record and self.record.reference:
+            wanted.append(self.record.reference)
+        wanted += ring[2:]
         seen = []
         for cid in wanted:
             index = self._index_of(cid)
@@ -1447,8 +1334,9 @@ class FlipReviewViewer(QWidget):
             rating = self.record.rating(cid)
             if rating:
                 details.append("★" * rating + "☆" * (model.RATING_MAX - rating))
-            if self.record.best == cid:
-                details.append(text("best_marker"))
+            details += self._mark_texts(cid)
+            if self.record.done(cid):
+                details.append(text("done_marker"))
         self.canvas.hud_lines = [self._label(cid), "   ".join(details)]
         self.canvas.hud_color = self.candidate_color(cid)
 
@@ -1461,6 +1349,7 @@ class FlipReviewViewer(QWidget):
             return
         position %= len(self.order)
         if position != self.position:
+            self.panel.composition.commit()
             self._partner = self.current_cid
             self.position = position
         self._after_flip()
@@ -1474,11 +1363,19 @@ class FlipReviewViewer(QWidget):
         self.panel.refresh()
         self.currentChanged.emit(self.current_index())
 
+    def _step(self, direction: int) -> None:
+        """Go to the nearest candidate not yet done; when all are done, step through all."""
+        count = len(self.order)
+        positions = [(self.position + direction * step) % count for step in range(1, count + 1)]
+        if self.record is not None:
+            positions = [p for p in positions if not self.record.done(self.order[p])] or positions
+        self.show_position(positions[0])
+
     def next(self) -> None:
-        self.show_position(self.position + 1)
+        self._step(1)
 
     def previous(self) -> None:
-        self.show_position(self.position - 1)
+        self._step(-1)
 
     def toggle_partner(self) -> None:
         """Jump back to the previously viewed candidate (A/B toggling)."""
@@ -1538,6 +1435,24 @@ class FlipReviewViewer(QWidget):
             self.record.toggle_best(self.current_cid)
             self._record_changed()
 
+    def toggle_worst(self) -> None:
+        if self.record is not None:
+            self.record.toggle_worst(self.current_cid)
+            self._record_changed()
+
+    def set_done(self, cid: str, done: bool) -> None:
+        """Done candidates (unchecked in the list) are skipped by Left / Right."""
+        if self.record is None:
+            return
+        self.record.set_done(cid, done)
+        # Not a full refresh: this also runs while the list reports a changed item.
+        self._record_changed(refresh_panel=False)
+
+    def toggle_done(self) -> None:
+        if self.record is not None:
+            self.set_done(self.current_cid, not self.record.done(self.current_cid))
+            self.panel.refresh()
+
     def set_reference(self) -> None:
         if self.record is not None:
             self.record.set_reference(self.current_cid)
@@ -1547,6 +1462,7 @@ class FlipReviewViewer(QWidget):
     def add_pin(self, x: int, y: int) -> Optional[str]:
         if self.record is None:
             return None
+        self.panel.composition.commit()
         pid = self.record.add_pin(x, y, self.current_cid)
         self.set_pin_mode(False)
         # A new pin is shown, even when the markers or all labels (H) were hidden.
@@ -1556,10 +1472,16 @@ class FlipReviewViewer(QWidget):
         self._record_changed()
         if not self.panel.isVisible():
             self.panel.show()
-        self.panel.pin_edit.setFocus()
+        self.panel.pin_edit.start_note()
         return pid
 
+    def flip_from_note(self, event) -> None:
+        """A key for the image right after placing a pin: back to the image, and act on it."""
+        self.focus_canvas()
+        self.handle_key(event)
+
     def select_pin(self, pid: Optional[str], *, jump: bool = False) -> None:
+        self.panel.composition.commit()
         self.selected_pin = pid
         if pid is not None and jump and self.record is not None:
             pin = self.record.pin(pid)
@@ -1577,6 +1499,7 @@ class FlipReviewViewer(QWidget):
 
     def remove_selected_pin(self) -> None:
         if self.record is not None and self.selected_pin is not None:
+            self.panel.composition.commit()
             self.record.remove_pin(self.selected_pin)
             self.selected_pin = None
             self._record_changed()
@@ -1619,6 +1542,7 @@ class FlipReviewViewer(QWidget):
             self._reorder(current)
 
     def _reorder(self, current: str) -> None:
+        self.panel.composition.commit()
         self.order = self.record.order()
         self.position = self.order.index(current) if not self.record.blind_active else 0
         self._partner = None
@@ -1730,8 +1654,12 @@ class FlipReviewViewer(QWidget):
             if 1 <= number <= len(self.order):
                 self.show_position(number - 1)
             return True
-        if ctrl or modifiers & Qt.KeyboardModifier.AltModifier:
-            return False
+        if event.matches(QKeySequence.StandardKey.Paste) and self.selected_pin is not None:
+            # Dictation is pasted, and belongs to the note even after flipping on.
+            self.panel.pin_edit.add_text(QGuiApplication.clipboard().text())
+            return True
+        if ctrl or modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False    # Super+W closes the window on some desktops: not a worst mark
         if key == Qt.Key.Key_Right:
             self.next()
         elif key == Qt.Key.Key_Left:
@@ -1767,6 +1695,10 @@ class FlipReviewViewer(QWidget):
             self.toggle_labels()
         elif key == Qt.Key.Key_B:
             self.toggle_best()
+        elif key == Qt.Key.Key_W:
+            self.toggle_worst()
+        elif key == Qt.Key.Key_X:
+            self.toggle_done()
         elif key == Qt.Key.Key_D:
             if shift:
                 self.cycle_difference_gain()
@@ -1827,6 +1759,7 @@ class FlipReviewViewer(QWidget):
         """Save pending changes and stop background work; safe to call twice."""
         if self._closed:
             return
+        self.panel.composition.commit()
         self.flush()
         self._closed = True
         self._executor.shutdown(wait=False, cancel_futures=True)

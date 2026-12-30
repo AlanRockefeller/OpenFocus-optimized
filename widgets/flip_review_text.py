@@ -16,31 +16,45 @@ TEXT = {
     "zoom_fit": "Fit {percent} %",
     "zoom_percent": "{percent} %",
     "best_marker": "best",
+    "best_marker_blind": "best (picked blind)",
+    "best_marker_named": "best (picked with names shown)",
+    "blind_best_marker": "earlier blind pick",
+    "worst_marker": "worst",
+    "worst_marker_blind": "worst (picked blind)",
+    "worst_marker_named": "worst (picked with names shown)",
+    "blind_worst_marker": "earlier blind pick for worst",
+    "done_marker": "done",
     "blind_letter": "Candidate {letter}",
     "diff_badge": "|difference| x{gain} vs {reference}",
     "diff_same": "Difference: this is the reference",
     "diff_computing": "Computing difference...",
     "pin_mode": "Click the image to place a note (Esc cancels)",
     "help_overlay": (
-        "Left / Right  previous / next candidate\n"
+        "Left / Right  previous / next checked candidate\n"
+        "X  check or uncheck the candidate (uncheck when done with it)\n"
         "Space  back to the previously viewed candidate\n"
         "Ctrl+1..9  show candidate k\n"
-        "1..5  rate (press again to clear)    B  best of set\n"
+        "1..5  rate (press again to clear)    B  best    W  worst of set\n"
         "+ / -  zoom    0  fit    Z  fit / 100 %    wheel: zoom at cursor\n"
         "drag  pan    F or F11  fullscreen (hides notes)    Esc  leave fullscreen\n"
         "H  hide labels    D  difference    Shift+D  difference gain\n"
         "R  use as difference reference    P or Ctrl+click  pin a note\n"
+        "after a new pin: dictate or type its note, or go on with Left / Right, Space, P\n"
         "Shift+P  hide or show pins    N  notes panel    C  comment\n"
         "? or F1  this help"),
 
     # panel
     "panel_candidates": "Candidates",
+    "candidates_tip": ("Uncheck a candidate when you are done with it: Left / Right skip it (key X).\n"
+                       "A click on its name still shows it. With none checked, Left / Right show all."),
     "panel_current": "Current candidate",
     "rating": "Rating",
     "rating_clear": "Clear",
     "rating_tip": "Overall rating 1-5 (keys 1-5; press the same key again to clear)",
     "best_checkbox": "Best of this set",
     "best_tip": "One candidate per set can be marked best (key B)",
+    "worst_checkbox": "Worst of this set",
+    "worst_tip": "One candidate per set can be marked worst (key W)",
     "comment_placeholder": "Comment on this candidate",
     "criteria_toggle": "Criteria",
     "criteria_tip": "Optional ratings per criterion; leave empty if not needed",
