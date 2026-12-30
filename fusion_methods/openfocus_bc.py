@@ -553,7 +553,7 @@ def _recover_detail(output, depth, frames, img_resize, should_cancel, progress_c
             progress_callback(done + int(share * (total - 1 - done)), total)
     return recover_detail(output, depth, frames, photo, lambda: _check_cancel(should_cancel), progress)
 
-def add_detail_tiled(output, depth, frames, prepare, steps, should_cancel, use_gpu, blend=None):
+def add_detail_tiled(output, depth, frames, prepare, steps, should_cancel, use_gpu, blend=None, threads=None):
     """The steps after a merge in tiles, which always work on the whole picture: blending, and adding detail.
 
     ``prepare(index, frame)`` gives a photo with its exposure matched.
@@ -564,7 +564,7 @@ def add_detail_tiled(output, depth, frames, prepare, steps, should_cancel, use_g
         output = _add_edge_detail(output, frames, None, should_cancel, prepare=prepare, use_gpu=use_gpu)
     if 'recover_detail' in steps:
         from fusion_methods._openfocus_recover import recover_tiled
-        output = recover_tiled(output, depth, frames, lambda index: prepare(index, frames[index]), should_cancel)
+        output = recover_tiled(output, depth, frames, lambda index: prepare(index, frames[index]), should_cancel, threads)
     return output
 
 @execution_job

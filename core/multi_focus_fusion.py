@@ -1420,7 +1420,7 @@ class MultiFocusFusion:
         _check_cancel(should_cancel)
         if blend is not None or detail_steps:
             from fusion_methods.openfocus_bc import add_detail_tiled
-            fused = add_detail_tiled(fused, global_depth, imgs, lambda i, f: prepare_tile_frame(f, exposure_gains[i] if deferred_exposure and exposure_gains is not None else None), detail_steps, should_cancel, self.use_gpu, blend)
+            fused = add_detail_tiled(fused, global_depth, imgs, lambda i, f: prepare_tile_frame(f, exposure_gains[i] if deferred_exposure and exposure_gains is not None else None), detail_steps, should_cancel, self.use_gpu, blend, thread_count)
         if focus_callback is not None:
             if global_depth is not None:
                 focus_callback(global_depth, (65535 // (num_images - 1)) * (num_images - 1))
