@@ -202,6 +202,7 @@ A runner can hand over a set as JSON. Paths are relative to the manifest.
   `recordMismatch`, `saved`, `saveFailed` and `currentChanged`; call
   `shutdown()` before discarding it.
 - `widgets/flip_review_fields.py`: small input widgets of its panel.
+- `widgets/flip_review_view.py`: the shared zoom and pan, no Qt.
 - `widgets/flip_review_text.py`: every user-visible English string, ready to
   move into the translation tables.
 - `tools/flip_review.py`: the command line.
