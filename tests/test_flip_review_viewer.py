@@ -295,6 +295,24 @@ def test_closing_saves_a_comment_that_still_has_the_cursor(viewer, tmp_path, nam
     assert saved == ("typed composed" if composing else "typed ")
 
 
+def test_composed_text_stays_with_its_note_when_another_is_shown(viewer, tmp_path):
+    from PyQt6.QtGui import QInputMethodEvent
+    panel = viewer.panel
+    compose = lambda field, words: QApplication.sendEvent(field, QInputMethodEvent(words, []))  # noqa: E731
+    first = viewer.current_cid
+    one, two = viewer.add_pin(5, 5), viewer.add_pin(50, 50)
+    compose(panel.pin_edit, "second pin")
+    viewer.select_pin(one)
+    assert panel.pin_edit.text() == ""
+    compose(panel.comment_edit, "first picture")
+    viewer.show_position(1)
+    assert panel.comment_edit.toPlainText() == ""
+    viewer.close()
+    data = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    assert {pin["id"]: pin["text"] for pin in data["pins"]} == {one: "", two: "second pin"}
+    assert {c["id"]: c["comment"] for c in data["candidates"] if c["comment"]} == {first: "first picture"}
+
+
 def test_zoom_fullscreen_and_label_keys(viewer):
     canvas = viewer.canvas
     view = canvas.view

@@ -1349,6 +1349,7 @@ class FlipReviewViewer(QWidget):
             return
         position %= len(self.order)
         if position != self.position:
+            self.panel.composition.commit()
             self._partner = self.current_cid
             self.position = position
         self._after_flip()
@@ -1461,6 +1462,7 @@ class FlipReviewViewer(QWidget):
     def add_pin(self, x: int, y: int) -> Optional[str]:
         if self.record is None:
             return None
+        self.panel.composition.commit()
         pid = self.record.add_pin(x, y, self.current_cid)
         self.set_pin_mode(False)
         # A new pin is shown, even when the markers or all labels (H) were hidden.
@@ -1479,6 +1481,7 @@ class FlipReviewViewer(QWidget):
         self.handle_key(event)
 
     def select_pin(self, pid: Optional[str], *, jump: bool = False) -> None:
+        self.panel.composition.commit()
         self.selected_pin = pid
         if pid is not None and jump and self.record is not None:
             pin = self.record.pin(pid)
@@ -1496,6 +1499,7 @@ class FlipReviewViewer(QWidget):
 
     def remove_selected_pin(self) -> None:
         if self.record is not None and self.selected_pin is not None:
+            self.panel.composition.commit()
             self.record.remove_pin(self.selected_pin)
             self.selected_pin = None
             self._record_changed()
@@ -1538,6 +1542,7 @@ class FlipReviewViewer(QWidget):
             self._reorder(current)
 
     def _reorder(self, current: str) -> None:
+        self.panel.composition.commit()
         self.order = self.record.order()
         self.position = self.order.index(current) if not self.record.blind_active else 0
         self._partner = None
@@ -1754,7 +1759,6 @@ class FlipReviewViewer(QWidget):
         """Save pending changes and stop background work; safe to call twice."""
         if self._closed:
             return
-        QGuiApplication.inputMethod().commit()
         self.panel.composition.commit()
         self.flush()
         self._closed = True

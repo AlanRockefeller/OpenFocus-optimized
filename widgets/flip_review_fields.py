@@ -1,6 +1,6 @@
 """Small input widgets of the flip review panel."""
 from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
-from PyQt6.QtGui import QInputMethodEvent
+from PyQt6.QtGui import QGuiApplication, QInputMethodEvent
 from PyQt6.QtWidgets import QApplication, QLineEdit, QToolButton, QVBoxLayout, QWidget
 
 
@@ -33,7 +33,8 @@ class Composition(QObject):
     """Text that an input method is still composing in one of the watched fields.
 
     Such text is on screen but not yet in the field, so it would be lost if the window
-    closed before the input method committed it.
+    closed, or land in another note if the field changed to one, before the input method
+    committed it.
     """
 
     def __init__(self, fields, parent=None):
@@ -48,12 +49,17 @@ class Composition(QObject):
         return super().eventFilter(watched, event)
 
     def commit(self) -> None:
-        """Put the composed text into its field, as the input method would."""
+        """Put the composed text into its field: by the input method, or else for it."""
+        if not any(self._pending.values()):
+            return
+        method = QGuiApplication.inputMethod()
+        method.commit()
         for field, composed in list(self._pending.items()):
             if composed:
                 event = QInputMethodEvent()
                 event.setCommitString(composed)
                 QApplication.sendEvent(field, event)
+                method.reset()      # it must not commit the same text again
 
 
 class PinNoteEdit(QLineEdit):
