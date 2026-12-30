@@ -287,3 +287,7 @@ def test_preview_says_that_it_does_not_show_added_detail(tmp_path, capsys):
         for name in ("edge_detail", "recover_detail"):
             assert (name in said.err) is (name == step)         # nothing to say about the defaults
             assert json.loads(said.out)["parameters"][name] is False
+    assert _run_preview_command([*paths, "--method", "openfocus_b", "--param", "smooth_background=true", "--cpu",
+                                 "--output", str(output), "--json"]) == 0
+    said = capsys.readouterr()
+    assert "smooth_background" not in said.err and json.loads(said.out)["parameters"]["smooth_background"] is True     # it shows this one

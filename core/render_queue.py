@@ -25,6 +25,7 @@ _SHORT_PARAM_NAMES = {
     "kernel_size": "k", "levels": "L", "mode": "mode", "reference": "ref",
     "edge_detail": "edges",
     "recover_detail": "detail",
+    "smooth_background": "smoother",
 }
 
 

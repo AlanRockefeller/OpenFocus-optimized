@@ -808,7 +808,7 @@ def test_project_file_defaults_omitted_thread_count_to_auto(tmp_path):
 
 @pytest.mark.parametrize('document', ['project', 'template'])
 @pytest.mark.parametrize('kept', [True, False])
-@pytest.mark.parametrize('step', ['edge_detail', 'recover_detail'])
+@pytest.mark.parametrize('step', ['edge_detail', 'recover_detail', 'smooth_background'])
 def test_added_detail_in_saved_settings(tmp_path, document, kept, step):
     """Off is saved by leaving the setting out, as older versions do and need, and still replaces the window's own."""
     paths, method = _make_stack(str(tmp_path / 'sources'), n=1), 'openfocus_b'

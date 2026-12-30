@@ -226,7 +226,7 @@ class MultiFocusFusion:
             input_source, img_resize, kernel_size=2 * radius + 1, depth_smoothing=kwargs.get('smoothing', 4.) * .24,
             depth_override=kwargs.get('depth_override'), _depth_override_is_codes=kwargs.get('_depth_override_is_codes', False),
             feather=kwargs.get('feather', 3), focus_callback=kwargs.get('focus_callback'),
-            live_preview=kwargs.get('live_preview'), **{step: kwargs.get(step, False) for step in ('edge_detail', 'recover_detail')}, **self._classical_kwargs(kwargs))
+            live_preview=kwargs.get('live_preview'), **{step: kwargs.get(step, False) for step in ('edge_detail', 'recover_detail', 'smooth_background')}, **self._classical_kwargs(kwargs))
 
     def _fuse_openfocus_c(self, input_source, img_resize=None, **kwargs):
         from fusion_methods.openfocus_bc import openfocus_c_impl

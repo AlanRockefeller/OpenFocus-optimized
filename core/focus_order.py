@@ -266,10 +266,17 @@ def focus_near_end(paths: Sequence[str], *, cancelled=None) -> Optional[int]:
     near, far = (0, count - 1) if trend < 0 else (count - 1, 0)
     return near if nearness[near] == nearness[order[-1]] and nearness[far] == nearness[order[0]] else None
 
+def source_paths(frames) -> list:
+    """The file that each frame comes from, or None."""
+    from core.source_frames import _original_source
+    return [getattr(_original_source(frame), "path", None) for frame in frames]
+
 def frames_near_last(frames, *, cancelled=None) -> Optional[bool]:
     """Whether the last of these frames has the nearest focus, or None when their files cannot tell."""
-    from core.source_frames import _original_source
-    paths = [getattr(_original_source(frame), "path", None) for frame in frames]
+    return files_near_last(source_paths(frames), cancelled=cancelled)
+
+def files_near_last(paths, *, cancelled=None) -> Optional[bool]:
+    """Whether the last of these files has the nearest focus, or None when they cannot tell."""
     if not all(isinstance(path, str) and path for path in paths):
         return None
     try:

@@ -46,7 +46,8 @@ def depth_and_plan(photos, files, parameters, should_cancel, **options):
     half, grids = openfocus_b_use_half_depth(*photos[0].shape[:2]), []
     depth = depth_map(photos, None, 2 * parameters.get('radius', 8) + 1, parameters.get('smoothing', 4.) * .24 * (5.0 / 1.2),
                       should_cancel, half_resolution=half, preserve_detail=half, feather=parameters.get('feather', 3),
-                      return_codes=True, _background=True, _files=files, _blend=grids, **options)
+                      return_codes=True, _background=True, _files=files, _blend=grids,
+                      smooth_background=parameters.get('smooth_background', False), **options)
     if not grids or grids[0] is None:
         return depth, None
     return depth, grids[0].plan(depth, 65535 // (len(photos) - 1), lambda: _check_cancel(should_cancel))

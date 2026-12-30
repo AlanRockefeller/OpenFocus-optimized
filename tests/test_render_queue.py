@@ -229,6 +229,8 @@ def test_label_names_detail_at_edges_only_when_it_is_off():
 def test_label_names_an_optional_step_only_when_it_is_on():
     assert "detail" not in format_queue_job_label("openfocus_b", {"radius": 8, "recover_detail": False})
     assert "detail=True" in format_queue_job_label("openfocus_b", {"radius": 8, "recover_detail": True})
+    assert "smoother" not in format_queue_job_label("openfocus_b", {"radius": 8, "smooth_background": False})
+    assert "smoother=True" in format_queue_job_label("openfocus_b", {"radius": 8, "smooth_background": True})
 
 
 @pytest.mark.parametrize("transition", ["compare_cancel", "compare_stale", "preflight_cancel", "preflight_stale", "pending_start_cancel"])
@@ -511,7 +513,7 @@ def test_pending_queue_restores_order_settings_and_tiff_pages(tmp_path, wait_unt
     assert restored.is_paused() and not launched and [it.job_id for it in restored.items()] == [second, first]
     assert restored.get_job(running) is None and restored.get_job(cancelled) is None
     assert restored.get_job(first).frame_indices == chosen and restored.get_job(first).options == options
-    assert restored.get_job(first).method_params == {"radius": 5, "edge_detail": False, "recover_detail": False} and restored.get_job(second).align_params == {"interpolation": "lanczos"}
+    assert restored.get_job(first).method_params == {"radius": 5, "edge_detail": False, "recover_detail": False, "smooth_background": False} and restored.get_job(second).align_params == {"interpolation": "lanczos"}
     assert restored.get_job(first).source_reference.project == source.project
     restored.resume()
     assert wait_until(lambda: bool(launched))

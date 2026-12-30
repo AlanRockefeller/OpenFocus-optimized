@@ -105,7 +105,7 @@ def test_the_setting_is_off_by_default(scene, codes, monkeypatch):
 
 def test_depth_export_does_not_depend_on_the_setting():
     values = resolve_fusion_parameters('openfocus_b', {'radius': 5, 'recover_detail': True})
-    assert depth_parameters('openfocus_b', values) == {'radius': 5, 'smoothing': 4.0, 'feather': 3}
+    assert depth_parameters('openfocus_b', values) == {'radius': 5, 'smoothing': 4.0, 'feather': 3, 'smooth_background': False}
     assert 'recover_detail' not in {spec.key for spec in get_fusion('openfocus_b').depth.parameters}
 
 

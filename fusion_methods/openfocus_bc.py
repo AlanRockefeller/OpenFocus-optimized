@@ -34,14 +34,15 @@ def _inputs(input_source, img_resize, should_cancel):
 def _depth(frames, shape, img_resize, kernel_size, smoothing, should_cancel,
            depth_override, thread_count, progress_callback=None, *, return_codes=False,
            half_resolution=False, preserve_detail=False, feather=0, use_gpu=True, gpu=None,
-           live_preview=None, depth_override_is_codes=False, files=None, blend=None):
+           live_preview=None, depth_override_is_codes=False, files=None, blend=None,
+           smooth_background=False):
     if depth_override is None:
         return depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
                          progress_callback=progress_callback, thread_count=thread_count,
                          return_codes=return_codes, half_resolution=half_resolution,
                          preserve_detail=preserve_detail, feather=feather, use_gpu=use_gpu,
                          _gpu=gpu, _live_preview=live_preview,
-                         **({} if files is None else {'_background': True, '_files': files}),
+                         **({} if files is None else {'_background': True, '_files': files, 'smooth_background': smooth_background}),
                          **({} if blend is None else {'_blend': blend}))
     depth = np.asarray(depth_override)
     if depth.shape != shape[:2]:
@@ -572,7 +573,8 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
                      depth_smoothing: float = 1.44, should_cancel=None, depth_override=None, progress_callback=None,
                      *, feather: int = 0, use_gpu: bool = True, device_callback=None, focus_callback=None,
                      live_preview=None, _depth_override_is_codes=False,
-                     edge_detail: bool = False, recover_detail: bool = False, device_ingest=None, device_epilogue=None):
+                     edge_detail: bool = False, recover_detail: bool = False, smooth_background: bool = False,
+                     device_ingest=None, device_epilogue=None):
     """Fuse source codes, optionally accelerating ordered merge on an OpenCL GPU."""
     _validate_feather(feather)
     from core import resource_policy, source_frames
@@ -624,7 +626,7 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
                                 should_cancel, None, thread_count, depth_progress, return_codes=True,
                                 half_resolution=False, preserve_detail=False, feather=feather,
                                 use_gpu=use_gpu, gpu=None, live_preview=live_preview, depth_override_is_codes=False,
-                                files=frames, blend=blend_grids)
+                                files=frames, blend=blend_grids, smooth_background=smooth_background)
             depth = expand_depth(half_depth, shape[:2], should_cancel)
             del half_depth
         finally:
@@ -638,7 +640,8 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
                        return_codes=True, half_resolution=use_half_depth,
                        preserve_detail=use_half_depth,
                        feather=feather, use_gpu=use_gpu, gpu=gpu, live_preview=live_preview,
-                       depth_override_is_codes=_depth_override_is_codes, files=frames, blend=blend_grids)
+                       depth_override_is_codes=_depth_override_is_codes, files=frames, blend=blend_grids,
+                       smooth_background=smooth_background)
     if gpu is not None and gpu.failed:
         gpu = None
     if blend_grids and blend_grids[0] is not None:

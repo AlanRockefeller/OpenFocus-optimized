@@ -189,6 +189,7 @@ _KEYED_FEATURE_PACKS = (
     "multi_instance",
     "edge_detail",
     "recover_detail",
+    "smooth_background",
     "retouch_detail",
 )
 

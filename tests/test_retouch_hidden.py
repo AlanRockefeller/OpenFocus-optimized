@@ -402,6 +402,7 @@ def test_a_reopened_project_can_still_recover_detail(scene, codes, results, tmp_
     assert sorted(name for name in names if 'depth' in name) == state['optional_sidecars']
     reopened, context, _label = retouch_project.load_retouch_project(path, state)
     assert context.rendered_depth.reverse_order and reopened.hidden_detail.near_last(reopened)
+    assert context.rendered_depth.parameters == {'smooth_background': False}     # saved before the setting existed
     assert reopened.photo_gains.matching == doc.photo_gains.matching == (COUNT - 1, False)
     for document in (doc, reopened):
         assert document.recover_everywhere() == 'committed'

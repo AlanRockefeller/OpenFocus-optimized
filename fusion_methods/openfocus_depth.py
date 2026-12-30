@@ -609,11 +609,11 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
               progress_callback=None, thread_count=1, *, return_codes=False,
               half_resolution=False, preserve_detail=False, feather: int = 0,
               use_gpu=True, device_callback=None, _gpu=None, _live_preview=None, _background=False,
-              _blend=None, _files=None):
+              _blend=None, _files=None, smooth_background=False):
     """Estimate depth with the specified integer feather, defaulting to F0.
 
     ``_background`` settles out-of-focus areas on one photo and keeps near surfaces in
-    front (OpenFocus B). A list in ``_blend`` receives the grids for blending the merge.
+    front (OpenFocus B), and ``smooth_background`` then shows them softer. A list in ``_blend`` receives the grids for blending the merge.
     ``_files`` are the frames that know the focus direction and whether the photos are
     camera-linear, by default ``frames``.
     """
@@ -655,6 +655,8 @@ def depth_map(frames, img_resize, kernel_size, smoothing, should_cancel,
                 near_last = frames_near_last(files, cancelled=should_cancel)
             except FocusProbeCancelled as exc:
                 raise RegistrationCancelled() from exc
+            background.far_last = None if near_last is None else not near_last
+            background.softer = bool(smooth_background)
             background.surfaces = FrontSurfaces.for_stack(
                 len(frames), plane, near_last,
                 whole_extent(files) * max(plane) / max(files[0].shape[:2]))

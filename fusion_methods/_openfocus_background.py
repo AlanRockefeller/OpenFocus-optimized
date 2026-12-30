@@ -87,6 +87,8 @@ class BackgroundPick:
         self._fine = self._medium = self._gray = None
         self._pool, self._pending = None, deque()
         self._evidence = {}
+        self.far_last = None    # whether the last photo has the farthest focus, when known
+        self.softer = False     # whether to show the background softer
         self.surfaces = self.blend = None       # other grids measured from the same planes
         self.look = None        # for camera-linear photos: how bright each 16-bit value of a plane looks
 
@@ -333,6 +335,9 @@ class BackgroundPick:
         target = np.clip(_blur(target * weight, sigma) / _blur(weight, sigma), 0, stop - start - 1)
         weight, target = self._fill_islands(current, region, target, top, contrast, start, stop, cancel)
         weight, target = settle(self, current, weight, target, best, start, stop, cancel)
+        if self.softer:
+            from fusion_methods._openfocus_soften import soften
+            target = soften(self, current, weight, target, contrast, surface, start, stop, cancel)
         return clean_edges(self, current, weight, target, contrast, sharpest, start, stop, cancel)
 
     def _fill_islands(self, current, region, target, top, contrast, start, stop, cancel):
@@ -401,8 +406,9 @@ class BackgroundPick:
         target = np.where((filled > 0) | beside, level, target).astype(np.float32)
         return np.maximum(region, inside), target
 
-    def adjust(self, depth, start, stop, cancel=lambda: None):
+    def adjust(self, depth, start, stop, cancel=lambda: None, softer=False):
         """Return a preview depth plane, in photos from ``start``, with its background settled."""
+        self.softer = softer
         size = depth.shape[1], depth.shape[0]
         current = cv2.resize(depth, self.grid_shape[::-1], interpolation=cv2.INTER_AREA)
         weight, pick = self.decide(current, start, stop, cancel)

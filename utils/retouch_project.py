@@ -318,12 +318,15 @@ def _validate_depth(session, photo_shape, register_asset):
         raise ValueError("Invalid retouch project depth")
 
 
-def _load_depth(project, depth, cancelled):
+def _load_depth(project, depth, algorithm, cancelled):
     if depth is None:
         return None
+    parameters = depth["parameters"]
+    if algorithm == "openfocus_b":
+        parameters = {"smooth_background": False, **parameters}     # projects from before the setting existed
     mask = None if depth["mask"] is None else np.asarray(_read_pixels(project, depth["mask"], cancelled)) != 0
     return RenderedDepth(_read_pixels(project, depth["index"], cancelled), tuple(depth["valid_rect"]), depth["reverse_order"],
-                         depth["parameters"], mask)
+                         parameters, mask)
 
 
 def save_retouch_project(doc, record, path, *, protected_paths=(), cancelled=None):
@@ -579,7 +582,7 @@ def load_retouch_project(path, state, *, cancelled=None):
                 reference_frames.append(replace(frame, image=reference) if reference is not None else frame)
             context = RenderContext(context_id=new_context_id(), width=base.shape[1], height=base.shape[0],
                                     dtype=base.dtype, frames=tuple(frames), **metadata,
-                                    rendered_depth=_load_depth(project, session.get("depth"), cancelled))
+                                    rendered_depth=_load_depth(project, session.get("depth"), metadata.get("algorithm"), cancelled))
             doc = prepare_retouch_document(base, context, cancelled=cancelled, restoring=True)
             if session.get("depth") is not None:
                 doc.hidden_detail.restore_near_last(session["depth"]["near_last"])

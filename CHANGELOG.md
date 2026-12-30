@@ -26,6 +26,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   merged picture. It is off by default, reads the photos a second time and makes
   renders take longer. The live preview and the standalone C++ renderer do not
   have it.
+- **Smoother background in OpenFocus B**: an option, off by default, that shows
+  blurry backgrounds softer without adding outlines or changing focused parts.
+  The live preview shows it in part; the standalone C++ renderer does not have it.
 - **Detail Brush in Retouch**: adds only the detail that a photo shows and the
   picture lacks, without copying the photo's blur or brightness. OpenFocus can
   choose the photos, or recover hidden detail in the whole picture at once.

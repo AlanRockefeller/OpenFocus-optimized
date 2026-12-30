@@ -238,6 +238,24 @@ preview and the standalone C++ renderer do not have this step.
 With both settings on, detail at edges is added first. Recovery then fills only places that
 still lack it.
 
+**Smoother background** (`--param smooth_background=true`) is off by default. B shows a
+blurry background in the photo that has it clearest. With the setting on, the background
+moves half the way to the photo that shows it most blurred and that no focused object's
+blur has reached (`fusion_methods/_openfocus_soften.py`). The change is held back wherever
+the merged picture would gain contrast at any of three sizes: at objects that only some
+photos show, and at outlines that a shape keeping its own photo would spread around
+itself. Places with clear contrast of their own keep their photo.
+
+Which look is better is a matter of taste and differs from stack to stack. The step only
+compares brightness, so a blurry edge of the subject that differs from the background
+mainly in color can become more blurred. It has to know which end of the stack is far away.
+When the files do not record their focus position, it is told from where the background is
+clearest; if that is not clear either, nothing changes. The setting changes the depth map,
+so depth exports change with it. It adds a few tenths of a second at most to a render and no
+second reading of the photos. The live preview shows the effect on its small picture, but it does
+not match the brightness of the photos, so the background can also look slightly brighter
+or darker there than in the render. The standalone C++ renderer does not have this step.
+
 With GPU acceleration enabled, OpenFocus A, OpenFocus C, Guided Filter,
 GFG-FGF, DCT and DTCWT can run full-image fusion on a compatible OpenCL GPU.
 Insufficient memory, an unavailable device or a device failure can cause CPU
