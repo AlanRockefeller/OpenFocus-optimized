@@ -11,7 +11,7 @@ from threading import Lock
 
 import numpy as np
 
-from core.frame_storage import is_mapped_frame
+from core.frame_storage import frame_region, is_mapped_frame
 
 AT_ONCE = 8                 # photos held together
 AHEAD = 6                   # most photos read at the same time in a render
@@ -34,14 +34,6 @@ def readers_for(frames, output, held_bytes):
     return max(1, prefetch_window(budget, each + held_bytes, each, len(frames), max_slots=AHEAD))
 
 
-def _alone(pixels):
-    """``pixels`` in memory of their own; a part of a larger picture would keep all of it."""
-    whole = pixels
-    while isinstance(whole.base, np.ndarray):
-        whole = whole.base
-    return pixels if whole.base is None and whole.nbytes == pixels.nbytes else pixels.copy()
-
-
 class PhotosTwice:
     """The photos that ``read(index)`` gives, first one after the other and then in groups.
 
@@ -54,14 +46,19 @@ class PhotosTwice:
         self._room, self._start, self._lock, self.kept = room, start, Lock(), {}
 
     def first(self, index):
-        """A photo, for the first time."""
+        """A photo, for the first time.
+
+        A copy is kept. The photo itself may be part of a larger one, and it may count toward the memory that all
+        frames of a render share: once that is full, they go to temporary files. A mapped source file is at hand anyway.
+        """
         pixels, scale = self._read(index)
         with self._lock:
-            keep = index >= self._start and pixels.nbytes <= self._room and not is_mapped_frame(pixels)
+            keep = index >= self._start and pixels.nbytes <= self._room and (pixels.flags.writeable or not is_mapped_frame(pixels))
             if keep:
                 self._room -= pixels.nbytes
         if keep:
-            pixels = _alone(pixels)
+            with frame_region(pixels) as whole:
+                pixels = np.array(whole)
             self.kept[index] = pixels, scale
         return pixels, scale
 

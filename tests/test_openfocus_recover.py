@@ -445,13 +445,26 @@ def test_a_render_reads_no_more_photos_at_once_than_its_limits_allow(scene, code
     assert most == [1]
 
 
-def test_photos_on_disk_are_not_kept_in_memory():
-    from core.frame_storage import create_frame
+def test_photos_in_temporary_files_are_kept_in_memory(tmp_path):
+    """Aligned photos go to temporary files when the memory that frames share is full; a source file is mapped as it is."""
+    from core.frame_storage import create_frame, is_mapped_frame
     from fusion_methods._openfocus_recover_photos import PhotosTwice
-    pictures = [np.zeros((8, 8, 3), np.uint8), create_frame((8, 8, 3), np.uint8)]
-    photos = PhotosTwice(lambda index: (pictures[index], 256), 2, 1, room=1 << 20)
-    assert all(photos.first(index)[0] is pictures[index] for index in range(2)) and list(photos.kept) == [0]
-    assert all(photos.again(index)[0] is pictures[index] for index in range(2)) and not photos.kept
+    aligned = create_frame((8, 8, 3), np.uint8)
+    aligned[...] = 7
+    np.full((8, 8, 3), 9, np.uint8).tofile(tmp_path / 'photo')
+    source, reads = np.memmap(tmp_path / 'photo', np.uint8, 'r', shape=(8, 8, 3)), []
+    photos = PhotosTwice(lambda index: (reads.append(index), ((aligned, source)[index], 256))[1], 2, 1, room=1 << 20)
+    assert [int(photos.first(index)[0].max()) for index in range(2)] == [7, 9] and list(photos.kept) == [0]
+    assert not is_mapped_frame(photos.again(0)[0]) and photos.again(1)[0] is source and reads == [0, 1, 1]
+
+
+def test_kept_photos_leave_the_shared_frame_memory_free():
+    from core import frame_storage
+    from fusion_methods._openfocus_recover_photos import PhotosTwice
+    before = frame_storage._ram_live_bytes
+    photos = PhotosTwice(lambda index: (frame_storage.create_transient_frame((64, 64, 3), np.uint8), 256), 4, 1, room=1 << 20)
+    photos.in_turn(range(4), lambda: None, lambda *_: None)
+    assert len(photos.kept) == 4 and frame_storage._ram_live_bytes == before
 
 
 def test_kept_photos_leave_memory_for_the_rest():
