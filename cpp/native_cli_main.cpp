@@ -43,6 +43,7 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#include <shellapi.h>
 #else
 #include <sys/resource.h>
 #endif
@@ -698,46 +699,39 @@ void fuse_openfocus_b_tiff_ring(
     votes.shrink_to_fit();
 
     if (use_votes) {
-        std::array<int64_t, 1024> bins{};
-        for (size_t i = 0; i < 65536u; ++i) {
-            bins[i >> 6u] += hist[i];
-        }
-        hist.clear();
-        hist.shrink_to_fit();
-
         const float size_f = static_cast<float>(half_elems);
-        const int64_t threshold = static_cast<int64_t>(size_f * 0.05f);
+        const int64_t threshold = static_cast<int64_t>(size_f * 0.009999999776482582f);
         int64_t lo = 0;
-        int64_t hi = 1023;
+        int64_t hi = 65535;
         if (threshold > 0) {
             int64_t acc = 0;
-            lo = 1023;
-            for (int64_t i = 0; i < 1024; ++i) {
-                acc += bins[static_cast<size_t>(i)];
+            lo = 65536;
+            for (int64_t i = 0; i < 65536; ++i) {
+                acc += hist[static_cast<size_t>(i)];
                 if (acc >= threshold) {
                     lo = i;
                     break;
                 }
             }
             acc = 0;
-            int64_t rev_idx = 1023;
-            for (int64_t i = 0; i < 1024; ++i) {
-                acc += bins[static_cast<size_t>(1023 - i)];
+            int64_t rev_idx = 65536;
+            for (int64_t i = 0; i < 65536; ++i) {
+                acc += hist[static_cast<size_t>(65535 - i)];
                 if (acc >= threshold) {
                     rev_idx = i;
                     break;
                 }
             }
-            hi = 1023 - rev_idx;
+            hi = 65535 - rev_idx;
         }
+        hist.clear();
+        hist.shrink_to_fit();
 
         std::vector<float> guide_lut(4096u);
-        const int64_t span_i = std::max<int64_t>(1, (hi - lo) * 64);
-        const double low_norm = static_cast<double>(static_cast<float>(lo * 64) / 65535.0f);
-        const double gain = static_cast<double>(65535.0f / static_cast<float>(span_i));
+        const double span = static_cast<double>(std::max<int64_t>(hi - lo, 1));
         for (size_t i = 0; i < 4096u; ++i) {
-            const double x = static_cast<double>(i) / 4095.0;
-            const double norm = std::clamp((x - low_norm) * gain, 0.0, 1.0);
+            const double pos = static_cast<double>(i) * 65535.0 / 4095.0;
+            const double norm = std::clamp((pos - static_cast<double>(lo)) / span, 0.0, 1.0);
             guide_lut[i] = static_cast<float>(65535.0 * std::sqrt(norm));
         }
         openfocus::of_depth_guide_parallel_cpp(best.data(), hw, guide_lut.data(), hh, hw, n_threads);
@@ -1082,7 +1076,9 @@ int run_inspect(const std::vector<std::string>& args) {
             if (i == 0u) {
                 first = info;
             }
-            sizes.emplace_back(info.height, info.width);
+            sizes.emplace_back(
+                openfocus::native_cli::tiff_oriented_height(info),
+                openfocus::native_cli::tiff_oriented_width(info));
             dtypes.push_back(tiff_dtype_name(info));
             channels.push_back(info.samples_per_pixel);
             if (info.multi_page) {
@@ -1130,8 +1126,8 @@ int run_inspect(const std::vector<std::string>& args) {
                       << "\"file_count\":" << files.size() << ","
                       << "\"frame_count\":" << files.size() << ","
                       << "\"frame_order\":\"" << frame_order << "\","
-                      << "\"width\":" << first.width << ","
-                      << "\"height\":" << first.height << ","
+                      << "\"width\":" << openfocus::native_cli::tiff_oriented_width(first) << ","
+                      << "\"height\":" << openfocus::native_cli::tiff_oriented_height(first) << ","
                       << "\"uniform_size\":" << (uniform_size ? "true" : "false") << ","
                       << "\"unique_sizes\":[";
             for (size_t i = 0u; i < sizes.size(); ++i) {
@@ -1176,7 +1172,8 @@ int run_inspect(const std::vector<std::string>& args) {
         } else {
             std::cout << "Stack:       " << input_kind << " (" << files.size() << " frames, "
                       << files.size() << " files)\n"
-                      << "Geometry:    " << first.width << "x" << first.height
+                      << "Geometry:    " << openfocus::native_cli::tiff_oriented_width(first)
+                      << "x" << openfocus::native_cli::tiff_oriented_height(first)
                       << " (" << (uniform_size ? "uniform" : "mixed") << "), "
                       << first.bits_per_sample << "-bit (" << dtype << "), channels=[";
             for (size_t i = 0u; i < channels.size(); ++i) {
@@ -1811,11 +1808,42 @@ int run_devices(const std::vector<std::string>& args) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc <= 1) {
+        std::vector<std::string> args;
+#if defined(_WIN32)
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv != nullptr) {
+            args.reserve(static_cast<size_t>(wargc > 0 ? wargc : 0));
+            for (int i = 0; i < wargc; ++i) {
+                const int needed = WideCharToMultiByte(
+                    CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                if (needed > 1) {
+                    std::string utf8(static_cast<size_t>(needed - 1), '\0');
+                    WideCharToMultiByte(
+                        CP_UTF8, 0, wargv[i], -1, utf8.data(), needed, nullptr, nullptr);
+                    args.push_back(std::move(utf8));
+                } else {
+                    args.emplace_back();
+                }
+            }
+            LocalFree(wargv);
+        } else {
+            args.reserve(static_cast<size_t>(argc > 0 ? argc : 0));
+            for (int i = 0; i < argc; ++i) {
+                args.emplace_back(argv[i]);
+            }
+        }
+#else
+        args.reserve(static_cast<size_t>(argc > 0 ? argc : 0));
+        for (int i = 0; i < argc; ++i) {
+            args.emplace_back(argv[i]);
+        }
+#endif
+        if (args.size() <= 1u) {
             print_help();
             return kExitUsage;
         }
-        const std::string cmd = argv[1];
+        const std::string& cmd = args[1];
         if (cmd == "--version" || cmd == "-V" || cmd == "version") {
             std::cout << "openfocus-native " << OPENFOCUS_NATIVE_VERSION << "\n";
             return kExitOk;
@@ -1825,9 +1853,9 @@ int main(int argc, char** argv) {
             return kExitOk;
         }
         std::vector<std::string> rest;
-        rest.reserve(static_cast<size_t>(argc - 2));
-        for (int i = 2; i < argc; ++i) {
-            rest.emplace_back(argv[i]);
+        rest.reserve(args.size() - 2u);
+        for (size_t i = 2u; i < args.size(); ++i) {
+            rest.push_back(args[i]);
         }
         if (cmd == "devices") {
             return run_devices(rest);

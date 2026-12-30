@@ -11,7 +11,7 @@ bundle on macOS -- the walk is recursive, so the exact location of a package
 inside the bundle does not matter.
 
 Every rule below was verified empirically against the OpenFocus runtime
-surface (native C++17 kernels, NumPy, OpenCV, imageio, onnxruntime,
+surface (native C++17 kernels, NumPy, OpenCV, imageio,
 pyopencl, tifffile, rawpy, pillow-heif, and the PyQt6 widget code paths)
 before being added, so pruning never breaks
 ``tools/verify_frozen_resources.py`` or ``tools/frozen_cli_smoke.py``:
@@ -501,7 +501,7 @@ def _is_ucrtbase_alias(name: str, directory: Path, platform: str) -> bool:
 def _add_symlink_alias_removals(root: Path, removals, subtree_dirs) -> None:
     """Also remove symlinks whose target is being pruned with the payload."""
     targets = {}
-    for path, category, _size in removals:
+    for path, category, _ignored_size in removals:
         targets[os.path.realpath(path)] = category
     for child, category in subtree_dirs:
         targets[os.path.realpath(child)] = category

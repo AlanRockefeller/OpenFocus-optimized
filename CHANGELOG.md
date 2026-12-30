@@ -95,6 +95,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   otherwise. Processing still makes its own reduced image of such frames, so
   renders do not change. On a 15-frame 20-megapixel 16-bit PNG stack each
   thumbnail took 0.56 s, one at a time, with 244 MiB more peak memory.
+- **Color fringes in camera-linear RAW stacks**: photos opened as
+  "Camera-linear RAW (Linear DNG)" no longer get green and magenta fringes
+  along edges. They were demosaiced without white balance, which made red and
+  blue detail too strong; the mosaic is now balanced for demosaicing and the
+  balance divided out again, so pixels and exported Linear DNG files stay
+  camera-linear. Stacks already rendered in this mode need a new render.
 - **Fullscreen dialog close abort**: OpenFocus no longer aborts when Python
   garbage collection deletes a closed dialog with fullscreen controls (F11),
   such as Batch Processing, RAW Develop, depth map, scale bar, watermark or
@@ -109,6 +115,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ResolutionUnit tags fail closed; project open commits settings atomically;
   `method.set` clamps retained parameters; label/watermark validation and
   filename timestamp patterns match Python.
+- **OpenFocus B/C parity**: restored the released weighted-pyramid OpenFocus C
+  CPU/OpenCL/disk-ring path and the released OpenFocus B guide/activity tie
+  behavior; removed the experimental gamma/B-pyramid sessions and stale GPU
+  kernels; C ABI, native CLI, TIFF guidance, and cross-platform test contracts
+  now match the Python references.
 - **Release and runtime regressions**: imagecodecs dylib pruning now preserves
   Mach-O dependencies required by surviving codec extensions; neural device
   selection falls back to the built-in CPU StackMFF engine when ONNX Runtime is
