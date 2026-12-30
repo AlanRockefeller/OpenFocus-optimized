@@ -87,6 +87,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   font message when the distribution keeps its fonts in another folder. Fonts
   beyond the first 600 installed files can be chosen by name, and variable fonts
   are drawn in regular or bold weight instead of their thinnest one.
+- **TIFF checks of the native engine**: files with reversed bit order are refused
+  instead of read with wrong values, a fourth RGB channel is dropped only when
+  the file marks it as unused, and running out of memory while inspecting a file
+  is reported instead of ending the program.
 
 ## [2.2.4] - 2026-12-29
 
