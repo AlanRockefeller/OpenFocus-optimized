@@ -179,6 +179,7 @@ def _collect(recovery, setting, photos, output, cancel):
         cancel()
         views = dict(zip(group, recovery._each(lambda index: view(index, held), group)))
         recovery._each(lambda place: search(place, group, held, views), range(len(lowest)))
+        views = None
     return total, weight, strength
 
 

@@ -215,6 +215,7 @@ def warp_gpu(monkeypatch):
     if (device is None or not device.endian_little
             or 'cl_khr_fp64' not in device.extensions.split()
             or not device.double_fp_config & cl.device_fp_config.ROUND_TO_NEAREST
+            or (gpu._host_options() and not gpu._has_fast_fma(cl, device))
             or not (device.host_unified_memory or _openfocus_gpu._free_vram(device))):
         pytest.skip('outside an admitted OpenCL GPU with FP64')
     from core import resource_policy

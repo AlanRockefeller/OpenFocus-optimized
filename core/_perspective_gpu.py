@@ -5,6 +5,7 @@ import os
 import platform
 import time
 from collections import Counter
+from fractions import Fraction
 from string import Template
 from threading import Lock
 
@@ -111,6 +112,8 @@ _CHECK_MATRICES = (
     np.array(((.94, .08, -7.4), (-.06, 1.05, 6.7), (4e-4, -3e-4, 1))),
     np.array(((1., 0., 61.), (0., 1., 23.), (0., 0., 1.))),
 )
+# A block starts on a tie here that fused and separate rounding decide differently.
+_FUSED_CHECK_MATRIX = np.array(((1.002, .00151825, 0.), (0., 1., 0.), (0., 0., 1.)))
 
 def _host_options():
     """Build options for the rounding of the installed OpenCV, or ``None`` where that is not known.
@@ -184,6 +187,16 @@ def _apply_exposure_row_gain(row, gains):
     return scaled.astype(row.dtype)
 
 
+def _block_origin(inverse, x, y):
+    """Where OpenCV starts the block at ``x``, ``y``, rounded as the installed build does."""
+    down = inverse[:, 1] * y
+    if _host_options():         # fused: the first product and the sum are rounded once, together
+        along = np.array([float(Fraction(step) * x + Fraction(rest))
+                          for step, rest in zip(inverse[:, 0].tolist(), down.tolist())])
+    else:
+        along = inverse[:, 0] * x + down
+    return along + inverse[:, 2]
+
 def _repair_rounding_edges(image, inverse, result, coordinates, rect, dsize, should_cancel, *, bgr_rev=False,
                            exposure_gain=None):
     from core.registration import _check_cancel
@@ -196,7 +209,7 @@ def _repair_rounding_edges(image, inverse, result, coordinates, rect, dsize, sho
     shifted[:, 1] = 0
     for y, x in blocks:
         _check_cancel(should_cancel)
-        shifted[:, 2] = (inverse[:, 0] * x + inverse[:, 1] * y) + inverse[:, 2]
+        shifted[:, 2] = _block_origin(inverse, x, y)
         cols = min(block_width, full_w - x)
         row = cv2.warpPerspective(image, shifted, (cols, 1), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP)
         if bgr_rev:
@@ -212,13 +225,14 @@ def _self_check(cl, device, program, *, inverse_map=False):
     columns = (0, block - 1, block, 150, 151, 383, 416)
     probe = ExactPerspectiveGpu()
     probe._cl, probe._device = cl, device
+    matrices = (*_CHECK_MATRICES, _FUSED_CHECK_MATRIX) if _host_options() else _CHECK_MATRICES
     layouts = ((3, False),) if inverse_map else ((1, False), (3, False), (3, True), (4, False))
     try:
         for dtype, high in ((np.uint8, 256), (np.uint16, 65536)):
             for channels, reverse in layouts:
                 sample = rng.integers(0, high, (317, 461) if channels == 1 else (317, 461, channels), dtype)
                 logical = np.ascontiguousarray(sample[..., ::-1]) if reverse else sample
-                for matrix in _CHECK_MATRICES:
+                for matrix in matrices:
                     entry = cv2.invert(matrix)[1] if inverse_map else matrix
                     if (geometry := _warp_geometry(entry, 0, 0, *dsize, inverse_map=inverse_map)) is None:
                         raise RuntimeError('OpenCL Lanczos4 self-check geometry was declined')
