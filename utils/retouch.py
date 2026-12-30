@@ -92,9 +92,8 @@ def retouch_filmstrip_preview(image, metadata, edge, *, cancelled=None):
         if captured is None:
             return None
         display = thumbnail_bgr(_display_capture(captured, is_display, metadata), edge)
-        if isinstance(source, np.ndarray) and np.shares_memory(display, source):
-            display = display.copy()
-        return display
+        shared = isinstance(source, np.ndarray) and np.shares_memory(display, source)
+        return display.copy() if shared else display
 
 
 def prepare_retouch_document(base_image, context, *, cancelled=None, restoring=False, undo_limits=None):
