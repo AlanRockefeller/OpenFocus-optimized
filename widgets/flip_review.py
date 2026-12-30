@@ -39,7 +39,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBo
                              QWidget)
 
 from core import flip_review as model
-from widgets.flip_review_fields import PinNoteEdit, Section
+from widgets.flip_review_fields import Composition, PinNoteEdit, Section
 from widgets.flip_review_text import TEXT, text
 from widgets.flip_review_view import EPS as _EPS
 from widgets.flip_review_view import MAX_ZOOM, ViewState  # noqa: F401
@@ -600,8 +600,12 @@ class ReviewPanel(QScrollArea):
         self.candidate_list.setObjectName("flipReviewCandidates")
         self.candidate_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.candidate_list.setMaximumHeight(150)
-        self.candidate_list.itemClicked.connect(
-            lambda item: viewer.show_position(self.candidate_list.row(item)))
+        self.candidate_list.setToolTip(text("candidates_tip"))
+        # A click on a check box changes the item before it is reported as a click.
+        self._box_clicked = False
+        self.candidate_list.itemPressed.connect(self._candidate_pressed)
+        self.candidate_list.itemChanged.connect(self._candidate_changed)
+        self.candidate_list.itemClicked.connect(self._candidate_clicked)
         candidates_layout.addWidget(self.candidate_list)
         layout.addWidget(candidates_box)
 
@@ -632,7 +636,13 @@ class ReviewPanel(QScrollArea):
         self.best_box.setToolTip(text("best_tip"))
         self.best_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.best_box.clicked.connect(lambda _checked: viewer.toggle_best())
+        self.worst_box = QCheckBox(text("worst_checkbox"))
+        self.worst_box.setObjectName("flipReviewWorst")
+        self.worst_box.setToolTip(text("worst_tip"))
+        self.worst_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.worst_box.clicked.connect(lambda _checked: viewer.toggle_worst())
         current.addWidget(self.best_box)
+        current.addWidget(self.worst_box)
         self.comment_edit = QPlainTextEdit()
         self.comment_edit.setObjectName("flipReviewComment")
         self.comment_edit.setPlaceholderText(text("comment_placeholder"))
@@ -761,6 +771,8 @@ class ReviewPanel(QScrollArea):
         layout.addStretch(1)
         self.setWidget(body)
         self._editors = [self.current_box, pins_box, set_box, export_box]
+        self.composition = Composition((self.comment_edit, self.pin_edit, self.set_comment_edit,
+                                        self.reviewer_edit), self)
         self._reveal_timer = QTimer(self)
         self._reveal_timer.setSingleShot(True)
         self._reveal_timer.timeout.connect(self._disarm_reveal)
@@ -784,6 +796,9 @@ class ReviewPanel(QScrollArea):
                     swatch = QPixmap(12, 12)
                     swatch.fill(QColor(colour))
                     item.setIcon(QIcon(swatch))
+                if enabled:
+                    item.setCheckState(Qt.CheckState.Unchecked if record.done(cid)
+                                       else Qt.CheckState.Checked)
                 self.candidate_list.addItem(item)
             if viewer.order:
                 self.candidate_list.setCurrentRow(viewer.position)
@@ -794,6 +809,7 @@ class ReviewPanel(QScrollArea):
             for button in self.rating_buttons:
                 button.setChecked(rating is not None and int(button.text()) == rating)
             self.best_box.setChecked(record.best == cid)
+            self.worst_box.setChecked(record.worst == cid)
             if self.comment_edit.toPlainText() != record.comment(cid):
                 self.comment_edit.setPlainText(record.comment(cid))
             for name, combo in self.criteria_combos.items():
@@ -841,6 +857,26 @@ class ReviewPanel(QScrollArea):
         self.mismatch_label.setText(message or "")
 
     # -- widgets -> record --
+    def _candidate_pressed(self, _item):
+        self._box_clicked = False
+
+    def _candidate_changed(self, item):
+        viewer = self._viewer
+        if self._updating or viewer.record is None:
+            return
+        cid = viewer.order[self.candidate_list.row(item)]
+        done = item.checkState() != Qt.CheckState.Checked
+        if done != viewer.record.done(cid):     # not just a new text
+            self._box_clicked = True
+            viewer.set_done(cid, done)
+
+    def _candidate_clicked(self, item):
+        if self._box_clicked:
+            self._box_clicked = False
+            self.candidate_list.setCurrentRow(self._viewer.position)
+        else:
+            self._viewer.show_position(self.candidate_list.row(item))
+
     def _comment_changed(self):
         if not self._updating and self._viewer.record is not None:
             self._viewer.record.set_comment(self._viewer.current_cid,
@@ -989,19 +1025,26 @@ class FlipReviewViewer(QWidget):
             return label
         rating = self.record.rating(cid)
         parts = [label, "★" * rating if rating else "-"]
-        parts += self._best_markers(cid)
+        parts += self._mark_texts(cid)
         if self.record.reference == cid:
             parts.append(text("reference_tag"))
         return "   ".join(parts)
 
-    def _best_markers(self, cid: str) -> List[str]:
-        """The best mark and whether it was made before the names were shown."""
+    def _mark_texts(self, cid: str) -> List[str]:
+        """The best or worst mark and whether it was made before the names were shown."""
         record = self.record
-        if record.best != cid:
-            return [text("blind_best_marker")] if record.blind_best == cid else []
-        if record.best_blind is None or not (record.blind_used or record.blind_best):
-            return [text("best_marker")]
-        return [text("best_marker_blind" if record.best_blind else "best_marker_named")]
+        parts = []
+        for mark, holder, blind, earlier in (
+                ("best", record.best, record.best_blind, record.blind_best),
+                ("worst", record.worst, record.worst_blind, record.blind_worst)):
+            if holder != cid:
+                if earlier == cid:
+                    parts.append(text(f"blind_{mark}_marker"))
+            elif blind is None or not (record.blind_used or earlier):
+                parts.append(text(f"{mark}_marker"))
+            else:
+                parts.append(text(f"{mark}_marker_blind" if blind else f"{mark}_marker_named"))
+        return parts
 
     def _record_is_blind(self) -> bool:
         try:
@@ -1185,11 +1228,14 @@ class FlipReviewViewer(QWidget):
         if self._partner:
             wanted.append(self._partner)
         count = len(self.order)
-        for step in range(1, count):
-            wanted.append(self.order[(self.position + step) % count])
-            wanted.append(self.order[(self.position - step) % count])
-            if step == 1 and self.diff_enabled and self.record and self.record.reference:
-                wanted.append(self.record.reference)
+        ring = [self.order[(self.position + sign * step) % count]
+                for step in range(1, count) for sign in (1, -1)]
+        # The arrow keys skip finished candidates, so those come last.
+        ring.sort(key=lambda cid: self.record is not None and self.record.done(cid))
+        wanted += ring[:2]
+        if self.diff_enabled and self.record and self.record.reference:
+            wanted.append(self.record.reference)
+        wanted += ring[2:]
         seen = []
         for cid in wanted:
             index = self._index_of(cid)
@@ -1288,7 +1334,9 @@ class FlipReviewViewer(QWidget):
             rating = self.record.rating(cid)
             if rating:
                 details.append("★" * rating + "☆" * (model.RATING_MAX - rating))
-            details += self._best_markers(cid)
+            details += self._mark_texts(cid)
+            if self.record.done(cid):
+                details.append(text("done_marker"))
         self.canvas.hud_lines = [self._label(cid), "   ".join(details)]
         self.canvas.hud_color = self.candidate_color(cid)
 
@@ -1314,11 +1362,19 @@ class FlipReviewViewer(QWidget):
         self.panel.refresh()
         self.currentChanged.emit(self.current_index())
 
+    def _step(self, direction: int) -> None:
+        """Go to the nearest candidate not yet done; when all are done, step through all."""
+        count = len(self.order)
+        positions = [(self.position + direction * step) % count for step in range(1, count + 1)]
+        if self.record is not None:
+            positions = [p for p in positions if not self.record.done(self.order[p])] or positions
+        self.show_position(positions[0])
+
     def next(self) -> None:
-        self.show_position(self.position + 1)
+        self._step(1)
 
     def previous(self) -> None:
-        self.show_position(self.position - 1)
+        self._step(-1)
 
     def toggle_partner(self) -> None:
         """Jump back to the previously viewed candidate (A/B toggling)."""
@@ -1377,6 +1433,24 @@ class FlipReviewViewer(QWidget):
         if self.record is not None:
             self.record.toggle_best(self.current_cid)
             self._record_changed()
+
+    def toggle_worst(self) -> None:
+        if self.record is not None:
+            self.record.toggle_worst(self.current_cid)
+            self._record_changed()
+
+    def set_done(self, cid: str, done: bool) -> None:
+        """Done candidates (unchecked in the list) are skipped by Left / Right."""
+        if self.record is None:
+            return
+        self.record.set_done(cid, done)
+        # Not a full refresh: this also runs while the list reports a changed item.
+        self._record_changed(refresh_panel=False)
+
+    def toggle_done(self) -> None:
+        if self.record is not None:
+            self.set_done(self.current_cid, not self.record.done(self.current_cid))
+            self.panel.refresh()
 
     def set_reference(self) -> None:
         if self.record is not None:
@@ -1579,8 +1653,8 @@ class FlipReviewViewer(QWidget):
             # Dictation is pasted, and belongs to the note even after flipping on.
             self.panel.pin_edit.add_text(QGuiApplication.clipboard().text())
             return True
-        if ctrl or modifiers & Qt.KeyboardModifier.AltModifier:
-            return False
+        if ctrl or modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False    # Super+W closes the window on some desktops: not a worst mark
         if key == Qt.Key.Key_Right:
             self.next()
         elif key == Qt.Key.Key_Left:
@@ -1616,6 +1690,10 @@ class FlipReviewViewer(QWidget):
             self.toggle_labels()
         elif key == Qt.Key.Key_B:
             self.toggle_best()
+        elif key == Qt.Key.Key_W:
+            self.toggle_worst()
+        elif key == Qt.Key.Key_X:
+            self.toggle_done()
         elif key == Qt.Key.Key_D:
             if shift:
                 self.cycle_difference_gain()
@@ -1676,6 +1754,8 @@ class FlipReviewViewer(QWidget):
         """Save pending changes and stop background work; safe to call twice."""
         if self._closed:
             return
+        QGuiApplication.inputMethod().commit()
+        self.panel.composition.commit()
         self.flush()
         self._closed = True
         self._executor.shutdown(wait=False, cancel_futures=True)

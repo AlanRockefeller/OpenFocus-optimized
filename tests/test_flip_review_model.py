@@ -259,6 +259,42 @@ def test_older_record_does_not_claim_how_it_was_picked(tmp_path):
     assert "Best mark:" not in model.export_markdown(old.export_dict())
 
 
+def test_worst_mark_and_done_are_kept(tmp_path):
+    record, reopen = _blind_record(tmp_path)
+    first, second, third = record.set_ids
+    record.set_best(first)
+    record.set_worst(first)     # one candidate is never both
+    assert record.best is None and record.worst == first
+    record.set_best(first)
+    assert record.best == first and record.worst is None
+    record.set_worst(second)
+    record.set_done(third, True)
+    record.reveal()
+    again = reopen()
+    assert again.worst == second and again.worst_blind is True and again.blind_worst == second
+    assert [again.done(cid) for cid in again.set_ids] == [False, False, True]
+    again.set_worst(third)
+    exported = again.export_dict()
+    assert exported["worst"] == again.label(third) and exported["worst_blind"] is False
+    assert [c["worst"] for c in exported["candidates"]] == [False, False, True]
+    markdown = model.export_markdown(exported)
+    assert f"Worst mark: picked with names shown; the blind pick was {again.label(second)}." in markdown
+    assert "Best mark: picked blind." in markdown
+
+
+def test_record_without_worst_and_done_still_opens(tmp_path):
+    record, _ = _blind_record(tmp_path)
+    path = tmp_path / "review.json"
+    record.save()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["worst"], data["worst_blind"], data["blind_worst"]
+    for candidate in data["candidates"]:
+        del candidate["done"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    old = model.ReviewRecord.read(str(path))
+    assert old.worst is None and not any(old.done(cid) for cid in old.set_ids)
+
+
 def test_blind_letters_continue_past_z():
     assert [model.blind_letter(i) for i in (0, 25, 26, 27, 51, 52)] == \
         ["A", "Z", "AA", "AB", "AZ", "BA"]

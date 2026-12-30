@@ -49,11 +49,13 @@ after reveal each picture keeps the colour it had.
 
 | Key | Action |
 | --- | --- |
-| Left / Right | previous / next candidate (wraps around) |
+| Left / Right | previous / next checked candidate (wraps around) |
+| X | uncheck the candidate when you are done with it, or check it again |
 | Space | back to the previously viewed candidate (A/B toggle) |
 | Ctrl+1 ... Ctrl+9 | show candidate k |
 | 1 ... 5 | overall rating; the same key again clears it |
 | B | mark as best of the set (one per set) |
+| W | mark as worst of the set (one per set; a candidate cannot be both) |
 | + / - , wheel | zoom (the wheel keeps the point under the cursor) |
 | 0 | fit |
 | Z, double-click | toggle fit and 100 % |
@@ -72,7 +74,12 @@ The difference is computed from the decoded samples at full bit depth,
 `|current - reference| x gain`, and reduced for zoomed-out display by the
 2x2 maximum so isolated changes stay visible.
 
-The notes panel holds the rating buttons, the best mark, a comment per
+Every candidate in the list at the top of the notes panel has a check box. Uncheck a
+candidate when you are done with it, and Left / Right skip it. A click on its name,
+Ctrl+number, Space and pinned notes still show it. With none checked, Left / Right go
+through all of them again. The record keeps this as `done`.
+
+The notes panel holds the rating buttons, the best and worst marks, a comment per
 candidate, optional criterion ratings (sharpness, halos, seams or artifacts,
 noise, colour; collapsed and optional), the pinned notes, a comment for the
 whole set, the reviewer name, blind review and export. **Hide pins** under the
@@ -108,13 +115,15 @@ pick`. Going back to that choice counts as blind again. Leaving blind mode with
 the checkbox shows the names too, so marks and ratings made after that do not
 count as blind, even in a second blind round. In the record, `best_blind` is
 `true`, `false`, or `null` without a mark or when an older viewer wrote it, and
-`blind_best` is the last blind choice. The export has both.
+`blind_best` is the last blind choice. The export has both. The worst mark works the
+same way, with `worst`, `worst_blind` and `blind_worst`.
 
 ## Review record
 
 The record is JSON (`"format": "openfocus/flip-review"`, `"version": 1`),
 written atomically (temporary file, flush, replace) shortly after every
-change and when the viewer closes. Default location:
+change and when the viewer closes, including text that an input method is still
+composing in a field. Default location:
 
 - files: `openfocus-review-<sorted file stems>.json` beside the first image,
 - folder: `openfocus-review.json` in the folder,
@@ -139,9 +148,11 @@ to start a new record that keeps the old file as
      "file": {"name": "before.tif", "size": 122307020, "sha256": "5f92...",
               "width": 3908, "height": 5216},
      "path": "before.tif", "metadata": {},
-     "rating": 4, "criteria": {"halos": 3}, "comment": "", "rated_blind": false}
+     "rating": 4, "criteria": {"halos": 3}, "comment": "", "rated_blind": false,
+     "done": false}
   ],
   "reference": null, "best": "c1", "best_blind": false, "blind_best": null,
+  "worst": null, "worst_blind": null, "blind_worst": null,
   "set_comment": "",
   "pins": [{"id": "p1", "x": 2310, "y": 2605, "candidate": "c1",
             "text": "halo at the stem", "created": "2026-11-11T12:03:00Z"}],

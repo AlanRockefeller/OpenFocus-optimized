@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PyQt6.QtCore import QPoint, QPointF, QSize, Qt  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
@@ -214,6 +214,85 @@ def test_rating_keys_best_and_autosave(viewer, qapp, tmp_path):
     ratings = {c["id"]: c["rating"] for c in saved["candidates"]}
     assert ratings[cid] == 5 and saved["best"] == viewer.current_cid
     assert viewer.panel.rating_buttons[4].isEnabled()
+
+
+def test_worst_key_and_box(viewer):
+    canvas, panel = viewer.canvas, viewer.panel
+    cid = viewer.current_cid
+    QTest.keyClick(canvas, Qt.Key.Key_W)
+    assert viewer.record.worst == cid and panel.worst_box.isChecked()
+    assert "worst" in panel.candidate_list.item(0).text()
+    QTest.keyClick(canvas, Qt.Key.Key_B)
+    assert viewer.record.best == cid and viewer.record.worst is None
+    assert panel.best_box.isChecked() and not panel.worst_box.isChecked()
+    panel.worst_box.click()
+    assert viewer.record.worst == cid and viewer.record.best is None
+    # Super+W closes the window on some desktops and is not a mark.
+    QTest.keyClick(canvas, Qt.Key.Key_W, Qt.KeyboardModifier.MetaModifier)
+    assert viewer.record.worst == cid
+
+
+def _click_candidate(viewer, row, on_box):
+    from PyQt6.QtWidgets import QStyle, QStyleOptionViewItem
+    view = viewer.panel.candidate_list
+    index = view.model().index(row, 0)
+    option = QStyleOptionViewItem()
+    feature = QStyleOptionViewItem.ViewItemFeature
+    option.features = feature.HasCheckIndicator | feature.HasDecoration | feature.HasDisplay
+    option.text = view.item(row).text()
+    option.decorationSize = view.item(row).icon().actualSize(view.iconSize() if view.iconSize().isValid()
+                                                             else QSize(16, 16))
+    option.rect = view.visualRect(index)
+    option.widget = view
+    element = (QStyle.SubElement.SE_ItemViewItemCheckIndicator if on_box
+               else QStyle.SubElement.SE_ItemViewItemText)
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=view.style().subElementRect(element, option, view).center())
+
+
+def test_arrows_skip_unchecked_candidates(viewer, qapp, tmp_path):
+    canvas, panel = viewer.canvas, viewer.panel
+    boxes = lambda: [panel.candidate_list.item(i).checkState() == Qt.CheckState.Checked  # noqa: E731
+                     for i in range(3)]
+    assert boxes() == [True, True, True]
+    _click_candidate(viewer, 1, on_box=True)
+    assert boxes() == [True, False, True]
+    assert viewer.position == 0 and panel.candidate_list.currentRow() == 0  # still on the same picture
+    QTest.keyClick(canvas, Qt.Key.Key_Right)
+    assert viewer.position == 2
+    QTest.keyClick(canvas, Qt.Key.Key_Left)
+    assert viewer.position == 0
+    _click_candidate(viewer, 1, on_box=False)       # the name still shows it
+    assert viewer.position == 1 and boxes() == [True, False, True]
+    QTest.keyClick(canvas, Qt.Key.Key_X)
+    assert boxes() == [True, True, True]
+    for row in range(3):
+        _click_candidate(viewer, row, on_box=True)
+    assert boxes() == [False] * 3
+    QTest.keyClick(canvas, Qt.Key.Key_Right)        # none left: step through all
+    assert viewer.position == 2
+    viewer.close()
+    saved = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    assert [c["done"] for c in saved["candidates"]] == [True] * 3
+
+
+@pytest.mark.parametrize("name", ["comment_edit", "set_comment_edit", "pin_edit"])
+@pytest.mark.parametrize("composing", [False, True])
+def test_closing_saves_a_comment_that_still_has_the_cursor(viewer, tmp_path, name, composing):
+    from PyQt6.QtGui import QInputMethodEvent
+    if name == "pin_edit":
+        viewer.add_pin(5, 5)
+    field = getattr(viewer.panel, name)
+    field.setFocus()
+    QTest.keyClicks(field, "typed ")
+    if composing:   # on screen, but the input method has not committed it yet
+        QApplication.sendEvent(field, QInputMethodEvent("composed", []))
+    viewer.close()
+    data = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    saved = {"comment_edit": data["candidates"][0]["comment"],
+             "set_comment_edit": data["set_comment"],
+             "pin_edit": data["pins"][0]["text"] if data["pins"] else None}[name]
+    assert saved == ("typed composed" if composing else "typed ")
 
 
 def test_zoom_fullscreen_and_label_keys(viewer):

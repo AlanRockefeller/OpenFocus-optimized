@@ -1,6 +1,7 @@
 """Small input widgets of the flip review panel."""
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QLineEdit, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
+from PyQt6.QtGui import QInputMethodEvent
+from PyQt6.QtWidgets import QApplication, QLineEdit, QToolButton, QVBoxLayout, QWidget
 
 
 class Section(QWidget):
@@ -26,6 +27,33 @@ class Section(QWidget):
     def _toggle(self, expanded):
         self.button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
         self.body.setVisible(expanded)
+
+
+class Composition(QObject):
+    """Text that an input method is still composing in one of the watched fields.
+
+    Such text is on screen but not yet in the field, so it would be lost if the window
+    closed before the input method committed it.
+    """
+
+    def __init__(self, fields, parent=None):
+        super().__init__(parent)
+        self._pending = {}
+        for field in fields:
+            field.installEventFilter(self)
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if event.type() == QEvent.Type.InputMethod:
+            self._pending[watched] = event.preeditString()
+        return super().eventFilter(watched, event)
+
+    def commit(self) -> None:
+        """Put the composed text into its field, as the input method would."""
+        for field, composed in list(self._pending.items()):
+            if composed:
+                event = QInputMethodEvent()
+                event.setCommitString(composed)
+                QApplication.sendEvent(field, event)
 
 
 class PinNoteEdit(QLineEdit):
