@@ -382,6 +382,9 @@ def _depth_proxy_frames(frames, shape, should_cancel, thread_count=None):
     chains = [unwrap_raw_geometry_chain(frame) for frame in frames]
     if any(chain is None for chain in chains):
         return None
+    # Aligning a half-size copy softens it. The reference photo is not moved, stays sharper and would win in smooth areas.
+    if any(kind not in ('exposure', 'crop') for _root, ops in chains for kind, _payload, _shape in ops):
+        return None
 
     half_h, half_w = max(1, shape[0] // 2), max(1, shape[1] // 2)
     dummy, inner_frames = np.empty((0,), dtype=np.uint16), []
@@ -512,12 +515,40 @@ def _iter_active_merge_sources(frames, active, max_slots: int, prepare_fn, threa
             should_cancel=should_cancel, timing_pipeline=timing_pipeline, on_yield=hint_next, use_native_limit=False,
         )
 
+def _add_edge_detail(output, frames, img_resize, should_cancel, progress_callback=None, done=0, total=0, *, prepare=None,
+                     **options):
+    """Add the detail beside near objects that OpenFocus C keeps and B loses."""
+    from fusion_methods._openfocus_edges import add_edge_detail
+    from fusion_methods.openfocus_ab import _check_cancel
+    from utils._linear_tones import LinearTones, linear_metadata
+    from utils._repaired_photos import repaired_photos
+
+    progress = None
+    if progress_callback is not None:
+        def progress(index, count):
+            progress_callback(done + index * len(frames) // max(1, count), total)
+    # C would show every photo's shifted copy of a hot pixel, a row of dots; B shows at most a few of them.
+    frames = repaired_photos(frames, should_cancel)
+    if prepare is not None:
+        frames = [prepare(index, frame) for index, frame in enumerate(frames)]
+    sharp = openfocus_c_impl(frames, img_resize, should_cancel=should_cancel, progress_callback=progress, **options)
+    metadata = linear_metadata(frames[0]) if output.ndim == 3 and output.dtype != np.uint8 else None
+    return add_edge_detail(output, sharp, None if metadata is None else LinearTones(metadata),
+                           lambda: _check_cancel(should_cancel), _row_workers())
+
+def add_edge_detail_tiled(output, frames, prepare, should_cancel, use_gpu):
+    """The same after a merge in tiles; it always works on the whole picture.
+
+    ``prepare(index, frame)`` gives a photo with its exposure matched.
+    """
+    return _add_edge_detail(output, frames, None, should_cancel, prepare=prepare, use_gpu=use_gpu)
+
 @execution_job
 def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, thread_count: int = None,
                      depth_smoothing: float = 1.44, should_cancel=None, depth_override=None, progress_callback=None,
                      *, feather: int = 0, use_gpu: bool = True, device_callback=None, focus_callback=None,
                      live_preview=None, _depth_override_is_codes=False,
-                     device_ingest=None, device_epilogue=None):
+                     edge_detail: bool = False, device_ingest=None, device_epilogue=None):
     """Fuse source codes, optionally accelerating ordered merge on an OpenCL GPU."""
     _validate_feather(feather)
     from core import resource_policy, source_frames
@@ -530,7 +561,12 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
     configure_rows(frames, img_resize, 'openfocus_b', thread_count, should_cancel)
     smoothing, count = (1.44 if depth_smoothing is None else float(depth_smoothing)), len(frames)
     activity_steps = count if depth_override is None else 0
-    total = activity_steps + count + 1
+    edge_steps = count if edge_detail else 0
+    total = activity_steps + count + edge_steps + 1
+    if edge_detail:
+        device_epilogue = None      # sharpening and base correction come after the added detail
+        if getattr(device_ingest, 'is_streaming', False):
+            raise GpuError('Adding detail after the merge reads the photos twice, which streaming cannot do')
     if progress_callback is not None:
         progress_callback(0, total)
     _check_cancel(should_cancel)
@@ -808,6 +844,9 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
     if output is None:
         output = _output_codes(result, frames, should_cancel)
     del result
+    if edge_detail:
+        output = _add_edge_detail(output, frames, img_resize, should_cancel, progress_callback, activity_steps + count,
+                                  total, thread_count=thread_count, use_gpu=use_gpu, device_ingest=device_ingest)
     if progress_callback is not None:
         progress_callback(total, total)
     _check_cancel(should_cancel)
