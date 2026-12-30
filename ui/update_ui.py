@@ -22,7 +22,6 @@ from ui._main_hooks import (
 )
 from ui._qt_builders import make_button, make_hbox, make_vbox
 from ui.window_shutdown import _WORKER_DICT_ATTRS
-from utils import recovery
 from utils.logging_setup import get_logger
 from utils.settings_store import get_settings
 
@@ -193,7 +192,11 @@ class UpdateUIMixin:
             show = True
         else:
             show, btn_key = False, None
-        if btn_key:
+        if state == STATE_CANCELLED and not manager.zip_url:
+            show, btn_key = False, None
+        if btn_key == "btn_retry" and not manager.zip_url:
+            self.btn_update_action.hide()
+        elif btn_key:
             self.btn_update_action.setText(trans.t(btn_key))
             self.btn_update_action.show()
         self._update_indicator.setVisible(show)
@@ -266,6 +269,7 @@ class UpdateUIMixin:
         if getattr(self, "_project_dirty", False) and not self._confirm_discard_project_changes(
                 "msg_discard_unsaved_project_quit"):
             return False
+        from utils import recovery
         try:
             self.persist_settings()
             ok = recovery.write_snapshot(self)
@@ -288,7 +292,7 @@ class UpdateUIMixin:
 
         if (loader := getattr(self, "_standalone_retouch_load_dialog", None)) is not None:
             cancel(loader.reject)
-        if (render := getattr(self, "render_manager", None)) is not None:
+        if (render := peek_lazy_attr(self, "render_manager", "_render_manager_instance")) is not None:
             cancel(render.cancel_pending_start)
             if (cw := getattr(render, "context_worker", None)) is not None:
                 cancel(cw.cancel)
@@ -300,9 +304,9 @@ class UpdateUIMixin:
             for worker in (getattr(source, "_review_worker", None), *tuple(getattr(source, "_retiring_review_workers", ()))):
                 if worker is not None and worker.isRunning():
                     cancel(worker.cancel)
-        if (exports := getattr(self, "export_manager", None)) is not None:
+        if (exports := peek_lazy_attr(self, "export_manager", "_export_manager_instance")) is not None:
             cancel(exports.cancel_active_exports)
-        output = getattr(self, "output_manager", None)
+        output = peek_lazy_attr(self, "output_manager", "_output_manager_instance")
         if (dng := getattr(output, "linear_dng_worker", None)) is not None and dng.isRunning():
             cancel(dng.cancel)
             if (progress := getattr(output, "linear_dng_progress", None)) is not None:
@@ -317,8 +321,6 @@ class UpdateUIMixin:
                 if name == "_roi_preview_workers":
                     worker.next_request = None
                 cancel(worker.request_cancel)
-        if (accel := getattr(self, "accelerator_banner", None)) is not None and accel.installing():
-            cancel(accel.shutdown_running)
         try:
             from dialogs.depthmap import _ORPHAN_WORKERS
             for worker in tuple(_ORPHAN_WORKERS):

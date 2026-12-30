@@ -45,26 +45,6 @@ def format_check_updates_label() -> str:
     return f"{trans.t('menu_check_updates')} (v{app_display_version()})"
 
 
-def is_ai_accelerator_pack_installed(window=None) -> bool:
-    """Return True when the optional AI inference accelerator pack is installed."""
-    status = getattr(getattr(window, "accelerator_banner", None), "status", None) if window is not None else None
-    if status is not None and hasattr(status, "installed"):
-        return bool(status.installed)
-    try:
-        from core import inference_pack
-        return inference_pack.worker_command() is not None
-    except (ImportError, OSError, AttributeError, RuntimeError):
-        return False
-
-
-def refresh_ai_pack_action(window: QMainWindow) -> None:
-    """Sync the AI Accelerator Pack menu checkmark with actual installation state."""
-    if (action := (getattr(window, "ui_objs", None) or {}).get("action_ai_pack")) is not None:
-        if not action.isCheckable():
-            action.setCheckable(True)
-        action.setChecked(is_ai_accelerator_pack_installed(window))
-
-
 def refresh_mosaic_action(window: QMainWindow) -> None:
     if (action := getattr(window, "ui_objs", {}).get("mosaic_title")) is not None:
         enabled = experimental_enabled(window)
@@ -187,15 +167,15 @@ def _stack_export_entries(window: QMainWindow, suffix: str, target_type: str, fo
         folder_opts["shortcut"] = folder_shortcut
     return (
         (f"action_save_folder_{suffix}", folder_slot, folder_opts),
-        (f"action_save_gif_{suffix}", lambda t=target_type: window.export_manager.save_as_gif(target_type=t), {"text_key": "action_save_gif", "trans_key": "action_save_gif"}),
-        (f"action_save_mtiff_{suffix}", lambda t=target_type: window.export_manager.save_stack_as_multipage_tiff(t), {"text_key": "action_save_multipage_tiff", "trans_key": "action_save_multipage_tiff"}),
-        (f"action_save_video_{suffix}", lambda t=target_type: window.export_manager.save_as_video(target_type=t), {"text_key": "action_save_video", "trans_key": "action_save_video"}),
+        (f"action_save_gif_{suffix}", lambda _checked=False, t=target_type: window.export_manager.save_as_gif(target_type=t), {"text_key": "action_save_gif", "trans_key": "action_save_gif"}),
+        (f"action_save_mtiff_{suffix}", lambda _checked=False, t=target_type: window.export_manager.save_stack_as_multipage_tiff(t), {"text_key": "action_save_multipage_tiff", "trans_key": "action_save_multipage_tiff"}),
+        (f"action_save_video_{suffix}", lambda _checked=False, t=target_type: window.export_manager.save_as_video(target_type=t), {"text_key": "action_save_video", "trans_key": "action_save_video"}),
     )
 
 
 def _target_remove_entries(action_prefix: str, text_prefix: str, remover, targets: tuple[str, ...]) -> tuple:
     entries: list = [
-        (f"{action_prefix}{where}", lambda w=where: remover(w), {"text_key": f"{text_prefix}{where}", "trans_key": f"{text_prefix}{where}"})
+        (f"{action_prefix}{where}", lambda _checked=False, w=where: remover(w), {"text_key": f"{text_prefix}{where}", "trans_key": f"{text_prefix}{where}"})
         for where in targets
     ]
     entries.append(None)
@@ -212,6 +192,9 @@ def setup_menus(window: QMainWindow) -> None:
     def _safe_call(target, method: str, *args):
         return lambda *_a, **_k: getattr(target, method, lambda *_args, **_kw: None)(*args)
 
+    def _lazy_call(attr: str, method: str, *args):
+        return lambda *_a, **_k: getattr(getattr(window, attr), method, lambda *_args, **_kw: None)(*args)
+
     def _find_command() -> None:
         from dialogs.command_finder import CommandFinder
         if hasattr(window, "_sync_substack_actions"):
@@ -224,6 +207,12 @@ def setup_menus(window: QMainWindow) -> None:
         dialog.finished.connect(dialog.deleteLater)
         dialog.exec()
 
+    def _open_timeseries_compare() -> None:
+        from dialogs.timeseries_compare import TimeseriesCompareDialog
+        dialog = TimeseriesCompareDialog(window)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+
     def _open_mosaic() -> None:
         if not experimental_enabled(window):
             return
@@ -232,13 +221,10 @@ def setup_menus(window: QMainWindow) -> None:
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.open()
 
-    def _open_ai_pack_settings(_checked: bool = False) -> None:
-        refresh_ai_pack_action(window)
-        if (banner := getattr(window, "accelerator_banner", None)) is not None:
-            banner.open_settings()
-
     file_menu = _add_submenu(menubar, window, "menu_file")
     _populate(file_menu, window, (
+        ("action_new_window", _safe_call(window, "open_new_window"), {"shortcut": "Ctrl+Shift+N", "trans_key": "action_new_window"}),
+        None,
         ("action_open_folder", window.open_folder_dialog, {"shortcut": "Ctrl+O"}),
         ("action_open_frames", window.source_manager.prompt_and_load_frames),
         ("action_open_video", window.open_video_dialog, {"shortcut": "Ctrl+Shift+O"}),
@@ -252,14 +238,14 @@ def setup_menus(window: QMainWindow) -> None:
         ("menu_open_template", window.open_template_dialog),
         ("menu_save_template", window.save_template_dialog),
         None,
-        ("action_save", window.export_manager.save_result, {"shortcut": "Ctrl+S"}),
-        ("menu_export_all", window.output_manager.export_all_results),
-        ("action_export_layered_psd", _safe_call(window.export_manager, "export_layered_psd_dialog"), {"trans_key": "action_export_layered_psd"}),
-        ("action_export_contrast_map", _safe_call(window.export_manager, "export_contrast_map_dialog"), {"trans_key": "action_export_contrast_map"}),
+        ("action_save", _lazy_call("export_manager", "save_result"), {"shortcut": "Ctrl+S"}),
+        ("menu_export_all", _lazy_call("output_manager", "export_all_results")),
+        ("action_export_layered_psd", _lazy_call("export_manager", "export_layered_psd_dialog"), {"trans_key": "action_export_layered_psd"}),
+        ("action_export_contrast_map", _lazy_call("export_manager", "export_contrast_map_dialog"), {"trans_key": "action_export_contrast_map"}),
         None,
         ("menu", "menu_save_stack", (
-            ("menu", "menu_registered_stack", _stack_export_entries(window, "reg", "registered", window.export_manager.save_result_stack, "Ctrl+Shift+S")),
-            ("menu", "menu_input_stack", _stack_export_entries(window, "input", "input", window.export_manager.save_processed_input_stack)),
+            ("menu", "menu_registered_stack", _stack_export_entries(window, "reg", "registered", _lazy_call("export_manager", "save_result_stack"), "Ctrl+Shift+S")),
+            ("menu", "menu_input_stack", _stack_export_entries(window, "input", "input", _lazy_call("export_manager", "save_processed_input_stack"))),
         )),
         ("action_export_html_animation", lambda: window.export_manager.export_html_animation(), {"trans_key": "action_export_html_animation"}),
         None,
@@ -301,6 +287,7 @@ def setup_menus(window: QMainWindow) -> None:
         ("action_render_substacks", _safe_call(window, "show_render_substacks_dialog"), {"trans_key": "action_render_substacks", "tooltip_key": "action_render_substacks_hint"}),
         None,
         ("action_method_compare", window.show_compare_dialog, {"tooltip_key": "action_method_compare_hint"}),
+        ("action_timeseries_compare", _open_timeseries_compare, {"trans_key": "action_timeseries_compare", "tooltip_key": "action_timeseries_compare_hint"}),
         ("action_live_preview", _safe_call(window, "open_live_preview"), {"trans_key": "action_live_preview", "tooltip_key": "btn_live_preview_hint"}),
         ("menu_depth_map", window.show_depth_map_dialog, {"trans_key": "menu_depth_map"}),
         None,
@@ -314,13 +301,13 @@ def setup_menus(window: QMainWindow) -> None:
             ("menu", "menu_scale_remove", _target_remove_entries("action_scale_remove_", "scalebar_remove_", window.remove_scale_bar, ("source", "output")), {"set_trans_key": True}),
         ), {"set_trans_key": True}),
         ("menu", "menu_labels", (
-            ("action_add_label", window.label_manager.show_add_label_dialog, {"enabled": False, "attr": "add_label_action"}),
+            ("action_add_label", _lazy_call("label_manager", "show_add_label_dialog"), {"enabled": False, "attr": "add_label_action"}),
             ("menu", "menu_remove_labels", (
-                ("action_del_reg_label", window.label_manager.delete_registered_labels, {"text_key": "label_target_registered", "trans_key": "label_target_registered", "enabled": False, "attr": "del_reg_label_action"}),
-                ("action_del_output_label", window.label_manager.delete_output_labels, {"text_key": "label_target_output", "trans_key": "label_target_output", "enabled": False, "attr": "del_output_label_action"}),
-                ("action_del_input_label", window.label_manager.delete_input_labels, {"text_key": "label_target_input", "trans_key": "label_target_input", "enabled": False, "attr": "del_input_label_action"}),
+                ("action_del_reg_label", _lazy_call("label_manager", "delete_registered_labels"), {"text_key": "label_target_registered", "trans_key": "label_target_registered", "enabled": False, "attr": "del_reg_label_action"}),
+                ("action_del_output_label", _lazy_call("label_manager", "delete_output_labels"), {"text_key": "label_target_output", "trans_key": "label_target_output", "enabled": False, "attr": "del_output_label_action"}),
+                ("action_del_input_label", _lazy_call("label_manager", "delete_input_labels"), {"text_key": "label_target_input", "trans_key": "label_target_input", "enabled": False, "attr": "del_input_label_action"}),
                 None,
-                ("action_del_all_labels", window.label_manager.delete_all_labels, {"text_key": "action_del_all_labels", "trans_key": "action_del_all_labels", "enabled": False, "attr": "del_all_labels_action"}),
+                ("action_del_all_labels", _lazy_call("label_manager", "delete_all_labels"), {"text_key": "action_del_all_labels", "trans_key": "action_del_all_labels", "enabled": False, "attr": "del_all_labels_action"}),
             ), {"set_trans_key": True}),
         ), {"set_trans_key": True}),
         ("menu", "menu_watermark", (
@@ -358,10 +345,8 @@ def setup_menus(window: QMainWindow) -> None:
         ("action_ui_icc_preview", lambda checked: getattr(window, "set_ui_icc_preview", lambda *_a: None)(checked), {"checkable": True, "checked": bool(getattr(window, "enable_ui_icc_preview", True)), "tooltip_key": "action_ui_icc_preview_hint", "trans_key": "action_ui_icc_preview"}),
         None,
         ("action_gpu_accel", window.set_use_gpu, {"checkable": True, "checked": bool(gpu_enabled and getattr(window, "use_gpu", True)), "enabled": gpu_enabled, "tooltip_key": "msg_gpu_accel_hint" if gpu_enabled else "msg_gpu_accel_unavailable"}),
-        ("action_ai_pack", _open_ai_pack_settings, {"text_key": "ai_pack_title", "trans_key": "ai_pack_title", "checkable": True}),
         None,
     ))
-    settings_menu.aboutToShow.connect(lambda: refresh_ai_pack_action(window))
     if (refresh_gpu := getattr(window, "_refresh_gpu_action", None)) is not None:
         settings_menu.aboutToShow.connect(refresh_gpu)
     if (opencl is None or (gpu_kind is None and runtime_installed)) and hasattr(window, "_probe_device_kind_async"):

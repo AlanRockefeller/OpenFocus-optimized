@@ -8,8 +8,8 @@ from contextlib import contextmanager
 from constants import CLI_SUBCOMMANDS, app_display_version, RESOURCE_PREFERENCE_DEFAULT
 
 # Must precede numpy/torch imports so MKL and torch OpenMP runtimes coexist.
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-
+if not (__name__ == "__main__" and sys.argv[1:] in (["--version"], ["-V"], ["--help"], ["-h"])):
+    from utils.runtime_limits import configure_native_thread_env; configure_native_thread_env()
 # Windowed PyInstaller builds may set streams to None even with inherited handles.
 def _is_cli_invocation(argv):
     if argv and argv[0] in CLI_SUBCOMMANDS:
@@ -20,7 +20,7 @@ def _is_cli_invocation(argv):
             skip_value = False
         elif arg == "--control-socket":
             skip_value = True
-        elif arg.startswith("-") and arg not in {"--control", "--restore-session", "--ai-runtime"}:
+        elif arg.startswith("-") and arg not in {"--control", "--restore-session", "--ai-runtime", "--new-window"}:
             return True
     return False
 
@@ -77,9 +77,16 @@ if __name__ == "__main__":
         _ensure_utf8_stdio()
         build_parser(selected_language(sys.argv[1:])).print_help()
         sys.exit(0)
-    import multiprocessing
-    multiprocessing.freeze_support()
+    if getattr(sys, "frozen", False):
+        import multiprocessing
+        multiprocessing.freeze_support()
     if sys.platform == "win32" and "--shell-server" in sys.argv[1:]:
+        if getattr(sys, "frozen", False):
+            try:
+                from core.native_gui import launch_native_gui
+                sys.exit(launch_native_gui(sys.argv[1:]))
+            except FileNotFoundError:
+                pass
         from core.windows_shell import run_drop_target
         try:
             run_drop_target()
@@ -90,6 +97,8 @@ if __name__ == "__main__":
         sys.exit(0)
 
 if __name__ == "__main__":
+    if "--native-gui" in sys.argv[1:] and not (len(sys.argv) > 1 and sys.argv[1] in CLI_SUBCOMMANDS):
+        sys.exit(__import__("core.native_gui", fromlist=["launch_native_gui"]).launch_native_gui([arg for arg in sys.argv[1:] if arg != "--native-gui"]))
     from utils.logging_setup import setup_logging, log_session_start, log_action
     from utils.diagnostics import install_exception_hooks
     setup_logging()
@@ -119,9 +128,8 @@ if __name__ == "__main__":
         from core.cli import run_cli
         sys.exit(run_cli(_argv))
     _ai_runtime_flag = '--ai-runtime' in _argv
-    if _ai_runtime_flag:
-        _argv.remove('--ai-runtime')
-    _argv = [arg for arg in _argv if arg != "--control"]
+    _new_window_flag = '--new-window' in _argv
+    _argv = [arg for arg in _argv if arg not in ('--ai-runtime', '--new-window', '--control')]
     _control_socket = None
     if "--control-socket" in _argv:
         _index = _argv.index("--control-socket")
@@ -134,11 +142,17 @@ if __name__ == "__main__":
         from core.cli import run_cli
         sys.exit(run_cli(_argv))
 
-    from ui.app import OpenFocusApplication
-    from ui.app_bootstrap import acquire_single_instance
+    try:
+        from ui.app import OpenFocusApplication
+        from ui.app_bootstrap import acquire_single_instance
+    except ImportError as exc:
+        if not exc.name or exc.name.split(".")[0] != "PyQt6":
+            raise
+        sys.exit(__import__("core.native_gui", fromlist=["launch_native_gui"]).launch_native_gui(sys.argv[1:]))
     app = OpenFocusApplication(sys.argv)
     _single_server, _instance_lock = acquire_single_instance(
-        app, shell_paths=_shell_paths, shell_request=_shell_request, ai_runtime_flag=_ai_runtime_flag,
+        app, shell_paths=_shell_paths, shell_request=_shell_request,
+        ai_runtime_flag=_ai_runtime_flag, new_window_flag=_new_window_flag,
     )
 
 from typing import TYPE_CHECKING
@@ -166,6 +180,7 @@ from ui._main_hooks import (
     ask_choice_box as _ask_choice_box,  # noqa: F401
     log_suppressed as _log_suppressed,
     open_modal_dialog as _open_modal_dialog,  # noqa: F401
+    peek_lazy_attr as _peek_lazy_attr,
     push_undo_entry as _push_undo_entry,
     raise_and_focus as _raise_and_focus,  # noqa: F401
     reject_if_rgba as _reject_if_rgba,  # noqa: F401
@@ -174,7 +189,7 @@ from ui._main_hooks import (
 )
 from ui._qt_builders import make_hbox, make_vbox
 from ui.account_bridge import AccountBridgeMixin
-from ui.algorithm_combo import desktop_alignment_lock_reason, desktop_fusion_lock_reason, fill_alignment_combo, retranslate_fusion_combo
+from ui.algorithm_combo import desktop_alignment_lock_reason, desktop_fusion_lock_reason, fill_alignment_combo, refresh_idle_render_gate, retranslate_fusion_combo
 from ui.project_session import ProjectSessionMixin
 from ui.queue_batch_bridge import QueueBatchBridgeMixin
 from ui.roi_alignment import RoiAlignmentMixin
@@ -189,6 +204,7 @@ from ui.wipe_compare import (
     wipe_fit_pixels as _wipe_fit_pixels,  # noqa: F401
     wipe_fit_pixmap as _wipe_fit_pixmap,  # noqa: F401
 )
+from ui.lazy_managers import LazyManagersMixin
 from ui.workspace_appearance import (
     WorkspaceAppearanceMixin,
     apply_application_appearance as _apply_application_appearance,
@@ -199,7 +215,7 @@ install_qt_bridges()
 from ui.ui_utils import (  # noqa: E402, F401
     ask_confirmation, show_error_box, show_message_box, show_warning_box, style_message_box,
 )
-from utils import get_default_font, recovery, resource_path  # noqa: E402, F401
+from utils import get_default_font, resource_path  # noqa: E402, F401
 from utils.output_sharpen import DEFAULT_SHARPEN_STRENGTH, validate_sharpen_strength
 from utils.settings_store import (
     bind_magnifier_settings, bind_wipe_divider_settings, get_saved_language,
@@ -389,12 +405,6 @@ def update_manager_for(window) -> 'UpdateManager':
     return manager
 
 
-def _peek_lazy_attr(window, attr: str, private_attr: str):
-    if getattr(type(window), attr, None) is getattr(OpenFocus, attr, None):
-        return window.__dict__.get(private_attr)
-    return getattr(window, attr, None)
-
-
 def _lazy_fn(module_name: str, attr: str):
     def _call(*args, **kwargs):
         fn = getattr(__import__(module_name, fromlist=[attr]), attr)
@@ -432,6 +442,7 @@ class OpenFocus(
     AccountBridgeMixin,
     ProjectSessionMixin,
     WorkspaceAppearanceMixin,
+    LazyManagersMixin,
     QMainWindow,
 ):
     storage_fallback_notice = pyqtSignal(str, str, str)
@@ -505,25 +516,12 @@ class OpenFocus(
         self.recent_files = getattr(self, 'recent_files', [])
         self.recent_projects = getattr(self, 'recent_projects', [])
 
-        self.render_manager = _resolve_lazy('RenderManager')(self)
-        self.render_manager.signals.render_finished.connect(
-            lambda produced: self._focus_canvas_for_state(result=True) if produced else None)
-        from ui.render_queue_manager import RenderQueueManager
-        from controllers.render_queue_store import RenderQueueStore
-        from utils.app_paths import user_data_dir
-        self.render_queue = RenderQueueManager(
-            runner=self.render_manager.start_queued_render, cancel_runner=self.render_manager.cancel_queued_render,
-            is_pipeline_busy=self.render_manager.is_pipeline_busy,
-            parent=self)
-        self.render_queue.queue_changed.connect(self._refresh_render_queue_badge)
-        self.render_queue.all_jobs_finished.connect(self._on_render_queue_all_finished)
-        self._render_queue_store = RenderQueueStore(self.render_queue, user_data_dir() / 'render-queue.json')
+        from ui.instance_state import is_secondary_instance
+        self._is_secondary_instance = is_secondary_instance()
 
-        self.output_manager, self.source_manager = _resolve_lazy('OutputManager')(self), _resolve_lazy('SourceManager')(self)
-        self.label_manager, self.export_manager = _resolve_lazy('LabelManager')(self), _resolve_lazy('ExportManager')(self)
-        self.transform_manager = _resolve_lazy('TransformManager')(self)
-        from ui.usage_analytics import UsageAnalytics
-        self.usage_analytics = UsageAnalytics(self)
+        self.source_manager = _resolve_lazy('SourceManager')(self)
+        from ui.lazy_usage_analytics import LazyUsageAnalytics
+        self.usage_analytics = LazyUsageAnalytics(self)
         analytics_ref = weakref.ref(self.usage_analytics)
         QTimer.singleShot(1500, lambda: (a := analytics_ref()) is not None and not sip.isdeleted(a) and a.start())
         QTimer.singleShot(2000, lambda: (a := analytics_ref()) is not None and not sip.isdeleted(a) and a.start_heartbeat())
@@ -566,6 +564,7 @@ class OpenFocus(
         self._right_splitter_restored = restore_window_layout(self)
         if getattr(self, "restore_last_stack", False):
             QTimer.singleShot(1500, lambda: not getattr(self, "_shutting_down", False) and self.source_manager.restore_last_stack())
+        self._context_help_manager.install()
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
@@ -658,7 +657,7 @@ class OpenFocus(
             (self.stack_slider.sliderReleased, self._finish_source_slider_drag),
             (self.btn_preview_roi.toggled, self.toggle_roi_mode),
             (self.btn_align_area.toggled, self.toggle_alignment_area_mode),
-            (self.btn_clear_align_area.clicked, self.clear_alignment_roi),
+            (self.btn_clear_align_area.clicked, lambda _=False: self.clear_alignment_roi()),
             (self.btn_show_aligned.toggled, self.toggle_show_aligned),
             (self.btn_fusion_mask.toggled, self._toggle_fusion_mask),
             (self.fusion_mask_editor.strokesChanged, self._commit_fusion_mask),
@@ -669,7 +668,7 @@ class OpenFocus(
             (self.sharpness_curve.frame_clicked, self.source_manager.show_preview_row),
             (self.lbl_result_img.roiChanged, self._on_roi_rectangle_changed),
             (self.lbl_result_img.roiDeleted, self._on_roi_rectangle_changed),
-            (self.result_slider.actionTriggered, self.render_manager.inspect_previous_output),
+            (self.result_slider.actionTriggered, lambda *_: self.render_manager.inspect_previous_output()),
             (self.lbl_result_img.roiModeExitRequested, self._on_roi_mode_exit_requested),
             (self.lbl_result_img.customContextMenuRequested, self._show_result_canvas_context_menu),
             (self.result_slider.valueChanged, self.update_result_view),
@@ -683,9 +682,9 @@ class OpenFocus(
             (self.lbl_result_img.enterPreview, self._on_enter_result_preview),
             (self.lbl_result_img.leavePreview, self._on_leave_result_preview),
             (self.view_splitter.splitterMoved, self.on_splitter_moved),
-            (self.btn_compare_all.clicked, self.render_manager.start_compare_all),
-            (self.output_list.currentRowChanged, self.render_manager.inspect_previous_output),
-            (self.output_list.itemClicked, self.render_manager.inspect_previous_output),
+            (self.btn_compare_all.clicked, lambda *_: self.render_manager.start_compare_all()),
+            (self.output_list.currentRowChanged, lambda *_: self.render_manager.inspect_previous_output()),
+            (self.output_list.itemClicked, lambda *_: self.render_manager.inspect_previous_output()),
             (self.source_revision_changed, self._refresh_live_preview_availability),
             (self.combo_align.currentIndexChanged, self._remember_alignment_choice),
             (self.combo_fusion.currentIndexChanged, self._maybe_probe_device_kind),
@@ -697,7 +696,7 @@ class OpenFocus(
             combo.currentIndexChanged.connect(lambda *_: self._mark_project_setting_changed())
 
         from ui.context_help import ContextHelpManager
-        self._context_help_manager = ContextHelpManager(self)
+        self._context_help_manager = ContextHelpManager(self, install=False)
         if getattr(self, "btn_context_help", None) is not None:
             self._context_help_manager.attach_beacon(self.btn_context_help)
             self._mount_context_help_beacon()
@@ -708,7 +707,6 @@ class OpenFocus(
 
         self._build_update_banner()
         self._build_update_indicator()
-        QTimer.singleShot(0, self._probe_stackmff_availability_async)
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self._update_dynamic_status)
         self.status_timer.start(2000)
@@ -745,12 +743,6 @@ class OpenFocus(
         main_layout.addWidget(self._client_governance.release_banner)
         main_layout.addWidget(self._client_governance.terms_banner)
         main_layout.addWidget(self._client_governance.announcements)
-        from ui.accelerator_setup import AcceleratorBanner
-        from ui.menus import refresh_ai_pack_action
-        self.accelerator_banner = AcceleratorBanner(self)
-        self.accelerator_banner.installed.connect(self._update_dynamic_status)
-        self.accelerator_banner.installed.connect(lambda: refresh_ai_pack_action(self))
-        main_layout.addWidget(self.accelerator_banner)
         main_layout.addWidget(self._client_governance.runtime_announcements)
         main_layout.addWidget(self.main_splitter, 1)
 
@@ -866,7 +858,8 @@ class OpenFocus(
             method = self.combo_fusion.currentData()
             if (spec := get_fusion_or_none(method)) is not None and spec.linear_neural:
                 capability = neural_runtime.prefer_v4_device(capability)
-            result = self.render_manager.last_result if self.render_manager.last_state == 'done' else None
+            manager = _peek_lazy_attr(self, 'render_manager', '_render_manager_instance')
+            result = manager.last_result if manager is not None and manager.last_state == 'done' else None
             unadmitted, capability = neural_runtime.unadmitted_accelerator(), neural_runtime.admitted_kind(capability)
             state, device = 'selected', 'CPU'
             if getattr(self, 'use_gpu', True):
@@ -953,6 +946,7 @@ class OpenFocus(
         before = watermark.capture_state(self)
         watermark.restore_state(self, saved)
         if watermark.capture_state(self) != before:
+            from utils import recovery
             try:
                 recovery.write_snapshot(self)
             except Exception:
@@ -1260,9 +1254,11 @@ class OpenFocus(
         """Keep unavailable entries disabled without changing the request."""
         from ui.right_panel import refresh_experimental_selectors
         refresh_experimental_selectors(self)
-        manager = getattr(self, 'render_manager', None)
+        manager = _peek_lazy_attr(self, 'render_manager', '_render_manager_instance')
         if manager is not None and getattr(self, 'btn_render', None) is not None:
             manager.refresh_action_labels()
+        else:
+            refresh_idle_render_gate(self)
 
     def apply_experimental_features(self, *, fallback_to_stable: bool = False) -> None:
         """Refresh desktop gates; optionally fall back to Stable defaults when disabled."""
@@ -1291,6 +1287,8 @@ class OpenFocus(
             if switched:
                 self._show_status_message(trans.t('experimental_fallback_notice').format(methods=', '.join(switched)), 6000)
         self.refresh_method_availability()
+        if (watch_dialog := getattr(self, '_watch_folder_dialog', None)) is not None:
+            (watch_dialog.refresh_method_choices if hasattr(watch_dialog, 'refresh_method_choices') else watch_dialog.refresh_alignment_choices)()
 
     def apply_legacy_features(self, *, fallback_to_modern: bool = False) -> None:
         if getattr(self, 'combo_fusion', None) is None or getattr(self, 'combo_align', None) is None:
@@ -1325,7 +1323,7 @@ class OpenFocus(
         self.refresh_method_availability()
         self.refresh_registration_parameters()
         if (watch_dialog := getattr(self, '_watch_folder_dialog', None)) is not None:
-            watch_dialog.refresh_alignment_choices()
+            (watch_dialog.refresh_method_choices if hasattr(watch_dialog, 'refresh_method_choices') else watch_dialog.refresh_alignment_choices)()
 
     @property
     def batch_manager(self) -> 'BatchManager':
@@ -1419,11 +1417,7 @@ class OpenFocus(
         existed, previous = (option, method) in memory, self.brightness_option_for(option, method)
         memory[(option, method)] = enabled
         if method == self.current_fusion_method():
-            if option == "exposure_match":
-                self.exposure_match = enabled
-                self.source_manager.refresh_exposure_reference_badge()
-            else:
-                self.base_frame_correct = enabled
+            self._sync_brightness_checkboxes(method)
         if not existed or enabled != previous:
             self._mark_project_setting_changed()
         self.persist_settings()
@@ -1639,9 +1633,11 @@ class OpenFocus(
                         else "chk_reverse_order_locked_hint" if locked else "chk_reverse_order_hint")
         self._set_fusion_option_available(getattr(self, "chk_reverse_order", None),
                                           spec is not None and not locked, reverse_hint, include_label=False)
-        manager = getattr(self, 'render_manager', None)
+        manager = _peek_lazy_attr(self, 'render_manager', '_render_manager_instance')
         if manager is not None and getattr(self, 'btn_render', None) is not None:
             manager.refresh_action_labels()
+        else:
+            refresh_idle_render_gate(self)
 
     def refresh_registration_parameters(self, *_args) -> None:
         method = self.current_alignment_method()
@@ -1669,9 +1665,12 @@ class OpenFocus(
             if not (stack_crop or lock_reason) and worker is None and (selection := getattr(self, '_roi_restore_waiting', None)) is not None:
                 self._roi_restore_waiting = None
                 self.restore_roi_selection(selection)
-        manager = getattr(self, 'render_manager', None)
-        if manager is not None and getattr(self, 'btn_render', None) is not None:
+        if (manager := _peek_lazy_attr(self, 'render_manager', '_render_manager_instance')) is not None and getattr(self, 'btn_render', None) is not None:
             manager.refresh_action_labels()
+        else:
+            refresh_idle_render_gate(self)
+        if callable(refresh_badge := getattr(getattr(self, 'source_manager', None), 'refresh_exposure_reference_badge', None)):
+            refresh_badge()
         if callable(invalidate := getattr(self, '_invalidate_aligned_preview', None)):
             invalidate(refresh=True)
 
@@ -1740,8 +1739,6 @@ class OpenFocus(
                 label.update()
         if (wipe := getattr(self, "wipe_widget", None)) is not None and self.wipe_active:
             wipe.update()
-
-
 
     def rotate_stack(self, rotation_code):
         self.transform_manager.rotate_stack(rotation_code)

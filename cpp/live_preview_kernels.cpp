@@ -9,7 +9,10 @@
 // unit only reads inputs and writes caller-provided buffers.
 
 #include "live_preview_kernels.hpp"
+#include "thread_pool.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -91,7 +94,129 @@ void update_max_typed(const LpView& cur, const LpView& best, const LpView& win, 
     }
 }
 
+// --------------------------------------------------------------------------
+// of_lp_weber_response: |g - e| / (max(g, e) + 12) * 255 in float32, stored
+// as uint8. Integer inputs keep every intermediate finite and within
+// [0, 255), so the explicit round-half-to-even below matches np.rint without
+// a libm call in the hot loop.
+// --------------------------------------------------------------------------
+
+inline std::uint8_t round_half_even_u8(float q) {
+    const int whole = static_cast<int>(q);
+    const float frac = q - static_cast<float>(whole);
+    const int rounded = whole + ((frac > 0.5f || (frac == 0.5f && (whole & 1))) ? 1 : 0);
+    return static_cast<std::uint8_t>(rounded < 0 ? 0 : (rounded > 255 ? 255 : rounded));
+}
+
+template <typename T>
+void weber_response_typed(const LpView& gray, const LpView& expected, const LpView& out) {
+    const int64_t h = gray.shape[0], w = gray.shape[1];
+    const bool packed = gray.stride[1] == 1 && expected.stride[1] == 1 && out.stride[1] == 1;
+    const T* gbase = static_cast<const T*>(gray.data);
+    const T* ebase = static_cast<const T*>(expected.data);
+    std::uint8_t* obase = static_cast<std::uint8_t*>(out.data);
+    const int64_t gs0 = gray.stride[0], es0 = expected.stride[0], os0 = out.stride[0];
+    const int64_t gs1 = packed ? 1 : gray.stride[1];
+    const int64_t es1 = packed ? 1 : expected.stride[1];
+    const int64_t os1 = packed ? 1 : out.stride[1];
+    for (int64_t y = 0; y < h; ++y) {
+        const T* grow = gbase + y * gs0;
+        const T* erow = ebase + y * es0;
+        std::uint8_t* orow = obase + y * os0;
+        for (int64_t x = 0; x < w; ++x) {
+            const float g = static_cast<float>(grow[x * gs1]);
+            const float e = static_cast<float>(erow[x * es1]);
+            const float q = std::fabs(g - e) / (std::max(g, e) + 12.0f) * 255.0f;
+            orow[x * os1] = round_half_even_u8(q);
+        }
+    }
+}
+
 }  // namespace
+
+// --------------------------------------------------------------------------
+// of_lp_detail_energy_half: 2x2 Weber detail energy on a half-resolution grid.
+// The addition order matches Python's left-to-right sum() of the four float32
+// samples, so the float32 energy plane is bit-identical before cv2.blur.
+// --------------------------------------------------------------------------
+
+namespace {
+
+inline float detail_energy_term(float value, float mean) {
+    return std::fabs(value - mean) / (std::max(value, mean) + 25.5f);
+}
+
+template <typename Gray, typename Out>
+void detail_energy_half_typed(const LpView& gray, const LpView& out) {
+    const int64_t h = gray.shape[0], w = gray.shape[1];
+    const int64_t out_h = std::max<int64_t>(1, h / 2), out_w = std::max<int64_t>(1, w / 2);
+    const Gray* gbase = static_cast<const Gray*>(gray.data);
+    Out* obase = static_cast<Out*>(out.data);
+    const int64_t gs0 = gray.stride[0], gs1 = gray.stride[1];
+    const int64_t os0 = out.stride[0], os1 = out.stride[1];
+    for (int64_t oy = 0; oy < out_h; ++oy) {
+        const int64_t y0 = std::min(2 * oy, h - 1);
+        const int64_t y1 = std::min(y0 + 1, h - 1);
+        const Gray* r0 = gbase + y0 * gs0;
+        const Gray* r1 = gbase + y1 * gs0;
+        Out* orow = obase + oy * os0;
+        for (int64_t ox = 0; ox < out_w; ++ox) {
+            const int64_t x0 = std::min(2 * ox, w - 1);
+            const int64_t x1 = std::min(x0 + 1, w - 1);
+            const float s0 = static_cast<float>(r0[x0 * gs1]);
+            const float s1 = static_cast<float>(r0[x1 * gs1]);
+            const float s2 = static_cast<float>(r1[x0 * gs1]);
+            const float s3 = static_cast<float>(r1[x1 * gs1]);
+            const float mean = (((s0 + s1) + s2) + s3) * 0.25f;
+            const float t0 = detail_energy_term(s0, mean);
+            const float t1 = detail_energy_term(s1, mean);
+            const float t2 = detail_energy_term(s2, mean);
+            const float t3 = detail_energy_term(s3, mean);
+            orow[ox * os1] = static_cast<Out>((((t0 + t1) + t2) + t3) * 0.25f);
+        }
+    }
+}
+
+}  // namespace
+
+void detail_energy_half(const LpView& gray, const LpView& out) {
+    require_ndim(gray, 2, "gray");
+    require_ndim(out, 2, "out");
+    if (kind_of(gray) != kU8 || kind_of(out) != kF32) {
+        throw std::invalid_argument("detail_energy_half requires uint8 gray and float32 out");
+    }
+    const int64_t h = gray.shape[0], w = gray.shape[1];
+    if (h <= 0 || w <= 0) {
+        throw std::invalid_argument("detail_energy_half requires a non-empty gray plane");
+    }
+    const int64_t out_h = std::max<int64_t>(1, h / 2), out_w = std::max<int64_t>(1, w / 2);
+    if (out.shape[0] != out_h || out.shape[1] != out_w) {
+        throw std::invalid_argument("detail_energy_half output shape must be half-resolution");
+    }
+    detail_energy_half_typed<std::uint8_t, float>(gray, out);
+}
+
+void weber_response(const LpView& gray, const LpView& expected, const LpView& out) {
+    require_ndim(gray, 2, "gray");
+    require_ndim(expected, 2, "expected");
+    require_ndim(out, 2, "out");
+    if (gray.shape[0] != expected.shape[0] || gray.shape[1] != expected.shape[1]
+            || gray.shape[0] != out.shape[0] || gray.shape[1] != out.shape[1]) {
+        throw std::invalid_argument("weber_response requires matching 2-D shapes");
+    }
+    const LpKind kg = kind_of(gray), ke = kind_of(expected), ko = kind_of(out);
+    if ((kg != kU8 && kg != kU16) || ke != kg || ko != kU8) {
+        throw std::invalid_argument("weber_response requires matching uint8/uint16 inputs and uint8 output");
+    }
+    if (gray.shape[0] <= 0 || gray.shape[1] <= 0) {
+        return;
+    }
+    if (kg == kU8) {
+        weber_response_typed<std::uint8_t>(gray, expected, out);
+    } else {
+        weber_response_typed<std::uint16_t>(gray, expected, out);
+    }
+}
 
 void update_max(const LpView& cur, const LpView& best, const LpView& win, int64_t idx) {
     require_ndim(cur, 2, "cur");
@@ -375,6 +500,83 @@ void gather_normalized_detail_band(const LpView& fine, const LpView& coarse, con
             });
         });
     });
+}
+
+void raw_preview_gamma_bgr(const LpView& src_rgb, const LpView& dst_bgr,
+                           float inv_gamma, float toe_slope, int num_threads) {
+    require_ndim(src_rgb, 3, "src_rgb");
+    require_ndim(dst_bgr, 3, "dst_bgr");
+    require_kind<kF32>(src_rgb, "src_rgb");
+    require_kind<kU8>(dst_bgr, "dst_bgr");
+    const int64_t height = src_rgb.shape[0];
+    const int64_t width = src_rgb.shape[1];
+    if (src_rgb.shape[2] != 3 || dst_bgr.shape[2] != 3
+            || dst_bgr.shape[0] != height || dst_bgr.shape[1] != width) {
+        throw std::invalid_argument("raw preview gamma buffers must both be (H, W, 3)");
+    }
+    if (height == 0 || width == 0) {
+        return;
+    }
+    const auto* sbase = static_cast<const float*>(src_rgb.data);
+    auto* dbase = static_cast<std::uint8_t*>(dst_bgr.data);
+    const int64_t ss0 = src_rgb.stride[0];
+    const int64_t ss1 = src_rgb.stride[1];
+    const int64_t ss2 = src_rgb.stride[2];
+    const int64_t ds0 = dst_bgr.stride[0];
+    const int64_t ds1 = dst_bgr.stride[1];
+    const int64_t ds2 = dst_bgr.stride[2];
+    const bool toe = toe_slope > 0.0f;
+    const float threshold = static_cast<float>(0.0031308);
+    auto run_rows = [&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; ++y) {
+            const float* srow = sbase + y * ss0;
+            std::uint8_t* drow = dbase + y * ds0;
+            for (int64_t x = 0; x < width; ++x) {
+                const float* pixel = srow + x * ss1;
+                std::uint8_t* dest = drow + x * ds1;
+                const float values[3] = {
+                    pixel[2 * ss2], pixel[ss2], pixel[0],
+                };
+                for (int c = 0; c < 3; ++c) {
+                    const float value = values[c];
+                    float encoded;
+                    if (toe) {
+                        if (!(value > 0.0f)) {
+                            encoded = 0.0f;
+                        } else if (value <= threshold) {
+                            encoded = toe_slope * value;
+                        } else if (value >= 1.0f) {
+                            encoded = 1.0f;
+                        } else {
+                            encoded = std::pow(value, inv_gamma);
+                            encoded *= static_cast<float>(1.055);
+                            encoded -= static_cast<float>(0.055);
+                        }
+                    } else {
+                        if (!(value > 0.0f)) {
+                            encoded = 0.0f;
+                        } else if (value >= 1.0f) {
+                            encoded = 1.0f;
+                        } else {
+                            encoded = std::pow(value, inv_gamma);
+                        }
+                    }
+                    if (!(encoded > 0.0f)) {
+                        encoded = 0.0f;
+                    } else if (encoded > 1.0f) {
+                        encoded = 1.0f;
+                    }
+                    encoded *= static_cast<float>(255.0);
+                    dest[c * ds2] = static_cast<std::uint8_t>(std::nearbyintf(encoded));
+                }
+            }
+        }
+    };
+    if (height >= 64) {
+        openfocus::parallel_bands(height, 64, num_threads, run_rows);
+    } else {
+        run_rows(0, height);
+    }
 }
 
 }  // namespace openfocus::lp

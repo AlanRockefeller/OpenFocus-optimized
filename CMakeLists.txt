@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(OPENFOCUS_BUILD_PYTHON "Build the _openfocus_native Python extension" ON)
 option(OPENFOCUS_BUILD_NATIVE_CLI "Build the standalone pure-C++17 openfocus-native CLI" OFF)
 option(OPENFOCUS_BUILD_C_API_SHARED "Build libopenfocus_c shared library exposing openfocus_c_api.h" OFF)
+option(OPENFOCUS_BUILD_NATIVE_GUI "Build the native Qt6 C++ desktop GUI" OFF)
 
 set(OPENFOCUS_NATIVE_VERSION "0.0.0")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/constants.py")
@@ -25,17 +26,26 @@ add_library(
   cpp/bayer_ahd.cpp
   cpp/bayer_ahd_avx2.cpp
   cpp/canvas_engine.cpp
+  cpp/compositing_kernels.cpp
   cpp/dtcwt_kernels.cpp
   cpp/ecc_solver.cpp
+  cpp/fast_header_scan.cpp
   cpp/fused_saliency_simd.cpp
+
   cpp/gff_kernels.cpp
   cpp/gfg_kernels.cpp
   cpp/gpu_opencl_runtime.cpp
+  cpp/image_post_kernels.cpp
   cpp/live_preview_kernels.cpp
+  cpp/mosaic_finalize_kernels.cpp
+  cpp/mosaic_kernels.cpp
   cpp/native_ecc_align.cpp
   cpp/native_exposure.cpp
   cpp/native_openfocus_align.cpp
   cpp/native_session.cpp
+  cpp/native_session_project.cpp
+  cpp/native_session_depth.cpp
+  cpp/native_session_tones.cpp
   cpp/native_tiff_io.cpp
   cpp/openfocus_ab.cpp
   cpp/openfocus_b_depth.cpp
@@ -49,7 +59,14 @@ add_library(
   cpp/alignment_kernels.cpp
   cpp/lanczos_warp.cpp
   cpp/raw_kernels.cpp
+  cpp/retouch_kernels.cpp
   cpp/sensor_cleanup.cpp
+  cpp/stack_ops_kernels.cpp
+  cpp/stackmff_v3_native.cpp
+  cpp/stackmff_v4_native.cpp
+  cpp/stereo_3d_kernels.cpp
+  cpp/surface_smooth.cpp
+  cpp/timeseries_kernels.cpp
   cpp/misc_kernels.cpp
   cpp/io_kernels.cpp
   cpp/openfocus_a_weber.cpp
@@ -111,7 +128,9 @@ if(OPENFOCUS_BUILD_PYTHON)
     cpp/module_pipeline_py.cpp
     cpp/module_misc_py.cpp
     cpp/canvas_engine_py.cpp
+    cpp/compositing_kernels_py.cpp
     cpp/dtcwt_kernels_py.cpp
+    cpp/fast_header_scan_py.cpp
     cpp/gfg_kernels_py.cpp
     cpp/gff_kernels_py.cpp
     cpp/gpu_opencl_runtime_py.cpp
@@ -119,6 +138,15 @@ if(OPENFOCUS_BUILD_PYTHON)
     cpp/live_preview_kernels_py.cpp
     cpp/openfocus_a_weber_py.cpp
     cpp/fused_saliency_simd_py.cpp
+    cpp/image_post_kernels_py.cpp
+    cpp/mosaic_finalize_kernels_py.cpp
+    cpp/mosaic_kernels_py.cpp
+    cpp/retouch_kernels_py.cpp
+    cpp/stack_ops_kernels_py.cpp
+    cpp/stackmff_native_py.cpp
+    cpp/stereo_3d_kernels_py.cpp
+    cpp/surface_smooth_py.cpp
+    cpp/timeseries_kernels_py.cpp
   )
 
   target_link_libraries(_openfocus_native PRIVATE openfocus_core)
@@ -131,6 +159,9 @@ if(OPENFOCUS_BUILD_NATIVE_CLI)
     cpp/native_cli_main.cpp
   )
   target_link_libraries(openfocus-native PRIVATE openfocus_core Threads::Threads)
+  if(WIN32)
+    target_link_libraries(openfocus-native PRIVATE shell32)
+  endif()
   target_compile_definitions(
     openfocus-native
     PRIVATE
@@ -163,10 +194,122 @@ if(OPENFOCUS_BUILD_C_API_SHARED)
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
-    VERSION 1.3.0
+    VERSION 1.10.0
     SOVERSION 1
   )
   add_custom_target(openfocus_c_shared DEPENDS openfocus_c)
+endif()
+if(OPENFOCUS_BUILD_NATIVE_GUI)
+  find_package(Threads REQUIRED)
+  find_package(Qt6 COMPONENTS Core Gui Widgets Network REQUIRED)
+  set(CMAKE_AUTOMOC ON)
+  add_executable(
+    openfocus-gui
+    WIN32
+    cpp/native_gui_main.cpp
+    cpp/native_gui_annotation.cpp
+    cpp/native_gui_annotation.hpp
+    cpp/native_gui_annotation_metadata.cpp
+    cpp/native_gui_annotation_macros.hpp
+    cpp/native_gui_brush.cpp
+    cpp/native_gui_brush.hpp
+    cpp/native_gui_exclude.cpp
+    cpp/native_gui_exclude.hpp
+    cpp/native_gui_batch.cpp
+    cpp/native_gui_batch.hpp
+    cpp/native_gui_canvas.cpp
+    cpp/native_gui_canvas.hpp
+    cpp/native_gui_control.cpp
+    cpp/native_gui_control.hpp
+    cpp/native_gui_control_commands.cpp
+    cpp/native_gui_control_commands.hpp
+    cpp/native_gui_outputs.cpp
+    cpp/native_gui_outputs.hpp
+    cpp/native_gui_depth.cpp
+    cpp/native_gui_depth.hpp
+    cpp/native_gui_i18n.cpp
+    cpp/native_gui_i18n.hpp
+    cpp/native_gui_instance.cpp
+    cpp/native_gui_instance.hpp
+    cpp/native_gui_shell_server.cpp
+    cpp/native_gui_shell_server.hpp
+    cpp/native_gui_profiles.cpp
+    cpp/native_gui_profiles.hpp
+    cpp/native_gui_psd.cpp
+    cpp/native_gui_psd.hpp
+    cpp/native_gui_project_guard.cpp
+    cpp/native_gui_project_guard.hpp
+    cpp/native_gui_rasters.cpp
+    cpp/native_gui_rasters.hpp
+    cpp/native_gui_render_settings.cpp
+    cpp/native_gui_render_settings.hpp
+    cpp/native_gui_filename_template.cpp
+    cpp/native_gui_filename_template.hpp
+    cpp/native_gui_labels.cpp
+    cpp/native_gui_labels.hpp
+    cpp/native_gui_scalebar.cpp
+    cpp/native_gui_scalebar.hpp
+    cpp/native_gui_templates.cpp
+    cpp/native_gui_templates.hpp
+    cpp/native_gui_tone.cpp
+    cpp/native_gui_tone.hpp
+    cpp/native_gui_theme.cpp
+    cpp/native_gui_theme.hpp
+    cpp/native_gui_support.hpp
+    cpp/native_gui_watch.cpp
+    cpp/native_gui_watch.hpp
+  )
+  target_link_libraries(
+    openfocus-gui
+    PRIVATE
+    openfocus_core
+    Threads::Threads
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Network
+  )
+  target_compile_definitions(
+    openfocus-gui
+    PRIVATE
+    "OPENFOCUS_NATIVE_VERSION=\"${OPENFOCUS_NATIVE_VERSION}\""
+  )
+  if(WIN32)
+    set(_openfocus_gui_rc "${CMAKE_CURRENT_BINARY_DIR}/openfocus_gui.rc")
+    file(GENERATE
+      OUTPUT "${_openfocus_gui_rc}"
+      CONTENT "IDI_ICON1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/assets/OpenFocus.ico\"\n"
+    )
+    target_sources(openfocus-gui PRIVATE "${_openfocus_gui_rc}")
+    target_link_libraries(openfocus-gui PRIVATE ole32 shell32 user32)
+  endif()
+  add_executable(
+    openfocus-gui-project-guard-test
+    cpp/native_gui_project_guard_test.cpp
+    cpp/native_gui_project_guard.cpp
+    cpp/native_gui_project_guard.hpp
+    cpp/native_gui_labels.cpp
+    cpp/native_gui_labels.hpp
+  )
+  target_link_libraries(openfocus-gui-project-guard-test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+  target_compile_definitions(openfocus-gui-project-guard-test PRIVATE OPENFOCUS_LABELS_PROJECT_ONLY)
+  add_executable(
+    openfocus-gui-filename-template-test
+    cpp/native_gui_filename_template_test.cpp
+    cpp/native_gui_filename_template.cpp
+    cpp/native_gui_filename_template.hpp
+  )
+  target_link_libraries(openfocus-gui-filename-template-test PRIVATE Qt6::Core)
+  add_executable(
+    openfocus-gui-shell-server-test
+    cpp/native_gui_shell_server_test.cpp
+    cpp/native_gui_shell_server.cpp
+    cpp/native_gui_shell_server.hpp
+  )
+  target_link_libraries(openfocus-gui-shell-server-test PRIVATE Qt6::Core)
+  if(WIN32)
+    target_link_libraries(openfocus-gui-shell-server-test PRIVATE ole32 shell32 user32)
+  endif()
 endif()
 
 if(MSVC)
@@ -181,9 +324,9 @@ if(MSVC)
     target_compile_options(openfocus_c PRIVATE /O2 /fp:precise /EHsc)
   endif()
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/openfocus_a_weber.cpp cpp/fused_saliency_simd.cpp cpp/pipeline_ring.cpp cpp/openfocus_ab.cpp cpp/openfocus_b_depth.cpp cpp/openfocus_c.cpp cpp/openfocus_c_api.cpp cpp/openfocus_c_api_canvas.cpp cpp/openfocus_c_api_session.cpp cpp/openfocus_c_fuse.cpp cpp/openfocus_pipeline.cpp cpp/alignment_kernels.cpp cpp/lanczos_warp.cpp cpp/native_ecc_align.cpp cpp/native_exposure.cpp cpp/native_openfocus_align.cpp cpp/native_session.cpp cpp/native_cli_main.cpp APPEND PROPERTY COMPILE_OPTIONS /clang:-ffp-contract=off)
+    set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/compositing_kernels.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/image_post_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/mosaic_finalize_kernels.cpp cpp/mosaic_kernels.cpp cpp/openfocus_a_weber.cpp cpp/fused_saliency_simd.cpp cpp/retouch_kernels.cpp cpp/stack_ops_kernels.cpp cpp/stereo_3d_kernels.cpp cpp/surface_smooth.cpp cpp/timeseries_kernels.cpp cpp/pipeline_ring.cpp cpp/openfocus_ab.cpp cpp/openfocus_b_depth.cpp cpp/openfocus_c.cpp cpp/openfocus_c_api.cpp cpp/openfocus_c_api_canvas.cpp cpp/openfocus_c_api_session.cpp cpp/openfocus_c_fuse.cpp cpp/openfocus_pipeline.cpp cpp/alignment_kernels.cpp cpp/lanczos_warp.cpp cpp/native_ecc_align.cpp cpp/native_exposure.cpp cpp/native_openfocus_align.cpp cpp/native_session.cpp cpp/native_cli_main.cpp APPEND PROPERTY COMPILE_OPTIONS /clang:-ffp-contract=off)
   else()
-    set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/openfocus_a_weber.cpp cpp/fused_saliency_simd.cpp cpp/pipeline_ring.cpp cpp/openfocus_ab.cpp cpp/openfocus_b_depth.cpp cpp/openfocus_c.cpp cpp/openfocus_c_api.cpp cpp/openfocus_c_api_canvas.cpp cpp/openfocus_c_api_session.cpp cpp/openfocus_c_fuse.cpp cpp/openfocus_pipeline.cpp cpp/alignment_kernels.cpp cpp/lanczos_warp.cpp cpp/native_ecc_align.cpp cpp/native_exposure.cpp cpp/native_openfocus_align.cpp cpp/native_session.cpp cpp/native_cli_main.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:strict)
+    set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/compositing_kernels.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/image_post_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/mosaic_finalize_kernels.cpp cpp/mosaic_kernels.cpp cpp/openfocus_a_weber.cpp cpp/fused_saliency_simd.cpp cpp/retouch_kernels.cpp cpp/stack_ops_kernels.cpp cpp/stereo_3d_kernels.cpp cpp/surface_smooth.cpp cpp/timeseries_kernels.cpp cpp/pipeline_ring.cpp cpp/openfocus_ab.cpp cpp/openfocus_b_depth.cpp cpp/openfocus_c.cpp cpp/openfocus_c_api.cpp cpp/openfocus_c_api_canvas.cpp cpp/openfocus_c_api_session.cpp cpp/openfocus_c_fuse.cpp cpp/openfocus_pipeline.cpp cpp/alignment_kernels.cpp cpp/lanczos_warp.cpp cpp/native_ecc_align.cpp cpp/native_exposure.cpp cpp/native_openfocus_align.cpp cpp/native_session.cpp cpp/native_cli_main.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:strict)
   endif()
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     # SIMD and scalar kernels use separate rounding for multiply and add.
@@ -221,7 +364,7 @@ else()
   if(OPENFOCUS_BUILD_C_API_SHARED)
     target_compile_options(openfocus_c PRIVATE -O3 -fno-fast-math)
   endif()
-  set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/fused_saliency_simd.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/compositing_kernels.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/image_post_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/mosaic_finalize_kernels.cpp cpp/mosaic_kernels.cpp cpp/fused_saliency_simd.cpp cpp/retouch_kernels.cpp cpp/stack_ops_kernels.cpp cpp/stereo_3d_kernels.cpp cpp/surface_smooth.cpp cpp/timeseries_kernels.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
   # Select A background blending and resampling round multiplication and addition separately.
   set_property(SOURCE cpp/openfocus_ab.cpp cpp/openfocus_b_depth.cpp cpp/openfocus_c.cpp cpp/openfocus_c_api.cpp cpp/openfocus_c_api_canvas.cpp cpp/openfocus_c_api_session.cpp cpp/openfocus_c_fuse.cpp cpp/openfocus_pipeline.cpp cpp/pipeline_ring.cpp cpp/alignment_kernels.cpp cpp/lanczos_warp.cpp cpp/native_ecc_align.cpp cpp/native_exposure.cpp cpp/native_openfocus_align.cpp cpp/native_session.cpp cpp/simd_neon.cpp cpp/openfocus_a_weber.cpp cpp/native_cli_main.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
@@ -316,6 +459,10 @@ if(MINGW)
       -Wl,--gc-sections
       -Wl,-s
     )
+  endif()
+  if(OPENFOCUS_BUILD_NATIVE_GUI)
+    target_compile_options(openfocus-gui PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(openfocus-gui PRIVATE -Wl,--gc-sections -Wl,-s)
   endif()
   if(OPENFOCUS_BUILD_C_API_SHARED)
     target_compile_options(openfocus_c PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections)

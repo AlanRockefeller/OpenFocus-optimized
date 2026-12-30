@@ -21,6 +21,7 @@ from constants import RESOURCE_PREFERENCE_DEFAULT
 from core._jpeg_fast_preview import fast_single_scan_jpeg_preview as _fast_single_scan_jpeg_preview
 from core.frame_cache import FrameCache
 from core.frame_storage import is_mapped_frame, store_frame
+from core._tiff_compat import TIFF_EXTENSIONS
 from core.fusion_color import FusionColorTransform
 from utils.image_utils import read_image_exif  # noqa: F401
 from utils.logging_setup import get_logger
@@ -423,25 +424,81 @@ def _operation(image, operation):
 
 _source_lifetime_lock = threading.RLock()
 _source_lifetime_counts = {}
+_source_lifetime_entries = {}
 _retired_source_groups = []
+
+
+# Frames register a normalized abspath without resolving symlinks; entries are
+# canonicalized with realpath only while a retired group needs matching, then
+# demoted back to raw keys once no cleanup is pending.
+class _SourceLifetimeEntry:
+    __slots__ = ('raw', 'key', 'count')
+
+    def __init__(self, raw, key):
+        self.raw = raw
+        self.key = key
+        self.count = 0
 
 
 def _source_lifetime_key(path):
     return os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(path))))
 
 
-def _release_source_lifetime(path):
+def _source_lifetime_raw_key(path):
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _register_source_lifetime(path):
+    raw = _source_lifetime_raw_key(path)
+    with _source_lifetime_lock:
+        entry = _source_lifetime_entries.get(raw)
+        if entry is None:
+            key = _source_lifetime_key(raw) if _retired_source_groups else raw
+            entry = _SourceLifetimeEntry(raw, key)
+            _source_lifetime_entries[raw] = entry
+        _source_lifetime_counts[entry.key] = _source_lifetime_counts.get(entry.key, 0) + 1
+        entry.count += 1
+    return entry
+
+
+def _canonicalize_source_lifetimes_locked():
+    resolved = [(entry, _source_lifetime_key(entry.raw)) for entry in _source_lifetime_entries.values()]
+    counts = {}
+    for entry, key in resolved:
+        entry.key = key
+        counts[key] = counts.get(key, 0) + entry.count
+    _source_lifetime_counts.clear()
+    _source_lifetime_counts.update(counts)
+
+
+def _demote_source_lifetimes_locked():
+    counts = {}
+    for entry in _source_lifetime_entries.values():
+        entry.key = entry.raw
+        counts[entry.key] = counts.get(entry.key, 0) + entry.count
+    _source_lifetime_counts.clear()
+    _source_lifetime_counts.update(counts)
+
+
+def _release_source_lifetime(entry):
     callbacks = []
     with _source_lifetime_lock:
-        remaining = _source_lifetime_counts[path] - 1
+        entry.count -= 1
+        key = entry.key
+        remaining = _source_lifetime_counts[key] - 1
         if remaining:
-            _source_lifetime_counts[path] = remaining
+            _source_lifetime_counts[key] = remaining
         else:
-            del _source_lifetime_counts[path]
-        for group in tuple(_retired_source_groups):
-            if not any(_source_lifetime_counts.get(item, 0) for item in group[0]):
-                _retired_source_groups.remove(group)
-                callbacks.append(group[1])
+            del _source_lifetime_counts[key]
+        if entry.count == 0:
+            _source_lifetime_entries.pop(entry.raw, None)
+        if _retired_source_groups:
+            for group in tuple(_retired_source_groups):
+                if not any(_source_lifetime_counts.get(item, 0) for item in group[0]):
+                    _retired_source_groups.remove(group)
+                    callbacks.append(group[1])
+            if not _retired_source_groups:
+                _demote_source_lifetimes_locked()
     for callback in callbacks:
         callback()
 
@@ -449,9 +506,13 @@ def _release_source_lifetime(path):
 def retire_owned_files(paths, cleanup):
     keys = frozenset(_source_lifetime_key(path) for path in paths)
     with _source_lifetime_lock:
+        if _source_lifetime_entries and not _retired_source_groups:
+            _canonicalize_source_lifetimes_locked()
         if any(_source_lifetime_counts.get(path, 0) for path in keys):
             _retired_source_groups.append((keys, cleanup))
             return
+        if _source_lifetime_entries and not _retired_source_groups:
+            _demote_source_lifetimes_locked()
     cleanup()
 
 
@@ -518,10 +579,7 @@ class SourceFrame(_FrameViewMixin):
     _preview_recovered: bool = False
 
     def __post_init__(self):
-        path = _source_lifetime_key(self.path)
-        with _source_lifetime_lock:
-            _source_lifetime_counts[path] = _source_lifetime_counts.get(path, 0) + 1
-        weakref.finalize(self, _release_source_lifetime, path)
+        weakref.finalize(self, _release_source_lifetime, _register_source_lifetime(self.path))
 
     @property
     def preview_feeds_processing(self):
@@ -672,7 +730,7 @@ class SourceFrame(_FrameViewMixin):
                 image = decode_image(self.path, allow_transparent_png=True, scale_factor=self.scale,
                                      raw_develop_settings=develop)
                 scaled_at_decode = 0 < self.scale <= 1
-            elif os.path.splitext(self.path)[1].lower() in ('.tif', '.tiff'):
+            elif os.path.splitext(self.path)[1].lower() in TIFF_EXTENSIONS:
                 image = decode_tiff_page(self.path, self.page, preserve_grayscale=self.ndim == 2, maxworkers=_tiff_workers.get())
             else:
                 kw = {'preserve_grayscale': self.ndim == 2}
@@ -1303,14 +1361,14 @@ def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=
     if not math.isfinite(scale) or not 0 < scale <= 1:
         raise ValueError('Source scale must be in (0, 1]')
     extension = os.path.splitext(path)[1].lower()
-    if header_only and scale == 1.0 and not linear:
+    if header_only and not linear:
         from core._fast_header_scan import try_fast_scan_header
         started = time.perf_counter()
         if (fast := try_fast_scan_header(path, extension, scale, page_index, should_cancel, metadata_out, px_size_out, profiles_out)) is not None:
             _record_decode_phase('file_open_meta', started)
             return fast[0]
     stamp, frames = _fingerprint(path), []
-    tiff_source = extension in ('.tif', '.tiff')
+    tiff_source = extension in TIFF_EXTENSIONS
     tif_context = nullcontext(None)
     if tiff_source or (extension == '.dng' and is_raw_source(path) and is_dng_file(path)):
         import tifffile
@@ -1339,8 +1397,8 @@ def scan_source(path, scale=1.0, *, linear=False, header_only=False, page_index=
 from core._source_frame_exposure import (  # noqa: E402, F401
     _EXPOSURE_TABLE_MIN_RATIO, _ExposureGain, _exposure_table, _exposure_table_entries,
     _exposure_workspace_bytes, _match_through_table, _matched_strip, _normalize_frame,
-    _uses_exposure_table, crop_transparent_frames, exposure_frames, match_exposure_frames,
-    normalize_frames,
+    _uses_exposure_table, crop_transparent_frames, exposure_frames, match_align_only_exposure,
+    match_exposure_frames, normalize_frames,
 )
 from core._source_frame_preview import (  # noqa: E402, F401
     _apply_preview_transforms, _check_preview_budget, _decode_pil_preview_bytes,
@@ -1369,5 +1427,5 @@ from core._source_frame_tiff import (  # noqa: E402, F401
     _full_tiff_preview_page, _matching_tiff_previews, _opencv_tiff_preview,
     _opencv_tiff_preview_bytes, _prefer_eager_opencv_lzw, _record_scan_metadata, _scan_tiff,
     _tiff_embedded_preview, _tiff_orientation, _tiff_preview, _tiff_scan_entries,
-    _tiff_segment_budget, _validate_tiff_alpha,
+    _tiff_segment_budget, _validate_tiff_alpha, is_tiff_auxiliary_page, iter_tiff_source_pages,
 )

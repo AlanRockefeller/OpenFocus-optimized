@@ -10,21 +10,13 @@ from typing import Any
 from PyQt6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QObject, QPoint, QThread, QTimer, Qt
 from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
-    QAbstractSpinBox, QApplication,
-    QDialog,
-    QLabel,
-    QLineEdit,
-    QListWidgetItem,
-    QMenu,
-    QMessageBox,
-    QPlainTextEdit,
-    QProgressBar,
-    QPushButton,
-    QTextEdit,
+    QAbstractSpinBox, QApplication, QDialog, QLabel, QLineEdit, QListWidgetItem,
+    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QTextEdit,
 )
 
 from core.algorithms import get_fusion, get_fusion_or_none
 from locales import trans
+from ui._main_hooks import peek_lazy_attr
 from ui.ui_utils import show_message_box, show_warning_box
 from ui.file_dialogs import FileDialog
 from utils.logging_setup import get_logger
@@ -319,7 +311,7 @@ class SourceManager(QObject):
         )
 
     def _render_blocks_load(self):
-        render = getattr(self.window, "render_manager", None)
+        render = peek_lazy_attr(self.window, "render_manager", "_render_manager_instance")
         return (
             getattr(render, "worker", None) is not None
             or getattr(render, "_pending_storage", None) is not None
@@ -978,7 +970,7 @@ class SourceManager(QObject):
         if (_resolve_lazy("window_unavailable")(window) or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
                 or os.environ.get("OPENFOCUS_DISABLE_PERSISTENT_RENDER_WORKER")):
             return
-        render = getattr(window, "render_manager", None)
+        render = peek_lazy_attr(window, "render_manager", "_render_manager_instance")
         if render is None or getattr(render, "_closing", False) or self._reset_busy() or getattr(render, "_pending_storage", None) is not None:
             return
         if stack != (getattr(self, "_load_generation", 0), id(window.raw_images), getattr(window, "source_revision", 0)):
@@ -993,14 +985,14 @@ class SourceManager(QObject):
                 if (widget := getattr(self, name, None)) is not None:
                     widget.hide()
             self._start_queued_render(worker)
-            _call_if(getattr(self.window, "render_manager", None), "_notify_queue_idle")
+            _call_if(peek_lazy_attr(self.window, "render_manager", "_render_manager_instance"), "_notify_queue_idle", defer=False)
             if getattr(worker, "_load_applied", False):
                 self._schedule_render_prewarm(worker._load_stack, worker._load_revision)
         worker.deleteLater()
 
     def _start_queued_render(self, worker) -> None:
         """Start the render the user asked for while this load was running."""
-        render = getattr(self.window, "render_manager", None)
+        render = peek_lazy_attr(self.window, "render_manager", "_render_manager_instance")
         request = getattr(render, "_render_after_load", None) if render is not None else None
         if request is None:
             return
@@ -1075,9 +1067,9 @@ class SourceManager(QObject):
         show_waiting(self._load_progress_bar)
         button.setEnabled(True)
         button.show()
+        self._load_status_label.setMinimumWidth(0)
         self._load_status_label.setText(trans.t("msg_loading_stack"))
-        self._load_status_label.show()
-        self._load_progress_bar.show()
+        self._load_status_label.show(); self._load_progress_bar.show()
 
     def _show_restore_progress(self) -> None:
         worker = self.sender()
@@ -1090,17 +1082,17 @@ class SourceManager(QObject):
         worker = self.sender()
         if worker is None or worker is not getattr(self, "_load_worker", None) or worker.is_cancelled:
             return
-        text = trans.t("msg_loading_stack")
+        text, bar, label = trans.t("msg_loading_stack"), self._load_progress_bar, self._load_status_label
         if total > 0:
             total = max(total, done)
-            self._load_progress_bar.setRange(0, total)
-            self._load_progress_bar.setValue(done)
+            if (bar.minimum(), bar.maximum()) != (0, total): bar.setRange(0, total)
+            if bar.value() != done: bar.setValue(done)
             text = f"{text} ({done}/{total})"
         else:
             from ui.progress import show_waiting
-            show_waiting(self._load_progress_bar)
-            text = f"{text} ({done})"
-        self._load_status_label.setText(text)
+            show_waiting(bar); text = f"{text} ({done})"
+        label.setText(text)
+        if (hint_w := label.sizeHint().width()) > label.minimumWidth(): label.setMinimumWidth(hint_w)
 
     def _on_demo_download_progress(self, done: int, total: int) -> None:
         worker = self.sender()
@@ -1139,7 +1131,7 @@ class SourceManager(QObject):
         window = self.window
 
         def busy():
-            render, queue = getattr(window, "render_manager", None), getattr(window, "render_queue", None)
+            render, queue = peek_lazy_attr(window, "render_manager", "_render_manager_instance"), peek_lazy_attr(window, "render_queue", "_render_queue_instance")
             return (
                 self._reset_busy() or self._render_blocks_load()
                 or getattr(render, "_render_pending", False) or (queue is not None and queue.is_running())
@@ -1621,7 +1613,7 @@ class SourceManager(QObject):
         window = self.window
         self._cancel_render_prewarm()
         _call_if(getattr(self, "_load_worker", None), "request_cancel")
-        render = getattr(window, "render_manager", None)
+        render = peek_lazy_attr(window, "render_manager", "_render_manager_instance")
         if render is not None and render._render_after_load is not None:
             _abort_queued_render(render, compare=True)
         from core.image_loader import ImageStackLoader
@@ -1794,14 +1786,14 @@ class SourceManager(QObject):
 
     def _effective_exposure_reference(self) -> int | None:
         window = self.window
-        method = window.current_fusion_method()
-        if not window.raw_images or method == "none":
+        is_crop_only = getattr(window, "is_crop_only_selected", None)
+        if not window.raw_images or (callable(is_crop_only) and is_crop_only()):
             return None
-        selected = window.exposure_reference_index
-        if selected is not None and self._is_included_row(selected):
+        method = window.current_fusion_method()
+        if (selected := window.exposure_reference_index) is not None and self._is_included_row(selected):
             return selected
         rows = range(len(window.raw_images))
-        if window.stack_reverse_order and get_fusion(method).sort_frames:
+        if method != "none" and window.stack_reverse_order and get_fusion(method).sort_frames:
             rows = reversed(rows)
         return next((row for row in rows if row not in window.excluded_frames), None)
 
@@ -1826,7 +1818,8 @@ class SourceManager(QObject):
                 return
             window.push_undo()
             window.exposure_reference_index = reference
-            self.refresh_exposure_reference_badge()
+            _call_if(getattr(window, "transform_manager", None), "invalidate_processing_results", clear_output_view=False, preserve_outputs=True)
+            _call_if(window, "_mark_project_dirty"); self.refresh_exposure_reference_badge()
 
         for key, enabled, target_ref in (
             ("source_set_exposure_reference", editable and included and row != selected, row),

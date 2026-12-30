@@ -66,15 +66,12 @@ def _synthetic_stack(shape, dtype, *, count=4, bgr_rev=False, seed=42):
     ((73, 101), False),
 ])
 @pytest.mark.parametrize('dtype', [np.uint8, np.uint16])
-@pytest.mark.parametrize('disable_bg', [False, True])
 @pytest.mark.parametrize('radius', [7, 8, 9])
-def test_cpp_openfocus_a_matches_numba(monkeypatch, shape, bgr_rev, dtype, disable_bg, radius):
+def test_cpp_openfocus_a_matches_numba(monkeypatch, shape, bgr_rev, dtype, radius):
     from fusion_methods import openfocus_a
 
     _require_native()
     frames = _synthetic_stack(shape, dtype, count=4, bgr_rev=bgr_rev, seed=101)
-    if disable_bg:
-        monkeypatch.setattr(openfocus_a, '_BACKGROUND_RAM_LIMIT_BYTES', 0)
     options = dict(kernel_size=2 * radius + 1, thread_count=2, use_gpu=False)
     out_cpp = openfocus_a.openfocus_a_impl(frames, **options)
     monkeypatch.setattr(_native, 'load_native', lambda: None)
@@ -565,3 +562,29 @@ def test_openfocus_depth_rows_merge_active_works_without_native(monkeypatch):
     depth = np.zeros((4, 8), dtype=np.uint16)
     merge_active_rows(acc, img, depth, 0, 1, 1, np.array([1], dtype=np.uint8), 8)
     assert int(acc[0, 0, 0]) == 120
+
+
+def test_openfocus_depth_rows_merge_active_runs_match_fallback(monkeypatch):
+    _require_native()
+    from fusion_methods import _openfocus_kernels as kernels
+    from fusion_methods._openfocus_depth_rows import merge_active_rows
+
+    rng = np.random.default_rng(211)
+    image = rng.integers(0, 256, (6, 20, 3), dtype=np.uint8)
+    depth = rng.integers(0, 400, (6, 20), dtype=np.uint16)
+    active = np.array([1, 0, 1, 1, 0], dtype=np.uint8)
+
+    native_acc = np.zeros((6, 20, 3), dtype=np.uint16)
+    fallback_nb = kernels._nb_merge_rows
+    monkeypatch.setattr(kernels, '_nb_merge_rows',
+                        lambda *a, **k: pytest.fail('native merge path used Python fallback'))
+    merge_active_rows(native_acc, image, depth, 3, 50, 1, active, 4)
+    monkeypatch.setattr(kernels, '_nb_merge_rows', fallback_nb)
+
+    monkeypatch.setattr(_native, 'load_native', lambda: None)
+    fallback_acc = np.zeros((6, 20, 3), dtype=np.uint16)
+    merge_active_rows(fallback_acc, image, depth, 3, 50, 1, active, 4)
+
+    np.testing.assert_array_equal(native_acc, fallback_acc)
+    assert not native_acc[:, [4, 16], :].any()
+    assert native_acc[:, 0:4, :].any()

@@ -136,6 +136,9 @@ def _merge_codes(accumulator, current, depth, index, count, should_cancel,
     ))
     return None
 
+
+_DEFAULT_MERGE_CODES = _merge_codes
+
 def _output_codes(codes, frames, should_cancel, *, source_scale=1):
     from fusion_methods.openfocus_ab import _check_cancel
     is_8bit = all(frame.dtype == np.uint8 for frame in frames)
@@ -628,16 +631,14 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
             depth_proxies.close()
             del depth_proxies
     else:
-        # When every frame can decode at 1/2 DCT scale, run the depth pass on
-        # those half-resolution planes with the same quality
-        # contract as the depth-proxy path above instead of full-resolution decodes.
-        from fusion_methods.openfocus_depth import _half_jpeg_pass_eligible
-        half_jpeg_shortcut = (depth_override is None and img_resize is None
+        from fusion_methods.openfocus_depth import _half_jpeg_pass_eligible, openfocus_b_use_half_depth
+        use_half_depth = depth_override is None and openfocus_b_use_half_depth(shape[0], shape[1], img_resize)
+        half_jpeg_shortcut = (use_half_depth and img_resize is None
                               and all(_half_jpeg_pass_eligible(frame) for frame in frames))
         depth = _depth(frames, shape, img_resize, kernel_size, smoothing * (5.0 / 1.2),
                        should_cancel, depth_override, thread_count, depth_progress,
-                       return_codes=True, half_resolution=True,
-                       preserve_detail=not half_jpeg_shortcut,
+                       return_codes=True, half_resolution=use_half_depth,
+                       preserve_detail=bool(use_half_depth and not half_jpeg_shortcut),
                        feather=feather, use_gpu=use_gpu, gpu=gpu, live_preview=live_preview,
                        depth_override_is_codes=_depth_override_is_codes)
     if gpu is not None and gpu.failed:

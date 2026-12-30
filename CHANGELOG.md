@@ -14,6 +14,32 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A new pin's note can be dictated or typed at once. One candidate can be marked best and one worst, and each
   mark tells whether it was picked blind. Left / Right skip candidates unchecked in the list, and closing the
   window keeps text that an input method is still composing.
+- **Native Qt6 GUI progress toward PyQt retirement**: in-memory raster
+  stacks and raster project/watch-folder support, output history with
+  select/rename/remove/export and stored-output compare, processing templates
+  (`.oftemplate` v2), tiled/rotated/custom-position watermarks with EXIF/file
+  macros, output and input label overlays with macros and input preview,
+  TIFF calibration metadata detection/export, batch output filename templates,
+  Explorer OLE drop target server (`--shell-server`), scheduled native control
+  commands (`ui.actions`, `ui.trigger`, `ui.tree`, `ui.find`, `ui.context`,
+  `ui.click`, bounded synchronous `ui.set` widget writes, `dialog.*`, output,
+  batch and project controls), and catalog-backed Japanese/Korean/French/
+  German/Spanish localization with translated top-level menu mnemonics.
+- **Native C++ file/CLI coverage**: JPEG/TIFF/PNG/DNG fast header scanning,
+  streamable RGB and grayscale TIFF frames with orientations 1–8, native CLI
+  PNG output (`--format` override), and native CLI inspect/doctor diagnostics.
+- **Multi-page TIFF stacks (C ABI 1.10.0)**: `of_tiff_source_pages` /
+  `of_session_set_stack_tiff_pages` plus native GUI frame expansion, project
+  `frame_order[].page` mapping/persistence, exclusions and batch propagation.
+- **Packaging controls**: safe payload pruning rules (standalone ONNX Runtime,
+  redundant Pillow/rawpy/Windows runtime payloads, dangling symlinks,
+  host-runner OpenSSL x64 DLLs, generic Qt input/egldevice plugins, NumPy
+  test extension and pyopencl stubs) and a release packaging budget gate with
+  a published v2.2.3 baseline; native GUI shares the PyQt6/Qt6 runtime to
+  remove the duplicate Qt payload.
+- **Linux desktop file picker fallback** (#1084): uses Qt's bundled
+  `xdgdesktopportal` theme when the desktop-requested platform theme plugin is
+  unavailable and restores `QT_QPA_PLATFORMTHEME` after startup.
 
 ### Changed
 - Retouch decodes a selected source frame's file in the background once the
@@ -42,14 +68,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frame already finds it ground-level, instead of switching to the far frame.
   On a 6-frame grass stack the far frame had put the subject just under the
   90 % limit and darkened the gaps between the blades.
+- **Fusion memory and throughput**: per-row-band OpenFocus B/C fusion and
+  row-level Gaussian/OpenFocus C scratch with exact output parity; OpenFocus C
+  4K uint8 peak RSS −28.5% and uint16 −25.9% (and 4K −84–90 MiB / 8K −647 MiB
+  for the later per-row scratch); restored OpenFocus C disk-TIFF ring priority
+  and OpenFocus B inactive-frame skipping in native merge; automatic native CLI
+  thread caps (A 32, B 16, C 32 up to 12 MP, uncapped for larger frames) with
+  identical output hashes.
+- **Export and startup paths**: word-level PSD PackBits encoding, gray-plane
+  reuse, and bounded PSD plane prefetch; SourceFrame lazy lifetime keys; lazy
+  render-queue/managers and deferred standard-library imports in GUI startup.
+- **Fallback cleanup**: removed redundant Python-only fallback loops, unused
+  helper aliases, dead C++ native helpers/locals, and unused migration
+  leftovers; retained controlled NumPy/cv2 fallbacks for native-absent
+  environments with native-vs-fallback parity tests.
 
 ### Fixed
-- OpenFocus no longer aborts when Python garbage collection deletes a closed
-  dialog with fullscreen controls (F11): Batch Processing, RAW Develop, depth
-  map, scale bar, watermark or labels. The dialog and its fullscreen
-  controller refer to each other, and collecting them could clear the
-  controller first; the dialog's last events then raised an error inside a Qt
-  event filter, which ends the process.
 - OpenFocus no longer fails to start when its saved alignment settings hold
   the single shift limit used before it was split into horizontal and
   vertical limits. The saved limit now restores both.
@@ -64,6 +98,147 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   otherwise. Processing still makes its own reduced image of such frames, so
   renders do not change. On a 15-frame 20-megapixel 16-bit PNG stack each
   thumbnail took 0.56 s, one at a time, with 244 MiB more peak memory.
+- **Color fringes in camera-linear RAW stacks**: photos opened as
+  "Camera-linear RAW (Linear DNG)" no longer get green and magenta fringes
+  along edges. They were demosaiced without white balance, which made red and
+  blue detail too strong; the mosaic is now balanced for demosaicing and the
+  balance divided out again, so pixels and exported Linear DNG files stay
+  camera-linear. Stacks already rendered in this mode need a new render.
+- **Fullscreen dialog close abort**: OpenFocus no longer aborts when Python
+  garbage collection deletes a closed dialog with fullscreen controls (F11),
+  such as Batch Processing, RAW Develop, depth map, scale bar, watermark or
+  labels. The dialog and its fullscreen controller refer to each other, and
+  collecting them could clear the controller first; the dialog's last events
+  then raised an error inside a Qt event filter, which ends the process
+  (0xC0000409 on Windows).
+- **Native GUI and I/O safety**: PSD export accepts neutral RGB content but
+  rejects grayscale formats/overflowing dimensions; raster frames check
+  advertised size and decode allocation bounds before reading; TIFF/PNG
+  parser/writer arithmetic, missing PhotometricInterpretation, and offset-stored
+  ResolutionUnit tags fail closed; project open commits settings atomically;
+  `method.set` clamps retained parameters; label/watermark validation and
+  filename timestamp patterns match Python.
+- **OpenFocus B/C parity**: restored the released weighted-pyramid OpenFocus C
+  CPU/OpenCL/disk-ring path and the released OpenFocus B guide/activity tie
+  behavior; removed the experimental gamma/B-pyramid sessions and stale GPU
+  kernels; C ABI, native CLI, TIFF guidance, and cross-platform test contracts
+  now match the Python references.
+- **Release and runtime regressions**: imagecodecs dylib pruning now preserves
+  Mach-O dependencies required by surviving codec extensions; neural device
+  selection falls back to the built-in CPU StackMFF engine when ONNX Runtime is
+  absent; Explorer import/native shortcuts use stable root launcher paths that
+  survive in-app updates; `build_native_gui.py --clean` refuses unsafe targets;
+  native GUI `--help`/`--version` exit before QApplication; the shared C API
+  library version matches 1.10.0.
+- **Lifecycle and DNG correctness**: lazy render/export/output/analytics
+  managers stay unmaterialized during status, close, and shutdown checks;
+  locked legacy/experimental project and template selections refresh Render
+  availability before the lazy render manager is created; watermark EXIF macro
+  helpers remain exported through `utils.watermark` for lazy callers; rotating
+  logs count encoded bytes; DNG LinearRaw gain maps honor crop origins,
+  replicate monochrome gain across BGR, and map CMY/White CFA codes.
+
+## [2.2.3] - 2026-12-24
+
+### Added
+- **Multi-instance desktop windows**: launching OpenFocus without arguments,
+  passing `--new-window`, or choosing **File → New Window (`Ctrl+Shift+N`)**
+  opens an independent secondary desktop window so multiple projects can be
+  opened or edited while another window runs rendering or batch processing.
+  Secondary windows use isolated OS-locked crash-recovery slots, session-only
+  render queues, and cross-process heavy-job resource leases (`1 / k` CPU, RAM,
+  and VRAM budget scaling across concurrent active jobs), while preserving
+  Windows Explorer multi-file shell import and `OPENFOCUS_SINGLE_INSTANCE=1`
+  opt-out (#897).
+- **Batch per-stack frame range and head/tail trim with interactive preview**:
+  added optional **Fixed frame range (`start`–`end`)** and **Head/tail trim
+  (`trim_start` / `trim_end`)** controls in Batch Processing, paired with a
+  resizable **Batch Frame Range Preview** dialog featuring a sharpness curve,
+  dual-handle range slider, sample-stack switcher, and pre-decode worker
+  slicing across multi-folder, Linear DNG, grouped fusion, OME-TIFF Z-stack,
+  and video stacks (#896).
+- **Ctrl+Wheel source thumbnail zoom and live swipe preview**: scroll with
+  `Ctrl+Wheel` (`⌘+Wheel` on macOS) over the source list to resize thumbnails
+  between `24 px` and `160 px` with crisp viewport-only high-DPI icon refreshes
+  and persistent settings; drag-sweeping across source rows updates the left
+  source canvas live while deferring full-resolution zoomed region decoding
+  until pointer release (#902).
+- **Time-Series Fused vs. Unfused Comparison Video tool**: added a dedicated
+  comparison video workflow for building side-by-side and split-view videos
+  comparing fused focus-stacked outputs against unfused source frames across
+  time-series sequences (#910).
+- **3D depth surface reconstruction & interactive 3D viewer overhaul**: added
+  confidence-aware 3D depth despiking and multi-scale macro surface smoothing
+  (#914), and overhauled the interactive HTML5 WebGL and desktop 3D viewers
+  with live 60 fps surface smoothing, surface approximation LOD, View/File
+  tabs, toggleable bounding box, dark studio background, and multi-format 3D
+  export (#915).
+
+### Changed
+- **Instant, flicker-free registered stack scrubbing**: enabled fast
+  bounded-preview warping and direct viewport region resolution for
+  `apply_alignment_region` (`Align & Crop`) stacks, added synchronous in-RAM
+  preview rendering (~2.2 ms/frame, 34.6× faster with 37% lower peak RAM on
+  137-frame stacks), kept the previous frame visible instead of flashing a
+  blank loading canvas during scrubbing, and deferred background prefetch and
+  zoomed region workers until slider release (#899).
+- **Keep all batch outputs in the Output list**: exempted disk-backed batch
+  outputs and batch-aligned stacks from the 20-item interactive history cap,
+  lifted the aligned-stack thumbnail queue limit, and blocked intermediate
+  selection signals during bulk insertion so large batch runs stay complete
+  without repeated transient preview decodes (#900).
+- **Honor exposure matching for alignment-only outputs**: applied Render
+  Settings **Match exposure** and **Inter-frame RGB balancing** across standard
+  align-only, `Align & Crop`, Batch Processing, Watch Folder, and Render Queue
+  snapshots by matching displayed and exported frames lazily while keeping
+  canonical unmatched aligned frames cached for reuse (#895).
+- **Faster Time-Series Comparison Video pipeline**: accelerated MKV/PNG
+  streaming scan and decoding, polished synchronized scale-bar and badge
+  overlays, and sped up video export in the Time-Series Comparison Video tool
+  (#913).
+- Incremental in-app updates cover the five most recent published stable
+  releases: eligible OpenFocus 2.1.8–2.2.2 installations on Windows x64,
+  macOS Apple silicon, macOS Intel, and Linux x86-64 can update to 2.2.3 with a
+  smaller download.
+
+### Fixed
+- **Dual-stack HTTPS IPv6-to-IPv4 fallback and updater diagnostics**: added
+  automatic IPv6-to-IPv4 fallback (capped 3 s IPv6 probe, bounded 5-minute IPv4
+  preference cache, never bypassing certificate verification) across updater,
+  account, config, gallery, and telemetry clients, and logged classified update
+  check network errors instead of silently discarding them (#893).
+- **Menu actions, stack exports, scale bars, and annotations**: prevented
+  `QAction.triggered(bool)` from overwriting default target arguments in stack
+  export and annotation-removal menu actions (with a structural guard for
+  non-checkable actions), restored missing scale bars, watermarks, and
+  per-frame labels across registered/input stack video, GIF, multi-page TIFF,
+  folder, and HTML5 animation exports, fixed Linear DNG macro expansion,
+  unit-range float32 `[0.0, 1.0]` watermark/scale-bar rendering, EXIF stripping
+  on baked aligned exports, layered PSD Linear DNG/ICC preservation, clean
+  export/watermark cancellation, and `.ofproj` `alignment_roi` persistence
+  (#898, #901, #904).
+- **Core streaming align+fuse, resource leases, and CLI**: prevented
+  single-instance GUI renders from double-counting cross-process heavy-job
+  leases alongside child render workers, preserved cropped render-attached
+  depth maps during single-pass streaming align+fuse in GUI, Render Queue, and
+  CLI, fixed batch streaming manual tiling flags, guarded `Align & Crop` starts
+  when the pipeline is busy, and fixed CLI rendered-video EXIF-macro watermark
+  lookup and mixed-size `openfocus inspect` guidance (#903).
+- **UI, dialogs, control channel, retouch, depth map, recovery, and settings**:
+  fixed Alignment Area clear buttons, Live Preview brightness/order resolution,
+  Method Comparison brightness checkbox synchronization, control-channel
+  `dialog.accept` / `dialog.open` gates, Watch Folder feature-gate refresh,
+  Batch adaptive-split frame-range sync and clean cancellation handling, Render
+  Settings sensor-cleanup dirty tracking, RAW Develop initial sample selection,
+  Mosaic drag list labels, secondary crash-recovery sidecar and update-restore
+  lifetimes, corrupt `depthmap/*` preference guards, Linear DNG development in
+  Retouch missing-data overlay exports, non-empty Retouch tone error messages,
+  headless `IniSettings` status contract compatibility, beta-cancel update
+  indicator cleanup, Gallery Hub empty-search placeholder clearing on page
+  append, and non-finite thumbnail-size guards (#904, #905, #906, #907).
+- **OpenFocus B/A 4-edge border sharpness under focus breathing**: eliminated
+  border blur along all four edges in OpenFocus B/A streaming GPU align+fuse
+  when source frames shift or scale due to focus breathing (#911).
 
 ## [2.2.2] - 2026-12-22
 

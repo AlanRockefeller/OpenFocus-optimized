@@ -542,8 +542,8 @@ if reporters:
                              cwd=root, env=client_env, capture_output=True, text=True, timeout=30)
         assert cli.returncode == 0, cli.stderr
         assert json.loads(cli.stdout)["result"]["pong"] is True
-        forwarded = subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                   text=True, timeout=30)
+        forwarded = subprocess.run(command, cwd=root, env=dict(env, OPENFOCUS_SINGLE_INSTANCE="1"),
+                                   capture_output=True, text=True, timeout=30)
         assert forwarded.returncode == 0, forwarded.stderr
         assert gui.poll() is None
         script = '''
@@ -1212,6 +1212,7 @@ def test_gpu_action_allows_retry_when_memory_becomes_readable(qapp, tmp_path, mo
     from main import OpenFocus
     from utils import settings_store
 
+    monkeypatch.setenv("OPENFOCUS_DISABLE_NATIVE_STACKMFF", "1")
     monkeypatch.setattr(OpenFocus, "_probe_stackmff_availability_async", lambda self: None)
     monkeypatch.setattr(OpenFocus, "_probe_device_kind_async", lambda self: None)
     monkeypatch.setattr(mff, "neural_device_kind", lambda: "CUDA")
@@ -1922,7 +1923,8 @@ def test_stack_load_reports_a_failed_decode(server, tmp_path):
     assert frames["count"] == 0
 
 
-def _decode_video_with_controlled_reader(path, scale, pixels_path, result_path, progress=None):
+def _decode_video_with_controlled_reader(path, scale, pixels_path, result_path, progress=None,
+                                         frame_range=None, min_frames=1):
     """Spawn target that runs the real decoder around a controllable read()."""
     import cv2
     from core.video_import import _decode_video_child
@@ -1957,7 +1959,7 @@ def _decode_video_with_controlled_reader(path, scale, pixels_path, result_path, 
             pass
 
     cv2.VideoCapture = Capture  # This replacement is confined to the spawned process.
-    _decode_video_child(path, scale, pixels_path, result_path, progress)
+    _decode_video_child(path, scale, pixels_path, result_path, progress, frame_range, min_frames)
 
 
 def test_cancel_blocked_video_import_allows_retry(server, stack_frames, tmp_path, monkeypatch):
@@ -3182,6 +3184,40 @@ def test_exposure_reference_menus_badge_and_undo(control_window, monkeypatch):
     assert badge.isHidden()
 
 
+def test_exposure_reference_change_invalidates_processing_and_marks_project_dirty(control_window):
+    from PyQt6.QtWidgets import QMenu
+    from controllers.source_manager import LoadOptions
+    from locales import trans
+
+    window = control_window
+    window.set_fusion_method("openfocus_a")
+    window.chk_exposure_match.setChecked(True)
+    names = [f"frame{i}.tif" for i in range(3)]
+    frames = [np.full((24, 40, 3), i, np.uint8) for i in range(3)]
+    window.image_loader.image_paths = names
+    window.source_manager._apply_load_options(LoadOptions(1.0, names, list(frames), list(frames)))
+    window._clear_project_dirty()
+    edit_revision = getattr(window, "_project_edit_revision", 0)
+    source_revision, content_revision = window.source_revision, window.source_content_revision
+    window.aligned_images = [frames[0]]
+    window.is_images_aligned = True
+    window.alignment_request_key = "stale"
+
+    menu = QMenu(window)
+    window.source_manager._add_exposure_reference_actions(menu, 1)
+    action = next(a for a in menu.actions() if a.text() == trans.t("source_set_exposure_reference"))
+    assert action.isEnabled()
+    action.trigger()
+
+    assert window.exposure_reference_index == 1
+    assert window._project_dirty is True
+    assert window._project_edit_revision > edit_revision
+    assert window.source_revision == source_revision + 1
+    assert window.source_content_revision == content_revision + 1
+    assert window.alignment_request_key is None
+    assert window.aligned_images == [] and window.is_images_aligned is False
+
+
 def test_reset_stack_menu_clears_real_wipe_and_restores_import(qapp, control_window, monkeypatch):
     from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QMessageBox
@@ -3763,3 +3799,59 @@ def test_stack_load_mixed_sizes_fails_cleanly_without_modal_hang(server, tmp_pat
         assert frames["load"]["finished"] is True
         assert frames["load"]["error"]
         assert frames["count"] == 0
+
+
+def test_render_cancel_calls_worker_cancel_then_interruption_fallback(server, control_window, monkeypatch):
+    manager = control_window.render_manager
+
+    class CancelWorker:
+        def __init__(self):
+            self.cancel_calls = 0
+            self.interrupt_calls = 0
+            self.is_cancelled = False
+
+        def cancel(self):
+            self.cancel_calls += 1
+
+        def requestInterruption(self):
+            self.interrupt_calls += 1
+
+    class InterruptWorker:
+        def __init__(self):
+            self.interrupt_calls = 0
+            self.is_cancelled = False
+
+        def requestInterruption(self):
+            self.interrupt_calls += 1
+
+    cancel_worker = CancelWorker()
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "cancel_storage_preflight", lambda: False, raising=False)
+        patch.setattr(manager, "context_worker", None)
+        patch.setattr(manager, "worker", cancel_worker)
+        assert call(server, "render.cancel")["result"]["cancelling"]
+    assert cancel_worker.cancel_calls == 1
+    assert cancel_worker.interrupt_calls == 0
+    assert cancel_worker.is_cancelled is True
+
+    interrupt_worker = InterruptWorker()
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "cancel_storage_preflight", lambda: False, raising=False)
+        patch.setattr(manager, "context_worker", None)
+        patch.setattr(manager, "worker", interrupt_worker)
+        assert call(server, "render.cancel")["result"]["cancelling"]
+    assert interrupt_worker.interrupt_calls == 1
+    assert interrupt_worker.is_cancelled is True
+
+
+def test_project_open_rejects_retouch_session_project(server, control_window, monkeypatch):
+    from utils import project_file
+
+    control_window._clear_project_dirty()
+    opened = []
+    monkeypatch.setattr(project_file, "validate_project",
+                        lambda _path: (True, "", {"retouch_session": {"display_name": "Retouch"}}))
+    monkeypatch.setattr(project_file, "apply_project", lambda *_args, **_kwargs: opened.append(True))
+    response = call(server, "project.open", path="retouch.ofproj")
+    assert response["error"]["code"] == "unsupported"
+    assert opened == []

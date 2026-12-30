@@ -102,7 +102,7 @@ void fill_c_tiff_info(
     const openfocus::native_cli::TiffImageInfo& info,
     of_tiff_info_t* out_info
 ) noexcept {
-    const bool streamable = openfocus::native_cli::is_streamable_rgb_tiff(info, nullptr);
+    const bool streamable = openfocus::native_cli::is_streamable_tiff(info, nullptr);
 
     std::memset(out_info, 0, sizeof(of_tiff_info_t));
     out_info->struct_size = static_cast<uint32_t>(sizeof(of_tiff_info_t));
@@ -135,7 +135,9 @@ openfocus::session::FuseOptions parse_c_fuse_options(
 ) {
     constexpr uint32_t kFuseOptionsV10Size =
         static_cast<uint32_t>(offsetof(of_fuse_options_t, align_mode));
-    constexpr uint32_t kFuseOptionsV11Size =
+    constexpr uint32_t kFuseOptionsV15Size =
+        static_cast<uint32_t>(offsetof(of_fuse_options_t, reverse_order));
+    constexpr uint32_t kFuseOptionsV16Size =
         static_cast<uint32_t>(sizeof(of_fuse_options_t));
 
     of_fuse_options_t effective{};
@@ -145,10 +147,13 @@ openfocus::session::FuseOptions parse_c_fuse_options(
         if (opts->struct_size == kFuseOptionsV10Size) {
             is_v10_caller = true;
             std::memcpy(&effective, opts, kFuseOptionsV10Size);
-            effective.struct_size = kFuseOptionsV11Size;
+            effective.struct_size = kFuseOptionsV16Size;
             effective.align_mode = OF_ALIGN_NONE;
             effective.reserved_v11 = 0u;
-        } else if (opts->struct_size == kFuseOptionsV11Size) {
+        } else if (opts->struct_size == kFuseOptionsV15Size) {
+            std::memcpy(&effective, opts, kFuseOptionsV15Size);
+            effective.struct_size = kFuseOptionsV16Size;
+        } else if (opts->struct_size == kFuseOptionsV16Size) {
             effective = *opts;
         } else {
             throw std::invalid_argument(
@@ -172,6 +177,10 @@ openfocus::session::FuseOptions parse_c_fuse_options(
     out.num_threads = effective.num_threads;
     out.flags = effective.flags;
     out.align_mode = effective.align_mode;
+    out.reverse_order = effective.reverse_order;
+    out.base_frame_correct = effective.base_frame_correct;
+    out.sharpen_output = effective.sharpen_output;
+    out.sharpen_strength = effective.sharpen_strength;
     openfocus::session::validate_fuse_options(out);
     return out;
 }
@@ -266,6 +275,30 @@ OF_API void of_cancel_token_destroy(of_cancel_token_t* token) {
     delete token;
 }
 
+OF_API of_status_t of_detect_tiff_calibration_um(const char* path, double* out_um_per_px) {
+    clear_last_error();
+    if (path == nullptr || path[0] == '\0') {
+        set_last_error("of_detect_tiff_calibration_um: path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_um_per_px == nullptr) {
+        set_last_error("of_detect_tiff_calibration_um: out_um_per_px must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    *out_um_per_px = 0.0;
+    try {
+        const auto calibration = openfocus::native_cli::detect_tiff_calibration(std::string(path));
+        if (!calibration.found || !(calibration.um_per_pixel > 0.0)) {
+            set_last_error("of_detect_tiff_calibration_um: no plausible TIFF calibration metadata");
+            return OF_STATUS_NOT_FOUND;
+        }
+        *out_um_per_px = calibration.um_per_pixel;
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
 OF_API of_status_t of_inspect_tiff(const char* path, of_tiff_info_t* out_info) {
     clear_last_error();
     if (path == nullptr || path[0] == '\0') {
@@ -279,6 +312,58 @@ OF_API of_status_t of_inspect_tiff(const char* path, of_tiff_info_t* out_info) {
     try {
         const auto info = openfocus::native_cli::inspect_tiff(std::string(path));
         fill_c_tiff_info(info, out_info);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_tiff_source_pages(
+    const char* path,
+    int32_t* out_pages,
+    int32_t capacity,
+    int32_t* out_count
+) {
+    clear_last_error();
+    if (path == nullptr || path[0] == '\0') {
+        set_last_error("of_tiff_source_pages: path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_count == nullptr) {
+        set_last_error("of_tiff_source_pages: out_count must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    *out_count = 0;
+    if (capacity < 0 || (capacity > 0 && out_pages == nullptr)) {
+        set_last_error("of_tiff_source_pages: capacity must be >= 0 and match out_pages");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        const std::vector<uint32_t> pages =
+            openfocus::native_cli::tiff_source_page_indices(std::string(path));
+        if (pages.empty()) {
+            set_last_error("of_tiff_source_pages: TIFF contains no source pages");
+            return OF_STATUS_UNSUPPORTED;
+        }
+        if (pages.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            set_last_error("of_tiff_source_pages: page count exceeds int32 range");
+            return OF_STATUS_UNSUPPORTED;
+        }
+        *out_count = static_cast<int32_t>(pages.size());
+        if (out_pages == nullptr || capacity == 0) {
+            return OF_STATUS_OK;
+        }
+        if (static_cast<size_t>(capacity) < pages.size()) {
+            set_last_error("of_tiff_source_pages: capacity is smaller than the page count");
+            return OF_STATUS_INVALID_ARG;
+        }
+        for (size_t i = 0; i < pages.size(); ++i) {
+            if (pages[i] > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+                set_last_error("of_tiff_source_pages: page index exceeds int32 range");
+                return OF_STATUS_UNSUPPORTED;
+            }
+            out_pages[i] = static_cast<int32_t>(pages[i]);
+        }
         return OF_STATUS_OK;
     } catch (...) {
         return translate_current_exception(/*runtime_is_io=*/true);
@@ -332,30 +417,14 @@ OF_API of_status_t of_image_buffer_write_tiff(
         }
 
         const std::string sw_tag = std::string("OpenFocus ") + OPENFOCUS_NATIVE_VERSION;
-        const void* pixel_ptr = image->data;
-        std::vector<uint8_t> packed;
-        if (image->row_stride_bytes != row_bytes) {
-            const uint64_t total_bytes64 = row_bytes64 * static_cast<uint64_t>(image->height);
-            if (total_bytes64 > std::numeric_limits<size_t>::max()) {
-                throw std::bad_alloc();
-            }
-            packed.resize(static_cast<size_t>(total_bytes64));
-            for (uint32_t y = 0; y < image->height; ++y) {
-                std::memcpy(
-                    packed.data() + static_cast<size_t>(y) * row_bytes,
-                    image->data + static_cast<size_t>(y) * image->row_stride_bytes,
-                    row_bytes);
-            }
-            pixel_ptr = packed.data();
-        }
-
         openfocus::native_cli::write_rgb_tiff_atomic(
             std::string(output_path),
-            pixel_ptr,
+            image->data,
             image->width,
             image->height,
             static_cast<uint16_t>(image->bits_per_sample),
-            sw_tag);
+            sw_tag,
+            image->row_stride_bytes);
         return OF_STATUS_OK;
     } catch (...) {
         return translate_current_exception(/*runtime_is_io=*/true);
@@ -378,6 +447,10 @@ OF_API of_status_t of_fuse_options_init_defaults(of_fuse_options_t* opts) {
     opts->flags = 0u;
     opts->align_mode = OF_ALIGN_NONE;
     opts->reserved_v11 = 0u;
+    opts->reverse_order = 0;
+    opts->base_frame_correct = 0;
+    opts->sharpen_output = 0;
+    opts->sharpen_strength = 100;
     return OF_STATUS_OK;
 }
 
@@ -441,19 +514,21 @@ OF_API of_status_t of_fuse_tiff_stack(
             }
 
             std::string reason;
-            if (!openfocus::native_cli::is_streamable_rgb_tiff(info, &reason)) {
+            if (!openfocus::native_cli::is_streamable_tiff(info, &reason)) {
                 throw UnsupportedError("Unsupported TIFF '" + frame_path + "': " + reason);
             }
 
             auto spec = openfocus::native_cli::make_tiff_frame_spec(info, /*swap_rb=*/false);
+            const uint32_t frame_width = openfocus::native_cli::tiff_oriented_width(info);
+            const uint32_t frame_height = openfocus::native_cli::tiff_oriented_height(info);
             if (i == 0) {
-                width = info.width;
-                height = info.height;
+                width = frame_width;
+                height = frame_height;
                 bps = info.bits_per_sample;
-            } else if (info.width != width || info.height != height || info.bits_per_sample != bps) {
+            } else if (frame_width != width || frame_height != height || info.bits_per_sample != bps) {
                 throw std::invalid_argument(
-                    "Frame '" + frame_path + "' (" + std::to_string(info.width) + "x"
-                    + std::to_string(info.height) + ", " + std::to_string(info.bits_per_sample)
+                    "Frame '" + frame_path + "' (" + std::to_string(frame_width) + "x"
+                    + std::to_string(frame_height) + ", " + std::to_string(info.bits_per_sample)
                     + "-bit) does not match first frame (" + std::to_string(width) + "x"
                     + std::to_string(height) + ", " + std::to_string(bps) + "-bit)");
             }

@@ -7,8 +7,8 @@ import pytest
 
 pytest.importorskip("PyQt6")
 from PyQt6.QtCore import (QMimeData, QModelIndex, QObject, QPoint, QPointF,
-                          QSignalBlocker, Qt, QTimer, pyqtSignal)
-from PyQt6.QtGui import QContextMenuEvent, QDropEvent, QIcon, QMouseEvent, QPixmap
+                          QSignalBlocker, QSize, Qt, QTimer, pyqtSignal)
+from PyQt6.QtGui import QColor, QContextMenuEvent, QDropEvent, QIcon, QMouseEvent, QPixmap
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QInputDialog, QListWidget, QMenu
 
@@ -181,6 +181,44 @@ def test_recovered_preview_replaces_a_cached_crossed_box_pixmap(qapp, preview_wo
         worker.ready.emit(worker.request, 0, id(refused), image)
 
         assert window.stack_images[0] is None and shown == [0]
+    finally:
+        window.sharpness_curve.close()
+        panel.widget.close()
+
+
+def test_recovered_preview_replaces_an_enlarged_crossed_box_icon(qapp, preview_workers):
+    from main import OpenFocus
+    from core.source_frames import _unavailable_preview
+
+    window, manager, panel = _window()
+    window.sharpness_curve = SharpnessCurveWidget()
+    window.update_source_view = lambda index: None
+    window._source_list_target_thumb_px = lambda: 88  # enlarged rows, or 40 px on a 2x screen
+    window._upgrade_source_item_icon = OpenFocus._upgrade_source_item_icon.__get__(window)
+    try:
+        refused = SourceFrame('refused.png', 0, (2000, 2000, 3), np.dtype('uint16'),
+                              store_preview(_unavailable_preview(2000, 2000)), (), preview_is_available=False)
+        window.source_revision = 1
+        window.raw_images = [refused]
+        window.stack_images = [None]
+        window.current_display_index = -1
+        icon = QPixmap(8, 8)
+        icon.fill()
+        manager.update_file_list([refused.path], [icon])
+        # The visible-row refresh draws the crossed box at the larger size before recovery finishes.
+        assert window._upgrade_source_item_icon(0) and 0 in window._source_icon_resolutions
+        OpenFocus._start_source_previews(window)
+        worker = preview_workers[-1]
+        image = np.full((40, 40, 3), 90, np.uint8)
+        for attr, value in (('_preview_recovery_tried', True), ('_preview_recovered', True),
+                            ('preview', store_preview(image)), ('preview_is_available', True)):
+            object.__setattr__(refused, attr, value)
+
+        worker.ready.emit(worker.request, 0, id(refused), image)
+
+        shown = window.file_list.item(0).icon().pixmap(QSize(88, 88)).toImage()
+        colors = {shown.pixelColor(x, y).rgb() for x in range(shown.width()) for y in range(shown.height())}
+        assert colors == {QColor(90, 90, 90).rgb()}
     finally:
         window.sharpness_curve.close()
         panel.widget.close()

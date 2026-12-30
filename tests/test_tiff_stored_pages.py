@@ -180,11 +180,44 @@ def test_truncated_page_is_reported_by_the_decoder(tmp_path, libtiff_decodes, co
 @pytest.mark.parametrize('orientation', [2, 3, 6])
 def test_oriented_page_keeps_its_transform(tmp_path, libtiff_decodes, orientation):
     path = tmp_path / 'oriented.tif'
+    rgb = _samples((23, 9, 3), np.uint16, 8)
     with tifffile.TiffWriter(path) as tif:
-        tif.write(_samples((23, 9, 3), np.uint16, 8), photometric='rgb',
+        tif.write(rgb, photometric='rgb',
                   extratags=[(274, 'H', 1, orientation, False)])
-    np.testing.assert_array_equal(decode_tiff_page(str(path)), _opencv_page(path))
+    expected = image_loader._apply_orientation_value(rgb[..., ::-1], orientation)
+    np.testing.assert_array_equal(decode_tiff_page(str(path)), expected)
     assert len(libtiff_decodes) == 1
+
+
+def test_oriented_page_uses_runtime_opencv_orientation_capability(tmp_path, monkeypatch):
+    from core import _source_frame_tiff
+
+    path = tmp_path / 'orientation-2.tif'
+    rgb = _samples((12, 20, 3), np.uint16, 33)
+    tifffile.imwrite(path, rgb, photometric='rgb', extratags=[(274, 'H', 1, 2, False)])
+    raw = np.ascontiguousarray(rgb[..., ::-1])
+    expected = image_loader._apply_orientation_value(raw, 2)
+    monkeypatch.setattr(cv2, '__version__', '4.12.0')
+    with tifffile.TiffFile(path) as tif:
+        page = tif.pages[0]
+        monkeypatch.setattr(_source_frame_tiff, '_OPENCV_TIFF_ORIENTS', True)
+        np.testing.assert_array_equal(_source_frame_tiff._orient_opencv_tiff(page, expected), expected)
+        monkeypatch.setattr(_source_frame_tiff, '_OPENCV_TIFF_ORIENTS', False)
+        np.testing.assert_array_equal(_source_frame_tiff._orient_opencv_tiff(page, raw), expected)
+
+
+@pytest.mark.parametrize('reader_orients', [False, True])
+def test_uncompressed_oriented_page_applies_orientation_once(tmp_path, monkeypatch, reader_orients):
+    rgb = _samples((12, 20, 3), np.uint16, 21)
+    path = tmp_path / 'orientation-6.tif'
+    tifffile.imwrite(path, rgb, photometric='rgb', extratags=[(274, 'H', 1, 6, False)])
+    raw = np.ascontiguousarray(rgb[..., ::-1])
+    expected = image_loader._apply_orientation_value(raw, 6)
+    monkeypatch.setattr(image_loader.cv2, 'imdecodemulti',
+                        lambda *_a, **_k: (True, [expected if reader_orients else raw]))
+    decoded = decode_tiff_page(str(path))
+    assert decoded.shape == expected.shape == (20, 12, 3)
+    np.testing.assert_array_equal(decoded, expected)
 
 
 @pytest.mark.parametrize('options', [

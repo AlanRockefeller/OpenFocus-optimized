@@ -34,4 +34,19 @@ void gather_normalized_detail_band(const LpView& fine, const LpView& coarse, con
                                    const LpView& y0, const LpView& y1, const LpView& fy,
                                    const LpView& out, int64_t rs, int64_t re);
 
+// Weber-normalized Laplacian detail |g - e| / (max(g, e) + 12) * 255,
+// rounded half-to-even and clipped to uint8. Integer inputs are always finite,
+// so the native path mirrors the NumPy float32 operation order exactly.
+void weber_response(const LpView& gray, const LpView& expected, const LpView& out);
+
+// Half-resolution 2x2 Weber detail energy from uint8 gray:
+// mean of the four samples, mean of |v - mean| / (max(v, mean) + 25.5),
+// both float32 in the reference reduction order. The 5x5 blur stays in Python.
+void detail_energy_half(const LpView& gray, const LpView& out);
+
+// Raw-develop preview gamma/toe conversion: float32 RGB [0, 1] (H, W, 3) to
+// uint8 BGR (H, W, 3), matching core/raw_develop.py::_render_from_linear_entry.
+void raw_preview_gamma_bgr(const LpView& src_rgb, const LpView& dst_bgr,
+                           float inv_gamma, float toe_slope, int num_threads = 0);
+
 }  // namespace openfocus::lp

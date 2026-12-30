@@ -37,7 +37,7 @@ openfocus batch ./stackA ./stackB -d ./results --resume
 | `openfocus doctor` | Environment, C++17 native kernel, OpenCL GPU, RAM, and AI weight check. | — |
 | `openfocus describe [subcommand]` | Machine-readable JSON capabilities, method parameters, exit codes, and subcommand schemas. | — |
 | `openfocus ctl <cmd> \| commands` | Drive a running desktop GUI session over local IPC (`openfocus ctl --help`). | — |
-| `openfocus gui [paths...]` | Launch the desktop app (detached, or `--control` to wait for the IPC socket). | — |
+| `openfocus gui [paths...]` | Launch the desktop app (detached, `--control` to wait for the IPC socket, or `--native-gui` for the optional native Qt6 frontend; `--control`/`--socket` enable its opt-in workflow subset, including stack load/clear/include, method/alignment/option setting, full render, output select/export, and project save/open). | — |
 | `openfocus recipe create\|run <file>` | Capture or replay a portable processing recipe JSON file. | — |
 | `openfocus retouch replay <ckpt>` | Replay a saved retouch checkpoint archive headlessly. | — |
 | `openfocus version` | Print the installed version. | — |
@@ -102,3 +102,65 @@ openfocus ctl commands --pretty
 openfocus ctl stack.load --folder ./stack --launch --wait
 openfocus ctl render.start --method openfocus_a --param radius=1 --param smoothing=1 --wait
 ```
+
+---
+
+## Standalone native CLI (`openfocus-native`)
+
+`openfocus-native` is an optional pure-C++17 executable (`OPENFOCUS_BUILD_NATIVE_CLI=ON`,
+built separately from the Python package) with zero Python, Qt, or OpenCV runtime
+dependencies. It provides `devices`, `info`, `inspect`, `doctor`, and `fuse`.
+
+```bash
+openfocus-native devices --json
+openfocus-native info --json ./stack/frame_00.tif
+openfocus-native inspect ./stack --json
+openfocus-native doctor --json
+openfocus-native fuse -m b --align ecc -o fused.tif ./stack
+openfocus-native fuse -m b -o fused.png ./stack
+```
+
+### Native `fuse` output
+
+`openfocus-native fuse` writes RGB TIFF by default. An output path ending in
+`.png` selects PNG, or pass `--format png` explicitly (this overrides the
+output extension). `--format` also accepts `tif`/`tiff`, and unsupported
+formats or output extensions are rejected as usage errors (exit `2`). Both
+formats write 8-bit or 16-bit RGB matching the input stack depth, using an
+atomic sibling temp file replaced on success. The `--json` summary includes
+`format` (`tiff` or `png`).
+
+### Native `inspect`
+
+`openfocus-native inspect [--json] <file.tif|dir> [file2.tif ...]` performs a
+header-only (`IFD0`) scan without decoding pixels, caps the expanded input at
+65536 files, sorts directory entries naturally by filename, and preserves explicit
+file order. It supports TIFF files only; RAW, video, and mixed folder/file inputs
+are not part of this native subset.
+
+`--json` emits one `openfocus-native/inspect/1` object with these fields:
+`schema`, `ok`, `input_kind` (`folder` or `files`), `inputs`, `file_count`,
+`frame_count` (one IFD0 header per file; multi-page TIFFs are counted once and
+reported in `multi_page_file_count`), `frame_order` (`name` or `explicit`),
+`width`, `height` (first file), `uniform_size`, `unique_sizes` (sorted
+`{height, width}` objects), `dtype`, `dtypes`, `bit_depth`, `channels`,
+`has_alpha`, `raw_file_count` (always 0), `multi_page_file_count`,
+`streamable_count` (files directly usable by native `fuse`), `storage_estimate`
+(always `null`; no scratch estimate is computed natively), and `recommendation`
+(`method`, `align`, and `notes` for native `fuse` defaults `b`/`none`).
+
+### Native `doctor`
+
+`openfocus-native doctor [--json]` reports the environment without loading Python:
+`--json` emits an `openfocus-native/doctor/1` object with `schema`, `ok`,
+`version`, `platform`, `machine`, `cpu_count`, `cpu` (`simd`, `threads`),
+`ram` (`total_mb`, `available_mb`, `percent_used`; empty object when the OS does
+not expose RAM), `native_extension` (`available`, `simd` for the built-in C++17
+kernel core), and `opencl` (`available`, `device_count`, `gpu_devices` with
+`platform`, `name`, and `vram_mb`). Python-only diagnostics (`python`, `packages`,
+`ai_weights`) are omitted because the standalone binary has no Python dependencies.
+
+Both commands exit `0` on success, `1` on processing/read errors, and `2` on
+usage errors. When `--json` is present, failures emit the documented
+`openfocus/error/1` envelope to stdout (`schema`, `ok: false`, `exit_code`,
+`error: {code, message}`, and `command`); otherwise diagnostics go to stderr.

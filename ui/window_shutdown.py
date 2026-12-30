@@ -1,5 +1,6 @@
 """Graceful shutdown, close confirmation, and worker-draining mixin for OpenFocus."""
 import sys
+import time
 
 from PyQt6 import sip
 from PyQt6.QtCore import QTimer
@@ -14,7 +15,6 @@ from ui._main_hooks import (
     peek_lazy_attr,
     save_window_layout,
 )
-from utils import recovery
 from utils.logging_setup import get_logger
 
 _ACTIVE_DIALOG_SPECS = (
@@ -43,6 +43,7 @@ _ORPHAN_POOL_SPECS = (
     ("dialogs.retouch", "_DEPTH_MAP_WORKERS", "requestInterruption", True),
     ("dialogs.retouch", "_SOURCE_WORKERS", "requestInterruption", True),
     ("dialogs.roi", "_ROI_PREVIEW_WORKERS", "request_cancel", False),
+    ("dialogs._batch_range_worker", "_ORPHAN_RANGE_WORKERS", "stop", False),
 )
 _WORKER_DICT_ATTRS = ("_source_decode_workers", "_source_preview_workers", "_roi_preview_workers")
 
@@ -83,25 +84,23 @@ class WindowShutdownMixin:
     def _has_work_in_flight(self) -> bool:
         """Check for running user work before offering to stop it on exit."""
         running = [getattr(self, "_standalone_retouch_load_dialog", None) is not None]
-        if (rm := getattr(self, "render_manager", None)) is not None:
+        if (rm := peek_lazy_attr(self, "render_manager", "_render_manager_instance")) is not None:
             running.append(bool(
                 any(getattr(rm, a, None) for a in (
                     "_pending_storage", "_render_pending", "_render_after_load", "_compare_queue",
                     "_compare_chain_timer", "context_worker", "_retiring_context_workers"))
                 or (getattr(rm, "worker", None) and rm.worker.isRunning())))
-        if (rq := getattr(self, "render_queue", None)) is not None:
+        if (rq := peek_lazy_attr(self, "render_queue", "_render_queue_instance")) is not None:
             running.append(bool(rq.is_running() or rq.pending_count() > 0))
         if (bm := peek_lazy_attr(self, "batch_manager", "_batch_manager_instance")) is not None and getattr(bm, "_thread", None):
             running.append(bm._thread.isRunning())
-        if (em := getattr(self, "export_manager", None)) is not None:
+        if (em := peek_lazy_attr(self, "export_manager", "_export_manager_instance")) is not None:
             running.extend(w.isRunning() for w in em.active_workers())
-        om, sm = getattr(self, "output_manager", None), getattr(self, "source_manager", None)
+        om, sm = peek_lazy_attr(self, "output_manager", "_output_manager_instance"), getattr(self, "source_manager", None)
         if sm is not None:
             running.extend(w.isRunning() for w in getattr(sm, "_retiring_review_workers", ()))
         if (gallery := peek_lazy_attr(self, "gallery_controller", "_gallery_controller")) is not None:
             running.append(gallery.publication_in_progress)
-        if (accel := getattr(self, "accelerator_banner", None)) is not None:
-            running.append(accel.installing())
         running.extend(w.isRunning() for w in getattr(sys.modules.get("ui.sensor_cleanup"), "_INSPECTIONS", ()))
         for name in _WORKER_DICT_ATTRS:
             running.extend(w.isRunning() for w in getattr(self, name, {}).values())
@@ -173,8 +172,6 @@ class WindowShutdownMixin:
         busy = account_dialog is not None and account_dialog.cancel_account_jobs(self)
         if (gallery := peek_lazy_attr(self, "gallery_controller", "_gallery_controller")) is not None:
             busy = gallery.publication_in_progress or busy
-        if (accel := getattr(self, "accelerator_banner", None)) is not None:
-            busy = accel.shutdown_running() or busy
         if (sc := sys.modules.get("ui.sensor_cleanup")) is not None:
             busy = sc.cancel_sensor_inspections(self) or busy
         for mod, cls, mode in _SHUTDOWN_DIALOG_SPECS:
@@ -222,20 +219,24 @@ class WindowShutdownMixin:
         if (loader := getattr(self, "_standalone_retouch_load_dialog", None)) is not None:
             loader.reject()
             busy = True
-        if (rw := getattr(self.render_manager, "worker", None)) is not None and rw.isRunning():
+        render_manager = peek_lazy_attr(self, "render_manager", "_render_manager_instance")
+        if (rw := getattr(render_manager, "worker", None)) is not None and rw.isRunning():
             rw.cancel()
             busy = True
         batch_manager = peek_lazy_attr(self, "batch_manager", "_batch_manager_instance")
         if (bt := getattr(batch_manager, "_thread", None)) is not None and bt.isRunning():
             batch_manager._teardown_worker()
             busy = True
-        if (cw := getattr(self.render_manager, "context_worker", None)) is not None:
-            cw.cancel()
-            busy = True
-        for worker in tuple(getattr(self.render_manager, "_retiring_context_workers", ())):
+        if (cw := getattr(render_manager, "context_worker", None)) is not None:
+            if cw.isRunning():
+                cw.cancel()
+                busy = True
+            else:
+                render_manager.context_worker = None
+        for worker in tuple(getattr(render_manager, "_retiring_context_workers", ())):
             if worker.isRunning():
                 worker.cancel()
-            busy = True
+                busy = True
         self._source_display_key = None
         for name in _WORKER_DICT_ATTRS:
             for worker in tuple(getattr(self, name, {}).values()):
@@ -243,7 +244,7 @@ class WindowShutdownMixin:
                     worker.next_request = None
                 worker.request_cancel()
                 busy = worker.isRunning() or busy
-        output_manager = getattr(self, "output_manager", None)
+        output_manager = peek_lazy_attr(self, "output_manager", "_output_manager_instance")
         for cancel_attr in ("cancel_stack_thumbnails", "cancel_registration_preview"):
             if callable(fn := getattr(output_manager, cancel_attr, None)):
                 busy = fn() or busy
@@ -262,7 +263,7 @@ class WindowShutdownMixin:
             if worker is not None and worker.isRunning():
                 worker.cancel()
                 busy = True
-        export_manager = getattr(self, "export_manager", None)
+        export_manager = peek_lazy_attr(self, "export_manager", "_export_manager_instance")
         if export_manager is not None and any(w.isRunning() for w in export_manager.active_workers()):
             export_manager.cancel_active_exports()
             busy = True
@@ -283,32 +284,43 @@ class WindowShutdownMixin:
         approved_state = getattr(self, "_close_approved_state", None)
         if not frozen_windows and not force_quit:
             if (approved_state := self._confirm_workspace_close(confirm_running=True)) is None:
+                self._shutdown_deadline = None
                 event.ignore()
                 return
         self._shutting_down = True
 
         opened_dialogs = self._opened_dialogs
-        render_queue = getattr(self, "render_queue", None)
+        render_queue = peek_lazy_attr(self, "render_queue", "_render_queue_instance")
         queue_store = getattr(self, "_render_queue_store", None)
+        render_manager = peek_lazy_attr(self, "render_manager", "_render_manager_instance")
         if not frozen_windows:
             self._close_resume_queue = render_queue is not None and not render_queue.is_paused()
             if render_queue is not None:
                 render_queue.pause()
             if queue_store is not None:
                 queue_store.retry_save()
-            self.render_manager.cancel_pending_start()
+            if render_manager is not None:
+                render_manager.cancel_pending_start()
 
         timer = getattr(self, "_shutdown_timer", None)
         if self._cancel_shutdown_activities(frozen_windows=frozen_windows):
-            if not frozen_windows:
-                self._freeze_for_shutdown(approved_state)
-            if timer is None:
-                timer = self._shutdown_timer = QTimer(self)
-                timer.setSingleShot(True)
-                timer.timeout.connect(self.close)
-            timer.start(50)
-            event.ignore()
-            return
+            now = time.monotonic()
+            deadline = getattr(self, "_shutdown_deadline", None)
+            if deadline is None:
+                deadline = self._shutdown_deadline = now + 10.0
+            if now < deadline:
+                if not frozen_windows:
+                    self._freeze_for_shutdown(approved_state)
+                if timer is None:
+                    timer = self._shutdown_timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.timeout.connect(self.close)
+                timer.start(50)
+                event.ignore()
+                return
+            get_logger(__name__).warning(
+                "Shutdown worker drain exceeded %.1fs; continuing teardown", now - (deadline - 10.0))
+        self._shutdown_deadline = None
         if timer is not None:
             timer.stop()
         if frozen_windows:
@@ -322,9 +334,11 @@ class WindowShutdownMixin:
                 if (approved_state := self._confirm_workspace_close(confirm_running=False)) is None:
                     if self._close_resume_queue:
                         render_queue.resume()
+                    self._shutdown_deadline = None
                     event.ignore()
                     return
                 self._shutting_down = True
+                self._shutdown_deadline = None
                 self._freeze_for_shutdown(approved_state)
                 timer.start(0)
                 event.ignore()
@@ -343,13 +357,15 @@ class WindowShutdownMixin:
                 self._close_confirmation_active = False
             if clicked is not quit_btn:
                 self._shutting_down = False
+                self._shutdown_deadline = None
                 if self._close_resume_queue:
                     render_queue.resume()
                 event.ignore()
                 return
         if queue_store is not None:
             queue_store.closed = True
-        self.render_manager._closing = True
+        if render_manager is not None:
+            render_manager._closing = True
         self.hide()  # Vanish from screen at once; teardown below runs hidden.
         for dialog in opened_dialogs("retouch", "RetouchDialog"):
             dialog._allow_close = True
@@ -388,6 +404,7 @@ class WindowShutdownMixin:
         except Exception:
             get_logger(__name__).exception("Unable to persist settings during shutdown")
 
+        from utils import recovery
         if getattr(self, "raw_images", None) and getattr(self, "restore_last_stack", False):
             recovery.write_snapshot(self)
         for attr in ("roi_alignment_worker", "_aligned_preview_worker"):
@@ -402,7 +419,7 @@ class WindowShutdownMixin:
             self.source_manager._load_worker = None
         if (manager := peek_lazy_attr(self, "update_manager", "_update_manager_instance")) is not None:
             manager.shutdown()
-        if (rm := getattr(self, "render_manager", None)) is not None:
+        if (rm := peek_lazy_attr(self, "render_manager", "_render_manager_instance")) is not None:
             getattr(rm, "dismiss_live_preview", lambda: None)()
             rm.worker = None
         batch_manager = peek_lazy_attr(self, "batch_manager", "_batch_manager_instance")
@@ -413,6 +430,7 @@ class WindowShutdownMixin:
         if hasattr(self, "output_list") and hasattr(self.output_list, "cleanup_temp_files"):
             self.output_list.cleanup_temp_files()
         recovery.mark_clean_exit()
+        self._shutdown_deadline = None
         self._shutdown_complete = True
         app = QApplication.instance()
         had_tray = isinstance(app, OpenFocusApplication) and app.close_tray_icon()

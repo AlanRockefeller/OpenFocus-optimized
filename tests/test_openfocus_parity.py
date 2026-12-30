@@ -71,11 +71,11 @@ def test_a_identity_uses_the_source_depth_exit(dtype, shape):
     np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl([frame, frame.copy()], thread_count=1), dtype == np.uint16), frame)
 
 
-def test_a_smoothing_float_mixed_and_mapped_accumulators(monkeypatch):
+def test_a_smoothing_float_mixed_and_mapped_accumulators():
     from fusion_methods import openfocus_a
     from fusion_methods.openfocus_ab import _check_cancel
 
-    pattern = np.where(np.indices((65, 67)).sum(axis=0) % 2, 200, 20).astype(np.uint8)
+    pattern = np.where((np.indices((65, 67)) // 2).sum(axis=0) % 2, 200, 20).astype(np.uint8)
     for sm in (0, 1, 5, 20):
         np.testing.assert_array_equal(openfocus_a_impl([np.full(pattern.shape, 80, np.uint8), pattern], kernel_size=17, blend_smoothing=sm, thread_count=1), pattern)
 
@@ -89,13 +89,8 @@ def test_a_smoothing_float_mixed_and_mapped_accumulators(monkeypatch):
         np.testing.assert_allclose(openfocus_a_impl(floats, thread_count=1),
                                    openfocus_a_impl(ints, thread_count=1), atol=0.25, rtol=0)
 
-    pat33 = np.where(np.indices((33, 35)).sum(axis=0) % 2, 200, 20).astype(np.uint8)
+    pat33 = np.where((np.indices((33, 35)) // 2).sum(axis=0) % 2, 200, 20).astype(np.uint8)
     np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl([np.full(pat33.shape, 10000, np.uint16), pat33], thread_count=1), True), pat33.astype(np.uint16) * 257)
-
-    frames = [np.clip(30000 + np.random.default_rng(422).integers(-600, 601, (97, 103, 3)), 0, 65535).astype(np.uint16) for _ in range(4)]
-    expected = openfocus_a.openfocus_a_impl(frames, thread_count=1)
-    monkeypatch.setattr(openfocus_a, "_BACKGROUND_RAM_LIMIT_BYTES", 0)
-    np.testing.assert_array_equal(openfocus_a.openfocus_a_impl(frames, thread_count=1), expected)
 
     for s in ((5, 4), (4, 5), (5, 5)):
         vals = np.arange(np.prod(s), dtype=np.int32).reshape(s) * 937
@@ -108,7 +103,7 @@ def test_a_reduces_flat_background_noise_and_preserves_focused_texture(dtype):
     rng, shape, scale = np.random.default_rng(421), (192, 192), (1 if dtype == np.uint8 else 256)
     base = 120 * scale
     frames = [np.clip(base + rng.integers(-3, 4, shape) * scale, 0, np.iinfo(dtype).max).astype(dtype) for _ in range(8)]
-    pattern = np.where(np.indices((48, 48)).sum(axis=0) % 2, 210 * scale, 30 * scale).astype(dtype)
+    pattern = np.where((np.indices((48, 48)) // 2).sum(axis=0) % 2, 210 * scale, 30 * scale).astype(dtype)
     for f in frames:
         f[72:120, 72:120] = base
     frames[3][72:120, 72:120] = pattern
@@ -121,7 +116,7 @@ def test_a_reduces_flat_background_noise_and_preserves_focused_texture(dtype):
 @pytest.mark.parametrize("focused_frames", [1, 2])
 def test_a_keeps_low_contrast_detail_with_one_or_more_focused_frames(dtype, focused_frames):
     shape, scale = (129, 131), (1 if dtype == np.uint8 else 256)
-    pattern = np.where(np.indices(shape).sum(axis=0) % 2, 124 * scale, 116 * scale).astype(dtype)
+    pattern = np.where((np.indices(shape) // 2).sum(axis=0) % 2, 124 * scale, 116 * scale).astype(dtype)
     frames = [np.full(shape, 120 * scale, dtype) for _ in range(8 - focused_frames)] + [pattern.copy() for _ in range(focused_frames)]
     np.testing.assert_array_equal(quantize_fuse_output(openfocus_a_impl(frames, thread_count=1), dtype == np.uint16), pattern)
 

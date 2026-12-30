@@ -5,10 +5,12 @@
 #include "native_session.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -39,6 +41,26 @@ void copy_cstr_bounded(char* dst, size_t dst_size, const std::string& src) noexc
     dst[copy_len] = '\0';
 }
 
+void fill_c_fuse_options(
+    const openfocus::session::FuseOptions& opts,
+    of_fuse_options_t* out_opts
+) noexcept {
+    std::memset(out_opts, 0, sizeof(of_fuse_options_t));
+    out_opts->struct_size = static_cast<uint32_t>(sizeof(of_fuse_options_t));
+    out_opts->method = opts.method;
+    out_opts->radius = opts.radius;
+    out_opts->feather = opts.feather;
+    out_opts->smoothing = opts.smoothing;
+    out_opts->num_threads = opts.num_threads;
+    out_opts->flags = opts.flags;
+    out_opts->align_mode = opts.align_mode;
+    out_opts->reserved_v11 = 0u;
+    out_opts->reverse_order = opts.reverse_order;
+    out_opts->base_frame_correct = opts.base_frame_correct;
+    out_opts->sharpen_output = opts.sharpen_output;
+    out_opts->sharpen_strength = opts.sharpen_strength;
+}
+
 void fill_render_state(
     const openfocus::session::RenderSnapshot& snap,
     of_session_render_state_t* out_state
@@ -51,6 +73,42 @@ void fill_render_state(
     copy_cstr_bounded(out_state->stage, sizeof(out_state->stage), snap.stage);
     copy_cstr_bounded(out_state->last_error, sizeof(out_state->last_error), snap.last_error);
     out_state->elapsed_ms = snap.elapsed_ms;
+}
+
+void fill_c_tone_settings(
+    const openfocus::session::ToneSettings& tones,
+    of_tone_settings_t* out_settings
+) noexcept {
+    std::memset(out_settings, 0, sizeof(of_tone_settings_t));
+    out_settings->struct_size = static_cast<uint32_t>(sizeof(of_tone_settings_t));
+    out_settings->exposure = tones.exposure;
+    out_settings->contrast = tones.contrast;
+    out_settings->highlights = tones.highlights;
+    out_settings->shadows = tones.shadows;
+    out_settings->saturation = tones.saturation;
+    out_settings->temperature = tones.temperature;
+    out_settings->sharpen = tones.sharpen;
+}
+
+openfocus::session::ToneSettings parse_c_tone_settings(
+    const of_tone_settings_t* settings,
+    const char* api_name
+) {
+    if (settings == nullptr) {
+        throw std::invalid_argument(std::string(api_name) + ": settings must not be NULL");
+    }
+    if (settings->struct_size != static_cast<uint32_t>(sizeof(of_tone_settings_t))) {
+        throw std::invalid_argument(std::string(api_name) + ": settings->struct_size must equal sizeof(of_tone_settings_t)");
+    }
+    openfocus::session::ToneSettings tones{};
+    tones.exposure = settings->exposure;
+    tones.contrast = settings->contrast;
+    tones.highlights = settings->highlights;
+    tones.shadows = settings->shadows;
+    tones.saturation = settings->saturation;
+    tones.temperature = settings->temperature;
+    tones.sharpen = settings->sharpen;
+    return tones;
 }
 
 }  // namespace
@@ -104,6 +162,130 @@ OF_API of_status_t of_session_set_stack_paths(
     }
 }
 
+OF_API of_status_t of_session_set_stack_tiff_pages(
+    of_session_t* session,
+    const char* const* paths,
+    const int32_t* pages,
+    int32_t count
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_set_stack_tiff_pages: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (count < 0) {
+        set_last_error("of_session_set_stack_tiff_pages: count must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (count > 0 && (paths == nullptr || pages == nullptr)) {
+        set_last_error("of_session_set_stack_tiff_pages: paths and pages must not be NULL when count > 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        std::vector<std::string> rawPaths;
+        std::vector<int32_t> rawPages;
+        rawPaths.reserve(static_cast<size_t>(count));
+        rawPages.reserve(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            if (paths[i] == nullptr || paths[i][0] == '\0') {
+                throw std::invalid_argument(
+                    "of_session_set_stack_tiff_pages: path entries must be non-empty strings");
+            }
+            if (pages[i] < 0) {
+                throw std::invalid_argument(
+                    "of_session_set_stack_tiff_pages: page indices must be >= 0");
+            }
+            rawPaths.emplace_back(paths[i]);
+            rawPages.push_back(pages[i]);
+        }
+        session->impl.set_stack_pages(rawPaths, rawPages);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_set_stack_rgb(
+    of_session_t* session,
+    int32_t count,
+    const uint8_t* const* frames,
+    const uint64_t* frame_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint16_t bits_per_sample,
+    const char* const* source_paths
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_set_stack_rgb: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (count < 0) {
+        set_last_error("of_session_set_stack_rgb: count must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (count == 0) {
+        try {
+            session->impl.set_stack_paths({});
+            return OF_STATUS_OK;
+        } catch (...) {
+            return translate_current_exception(/*runtime_is_io=*/true);
+        }
+    }
+    if (frames == nullptr || frame_bytes == nullptr) {
+        set_last_error("of_session_set_stack_rgb: frames and frame_bytes must not be NULL when count > 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (width == 0u || height == 0u || width > 65536u || height > 65536u) {
+        set_last_error("of_session_set_stack_rgb: dimensions must be in 1..65536");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (bits_per_sample != 8u && bits_per_sample != 16u) {
+        set_last_error("of_session_set_stack_rgb: bits_per_sample must be 8 or 16");
+        return OF_STATUS_INVALID_ARG;
+    }
+    const uint64_t itemsize = static_cast<uint64_t>(bits_per_sample / 8u);
+    const uint64_t expected_bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 3u * itemsize;
+    if (expected_bytes > (uint64_t{2} << 30)) {
+        set_last_error("of_session_set_stack_rgb: frame exceeds 2 GiB in-memory limit");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        std::vector<std::string> paths;
+        if (source_paths != nullptr) {
+            paths.reserve(static_cast<size_t>(count));
+            for (int32_t i = 0; i < count; ++i) {
+                if (source_paths[i] == nullptr || source_paths[i][0] == '\0') {
+                    set_last_error(
+                        "of_session_set_stack_rgb: source path entries must be non-empty strings");
+                    return OF_STATUS_INVALID_ARG;
+                }
+                paths.emplace_back(source_paths[i]);
+            }
+        }
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> copied;
+        copied.reserve(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            if (frames[i] == nullptr) {
+                set_last_error("of_session_set_stack_rgb: frame pointers must not be NULL");
+                return OF_STATUS_INVALID_ARG;
+            }
+            if (frame_bytes[i] != expected_bytes) {
+                set_last_error(
+                    "of_session_set_stack_rgb: frame byte size does not match width/height/bits");
+                return OF_STATUS_INVALID_ARG;
+            }
+            auto payload = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_bytes));
+            std::memcpy(payload->data(), frames[i], static_cast<size_t>(expected_bytes));
+            copied.push_back(std::move(payload));
+        }
+        session->impl.set_stack_rgb_frames(copied, width, height, bits_per_sample, paths);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
 OF_API int32_t of_session_frame_count(const of_session_t* session) {
     if (session == nullptr) {
         return 0;
@@ -136,6 +318,9 @@ OF_API of_status_t of_session_frame_info(
     try {
         const auto info = session->impl.frame_info(static_cast<size_t>(frame_index));
         fill_c_tiff_info(info, out_info);
+        if (openfocus::tiff_orientation_swaps_dimensions(info.orientation)) {
+            std::swap(out_info->width, out_info->height);
+        }
         return OF_STATUS_OK;
     } catch (...) {
         return translate_current_exception(/*runtime_is_io=*/false);
@@ -238,6 +423,40 @@ OF_API of_status_t of_session_render_output_viewport_bgra(
     }
 }
 
+OF_API of_status_t of_session_render_source_viewport_bgra(
+    of_session_t* session,
+    int32_t frame_index,
+    uint8_t* out_bgra,
+    int32_t vw,
+    int32_t vh,
+    int64_t out_stride_bytes,
+    const of_viewport_spec_t* vp,
+    int32_t num_threads
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_render_source_viewport_bgra: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (frame_index < 0) {
+        set_last_error("of_session_render_source_viewport_bgra: frame_index must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (num_threads < 0) {
+        set_last_error("of_session_render_source_viewport_bgra: num_threads must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        const openfocus::canvas::ViewportSpec cpp_vp = parse_c_viewport_spec(vp);
+        session->impl.render_source_viewport_bgra(
+            static_cast<size_t>(frame_index),
+            out_bgra, vw, vh, out_stride_bytes, cpp_vp, num_threads);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
 OF_API of_status_t of_session_render_wipe_viewport_bgra(
     of_session_t* session,
     int32_t frame_index,
@@ -292,6 +511,380 @@ OF_API of_status_t of_session_export_output_tiff(
         return OF_STATUS_OK;
     } catch (...) {
         return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_export_output_png(
+    const of_session_t* session,
+    const char* output_path
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_export_output_png: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (output_path == nullptr || output_path[0] == '\0') {
+        set_last_error("of_session_export_output_png: output_path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.export_output_png(std::string(output_path));
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_export_output_region_tiff(
+    const of_session_t* session,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    const char* output_path
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_export_output_region_tiff: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (output_path == nullptr || output_path[0] == '\0') {
+        set_last_error("of_session_export_output_region_tiff: output_path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.export_output_region_tiff(
+            std::string(output_path), x, y, width, height);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_set_output_calibration_um(
+    of_session_t* session,
+    double um_per_px
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_set_output_calibration_um: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (!std::isfinite(um_per_px) || um_per_px < 0.0
+            || (um_per_px > 0.0 && (um_per_px < 1e-4 || um_per_px > 1e3))) {
+        set_last_error("of_session_set_output_calibration_um: um_per_px must be 0 or within 1e-4..1e3");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.set_output_calibration_um(um_per_px);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_get_output_calibration_um(
+    const of_session_t* session,
+    double* out_um_per_px
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_get_output_calibration_um: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_um_per_px == nullptr) {
+        set_last_error("of_session_get_output_calibration_um: out_um_per_px must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        *out_um_per_px = session->impl.output_calibration_um();
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_export_output_region_png(
+    const of_session_t* session,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    const char* output_path
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_export_output_region_png: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (output_path == nullptr || output_path[0] == '\0') {
+        set_last_error("of_session_export_output_region_png: output_path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.export_output_region_png(
+            std::string(output_path), x, y, width, height);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_save_project(
+    const of_session_t* session,
+    const char* output_path
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_save_project: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (output_path == nullptr || output_path[0] == '\0') {
+        set_last_error("of_session_save_project: output_path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.save_project(std::string(output_path));
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_load_project(
+    of_session_t* session,
+    const char* input_path
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_load_project: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (input_path == nullptr || input_path[0] == '\0') {
+        set_last_error("of_session_load_project: input_path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.load_project(std::string(input_path));
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_session_get_options(
+    const of_session_t* session,
+    of_fuse_options_t* out_opts
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_get_options: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_opts == nullptr) {
+        set_last_error("of_session_get_options: out_opts must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        fill_c_fuse_options(session->impl.project_options(), out_opts);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_set_depth_capture(
+    of_session_t* session,
+    int32_t enabled
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_set_depth_capture: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.set_depth_capture(enabled != 0);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_get_depth_capture(
+    const of_session_t* session,
+    int32_t* out_enabled
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_get_depth_capture: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_enabled == nullptr) {
+        set_last_error("of_session_get_depth_capture: out_enabled must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        *out_enabled = session->impl.depth_capture() ? 1 : 0;
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_get_depth_info(
+    const of_session_t* session,
+    of_depth_info_t* out_info
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_get_depth_info: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_info == nullptr) {
+        set_last_error("of_session_get_depth_info: out_info must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        const openfocus::session::DepthInfo info = session->impl.depth_info();
+        std::memset(out_info, 0, sizeof(of_depth_info_t));
+        out_info->struct_size = static_cast<uint32_t>(sizeof(of_depth_info_t));
+        out_info->available = info.available ? 1 : 0;
+        out_info->width = static_cast<int32_t>(info.width);
+        out_info->height = static_cast<int32_t>(info.height);
+        out_info->frame_count = static_cast<int32_t>(info.frame_count);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_copy_depth_normalized(
+    const of_session_t* session,
+    float* out_values,
+    int64_t count
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_copy_depth_normalized: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_values == nullptr) {
+        set_last_error("of_session_copy_depth_normalized: out_values must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (count < 0) {
+        set_last_error("of_session_copy_depth_normalized: count must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.copy_depth_normalized(out_values, count);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_render_depth_bgra(
+    const of_session_t* session,
+    uint8_t* out_bgra,
+    int64_t out_stride_bytes,
+    int32_t num_threads
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_render_depth_bgra: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_bgra == nullptr) {
+        set_last_error("of_session_render_depth_bgra: out_bgra must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_stride_bytes < 0) {
+        set_last_error("of_session_render_depth_bgra: out_stride_bytes must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (num_threads < 0) {
+        set_last_error("of_session_render_depth_bgra: num_threads must be >= 0");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.render_depth_bgra(out_bgra, out_stride_bytes, num_threads);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_export_depth_png(
+    const of_session_t* session,
+    const char* output_path
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_export_depth_png: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (output_path == nullptr || output_path[0] == '\0') {
+        set_last_error("of_session_export_depth_png: output_path must be a non-empty string");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.export_depth_png(std::string(output_path));
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/true);
+    }
+}
+
+OF_API of_status_t of_tone_settings_init_defaults(
+    of_tone_settings_t* out_settings
+) {
+    clear_last_error();
+    if (out_settings == nullptr) {
+        set_last_error("of_tone_settings_init_defaults: out_settings must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    std::memset(out_settings, 0, sizeof(of_tone_settings_t));
+    out_settings->struct_size = static_cast<uint32_t>(sizeof(of_tone_settings_t));
+    return OF_STATUS_OK;
+}
+
+OF_API of_status_t of_session_set_tone_settings(
+    of_session_t* session,
+    const of_tone_settings_t* settings
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_set_tone_settings: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        session->impl.set_tone_settings(
+            parse_c_tone_settings(settings, "of_session_set_tone_settings"));
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
+    }
+}
+
+OF_API of_status_t of_session_get_tone_settings(
+    const of_session_t* session,
+    of_tone_settings_t* out_settings
+) {
+    clear_last_error();
+    if (session == nullptr) {
+        set_last_error("of_session_get_tone_settings: session must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    if (out_settings == nullptr) {
+        set_last_error("of_session_get_tone_settings: out_settings must not be NULL");
+        return OF_STATUS_INVALID_ARG;
+    }
+    try {
+        fill_c_tone_settings(session->impl.tone_settings(), out_settings);
+        return OF_STATUS_OK;
+    } catch (...) {
+        return translate_current_exception(/*runtime_is_io=*/false);
     }
 }
 

@@ -183,6 +183,8 @@ class RenderSettingsDialog(QDialog):
         if (sensor_path, sensor_denoise) != self._initial_sensor:
             self._window.defect_mask_path = sensor_path
             self._window.sensor_denoise = sensor_denoise
+            if callable(mark := getattr(self._window, "_mark_project_setting_changed", None)):
+                mark()
         self._strength_spin.interpretText()
         for source, option in self._workspace_options.items():
             if option.isChecked() != self._initial_checks[option]:
@@ -197,14 +199,9 @@ class RenderSettingsDialog(QDialog):
             self._strength_spin.setValue(strength)
 
     def sync_exposure_options(self) -> None:
-        """Refresh the RGB row after changes to exposure or the fusion method."""
-        current_method = getattr(self._window, "current_fusion_method", None)
+        """Refresh the RGB row after changes to exposure."""
         self._exposure_rgb_row.setVisible(self._exposure_match.isChecked())
-        self._exposure_rgb_row.setEnabled(
-            self._exposure_match.isEnabled()
-            and self._exposure_match.isChecked()
-            and (not callable(current_method) or current_method() != "none")
-        )
+        self._exposure_rgb_row.setEnabled(self._exposure_match.isEnabled() and self._exposure_match.isChecked())
         theme = getattr(self._window, "ui_theme", "light")
         colors = palette(theme)
         mark = "check_gray.svg" if theme == "light" else "check_white.svg"

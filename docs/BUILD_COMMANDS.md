@@ -1,11 +1,11 @@
 # Build commands
 
-The authoritative release build commands are in [release.yml](../.github/workflows/release.yml). They install `requirements.txt`, check the ONNX Runtime CPU provider and the three ONNX checkpoints, then build Windows, macOS and Linux desktop applications with PyInstaller. Consult the platform-specific job for its exact options, assets and signing steps.
+The authoritative release build commands are in [release.yml](../.github/workflows/release.yml). They install `requirements.txt`, build the native extension and verify the built-in StackMFF inference engine plus the four shipped `.onnx` checkpoints, then build Windows, macOS and Linux desktop applications with PyInstaller. Consult the platform-specific job for its exact options, assets and signing steps.
 
 The release publisher waits for a newly created GitHub draft to become visible
 before uploading; an unexpected or missing draft still stops publication.
 
-For a local build, use a supported Python environment, install the requirements and PyInstaller, and adapt the corresponding release job to the target platform. The package must collect `onnxruntime`, place the three `.onnx` inference checkpoints in `weights`, and exclude `torch` from the frozen application. The Windows x64 requirements select ONNX Runtime DirectML; the other declared platforms use ONNX Runtime. A provider being installed or available does not establish that a real inference ran on a GPU; see [GPU support](GPU_SUPPORT.md).
+For a local build, use a supported Python environment, install the requirements and PyInstaller, and adapt the corresponding release job to the target platform. The package must include the built native extension (`stackmff_native_logits`), place the four `.onnx` inference checkpoints in `weights`, and exclude `torch` and `onnxruntime` from the frozen application. OpenCL remains optional for classical methods; see [GPU support](GPU_SUPPORT.md).
 
 OpenFocus B uses PyOpenCL for depth processing and source merging. Desktop release jobs install its binary wheel and
 collect the native extension, package resources, loader libraries and license
@@ -16,7 +16,55 @@ headless PyPI CLI declares it as a dependency. A suitable vendor OpenCL GPU
 driver is required on the target machine; see [GPU support](GPU_SUPPORT.md).
 Package presence alone does not verify GPU execution.
 
-Stable desktop builds and GPU variants share [runtime_resources.json](../packaging/runtime_resources.json), collected by the PyInstaller hook. It lists runtime icons and SVGs, the support dialog's Alipay and PayPal images, the six demo frames, the twelve user manuals and linked documentation, licenses, and three ONNX models. Update the manifest when runtime resources change; keep paths relative to the bundle root. The release jobs verify bundled resource hashes against the source and upload packaging reports for all three desktop builds.
+Stable desktop builds and GPU variants share [runtime_resources.json](../packaging/runtime_resources.json), collected by the PyInstaller hook. It lists runtime icons and SVGs, the support dialog's Alipay and PayPal images, the six demo frames, the twelve user manuals and linked documentation, licenses, and four ONNX plus four PyTorch checkpoints. Update the manifest when runtime resources change; keep paths relative to the bundle root. The release jobs verify bundled resource hashes against the source and upload packaging reports for all three desktop builds.
+
+## Native Qt6 GUI
+
+The optional native Qt6 frontend is built separately from the Python desktop
+package. It links the zero-Python C++ core and Qt6 Core/Gui/Widgets/Network:
+
+```bash
+cmake -S . -B .tmp/build-gui -G "Ninja" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOPENFOCUS_BUILD_NATIVE_GUI=ON \
+  -DOPENFOCUS_BUILD_PYTHON=OFF \
+  -DOPENFOCUS_BUILD_NATIVE_CLI=OFF \
+  -DOPENFOCUS_BUILD_C_API_SHARED=OFF \
+  -DCMAKE_PREFIX_PATH=<Qt6-prefix>
+cmake --build .tmp/build-gui --target openfocus-gui
+```
+
+On Windows with Qt6's MinGW kit, use the matching MinGW compiler; newer
+unrelated MinGW GCC versions can fail to link the Qt entry-point library.
+Deploy or stage the executable with `tools/build_native_gui.py`, which runs
+`windeployqt`, prunes unused Qt modules/plugins, writes a stage manifest, and
+supports `--clean`:
+
+```bash
+python tools/build_native_gui.py \
+  --qt-prefix <Qt6-prefix> \
+  --build-dir .tmp/build-gui-package \
+  --stage-dir .tmp/native-gui-stage \
+  --generator "MinGW Makefiles" --clean
+```
+
+Set `QT_QPA_PLATFORM_PLUGIN_PATH=<stage>/platforms` and `QT_PLUGIN_PATH=<stage>`
+when running the staged executable for smoke checks. The Windows stage keeps
+only the `qwindows` platform plugin, so leave `QT_QPA_PLATFORM` unset (or set
+`windows`); requesting `offscreen` requires a full Qt plugin directory. The
+`--smoke` and `--shot` command modes return nonzero when their checks fail;
+provide a stack large enough for scale-bar and overlay checks. Feature coverage
+and known subset limits are listed in [FEATURE_MAP.md](FEATURE_MAP.md).
+
+Windows releases use `--shared-runtime <runtime-root>` instead of
+`--stage-dir`: the built executable, a `qt.conf` pointing at the parent Qt6
+directory, and the stage manifest are placed in
+`<runtime-root>/PyQt6/Qt6/bin`, beside the Qt DLLs and plugins already bundled
+by PyInstaller. Staging verifies that referenced Qt libraries and required
+plugins exist, the PE architecture matches, the bundled Qt is not older than
+the build Qt, and any compiler-runtime DLLs missing from the shared runtime are
+available in the build prefix. Local builds keep using `--stage-dir` for a
+standalone windeployqt deployment.
 
 ## macOS desktop package
 
@@ -28,7 +76,7 @@ The release builds macOS on both `macos-latest` (Apple Silicon) and
 `macos-15-intel`, exporting `MACOSX_DEPLOYMENT_TARGET=14.0` to match the
 bundled PyQt6 wheels. On Intel, `requirements.txt` pins `rawpy==0.25.1`
 because later releases publish Apple Silicon wheels only, and
-`opencv-python<5.1` because newer OpenCV wheels require macOS 15.
+`opencv-python-headless<4.13` because 4.13–5.0 Intel macOS wheels omit FFmpeg videoio (4.12.x supports macOS 13+ with full codecs).
 
 ## Linux desktop package
 
@@ -132,7 +180,7 @@ Ubuntu mirror with the Ubuntu archive signing key for the required packages.
 
 The CPU depth kernel runs the native C++ extension or plain NumPy. Keep
 `--additional-hooks-dir hooks` for the remaining collection hooks. The packaged
-smoke command executes OpenFocus B as well as the three neural checkpoints.
+smoke command executes OpenFocus B as well as the four neural checkpoints.
 
 TIFF LZW decoding requires `imagecodecs>=2024.9.22` alongside `tifffile`.
 The imagecodecs hook collects the LZW and shared codec extensions, their native

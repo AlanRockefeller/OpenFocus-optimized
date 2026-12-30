@@ -19,7 +19,6 @@ from controllers._render_helpers import (
 from core.algorithms import get_registration
 from locales import trans
 from ui.display_profiles import display_profile_for
-from ui.qt_image_utils import cv2_to_pixmap
 from ui.ui_utils import show_message_box
 from utils import recovery
 from utils.logging_setup import get_logger, log_action
@@ -208,6 +207,7 @@ class _RenderCompletionMixin:
 
                 display = develop_linear(display, metadata)
             managed, profiles = getattr(window, "enable_ui_icc_preview", True), ctx.get("frame_icc_profiles") or (b"",)
+            from ui.qt_image_utils import cv2_to_pixmap
             profile_for = _rm_attr("display_profile_for", display_profile_for)
             pixmap = _rm_attr("cv2_to_pixmap", cv2_to_pixmap)(
                 display, icc_profile=profiles[0] if metadata is None else b"", apply_icc=managed,
@@ -370,7 +370,10 @@ class _RenderCompletionMixin:
                 and window.raw_images is context.get("source_ref") and not stack_changed and not fallback
                 and (not scale_recovery or fusion_result is not None) and len(processed_images) == len(context["included"])
             ):
-                window.aligned_images = _lazy("core.frame_resolution_cache", "publish_retained_frames")(processed_images, window.aligned_images if reuse == "session" else None)
+                cached_frames = getattr(self.worker, "cache_aligned_images", None)
+                window.aligned_images = _lazy("core.frame_resolution_cache", "publish_retained_frames")(
+                    processed_images if cached_frames is None else cached_frames,
+                    window.aligned_images if reuse == "session" else None)
                 window.is_images_aligned, window.last_alignment_options = True, context["alignment_identity"]
                 cache_key = context["alignment_key"]
                 window.alignment_request_key = (*cache_key, _ECC_SCALE_RECOVERY) if scale_recovery else cache_key

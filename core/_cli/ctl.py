@@ -67,6 +67,8 @@ def build_gui_parser() -> argparse.ArgumentParser:
                         help="Wait until the local control socket is ready and print JSON connection info")
     parser.add_argument("--socket", "--control-socket", dest="socket", default=None, metavar="NAME",
                         help="Explicit control socket name (implies --control)")
+    parser.add_argument("--native-gui", action="store_true",
+                        help="Launch the native Qt6 C++ frontend when available (control subset with --control/--socket)")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="Optional files or folders to open")
     return parser
 
@@ -277,10 +279,10 @@ def _run_ctl(argv: List[str]) -> int:
     return EXIT_OK if response.get("ok") else EXIT_ERROR
 
 
-def _spawn_detached(command: list, cwd: str) -> subprocess.Popen:
+def _spawn_detached(command: list, cwd: str, env: dict | None = None) -> subprocess.Popen:
     creation = (0x00000008 | 0x00000200) if sys.platform == "win32" else 0
     return subprocess.Popen(
-        command, cwd=cwd, stdin=subprocess.DEVNULL,
+        command, cwd=cwd, stdin=subprocess.DEVNULL, env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=creation, start_new_session=sys.platform != "win32",
     )
@@ -296,6 +298,58 @@ def _run_gui(argv: List[str]) -> int:
 
     paths = [os.path.abspath(os.path.expanduser(p)) for p in parsed.paths]
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if parsed.native_gui:
+        from core.native_gui import (
+            find_native_gui_executable,
+            native_gui_environment,
+            wait_native_control,
+        )
+        try:
+            executable = find_native_gui_executable()
+        except FileNotFoundError as exc:
+            facade()._say("error: " + str(exc), file=sys.stderr)
+            return EXIT_ERROR
+        native_dir = os.path.dirname(os.path.abspath(str(executable)))
+        native_env = native_gui_environment()
+        if parsed.control or parsed.socket:
+            from core.control.protocol import ControlError, discovery_path
+            command = [str(executable)]
+            if parsed.control:
+                command.append("--control")
+            if parsed.socket:
+                command.extend(["--socket", parsed.socket])
+            command.extend(paths)
+            try:
+                before = discovery_path().stat().st_mtime_ns
+            except OSError:
+                before = None
+            process = (facade()._spawn_detached(command, native_dir)
+                       if native_env is None
+                       else facade()._spawn_detached(command, native_dir, env=native_env))
+            try:
+                payload = wait_native_control(process, parsed.socket, timeout=45.0, before_mtime_ns=before)
+            except Exception as exc:
+                if hasattr(process, "kill"):
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                facade()._say("error: " + (exc.message if isinstance(exc, ControlError) else str(exc)), file=sys.stderr)
+                hint = getattr(exc, "hint", None)
+                if hint:
+                    facade()._say(hint, file=sys.stderr)
+                return EXIT_ERROR
+            facade()._say(json.dumps({
+                "ready": True, "backend": "native", "socket": payload["socket"],
+                "pid": payload["pid"], "version": payload["version"],
+                "discovery": str(discovery_path()),
+            }, ensure_ascii=False))
+            return EXIT_OK
+        process = (facade()._spawn_detached([str(executable), *paths], native_dir)
+                   if native_env is None
+                   else facade()._spawn_detached([str(executable), *paths], native_dir, env=native_env))
+        facade()._say(json.dumps({"launched": True, "pid": process.pid, "backend": "native"}))
+        return EXIT_OK
     if parsed.control or parsed.socket:
         from core.control.client import launch_gui
         from core.control.protocol import ControlError, discovery_path

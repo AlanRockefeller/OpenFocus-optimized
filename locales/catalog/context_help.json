@@ -469,6 +469,16 @@
       "Interface Text Size",
       "Adjusts global desktop UI font size (in points) with live side-by-side comparison against the default system scale.",
       "• Helpful on high-DPI 4K monitors when compact labels feel too small."
+    ],
+    "batch_frame_range": [
+      "Batch Frame Range",
+      "Restricts every stack in a batch job to a middle slice range or trims leading and trailing out-of-focus frames before decoding, alignment, and fusion.",
+      "• Fixed frame range keeps 1-based Start–End slices (shorter stacks clamp cleanly).|• Trim mode drops a fixed number of leading and trailing frames from every stack.|• Use Preview & Select Range to inspect sample stacks with a sharpness curve and dual-handle slider."
+    ],
+    "timeseries_compare": [
+      "Time-Series Comparison Video",
+      "Compare long-duration multi-focus raw stacks (one selected focus plane per timepoint) against their batch-fused full depth-of-field outputs, with synchronized native scale bars, labels, and streaming video export.",
+      "• Drag folders directly onto the path fields or onto the left (Raw) and right (Fused) halves of the preview canvas.|• Unmatched raw stacks are automatically filtered out and confirmed before export.|• Center-Crop preserves 1:1 pixel scale so the native scale bar stays physically accurate on both panels."
     ]
   },
   "zh_topics": {
@@ -941,6 +951,16 @@
       "界面字体大小调节",
       "调节桌面端全局界面字体大小（pt），并在右侧直接并排预览调整前后文字排版与可读性对比。",
       "• 高分辨率 4K 屏幕上若觉得面板标签偏小，适当提高字号后点击确定即可全局生效。"
+    ],
+    "batch_frame_range": [
+      "批处理帧范围",
+      "在解码、配准和融合之前，对批处理中的每一组图像栈仅保留中间有效帧，或裁掉首尾多余的虚焦帧。",
+      "• 指定起止帧：按原始输入顺序保留第起始–结束帧（较短的栈会自动截断至末帧）。|• 首尾裁剪：每组开头和结尾各跳过固定帧数。|• 点击「预览并选择范围」可结合清晰度曲线与双向滑动条抽检首/中/末样本栈。"
+    ],
+    "timeseries_compare": [
+      "时序融合对比视频",
+      "将长时序多焦面原始栈（每个时间点选取单个焦面层）与批量全景深融合结果进行同步对比，支持原生同步比例尺、动态标注及低内存流式视频导出。",
+      "• 可直接将文件夹拖到路径输入框，或直接拖到预览画布的左半区（原始栈）与右半区（融合图）。|• 缺少融合图的原始栈会自动过滤，并在扫描及导出前提示确认。|• 默认“居中裁切”保持 1:1 像素比例，确保双侧原生比例尺的物理刻度严格一致。"
     ]
   },
   "extra_keys": {

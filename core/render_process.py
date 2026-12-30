@@ -47,7 +47,7 @@ _ERROR_STATE_FIELDS = (
 )
 _SUCCESS_STATE_FIELDS = (
     *_ERROR_STATE_FIELDS, 'prepared_cache', 'rendered_depth', 'fusion_details',
-    'registration_details', 'defect_repair', 'render_timings',
+    'registration_details', 'defect_repair', 'render_timings', 'cache_aligned_images',
 )
 _RENDER_STAGES = ('prepare', 'align', 'fuse', 'mask', 'finish', 'finalize', 'publish')
 _ERROR_CATEGORIES = ('resource_limit', 'memory', 'os', 'value', 'runtime', 'other')
@@ -311,8 +311,10 @@ def _send_child_error(relay, exc):
 
 
 def _init_child_process():
+    from utils.runtime_limits import configure_native_thread_env
     from utils.diagnostics import install_exception_hooks
     from utils.logging_setup import setup_logging
+    configure_native_thread_env()
     setup_logging()
     install_exception_hooks()
 

@@ -17,11 +17,43 @@ from utils.file_modes import apply_destination_mode
 from utils.image_utils import _serialize_export_exif, export_exif, to_display_uint8
 from utils.layered_tiff import protect_sources, source_paths
 
-try:
-    import imagecodecs as _imagecodecs
-    _IMAGECODECS_PACKBITS_ENCODE = getattr(_imagecodecs, "packbits_encode", None)
-except Exception:
-    _IMAGECODECS_PACKBITS_ENCODE = None
+_NATIVE_MODULE = None
+_NATIVE_MODULE_RESOLVED = False
+
+
+def _native_module():
+    global _NATIVE_MODULE, _NATIVE_MODULE_RESOLVED
+    if not _NATIVE_MODULE_RESOLVED:
+        from core._native import load_native
+        _NATIVE_MODULE = load_native()
+        _NATIVE_MODULE_RESOLVED = True
+    return _NATIVE_MODULE
+
+
+def _native_packbits_encode():
+    native = _native_module()
+    return getattr(native, "of_io_packbits_encode", None) if native is not None else None
+
+
+def _native_packbits_encode_rows():
+    native = _native_module()
+    return getattr(native, "of_io_packbits_encode_rows", None) if native is not None else None
+
+
+def _native_psd_score():
+    try:
+        native = _native_module()
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        return None
+    return getattr(native, "of_io_psd_score_rows", None) if native is not None else None
+
+
+def _native_psd_update():
+    try:
+        native = _native_module()
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        return None
+    return getattr(native, "of_io_psd_winner_update", None) if native is not None else None
 
 PSD_SIGNATURE = b"8BPS"
 PSD_VERSION, PSB_VERSION = 1, 2
@@ -32,6 +64,7 @@ PSD_RESOURCE_ICC_PROFILE = 0x040F
 PSD_RESOURCE_EXIF = 1058
 PSD_RESOURCE_XMP = 1060
 _PSD_V1_MAX_U32, _DEFAULT_MASK_MAX_EDGE, _RLE_STRIP_ROWS = 0xFFFFFFFF, 1600, 256
+_PSD_PREFETCH_MAX_PLANE_BYTES = 32 * 1024 * 1024
 CHANNEL_USER_MASK, CHANNEL_ALPHA, CHANNEL_RED, CHANNEL_GREEN, CHANNEL_BLUE = -2, -1, 0, 1, 2
 LAYER_FLAG_VISIBLE, LAYER_FLAG_HIDDEN = 0x00, 0x02
 _MAX_RLE_WORKERS = max(1, min(8, os.cpu_count() or 4))
@@ -96,17 +129,22 @@ def _packbits_encode_numpy(data: bytes | bytearray | memoryview | np.ndarray) ->
     return bytes(out)
 
 def packbits_encode(data: bytes | bytearray | memoryview | np.ndarray) -> bytes:
-    """Encode a single scanline using Apple/Adobe PackBits RLE."""
-    if isinstance(data, np.ndarray):
+    """Encode a single scanline using Apple/Adobe PackBits RLE (native C++17 when available)."""
+    is_array = isinstance(data, np.ndarray)
+    if is_array:
         if data.size == 0:
             return b""
-        if _IMAGECODECS_PACKBITS_ENCODE is not None:
-            return _IMAGECODECS_PACKBITS_ENCODE(np.ascontiguousarray(data, dtype=np.uint8).ravel())
-        return _packbits_encode_numpy(data)
-    mv = memoryview(data)
-    if len(mv) == 0:
-        return b""
-    return _IMAGECODECS_PACKBITS_ENCODE(mv) if _IMAGECODECS_PACKBITS_ENCODE is not None else _packbits_encode_numpy(mv)
+        arr = np.ascontiguousarray(data, dtype=np.uint8).ravel()
+        source = arr
+    else:
+        mv = memoryview(data)
+        if len(mv) == 0:
+            return b""
+        arr = np.frombuffer(mv, dtype=np.uint8)
+        source = mv
+    if (native := _native_packbits_encode()) is not None:
+        return bytes(native(arr))
+    return _packbits_encode_numpy(source)
 
 def packbits_decode(data: bytes | bytearray | memoryview, expected_length: Optional[int] = None) -> bytes:
     """Decode a PackBits RLE scanline (native C++17 when available, pure Python fallback)."""
@@ -130,40 +168,66 @@ def packbits_decode(data: bytes | bytearray | memoryview, expected_length: Optio
     return bytes(out[:expected_length] if expected_length is not None else out)
 
 def _encode_rle_strip(strip: np.ndarray, cancelled=None, *, count_dtype: str = ">u2") -> Tuple[bytes, bytes]:
-    h, counts = strip.shape[0], np.empty(strip.shape[0], dtype=count_dtype)
-    enc = _IMAGECODECS_PACKBITS_ENCODE if _IMAGECODECS_PACKBITS_ENCODE is not None else _packbits_encode_numpy
+    arr = (strip if isinstance(strip, np.ndarray) and strip.dtype == np.uint8 and strip.ndim == 2
+           else np.ascontiguousarray(strip, dtype=np.uint8))
+    h = arr.shape[0]
+    if h == 0:
+        return np.empty(0, dtype=count_dtype).tobytes(), b""
+    if cancelled is not None and cancelled():
+        raise ValueError("Layered PSD export cancelled")
+    count_bytes = 2 if count_dtype == ">u2" else 4 if count_dtype == ">u4" else 0
+    if count_bytes and (native_rows := _native_packbits_encode_rows()) is not None:
+        counts, packed = native_rows(arr, count_bytes)
+        return bytes(counts), bytes(packed)
+    counts = np.empty(h, dtype=count_dtype)
     chunks: list[bytes] = []
     for y in range(h):
         if cancelled is not None and (y & 63) == 0 and cancelled():
             raise ValueError("Layered PSD export cancelled")
-        encoded = enc(strip[y])
+        encoded = packbits_encode(arr[y])
         counts[y] = len(encoded)
         chunks.append(encoded)
     return counts.tobytes(), b"".join(chunks)
 
-def _encode_rle_plane(plane: np.ndarray, *, executor: Optional[ThreadPoolExecutor] = None,
-                      cancelled=None, count_dtype: str = ">u2") -> Tuple[bytes, Tuple[bytes, ...]]:
-    """Encode one plane as RLE counts plus the ordered packed strips (never joined into one blob)."""
-    arr = np.ascontiguousarray(plane, dtype=np.uint8)
+def _submit_rle_plane(plane: np.ndarray, executor: Optional[ThreadPoolExecutor], cancelled,
+                      count_dtype: str):
+    """Start encoding one plane; return ready (counts, strips) or strip futures."""
+    arr = (plane if isinstance(plane, np.ndarray) and plane.dtype == np.uint8 and plane.ndim == 2
+           and _native_packbits_encode_rows() is not None
+           else np.ascontiguousarray(plane, dtype=np.uint8))
     if (height := arr.shape[0]) == 0:
         return b"", ()
     if executor is None or height < _RLE_STRIP_ROWS * 2:
         counts, packed = _encode_rle_strip(arr, cancelled=cancelled, count_dtype=count_dtype)
         return counts, (packed,)
-    futures = [executor.submit(_encode_rle_strip, arr[y:y + _RLE_STRIP_ROWS], cancelled, count_dtype=count_dtype)
-               for y in range(0, height, _RLE_STRIP_ROWS)]
+    return [executor.submit(_encode_rle_strip, arr[y:y + _RLE_STRIP_ROWS], cancelled, count_dtype=count_dtype)
+            for y in range(0, height, _RLE_STRIP_ROWS)]
+
+
+def _collect_rle_plane(pending, cancelled=None) -> Tuple[bytes, Tuple[bytes, ...]]:
+    if isinstance(pending, tuple):
+        return pending
     parts = []
-    for fut in futures:
+    for fut in pending:
         _check_cancelled(cancelled)
         parts.append(fut.result())
     return b"".join(c for c, _ in parts), tuple(p for _, p in parts)
 
+
+def _encode_rle_plane(plane: np.ndarray, *, executor: Optional[ThreadPoolExecutor] = None,
+                      cancelled=None, count_dtype: str = ">u2") -> Tuple[bytes, Tuple[bytes, ...]]:
+    """Encode one plane as RLE counts plus the ordered packed strips (never joined into one blob)."""
+    return _collect_rle_plane(_submit_rle_plane(plane, executor, cancelled, count_dtype), cancelled)
+
 def _to_color_uint8(image: np.ndarray, *, rgb: bool) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     disp = to_display_uint8(np.asarray(image))
     if disp.ndim == 2:
-        return np.ascontiguousarray(cv2.cvtColor(disp, cv2.COLOR_GRAY2BGR), dtype=np.uint8), None
+        plane = np.ascontiguousarray(disp, dtype=np.uint8)
+        return np.broadcast_to(plane[..., None], (*plane.shape, 3)), None
     if disp.ndim == 3 and disp.shape[2] in (3, 4):
-        color = cv2.cvtColor(disp[..., :3], cv2.COLOR_BGR2RGB) if rgb else disp[..., :3]
+        if rgb:
+            return disp[..., :3][..., ::-1], (disp[..., 3] if disp.shape[2] == 4 else None)
+        color = disp if disp.shape[2] == 3 else disp[..., :3]
         alpha = np.ascontiguousarray(disp[..., 3], dtype=np.uint8) if disp.shape[2] == 4 else None
         return np.ascontiguousarray(color, dtype=np.uint8), alpha
     raise ValueError(f"Unsupported PSD image shape: {disp.shape}")
@@ -172,14 +236,37 @@ def _valid_mask_from_pixels(frame_arr: np.ndarray, *, cancelled=None) -> Optiona
     from core.render_context import _alignment_valid_mask
     return _alignment_valid_mask(frame_arr, should_cancel=cancelled)
 
+def _display_work_bgr(disp: np.ndarray, cw: int, ch: int) -> np.ndarray:
+    """Resize a display uint8 frame directly to the winner-map work size as contiguous BGR."""
+    resize = disp.shape[:2] != (ch, cw)
+    if disp.ndim == 2:
+        return cv2.cvtColor(cv2.resize(disp, (cw, ch), interpolation=cv2.INTER_AREA) if resize else disp,
+                            cv2.COLOR_GRAY2BGR)
+    if disp.ndim == 3 and disp.shape[2] in (3, 4):
+        if disp.shape[2] == 4:
+            work = cv2.resize(disp, (cw, ch), interpolation=cv2.INTER_AREA) if resize else disp
+            return cv2.cvtColor(work, cv2.COLOR_BGRA2BGR)
+        if resize:
+            return cv2.resize(disp, (cw, ch), interpolation=cv2.INTER_AREA)
+        return disp if disp.flags.c_contiguous else np.ascontiguousarray(disp)
+    raise ValueError(f"Unsupported PSD image shape: {disp.shape}")
+
 def _frame_work_score(work_res_bgr, crop, valid, ox, oy, x1, y1, cw, ch):
-    src_bgr, _ = _to_color_uint8(crop, rgb=False)
-    work_src = cv2.resize(src_bgr, (cw, ch), interpolation=cv2.INTER_AREA) if src_bgr.shape[:2] != (ch, cw) else src_bgr
-    diff_u8 = cv2.absdiff(work_src, work_res_bgr)
-    score = (diff_u8[..., 0].astype(np.float32) + diff_u8[..., 1] + diff_u8[..., 2]) * np.float32(1.0 / 3.0)
-    lap = np.abs(cv2.Laplacian(cv2.cvtColor(work_src, cv2.COLOR_BGR2GRAY), cv2.CV_32F, ksize=3))
-    np.minimum(lap, np.float32(64.0), out=lap)
-    score -= np.float32(0.05) * lap
+    work_src = _display_work_bgr(to_display_uint8(np.asarray(crop)), cw, ch)
+    lap = cv2.Laplacian(cv2.cvtColor(work_src, cv2.COLOR_BGR2GRAY), cv2.CV_32F, ksize=3)
+    if (native_score := _native_psd_score()) is not None:
+        score = np.empty((ch, cw), dtype=np.float32)
+        native_score(work_src, work_res_bgr, lap, score)
+    else:
+        diff_u8 = cv2.absdiff(work_src, work_res_bgr)
+        score = diff_u8[..., 0].astype(np.float32)
+        score += diff_u8[..., 1]
+        score += diff_u8[..., 2]
+        score *= np.float32(1.0 / 3.0)
+        np.abs(lap, out=lap)
+        np.minimum(lap, np.float32(64.0), out=lap)
+        lap *= np.float32(0.05)
+        score -= lap
     if valid is not None:
         v_crop = np.asarray(valid[:y1 - oy, :x1 - ox], dtype=np.uint8)
         v_small = (cv2.resize(v_crop, (cw, ch), interpolation=cv2.INTER_NEAREST) if v_crop.shape != (ch, cw) else v_crop) > 0
@@ -218,22 +305,30 @@ def _compute_winner_map(
                 finite, out_strip = np.isfinite(strip), winner_map[oy + y:oy + y_end, ox:ox + dw]
                 if n_frames == 1:
                     out_strip[finite] = 0
-                elif np.any(finite):
-                    vals = np.clip(strip[finite].astype(np.float64), 0.0, 1.0)
-                    out_strip[finite] = np.floor((1.0 - vals if depth_reversed else vals) * (n_frames - 1) + 0.5).astype(win_dtype)
+                elif finite.any():
+                    if finite.all():
+                        vals = strip.astype(np.float64)
+                        np.clip(vals, 0.0, 1.0, out=vals)
+                        if depth_reversed:
+                            np.subtract(1.0, vals, out=vals)
+                        vals *= n_frames - 1
+                        vals += 0.5
+                        np.floor(vals, out=vals)
+                        np.copyto(out_strip, vals, casting='unsafe')
+                    else:
+                        vals = np.clip(strip[finite].astype(np.float64), 0.0, 1.0)
+                        out_strip[finite] = np.floor((1.0 - vals if depth_reversed else vals) * (n_frames - 1) + 0.5).astype(win_dtype)
         return winner_map
     if frame_loader is None:
         raise ValueError("frame_loader is required when neither depth_index nor source_indices is provided")
-    res_bgr, _ = _to_color_uint8(result, rgb=False)
     long_edge = max(res_h, res_w)
     if max_work_edge > 0 and long_edge > max_work_edge:
         scale = float(max_work_edge) / float(long_edge)
         work_w, work_h = max(1, int(round(res_w * scale))), max(1, int(round(res_h * scale)))
         sx, sy = work_w / float(res_w), work_h / float(res_h)
-        work_res_bgr = cv2.resize(res_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
     else:
-        work_w, work_h, sx, sy, work_res_bgr = res_w, res_h, 1.0, 1.0, res_bgr
-    del res_bgr
+        work_w, work_h, sx, sy = res_w, res_h, 1.0, 1.0
+    work_res_bgr = _display_work_bgr(to_display_uint8(np.asarray(result)), work_w, work_h)
     best_score = np.full((work_h, work_w), np.inf, dtype=np.float32)
     work_winner = np.zeros((work_h, work_w), dtype=win_dtype)
     total_p = progress_total if progress_total is not None else max(1, n_frames)
@@ -254,9 +349,13 @@ def _compute_winner_map(
             score = _frame_work_score(work_res_bgr[wy0:wy1, wx0:wx1], crop, valid, ox, oy, x1, y1, cw, ch)
             del crop, valid
             region_best = best_score[wy0:wy1, wx0:wx1]
-            better = score < region_best
-            region_best[better] = score[better]
-            work_winner[wy0:wy1, wx0:wx1][better] = i
+            region_winner = work_winner[wy0:wy1, wx0:wx1]
+            if (native_update := _native_psd_update()) is not None:
+                native_update(score, region_best, region_winner, i)
+            else:
+                better = score < region_best
+                region_best[better] = score[better]
+                region_winner[better] = i
         else:
             del frame
         _emit_progress(progress, i + 1, total_p, "masks", f"{i + 1}/{n_frames}")
@@ -486,6 +585,7 @@ def _write_psd_stream(
     layer_metas: Sequence[_StreamingLayerMeta], *, icc_profile: bytes = b"", exif: bytes = b"",
     cancelled=None, progress: Optional[ProgressCallback] = None,
     progress_offset: int = 0, progress_total: Optional[int] = None, large_format: bool = False,
+    prefetch_planes: bool = True,
 ) -> None:
     _check_cancelled(cancelled)
     height, width = comp_rgb.shape[:2]
@@ -538,9 +638,18 @@ def _write_psd_stream(
                 raise ValueError(f"Layer {meta.name!r} plane count mismatch: "
                                  f"expected {len(meta.channel_ids)}, got {len(planes)}")
             layer_ch_lens: list[int] = []
-            for plane in planes:
+            pending = None
+            for plane_idx, plane in enumerate(planes):
                 _check_cancelled(cancelled)
-                counts, strips = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
+                if pending is None:
+                    pending = _submit_rle_plane(plane, executor, cancelled, count_dtype)
+                next_pending = None
+                if prefetch_planes and plane_idx + 1 < len(planes):
+                    next_plane = planes[plane_idx + 1]
+                    if (getattr(next_plane, "nbytes", 0) <= _PSD_PREFETCH_MAX_PLANE_BYTES
+                            and next_plane.shape[0] >= _RLE_STRIP_ROWS * 2):
+                        next_pending = _submit_rle_plane(next_plane, executor, cancelled, count_dtype)
+                counts, strips = _collect_rle_plane(pending, cancelled)
                 ch_len = 2 + len(counts) + sum(map(len, strips))
                 if not large_format and ch_len > _PSD_V1_MAX_U32:
                     raise ValueError("Layered PSD v1 exceeds 4 GiB limit; please save with the .psb extension")
@@ -550,6 +659,7 @@ def _write_psd_stream(
                     stream.write(strip)
                 layer_ch_lens.append(ch_len)
                 del counts, strips
+                pending = next_pending
             encoded_lengths.append(layer_ch_lens)
             del planes
         layer_info_len, _ = _finish_section(stream, layer_info_start, large_format)
@@ -570,13 +680,23 @@ def _write_psd_stream(
         comp_counts_pos = stream.tell()
         stream.write(b"\x00" * (len(comp_planes) * height * count_bytes_per_row))
         all_comp_counts = bytearray()
-        for plane in comp_planes:
+        pending = None
+        for plane_idx, plane in enumerate(comp_planes):
             _check_cancelled(cancelled)
-            counts, strips = _encode_rle_plane(plane, executor=executor, cancelled=cancelled, count_dtype=count_dtype)
+            if pending is None:
+                pending = _submit_rle_plane(plane, executor, cancelled, count_dtype)
+            next_pending = None
+            if prefetch_planes and plane_idx + 1 < len(comp_planes):
+                next_plane = comp_planes[plane_idx + 1]
+                if (getattr(next_plane, "nbytes", 0) <= _PSD_PREFETCH_MAX_PLANE_BYTES
+                        and next_plane.shape[0] >= _RLE_STRIP_ROWS * 2):
+                    next_pending = _submit_rle_plane(next_plane, executor, cancelled, count_dtype)
+            counts, strips = _collect_rle_plane(pending, cancelled)
             all_comp_counts.extend(counts)
             for strip in strips:
                 stream.write(strip)
             del counts, strips
+            pending = next_pending
         comp_end = stream.tell()
         stream.seek(comp_counts_pos)
         stream.write(all_comp_counts)

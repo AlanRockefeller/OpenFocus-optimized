@@ -53,18 +53,18 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "explorercontext"; Description: "Add OpenFocus to the Windows Explorer context menu"
-; A new task name prevents the 2.0.0 unchecked default from carrying forward.
-Name: "reviewnvidiaacceleration"; Description: "Review NVIDIA acceleration for AI models when OpenFocus starts"; Check: FileExists(ExpandConstant('{sys}\nvcuda.dll'))
 
 [InstallDelete]
 ; These directories belong to the installed application; keep user data intact.
 Type: filesandordirs; Name: "{app}\_internal"; Check: FileExists(ExpandConstant('{app}\OpenFocus.exe'))
 Type: filesandordirs; Name: "{app}\_openfocus_runtime_*"; Check: FileExists(ExpandConstant('{app}\OpenFocus.exe'))
+Type: filesandordirs; Name: "{app}\native-gui"; Check: FileExists(ExpandConstant('{app}\OpenFocus.exe'))
 
 [UninstallDelete]
 ; In-app updates replace these managed directories without rerunning Inno Setup.
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\_openfocus_runtime_*"
+Type: filesandordirs; Name: "{app}\native-gui"
 
 [Files]
 Source: "dist\OpenFocus\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
@@ -74,6 +74,7 @@ Source: "EULA.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName} Native C++ UI"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--native-gui"; Check: FileExists(ExpandConstant('{app}\OpenFocus.exe'))
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
@@ -84,7 +85,7 @@ Root: HKA; Subkey: "Software\Classes\CLSID\{{08A1D5C2-DB59-4A62-AC2B-ED9E960A986
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenFocus.Import"; Flags: deletekey; Check: not WizardIsTaskSelected('explorercontext')
 Root: HKA; Subkey: "Software\Classes\*\shell\OpenFocus.Import"; Flags: deletekey; Check: not WizardIsTaskSelected('explorercontext')
 Root: HKA; Subkey: "Software\Classes\CLSID\{{08A1D5C2-DB59-4A62-AC2B-ED9E960A986E}"; ValueType: string; ValueData: "OpenFocus Explorer import"; Flags: uninsdeletekey; Tasks: explorercontext
-Root: HKA; Subkey: "Software\Classes\CLSID\{{08A1D5C2-DB59-4A62-AC2B-ED9E960A986E}\LocalServer32"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --shell-server"; Tasks: explorercontext
+Root: HKA; Subkey: "Software\Classes\CLSID\{{08A1D5C2-DB59-4A62-AC2B-ED9E960A986E}\LocalServer32"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --shell-server"; Check: FileExists(ExpandConstant('{app}\OpenFocus.exe')); Tasks: explorercontext
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenFocus.Import"; ValueType: string; ValueData: "Import into OpenFocus"; Flags: uninsdeletekey; Tasks: explorercontext
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenFocus.Import"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: explorercontext
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenFocus.Import"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: explorercontext
@@ -96,13 +97,4 @@ Root: HKA; Subkey: "Software\Classes\*\shell\OpenFocus.Import"; ValueType: strin
 Root: HKA; Subkey: "Software\Classes\*\shell\OpenFocus.Import\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{{08A1D5C2-DB59-4A62-AC2B-ED9E960A986E}"; Tasks: explorercontext
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:LaunchParameters}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-
-[Code]
-function LaunchParameters(Param: String): String;
-begin
-  if WizardIsTaskSelected('reviewnvidiaacceleration') then
-    Result := '--ai-runtime'
-  else
-    Result := '';
-end;
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser

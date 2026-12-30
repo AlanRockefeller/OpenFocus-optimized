@@ -303,7 +303,8 @@ def depth_stackmffv4(images, progress_callback=None, should_cancel=None, **param
     return _measure_stackmffv4(
         images, progress_callback, should_cancel,
         model_path=parameters.get('model_path'), use_gpu=parameters.get('use_gpu', True),
-        execution_plan=parameters.get('execution_plan'), mode=parameters.get('mode', 'soft'))
+        execution_plan=parameters.get('execution_plan'), mode=parameters.get('mode', 'soft'),
+        smoothing=parameters.get('smoothing', 0.0))
 
 
 def depth_neural(images, progress_callback=None, should_cancel=None, **parameters):
@@ -312,7 +313,8 @@ def depth_neural(images, progress_callback=None, should_cancel=None, **parameter
         images, progress_callback, should_cancel,
         model_path=parameters.get('model_path'), use_gpu=parameters.get('use_gpu', True),
         execution_plan=parameters.get('execution_plan'), mode=parameters['mode'],
-        inference_scale=parameters['inference_scale'])
+        inference_scale=parameters['inference_scale'],
+        smoothing=parameters.get('smoothing', 0.0))
 
 
 def depth_stackmffv2(images, progress_callback=None, should_cancel=None, **parameters):
@@ -321,14 +323,17 @@ def depth_stackmffv2(images, progress_callback=None, should_cancel=None, **param
         images, progress_callback, should_cancel,
         model_path=parameters.get('model_path'), use_gpu=parameters.get('use_gpu', True),
         execution_plan=parameters.get('execution_plan'), thread_count=parameters.get('thread_count'),
-        resource_preference=parameters.get('resource_preference', RESOURCE_PREFERENCE_DEFAULT))
+        resource_preference=parameters.get('resource_preference', RESOURCE_PREFERENCE_DEFAULT),
+        smoothing=parameters.get('smoothing', 0.0))
 
 
 def depth_openfocus_b(images, progress_callback=None, should_cancel=None, **parameters):
-    from fusion_methods.openfocus_depth import depth_map
+    from fusion_methods.openfocus_depth import depth_map, openfocus_b_use_half_depth
+    h, w = images[0].shape[:2]
+    use_half = openfocus_b_use_half_depth(h, w)
     return depth_map(images, None, 2 * parameters['radius'] + 1, parameters['smoothing'],
                      should_cancel, progress_callback, thread_count=parameters.get('thread_count'),
-                     half_resolution=True, preserve_detail=True, feather=parameters['feather'],
+                     half_resolution=use_half, preserve_detail=use_half, feather=parameters['feather'],
                      use_gpu=parameters.get('use_gpu', True))
 
 

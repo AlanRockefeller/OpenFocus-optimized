@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QProgressBar, QRadioButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
-from core.algorithms import FUSION_DEFAULT, get_fusion, live_preview_fusion_ids, resolve_fusion_parameters
+from core.algorithms import FUSION_DEFAULT, default_base_frame, get_fusion, live_preview_fusion_ids, resolve_fusion_parameters
 from core.live_preview import session_get_source_frame, session_proxy_size, session_render, unpack_render_result
 from locales import trans
 from ui import styles
@@ -36,6 +36,7 @@ from utils.platform_utils import configure_native_worker_stack
 from widgets.flow_layout import FlowPanel
 from widgets.stepper import StepperSpinBox
 from widgets.live_preview_canvas import LivePreviewCanvas, _qcolor_with_alpha
+from widgets.substack_range_slider import SubstackRangeSlider
 
 _logger = get_logger(__name__)
 LIVE_PREVIEW_METHODS: tuple[tuple[str, str, str], ...] = (
@@ -254,133 +255,6 @@ class DepthHistogramWidget(QWidget):
         if n >= 3:
             mid = str((n + 1) // 2)
             painter.drawText(int(plot.center().x() - fm.horizontalAdvance(mid) * 0.5), ly, mid)
-
-
-class SubstackRangeSlider(QWidget):
-    """Crisp dual-handle range slider aligned with DepthHistogramWidget."""
-
-    rangeChanged = pyqtSignal(int, int)
-    dragStarted = pyqtSignal()
-    dragFinished = pyqtSignal()
-    _PAD_X, _HANDLE_R = 10, 7
-
-    def __init__(self, parent: Optional[QWidget] = None, *, theme: str = "light"):
-        super().__init__(parent)
-        self._theme, self._active_handle, self._hover_handle = theme, None, None
-        self._minimum, self._maximum, self._start, self._end, self._min_span = 0, 1, 0, 1, 1
-        self.setFixedHeight(26)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    def set_theme(self, theme: str) -> None:
-        self._theme = theme
-        self.update()
-
-    def set_bounds(self, minimum: int, maximum: int, *, min_span: int = 1) -> None:
-        self._minimum, self._maximum = int(minimum), max(int(minimum), int(maximum))
-        self._min_span = min(max(0, int(min_span)), self._maximum - self._minimum)
-        self._start = max(self._minimum, min(self._start, self._maximum - self._min_span))
-        self._end = max(self._start + self._min_span, min(self._end, self._maximum))
-        self.update()
-
-    def set_range(self, start: int, end: int, *, emit: bool = False) -> None:
-        s = max(self._minimum, min(int(start), self._maximum - self._min_span))
-        e = max(s + self._min_span, min(int(end), self._maximum))
-        if s == self._start and e == self._end:
-            return
-        self._start, self._end = s, e
-        self.update()
-        if emit:
-            self.rangeChanged.emit(self._start, self._end)
-
-    def start_value(self) -> int:
-        return self._start
-
-    def end_value(self) -> int:
-        return self._end
-
-    def range_values(self) -> tuple[int, int]:
-        return (self._start, self._end)
-
-    def _track_left(self) -> float:
-        return float(self._PAD_X)
-
-    def _track_width(self) -> float:
-        return max(1.0, float(self.width() - 2 * self._PAD_X))
-
-    def _x_for_val(self, val: int) -> float:
-        return self._track_left() + ((val - self._minimum) / max(1, self._maximum - self._minimum)) * self._track_width()
-
-    def _val_for_x(self, x: float) -> int:
-        if (span := self._maximum - self._minimum) <= 0:
-            return self._minimum
-        return max(self._minimum, min(self._maximum, int(round(self._minimum + ((x - self._track_left()) / self._track_width()) * span))))
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
-            x = event.position().x()
-            self._active_handle = "start" if abs(x - self._x_for_val(self._start)) <= abs(x - self._x_for_val(self._end)) else "end"
-            self.dragStarted.emit()
-            self._drag_to(x)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        x = event.position().x()
-        if self._active_handle is not None:
-            self._drag_to(x)
-            event.accept()
-            return
-        hover = "start" if abs(x - self._x_for_val(self._start)) <= self._HANDLE_R + 4 else ("end" if abs(x - self._x_for_val(self._end)) <= self._HANDLE_R + 4 else None)
-        if hover != self._hover_handle:
-            self._hover_handle = hover
-            self.setCursor(Qt.CursorShape.SizeHorCursor if hover else Qt.CursorShape.PointingHandCursor)
-            self.update()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._active_handle is not None:
-            self._active_handle = None
-            self.update()
-            self.dragFinished.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def _drag_to(self, x: float) -> None:
-        val = self._val_for_x(x)
-        if self._active_handle == "start":
-            if (new_val := max(self._minimum, min(val, self._end - self._min_span))) == self._start:
-                return
-            self._start = new_val
-        elif self._active_handle == "end":
-            if (new_val := min(self._maximum, max(val, self._start + self._min_span))) == self._end:
-                return
-            self._end = new_val
-        else:
-            return
-        self.update()
-        self.rangeChanged.emit(self._start, self._end)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter, t, cy = QPainter(self), palette(self._theme), self.height() * 0.5
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        left, right, xs, xe = self._track_left(), self._track_left() + self._track_width(), self._x_for_val(self._start), self._x_for_val(self._end)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for col, rx, rw in ((t["surfaceActive"], left, right - left), (t["accent"] if self.isEnabled() else t["borderStrong"], xs, max(2.0, xe - xs))):
-            painter.setBrush(QColor(col))
-            painter.drawRoundedRect(QRectF(rx, cy - 2.0, rw, 4.0), 2.0, 2.0)
-        for name, hx in (("start", xs), ("end", xe)):
-            is_act, is_hov = self._active_handle == name, self._hover_handle == name
-            r = self._HANDLE_R + (1.0 if is_act else 0.0)
-            painter.setBrush(QColor(t["accentSoft"] if is_act else t["surface"]))
-            painter.setPen(QPen(QColor(t["accent"] if (is_act or is_hov) else t["borderStrong"]), 1.8 if (is_act or is_hov) else 1.2))
-            painter.drawEllipse(QPointF(hx, cy), r, r)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(t["accent"] if self.isEnabled() else t["textFaint"]))
-            painter.drawEllipse(QPointF(hx, cy), 2.2, 2.2)
 
 
 class _ParamSliderRow(QWidget):
@@ -1121,14 +995,16 @@ class LivePreviewDialog(QDialog):
             parent = self.window_main if self.window_main is not None else self
             if callable(getter := getattr(parent, "brightness_option_for", None)):
                 exposure_match = bool(getter("exposure_match", self._method))
+                base_frame = default_base_frame(self._method, bool(getter("base_correct", self._method)))
             else:
                 exposure_match = bool(getattr(parent, "exposure_match", True))
+                base_frame = str(getattr(parent, "base_frame", default_base_frame(
+                    self._method, bool(getattr(parent, "base_frame_correct", False)))))
+            sort_mode = str(getattr(parent, "sort_mode", "desc" if getattr(parent, "stack_reverse_order", False) else "asc"))
             self._worker.request_render(self._request_seq, self._method, dict(self._method_params[self._method]), self._substack_range,
                                         draft=bool(draft), sensor_denoise=self._sensor_denoise,
                                         use_gpu=bool(getattr(parent, "use_gpu", True)),
-                                        base_frame=str(getattr(parent, "base_frame", "none")),
-                                        sort_mode=str(getattr(parent, "sort_mode", "asc")),
-                                        exposure_match=exposure_match)
+                                        base_frame=base_frame, sort_mode=sort_mode, exposure_match=exposure_match)
 
     def _schedule_render_after_edit(self) -> None:
         if self._view_mode != "fused":

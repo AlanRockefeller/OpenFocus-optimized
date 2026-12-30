@@ -94,6 +94,24 @@ def export_rendered_depth(path, context, *, colorized: bool, should_cancel=None)
     except RegistrationCancelled as exc:
         raise DepthMapCancelled() from exc
 
+def _native_estimate_indices():
+    try:
+        from core._native import load_native
+        mod = load_native()
+        return None if mod is None else getattr(mod, "of_depth_estimate_indices", None)
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _native_render_indices():
+    try:
+        from core._native import load_native
+        mod = load_native()
+        return None if mod is None else getattr(mod, "of_depth_render_indices", None)
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        return None
+
+
 def estimate_indices(index, count, valid_mask=None, should_cancel=None):
     """Quantize normalized positions to 1-based uint16 indices; 0 is invalid."""
     if not (2 <= count <= 65535):
@@ -102,6 +120,32 @@ def estimate_indices(index, count, valid_mask=None, should_cancel=None):
         raise ValueError("Focus positions must be a two-dimensional map")
     if valid_mask is not None and (valid_mask := np.asarray(valid_mask, dtype=bool)).shape != index.shape:
         raise ValueError("Validity mask does not match focus positions")
+    if index.dtype == np.float32 and (native_fn := _native_estimate_indices()) is not None:
+        result = np.empty(index.shape, dtype=np.uint16)
+        ok = True
+        if should_cancel is None:
+            idx_c = np.ascontiguousarray(index)
+            mask_c = None if valid_mask is None else np.ascontiguousarray(valid_mask)
+            try:
+                ok = native_fn(idx_c, result, int(count), mask_c, 0) == 0
+            except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+                ok = False
+        else:
+            for y in range(0, index.shape[0], _ROWS):
+                _cancel(should_cancel)
+                idx_c = np.ascontiguousarray(index[y:y + _ROWS])
+                mask_c = None if valid_mask is None else np.ascontiguousarray(valid_mask[y:y + _ROWS])
+                try:
+                    if native_fn(idx_c, result[y:y + _ROWS], int(count), mask_c, 0) != 0:
+                        ok = False
+                        break
+                except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+                    ok = False
+                    break
+            if ok:
+                _cancel(should_cancel)
+        if ok:
+            return result
     result = np.zeros(index.shape, dtype=np.uint16)
     for y in range(0, index.shape[0], _ROWS):
         _cancel(should_cancel)
@@ -131,6 +175,8 @@ def render_indices(indices, frames, should_cancel=None):
         if frame.dtype == np.uint16:
             output_dtype = np.uint16
     result = np.zeros(first.shape, dtype=output_dtype)
+    native = _native_render_indices() if indices.size and first.size and all(isinstance(frame, np.ndarray) for frame in frames) else None
+    frame_list = list(frames) if native is not None else None
 
     def _promote(values):
         return values.astype(np.uint16) * 257 if output_dtype == np.uint16 and values.dtype == np.uint8 else values
@@ -138,6 +184,17 @@ def render_indices(indices, frames, should_cancel=None):
     for y in range(0, indices.shape[0], _ROWS):
         _cancel(should_cancel)
         selection = indices[y:y + _ROWS]
+        if native is not None:
+            try:
+                code = native(indices, frame_list, result, y, min(y + _ROWS, indices.shape[0]))
+            except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+                native = None
+            else:
+                if code == 0:
+                    continue
+                if code == 1:
+                    raise ValueError("Source index exceeds the number of frames")
+                native = None
         counts = np.bincount(selection.ravel())
         if counts.size > len(frames) + 1:
             raise ValueError("Source index exceeds the number of frames")

@@ -138,7 +138,8 @@ def _dirty_host():
         _DirtyHost(), "_update_project_title", "_mark_project_dirty", "_clear_project_dirty",
         "_mark_project_setting_changed", "_restore_scope", "set_fusion_method", "set_alignment_method",
         "set_fusion_parameters", "set_registration_parameters", "set_brightness_option", "brightness_option_for",
-        "_set_brightness_option", "set_reverse_order", "set_sharpen_output", "set_sharpen_strength",
+        "_set_brightness_option", "_sync_brightness_checkboxes", "set_reverse_order", "set_sharpen_output",
+        "set_sharpen_strength",
         "_capture_parameter_state", "_restore_parameter_state", "_restore_stack_state",
         "reset_parameter_memories", "reset_to_default",
     )
@@ -422,7 +423,7 @@ def test_stackmff_scale_in_saved_settings(tmp_path, document, scale):
     else:
         project_file.save_template(source, str(path))
     saved = json.loads(path.read_text(encoding='utf-8'))
-    assert saved['settings']['method_parameters'][method] == {'mode': 'hard', 'inference_scale': 'dual'}
+    assert saved['settings']['method_parameters'][method] == {'mode': 'hard', 'inference_scale': 'dual', 'smoothing': 0.0}
     if scale is None:
         del saved['settings']['method_parameters'][method]['inference_scale']
         path.write_text(json.dumps(saved), encoding='utf-8')
@@ -435,7 +436,7 @@ def test_stackmff_scale_in_saved_settings(tmp_path, document, scale):
     else:
         project_file.apply_template(target, project_file.load_template(str(path)))
     assert target.current_fusion_method() == method
-    assert target.fusion_parameters_for(method) == {'mode': 'hard', 'inference_scale': scale or 'single'}
+    assert target.fusion_parameters_for(method) == {'mode': 'hard', 'inference_scale': scale or 'single', 'smoothing': 0.0}
 
 
 @pytest.mark.parametrize("block", [0, 1, 63, -5])

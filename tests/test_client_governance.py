@@ -1,6 +1,9 @@
 from dataclasses import replace
+import subprocess
+import sys
 from threading import get_ident
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import QSettings, Qt, pyqtSignal
@@ -9,10 +12,27 @@ from PyQt6.QtWidgets import QDialogButtonBox, QMainWindow, QVBoxLayout, QWidget
 from controllers import client_governance as governance
 from locales import trans
 from tests.test_control_channel import _destroy_main_window, _new_main_window, wait_until
-from ui.accelerator_setup import InlineBanner
+from ui.inline_banner import InlineBanner
 from utils.account_client import AccountError
 from utils.client_config import ClientConfig, ClientNotice, ConfigRefresh, ReleasePolicy, TermsPolicy
 from utils.usage_analytics import SEED_KEY, client_config_install_id
+
+
+def test_gui_governance_import_defers_report_and_update_payloads():
+    script = (
+        "import sys\n"
+        "import controllers.client_governance\n"
+        "import ui.report_retry\n"
+        "deferred = ('utils.client_config', 'utils.feature_telemetry', 'utils.updater',\n"
+        "            'utils.report_bundle', 'utils.report_client', 'dialogs.account')\n"
+        "print(','.join(name for name in deferred if name in sys.modules))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ''
 
 
 class Origin:
@@ -116,7 +136,6 @@ def test_main_workspace_uses_runtime_reminder_and_stays_operable_anonymously(qap
         monkeypatch.setattr(desktop, '_client', origin)
         desktop.start()
         assert wait_until(desktop.runtime_announcements.isVisible)
-        assert isinstance(window.accelerator_banner, InlineBanner)
         assert isinstance(desktop.runtime_announcements, InlineBanner)
         assert desktop.runtime_announcements.label.text() == '<runtime>\nService notice'
         assert desktop.runtime_announcements.label.textFormat() == Qt.TextFormat.PlainText

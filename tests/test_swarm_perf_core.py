@@ -83,6 +83,7 @@ def test_openfocus_depth_zero_smoothing_gpu_matches_cpu():
 
 @pytest.mark.parametrize('dtype,gray', [(np.uint8, False), (np.uint16, False), (np.uint8, True)])
 def test_openfocus_c_cpu_raw_level0_matches_fallback(monkeypatch, dtype, gray):
+    from core import _native
     from fusion_methods import _openfocus_pyramid as pyr
     from fusion_methods.openfocus_bc import openfocus_c_impl
 

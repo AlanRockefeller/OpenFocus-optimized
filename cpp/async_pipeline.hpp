@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,23 +32,38 @@ struct RingWarpGainSummary {
     bool cancelled = false;
 };
 
-// Descriptor for one RGB frame stored in a TIFF file (single-strip or
-// multi-strip, uncompressed or PackBits). The path is UTF-8 so producers can
-// open it portably on Windows, Linux and macOS. The ``big_endian`` flag
-// describes the byte order of uint16 samples in the file; ``swap_rb`` swaps
-// the red and blue channels in place after reading.
+// Descriptor for one frame stored in a TIFF file (single-strip or multi-strip,
+// uncompressed or PackBits). ``channels`` is the stored samples-per-pixel:
+// 3 for chunky RGB, or 1 for grayscale (photometric=1), which is expanded to
+// R=G=B at decode time so downstream fusion kernels still receive packed RGB.
+// The path is UTF-8 so producers can open it portably on Windows, Linux and
+// macOS. The ``big_endian`` flag describes the byte order of uint16 samples in
+// the file; ``swap_rb`` swaps the red and blue channels in place after reading
+// (no-op for grayscale). ``orientation`` is the TIFF Orientation tag (1..8):
+// values 2..8 are applied after decoding into the logical (oriented) frame
+// geometry, and 5..8 swap the stored width/height.
 struct TiffFrameSpec {
     std::string path;
+    // Optional in-memory packed RGB payload (native-endian uint8/uint16 chunky
+    // RGB). When set, read_rgb_tiff_into copies these bytes instead of opening
+    // `path`; TIFF specs leave it null and keep the existing file path.
+    std::shared_ptr<const std::vector<uint8_t>> memory;
     uint64_t data_offset = 0;
     uint64_t data_bytes = 0;
     bool big_endian = false;
     bool swap_rb = false;
     bool normalize_gain = false;
     uint16_t compression = 1;  // 1 = uncompressed, 32773 = PackBits
+    uint16_t orientation = 1;  // TIFF Orientation 1..8; 2..8 applied after decode
+    uint16_t channels = 3;  // stored samples per pixel: 3 = RGB, 1 = grayscale
     uint32_t rows_per_strip = 0;  // 0 = single strip covering full height
     std::vector<uint64_t> strip_offsets;
     std::vector<uint64_t> strip_byte_counts;
 };
+
+inline bool tiff_orientation_swaps_dimensions(uint16_t orientation) noexcept {
+    return orientation >= 5u && orientation <= 8u;
+}
 
 // Fixed-capacity, 64-byte-aligned byte ring for ordered multi-producer,
 // single-consumer frame pipelines. All slot buffers are allocated once in the
@@ -303,9 +319,13 @@ RingWarpGainSummary of_ring_warp_gain_reduce_cpp(
     int64_t cancel_at
 );
 
-// Reads one RGB TIFF frame (single-strip or multi-strip, uncompressed or
-// PackBits) into ``dst`` and applies the requested uint16 byte swap and
-// RGB<->BGR swap in place. Throws std::invalid_argument on unsupported
+// Reads one RGB or grayscale TIFF frame (single-strip or multi-strip,
+// uncompressed or PackBits) into ``dst`` and applies the requested uint16 byte
+// swap, RGB<->BGR swap and TIFF Orientation (2..8) transform. Grayscale frames
+// are expanded to packed RGB (R=G=B) so ``dst`` always holds
+// ``expected_bytes`` of RGB samples. ``in_h`` and ``in_w`` are the logical
+// oriented frame dimensions; for orientations 5..8 the stored TIFF geometry is
+// transposed. Throws std::invalid_argument on unsupported
 // compression/arguments and std::runtime_error on any I/O, offset,
 // byte-count, short-read or corrupt PackBits stream failure.
 void read_rgb_tiff_into(
@@ -319,15 +339,6 @@ void read_rgb_tiff_into(
     bool apply_swap_rb = true
 );
 
-// Backward-compatible entry point for single-strip uncompressed RGB TIFFs.
-void read_uncompressed_rgb_tiff_into(
-    const TiffFrameSpec& spec,
-    uint8_t* dst,
-    size_t expected_bytes,
-    int itemsize,
-    int warp_threads = 1,
-    bool apply_swap_rb = true
-);
 
 // Exact identity 3x3 inverse warp and matching input/output dimensions allow a
 // frame to bypass the Lanczos warp completely; a unit BGR gain additionally

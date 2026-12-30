@@ -274,6 +274,31 @@ def test_packbits_rle_roundtrip():
         assert decoded == raw
 
 
+def test_layered_psd_plane_prefetch_matches_sequential():
+    from core import psd_export
+
+    rng = np.random.default_rng(20261227)
+    height, width = 600, 37
+    composite = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+    layers = [rng.integers(0, 256, (height, width, 3), dtype=np.uint8) for _ in range(2)]
+    comp_rgb, comp_alpha = psd_export._to_color_uint8(composite, rgb=True)
+    outputs = []
+    for prefetch in (False, True):
+        metas = [
+            psd_export._StreamingLayerMeta(
+                name=f"L{i}", height=height, width=width, offset_x=0, offset_y=0,
+                visible=True, opacity=255, channel_ids=(0, 1, 2), has_user_mask=False,
+                provide_planes=lambda layer=layer: psd_export._rgb_planes(layer),
+            )
+            for i, layer in enumerate(layers)
+        ]
+        buf = io.BytesIO()
+        psd_export._write_psd_stream(buf, comp_rgb, comp_alpha, metas, prefetch_planes=prefetch)
+        outputs.append(buf.getvalue())
+    assert outputs[0] == outputs[1]
+    assert outputs[0].startswith(PSD_SIGNATURE)
+
+
 def test_layered_psd_export_structure_masks_and_pillow_readback(tmp_path):
     h, w = 40, 48
     frame0 = np.full((h, w, 3), (20, 40, 210), dtype=np.uint8)   # red-ish in BGR
@@ -903,3 +928,118 @@ def test_contrast_dialog_uses_translated_filter_identity(tmp_path, monkeypatch, 
         manager.export_contrast_map_dialog()
         saved = cv2.imread(str(tmp_path / (filter_key + suffix)), cv2.IMREAD_UNCHANGED)
         assert saved is not None and saved.dtype == dtype and saved.ndim == dimensions
+
+
+def _depth_winner_reference(result_shape, n_frames, depth, depth_reversed, offsets):
+    res_h, res_w = result_shape[:2]
+    frame_offsets = list(offsets) if offsets is not None else [(0, 0)] * n_frames
+    ox, oy = frame_offsets[0] if depth.shape != (res_h, res_w) else (0, 0)
+    win_dtype = np.int16 if n_frames <= 32767 else np.int32
+    winner = np.full((res_h, res_w), -1, dtype=win_dtype)
+    dh, dw = min(depth.shape[0], max(0, res_h - oy)), min(depth.shape[1], max(0, res_w - ox))
+    for y in range(0, dh, 512):
+        y_end = min(dh, y + 512)
+        strip = depth[y:y_end, :dw]
+        finite, out_strip = np.isfinite(strip), winner[oy + y:oy + y_end, ox:ox + dw]
+        if n_frames == 1:
+            out_strip[finite] = 0
+        elif np.any(finite):
+            vals = np.clip(strip[finite].astype(np.float64), 0.0, 1.0)
+            out_strip[finite] = np.floor(
+                (1.0 - vals if depth_reversed else vals) * (n_frames - 1) + 0.5
+            ).astype(win_dtype)
+    return winner
+
+
+def test_psd_depth_winner_map_matches_reference_and_cancels():
+    from core.psd_export import _compute_winner_map
+
+    rng = np.random.default_rng(2028)
+    base = rng.uniform(-0.25, 1.25, (520, 33)).astype(np.float32)
+    sparse = base.copy()
+    sparse[::7, ::5] = np.nan
+    sparse[3::11, 4::13] = np.inf
+    sparse[5::17, 6::19] = -np.inf
+    all_nan = np.full((520, 33), np.nan, dtype=np.float32)
+    all_inf = np.full((520, 33), np.inf, dtype=np.float32)
+    for depth in (base, sparse, all_nan, all_inf):
+        for n_frames in (1, 2, 6, 17):
+            for reversed_depth in (False, True):
+                actual = _compute_winner_map(
+                    np.zeros((520, 33, 3), dtype=np.uint8), n_frames,
+                    depth_index=depth, depth_reversed=reversed_depth)
+                expected = _depth_winner_reference((520, 33, 3), n_frames, depth, reversed_depth, None)
+                np.testing.assert_array_equal(actual, expected)
+
+    small = rng.uniform(-0.5, 1.5, (90, 110)).astype(np.float32)
+    offsets = [(7, 9)]
+    actual = _compute_winner_map(np.zeros((120, 150, 3), dtype=np.uint8), 5,
+                                 depth_index=small, depth_reversed=True, offsets=offsets)
+    expected = _depth_winner_reference((120, 150, 3), 5, small, True, offsets)
+    np.testing.assert_array_equal(actual, expected)
+
+    calls = []
+
+    def cancelled():
+        calls.append(None)
+        return len(calls) > 1
+
+    with pytest.raises(ValueError, match="cancelled"):
+        _compute_winner_map(np.zeros((1100, 37, 3), dtype=np.uint8), 2,
+                            depth_index=np.zeros((1100, 37), dtype=np.float32),
+                            cancelled=cancelled)
+    assert len(calls) > 1
+
+
+def test_psd_winner_map_rgba_gray_and_strided_frames_match_full_res_reference(monkeypatch):
+    from core import psd_export
+
+    rng = np.random.default_rng(20261227)
+    h, w = 120, 150
+    big_rgba = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+    result = big_rgba[..., :3]  # non-contiguous 3-channel result view
+    frames = [
+        rng.integers(0, 256, (h, w, 4), dtype=np.uint8),  # RGBA
+        rng.integers(0, 256, (h, w), dtype=np.uint8),     # grayscale
+        rng.integers(0, 256, (h, w, 4), dtype=np.uint8)[..., :3],  # strided BGR view
+    ]
+    work_edge = 80
+    scale = work_edge / max(h, w)
+    work_w, work_h = round(w * scale), round(h * scale)
+
+    def legacy_work_bgr(image):
+        disp = psd_export.to_display_uint8(np.asarray(image))
+        if disp.ndim == 2:
+            bgr = cv2.cvtColor(disp, cv2.COLOR_GRAY2BGR)
+        else:
+            bgr = np.ascontiguousarray(disp[..., :3])
+        return cv2.resize(bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+
+    work_res = legacy_work_bgr(result)
+    best = np.full((work_h, work_w), np.inf, dtype=np.float32)
+    expected = np.zeros((work_h, work_w), dtype=np.int16)
+    for index, frame in enumerate(frames):
+        work = legacy_work_bgr(frame)
+        lap = cv2.Laplacian(cv2.cvtColor(work, cv2.COLOR_BGR2GRAY), cv2.CV_32F, ksize=3)
+        diff = cv2.absdiff(work, work_res)
+        score = diff[..., 0].astype(np.float32)
+        score += diff[..., 1]
+        score += diff[..., 2]
+        score *= np.float32(1.0 / 3.0)
+        np.abs(lap, out=lap)
+        np.minimum(lap, np.float32(64.0), out=lap)
+        lap *= np.float32(0.05)
+        score -= lap
+        better = score < best
+        best[better] = score[better]
+        expected[better] = index
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psd_export, "_native_psd_score", lambda: None)
+        patch.setattr(psd_export, "_native_psd_update", lambda: None)
+        actual = psd_export._compute_winner_map(result, len(frames), frame_loader=lambda i: frames[i],
+                                                max_work_edge=work_edge)
+    assert actual.dtype == np.int16 and actual.shape == (h, w)
+    expected_full = cv2.resize(expected, (w, h), interpolation=cv2.INTER_NEAREST)
+    np.testing.assert_array_equal(actual, expected_full)
+    assert len(np.unique(actual)) > 1

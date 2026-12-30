@@ -11,7 +11,7 @@ bundle on macOS -- the walk is recursive, so the exact location of a package
 inside the bundle does not matter.
 
 Every rule below was verified empirically against the OpenFocus runtime
-surface (native C++17 kernels, NumPy, OpenCV, imageio, onnxruntime,
+surface (native C++17 kernels, NumPy, OpenCV, imageio,
 pyopencl, tifffile, rawpy, pillow-heif, and the PyQt6 widget code paths)
 before being added, so pruning never breaks
 ``tools/verify_frozen_resources.py`` or ``tools/frozen_cli_smoke.py``:
@@ -25,13 +25,16 @@ before being added, so pruning never breaks
   xdg-desktop-portal folder picker (``utils/file_dialogs.py``), so QtTest
   is always kept, QtDBus is kept on Linux (xdg-desktop-portal) and macOS
   (linked at load time by ``QtGui.framework`` via ``@rpath/QtDBus``), and
-  pruned on Windows.
-* Qt translation catalogs are kept only for the core/widget catalog prefixes
-  ``qt_*.qm`` and ``qtbase_*.qm`` in the languages OpenFocus ships (its 12
-  locales plus the regional Qt variants ``zh_CN``/``zh_TW``/``pt_BR`` and any
-  other ``pt``/``zh`` variant); catalogs for unused Qt modules
-  (``qt_help_*``, ``qtwebsockets_*``, ``qtdeclarative_*``, ``qtmultimedia_*``,
-  and similar) are always pruned.
+  pruned on Windows. Generic input plugins (evdev/tuiotouch) and the
+  non-desktop Linux platform plugins (EGLFS, LinuxFB, minimal EGL, VNC,
+  VKKHR display) plus the EglFS device integration library are also never
+  loaded by the desktop application and are pruned.
+* OpenFocus translates its own UI through ``locales`` and never installs a
+  ``QTranslator``; Qt standard dialogs intentionally remain English. Every
+  ``*.qm`` catalog under a Qt ``translations`` directory is therefore dead
+  weight and pruned on every platform.
+* The shared native Qt6 GUI staged into ``PyQt6/Qt6/bin`` (its executable,
+  ``qt.conf`` and stage manifest) and its QtNetwork plugins are never pruned.
 * ``scipy``, ``dtcwt``, ``six``, ``numba``, and ``llvmlite`` are excluded
   from every PyInstaller build: the runtime surface is pure C++17/NumPy.
   Any stray package tree or ``.dist-info`` metadata directory that an
@@ -40,9 +43,33 @@ before being added, so pruning never breaks
   ``pydoc``, ``unittest``, ``numpy.f2py``, ``numpy.testing``, ``yaml``,
   and ``pyreadline3`` are also excluded at build time.
 * pyopencl's ``.cl`` kernels ``#include`` their ``.h`` headers when the
-  OpenCL driver compiles them, stray-source pruning never enters a pyopencl
-  directory, and ``packaging/runtime_resources.json`` includes plus
-  LICENSE/NOTICE/COPYING files always survive.
+  OpenCL driver compiles them, so those headers are exempt from stray-source
+  pruning inside pyopencl (its type stubs and other sources still go), and
+  ``packaging/runtime_resources.json`` includes plus LICENSE/NOTICE/COPYING
+  files always survive.
+* Once ``PIL._avif`` is pruned, Pillow's bundled ``libavif`` shared library has
+  no consumer and is pruned from ``pillow.libs`` and ``PIL/__dot__dylibs``.
+  OpenCV's separately required ``libavif`` stays untouched.
+* ``imagecodecs`` wheels can ship a full codec-dylib set even after the
+  extension modules that used them are pruned. Bundled codec dylibs under
+  ``imagecodecs/__dot__dylibs`` are removed unless a surviving extension
+  module loads them (resolved from Mach-O load commands, including transitive
+  dylib dependencies); ``liblcms2`` is always kept for the ICC codec.
+* NumPy's ``_core/_multiarray_tests`` extension exists only for NumPy's own
+  test suite and is never imported by OpenFocus; it is pruned on every
+  platform.
+* Windows PyInstaller builds can resolve ``libssl-3-x64.dll`` and
+  ``libcrypto-3-x64.dll`` from an unrelated host installation for Qt's
+  optional OpenSSL TLS backend. Python's ``_ssl``/``_hashlib`` link the
+  ``libssl-3.dll``/``libcrypto-3.dll`` pair and QtNetwork uses Schannel on
+  Windows (its default backend), so the x64 host copies are dead weight.
+* rawpy stages three identical libraw copies under SONAME aliases on Linux and
+  newer macOS wheels. When the short SONAME (``libraw_r.so.25`` /
+  ``libraw_r.25.dylib``) exists, the unversioned and full-version aliases are
+  pruned. A Windows ``ucrtbase`` file without its ``.dll`` extension is also a
+  byte-identical duplicate of the sibling ``ucrtbase.dll`` and is pruned.
+* Symlinks that point at a pruned file or subtree are removed with it so the
+  macOS app bundle does not keep dangling framework aliases.
 """
 from __future__ import annotations
 
@@ -51,6 +78,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -67,6 +95,9 @@ CATEGORIES = (
     "scipy-subpackages",
     "numba-runtime",
     "imagecodecs-unused",
+    "unused-python-modules",
+    "unused-package-libs",
+    "duplicate-libs",
     "stray-dev-files",
 )
 
@@ -79,20 +110,16 @@ WINDOWS_ONLY_REMOVALS = frozenset({
     "qicns.dll",             # Apple icon image format plugin
     "qtuiotouchplugin.dll",  # the qwindows platform plugin handles pointer input
     "onnxruntime.dll",       # unused standalone DLL; pybind11_state embeds/loads DirectML directly
+    "libssl-3-x64.dll",      # host-runner OpenSSL copy; Python uses libssl-3.dll
+    "libcrypto-3-x64.dll",   # host-runner OpenSSL copy; Python uses libcrypto-3.dll
 })
 
-# Lowercased locale codes of the languages OpenFocus ships. A translation
-# catalog is kept when its trailing locale token (or language_region token)
-# is listed; regional variants of a shipped language survive with it.
-SUPPORTED_QM_LOCALES = frozenset({
-    "en", "zh", "zh_cn", "zh_tw", "de", "fr", "es", "ja", "ko",
-    "ru", "pt", "pt_br", "it", "nl", "pl",
+# Files staged by tools/build_native_gui.py into the shared PyQt6/Qt6/bin
+# runtime; the Python launcher and installer shortcut execute this layout.
+PROTECTED_NATIVE_GUI_FILENAMES = frozenset({
+    "openfocus-gui.exe", "openfocus-gui", "qt.conf",
+    "native-gui-stage-manifest.json",
 })
-
-# Lowercased catalog prefixes whose Qt translations OpenFocus loads. The app
-# is pure QWidget/QPainter, so only the qt/qtbase core and widget catalogs are
-# used; catalogs such as qt_help_* or qtwebsockets_* are dead weight.
-SUPPORTED_QM_PREFIXES = frozenset({"qt", "qtbase"})
 
 # Lowercased basename prefixes of Qt libraries and PyQt6 bindings for modules
 # OpenFocus never imports. A leading "lib" and any version/extension suffix
@@ -112,6 +139,9 @@ QT_UNUSED_MODULE_PREFIXES = (
     "qt6remoteobjects", "qtremoteobjects", "qt6statemachine", "qtstatemachine",
     "qt6nfc", "qtnfc", "qt6serialport", "qtserialport",
     "qt6dbus", "qtdbus",
+    # Non-desktop Linux platform plugins and the EglFS integration library.
+    "qeglfs", "qlinuxfb", "qminimalegl", "qvkkhrdisplay", "qvnc",
+    "qt6eglfsdeviceintegration",
 )
 
 # Lowercased basename prefixes of the FFmpeg shared libraries that ride along
@@ -126,6 +156,7 @@ QT_UNUSED_PLUGIN_CATEGORIES = frozenset({
     "sceneparsers", "assetimporters", "renderers", "texttospeech",
     "geometryloaders", "webview", "scxmldatamodel", "help",
     "canbus", "designer",
+    "generic", "egldeviceintegrations",
 })
 
 # Unused Qt imageformat plugin stems removed everywhere (plus qicns off macOS).
@@ -180,6 +211,31 @@ IMAGECODECS_PRUNE_STEMS = frozenset({
 # Optional Pillow codec extensions guarded by try/except ImportError upstream
 # (PIL.AvifImagePlugin sets SUPPORTED = False when _avif is absent).
 PIL_PRUNE_STEMS = frozenset({"_avif"})
+
+# NumPy test-only extension modules; OpenFocus never imports these.
+NUMPY_UNUSED_MODULE_STEMS = frozenset({"_multiarray_tests"})
+
+# Bundled library directories used by wheel delocate/packaging layouts.
+DYLIB_BUNDLE_DIRECTORIES = frozenset({"__dot__dylibs", ".dylibs"})
+# Pillow's bundled libavif is only linked by the pruned PIL._avif extension.
+PIL_UNUSED_SHARED_PREFIXES = ("libavif",)
+# liblcms2 is always kept for the surviving ICC codec extension.
+IMAGECODECS_KEPT_DYLIB_PREFIXES = ("liblcms2",)
+# Mach-O load commands that name a dylib dependency (not LC_ID_DYLIB).
+_MACHO_DYLIB_LOAD_COMMANDS = frozenset({
+    0x0C,          # LC_LOAD_DYLIB
+    0x20,          # LC_LAZY_LOAD_DYLIB
+    0x80000018,    # LC_LOAD_WEAK_DYLIB
+    0x8000001F,    # LC_REEXPORT_DYLIB
+    0x80000023,    # LC_LOAD_UPWARD_DYLIB
+})
+
+# rawpy wheels can stage the same libraw library under three names. The short
+# SONAME is what _rawpy links; aliases are redundant only while it exists.
+_RAWPY_SO_SHORT_RE = re.compile(r"^libraw_r\.so\.\d+$")
+_RAWPY_SO_LONG_RE = re.compile(r"^libraw_r\.so\.\d+(?:\.\d+)+$")
+_RAWPY_DYLIB_SHORT_RE = re.compile(r"^libraw_r\.\d+\.dylib$")
+_RAWPY_DYLIB_LONG_RE = re.compile(r"^libraw_r\.\d+(?:\.\d+)+\.dylib$")
 
 # Source/debug leftovers no runtime code path can load.
 STRAY_DEV_SUFFIXES = (".pdb", ".a", ".lib", ".h", ".hpp", ".pxd", ".pyx", ".c", ".cpp", ".pyi")
@@ -273,32 +329,206 @@ def _is_numba_runtime_dir(name: str) -> bool:
             and lower.startswith(NUMBA_RUNTIME_DIST_INFO_PREFIXES))
 
 
-def _qm_locale_supported(name: str) -> bool:
-    """True when a ``*.qm`` catalog is a shipped qt/qtbase translation."""
-    segments = name[:-3].split("_")
-    if len(segments) < 2:
-        # No locale token at all: cannot classify, keep conservatively.
+
+def _is_pil_unused_libavif(name: str, directory: Path) -> bool:
+    """True for Pillow's bundled libavif, left behind by pruned PIL._avif."""
+    lower = name.lower()
+    if not lower.startswith(PIL_UNUSED_SHARED_PREFIXES):
+        return False
+    if ".so" not in lower and ".dylib" not in lower:
+        return False
+    if directory.name == "pillow.libs":
         return True
-    for locale_len in (2, 1):
-        if len(segments) <= locale_len:
+    return (directory.name in DYLIB_BUNDLE_DIRECTORIES
+            and directory.parent.name == "PIL")
+
+
+def _macho_dylib_dependencies(path: Path) -> frozenset[str]:
+    """Lowercased basenames of dylibs a Mach-O binary loads."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return frozenset()
+    if len(data) < 8:
+        return frozenset()
+    slices = []
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        endian = ">" if data[:4] == b"\xca\xfe\xba\xbe" else "<"
+        count = struct.unpack_from(endian + "I", data, 4)[0]
+        for index in range(min(count, 32)):
+            offset_at = 8 + index * 20 + 8
+            if offset_at + 4 > len(data):
+                break
+            slices.append(struct.unpack_from(endian + "I", data, offset_at)[0])
+    elif data[:4] in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+        endian = ">" if data[:4] == b"\xca\xfe\xba\xbf" else "<"
+        count = struct.unpack_from(endian + "I", data, 4)[0]
+        for index in range(min(count, 32)):
+            offset_at = 8 + index * 32 + 8
+            if offset_at + 8 > len(data):
+                break
+            slices.append(struct.unpack_from(endian + "Q", data, offset_at)[0])
+    else:
+        slices.append(0)
+    dependencies = set()
+    for base in slices:
+        if base + 28 > len(data):
             continue
-        prefix = "_".join(segments[:-locale_len]).lower()
-        if prefix not in SUPPORTED_QM_PREFIXES:
+        magic = struct.unpack_from("<I", data, base)[0]
+        if magic == 0xFEEDFACF:
+            endian, header_size = "<", 32
+        elif magic == 0xFEEDFACE:
+            endian, header_size = "<", 28
+        elif magic == 0xCFFAEDFE:
+            endian, header_size = ">", 32
+        elif magic == 0xCEFAEDFE:
+            endian, header_size = ">", 28
+        else:
             continue
-        locale_segments = segments[-locale_len:]
-        locale = "_".join(locale_segments).lower()
-        if locale in SUPPORTED_QM_LOCALES:
-            return True
-        if locale_len == 2 and locale_segments[0].lower() in SUPPORTED_QM_LOCALES:
-            return True
+        if base + header_size > len(data):
+            continue
+        ncmds = struct.unpack_from(endian + "I", data, base + 16)[0]
+        offset = base + header_size
+        for _ in range(ncmds):
+            if offset + 8 > len(data):
+                break
+            cmd, cmdsize = struct.unpack_from(endian + "II", data, offset)
+            if cmdsize < 8 or offset + cmdsize > len(data):
+                break
+            if cmd in _MACHO_DYLIB_LOAD_COMMANDS and cmdsize >= 24:
+                name_offset = struct.unpack_from(
+                    endian + "I", data, offset + 8)[0]
+                if 8 <= name_offset < cmdsize:
+                    raw = data[offset + name_offset:offset + cmdsize]
+                    name = raw.split(b"\x00", 1)[0].decode(
+                        "utf-8", "replace")
+                    basename = name.rsplit("/", 1)[-1].lower()
+                    if basename:
+                        dependencies.add(basename)
+            offset += cmdsize
+    return frozenset(dependencies)
+
+
+def _match_bundled_dylib(dependency: str, bundled) -> list[str]:
+    """Bundle dylib names satisfying a load-command basename."""
+    if dependency in bundled:
+        return [dependency]
+    if not dependency.endswith(".dylib"):
+        return []
+    prefix = dependency[:-len(".dylib")] + "."
+    return [name for name in bundled
+            if name.endswith(".dylib") and name.startswith(prefix)]
+
+
+def _imagecodecs_referenced_dylibs(directory: Path) -> frozenset[str]:
+    """Bundled dylib basenames loaded by surviving imagecodecs extensions."""
+    package = directory.parent
+    bundled = {
+        item.name.lower(): item
+        for item in directory.iterdir()
+        if item.is_file()
+    }
+    pending = []
+    try:
+        extensions = list(package.iterdir())
+    except OSError:
+        extensions = []
+    for item in extensions:
+        if not item.is_file():
+            continue
+        lower = item.name.lower()
+        if not lower.endswith((".so", ".dylib")):
+            continue
+        if item.name.split(".", 1)[0].lower() in IMAGECODECS_PRUNE_STEMS:
+            continue
+        for dependency in _macho_dylib_dependencies(item):
+            pending.extend(_match_bundled_dylib(dependency, bundled))
+    referenced = set()
+    while pending:
+        name = pending.pop()
+        if name in referenced:
+            continue
+        referenced.add(name)
+        for dependency in _macho_dylib_dependencies(bundled[name]):
+            for match in _match_bundled_dylib(dependency, bundled):
+                if match not in referenced:
+                    pending.append(match)
+    return frozenset(referenced)
+
+
+def _is_imagecodecs_orphan_dylib(
+        name: str, directory: Path, referenced_dylibs) -> bool:
+    """True for bundled imagecodecs dylibs no surviving extension links."""
+    if directory.name not in DYLIB_BUNDLE_DIRECTORIES:
+        return False
+    if directory.parent.name != "imagecodecs":
+        return False
+    lower = name.lower()
+    if not lower.endswith(".dylib") and ".so" not in lower:
+        return False
+    if lower.split(".", 1)[0].startswith(PROTECTED_BASENAME_PREFIXES):
+        return False
+    if lower.startswith(IMAGECODECS_KEPT_DYLIB_PREFIXES):
+        return False
+    return lower not in referenced_dylibs
+
+
+def _is_rawpy_duplicate_alias(name: str, sibling_names, platform: str) -> bool:
+    """True for libraw aliases rendered redundant by the short SONAME copy."""
+    lower = name.lower()
+    if platform == "linux":
+        short = any(_RAWPY_SO_SHORT_RE.match(item) for item in sibling_names)
+        long_version = bool(_RAWPY_SO_LONG_RE.match(lower))
+        if lower == "libraw_r.so":
+            return short or any(_RAWPY_SO_LONG_RE.match(item) for item in sibling_names)
+        return long_version and short
+    if platform == "macos":
+        short = any(_RAWPY_DYLIB_SHORT_RE.match(item) for item in sibling_names)
+        long_version = bool(_RAWPY_DYLIB_LONG_RE.match(lower))
+        if lower == "libraw_r.dylib":
+            return short or any(_RAWPY_DYLIB_LONG_RE.match(item) for item in sibling_names)
+        return long_version and short
     return False
+
+
+def _is_ucrtbase_alias(name: str, directory: Path, platform: str) -> bool:
+    """True for the extensionless byte-identical ucrtbase duplicate."""
+    if platform != "windows" or name.lower() != "ucrtbase":
+        return False
+    return (directory / "ucrtbase.dll").is_file()
+
+
+def _add_symlink_alias_removals(root: Path, removals, subtree_dirs) -> None:
+    """Also remove symlinks whose target is being pruned with the payload."""
+    targets = {}
+    for path, category, _ignored_size in removals:
+        targets[os.path.realpath(path)] = category
+    for child, category in subtree_dirs:
+        targets[os.path.realpath(child)] = category
+    existing = {path for path, _, _ in removals}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        current = Path(dirpath)
+        names = sorted(filenames)
+        names.extend(sorted(
+            name for name in dirnames if (current / name).is_symlink()))
+        for name in names:
+            link = current / name
+            if link in existing or not link.is_symlink():
+                continue
+            category = targets.get(os.path.realpath(link))
+            if category is None:
+                continue
+            removals.append((link, category, _size(link)))
+            existing.add(link)
 
 
 def _is_stray_dev_file(name: str, relative: Path, patterns) -> bool:
     lower = name.lower()
     if not lower.endswith(STRAY_DEV_SUFFIXES):
         return False
-    if any(part in PROTECTED_PATH_COMPONENTS for part in relative.parts[:-1]):
+    if (any(part in PROTECTED_PATH_COMPONENTS for part in relative.parts[:-1])
+            and lower.endswith((".h", ".hpp"))):
         return False
     if lower.split(".", 1)[0].startswith(PROTECTED_BASENAME_PREFIXES):
         return False
@@ -325,6 +555,12 @@ def collect_removals(root: Path, platform: str):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         current = Path(dirpath)
+        referenced_imagecodecs = (
+            _imagecodecs_referenced_dylibs(current)
+            if (current.parent.name == "imagecodecs"
+                and current.name in DYLIB_BUNDLE_DIRECTORIES)
+            else frozenset()
+        )
         kept = []
         for name in dirnames:
             child = current / name
@@ -337,22 +573,36 @@ def collect_removals(root: Path, platform: str):
             else:
                 kept.append(name)
         dirnames[:] = kept
+        lower_names = frozenset(name.lower() for name in filenames)
         for name in sorted(filenames):
             path = current / name
             relative = path.relative_to(root)
             lower = name.lower()
+            if lower in PROTECTED_NATIVE_GUI_FILENAMES:
+                continue
             if platform == "windows" and lower in WINDOWS_ONLY_REMOVALS:
                 category = "windows-only"
+            elif _is_ucrtbase_alias(name, current, platform):
+                category = "duplicate-libs"
             elif lower.endswith(".qm") and "translations" in relative.parts[:-1]:
-                if _qm_locale_supported(name):
-                    continue
                 category = "qt-translations"
             else:
                 stem = _library_stem(name)
-                if (current.name == "imagecodecs"
-                        and name.split(".", 1)[0].lower() in IMAGECODECS_PRUNE_STEMS) or (current.name == "PIL"
-                        and name.split(".", 1)[0].lower() in PIL_PRUNE_STEMS):
+                if ((current.name == "imagecodecs"
+                        and name.split(".", 1)[0].lower() in IMAGECODECS_PRUNE_STEMS)
+                        or (current.name == "PIL"
+                            and name.split(".", 1)[0].lower() in PIL_PRUNE_STEMS)
+                        or _is_imagecodecs_orphan_dylib(
+                            name, current, referenced_imagecodecs)):
                     category = "imagecodecs-unused"
+                elif (current.name == "_core" and current.parent.name == "numpy"
+                        and name.split(".", 1)[0].lower() in NUMPY_UNUSED_MODULE_STEMS):
+                    category = "unused-python-modules"
+                elif _is_pil_unused_libavif(name, current):
+                    category = "unused-package-libs"
+                elif ("rawpy" in relative.parts[:-1]
+                        and _is_rawpy_duplicate_alias(name, lower_names, platform)):
+                    category = "duplicate-libs"
                 elif (stem.startswith(QT_UNUSED_MODULE_PREFIXES) and not _stem_protected(stem, platform)
                         or (stem.startswith(QT_UNUSED_FFMPEG_PREFIXES)
                             and any(p in ("PyQt6", "Qt6") for p in relative.parts[:-1]))
@@ -373,6 +623,7 @@ def collect_removals(root: Path, platform: str):
             for name in sorted(sub_files):
                 sub_path = Path(sub_dirpath) / name
                 removals.append((sub_path, category, _size(sub_path)))
+    _add_symlink_alias_removals(root, removals, subtree_dirs)
     order = {category: index for index, category in enumerate(CATEGORIES)}
     removals.sort(key=lambda item: (order[item[1]], item[0].relative_to(root).as_posix()))
     return removals, subtree_dirs
@@ -406,10 +657,13 @@ def prune(root: Path, platform: str, dry_run: bool = False) -> dict[str, tuple[i
             print(f"{label} [{category}] {child.relative_to(root).as_posix()}/")
     else:
         for path, _category, _size in removals:
-            path.unlink(missing_ok=True)
+            if path.is_symlink():
+                os.unlink(path)
+            else:
+                path.unlink(missing_ok=True)
         for child, _category in subtree_dirs:
             if child.is_symlink():
-                child.unlink(missing_ok=True)
+                os.unlink(child)
             elif child.exists():
                 shutil.rmtree(child)
         _remove_empty_parents(root, removals, subtree_dirs)
