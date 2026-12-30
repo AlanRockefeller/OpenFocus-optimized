@@ -9,8 +9,9 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PyQt6.QtCore import QPoint, QPointF, QSize, Qt  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from core import flip_review as model  # noqa: E402
 from widgets.flip_review import ViewState, FlipReviewViewer, MAX_ZOOM  # noqa: E402
@@ -215,6 +216,103 @@ def test_rating_keys_best_and_autosave(viewer, qapp, tmp_path):
     assert viewer.panel.rating_buttons[4].isEnabled()
 
 
+def test_worst_key_and_box(viewer):
+    canvas, panel = viewer.canvas, viewer.panel
+    cid = viewer.current_cid
+    QTest.keyClick(canvas, Qt.Key.Key_W)
+    assert viewer.record.worst == cid and panel.worst_box.isChecked()
+    assert "worst" in panel.candidate_list.item(0).text()
+    QTest.keyClick(canvas, Qt.Key.Key_B)
+    assert viewer.record.best == cid and viewer.record.worst is None
+    assert panel.best_box.isChecked() and not panel.worst_box.isChecked()
+    panel.worst_box.click()
+    assert viewer.record.worst == cid and viewer.record.best is None
+    # Super+W closes the window on some desktops and is not a mark.
+    QTest.keyClick(canvas, Qt.Key.Key_W, Qt.KeyboardModifier.MetaModifier)
+    assert viewer.record.worst == cid
+
+
+def _click_candidate(viewer, row, on_box):
+    from PyQt6.QtWidgets import QStyle, QStyleOptionViewItem
+    view = viewer.panel.candidate_list
+    index = view.model().index(row, 0)
+    option = QStyleOptionViewItem()
+    feature = QStyleOptionViewItem.ViewItemFeature
+    option.features = feature.HasCheckIndicator | feature.HasDecoration | feature.HasDisplay
+    option.text = view.item(row).text()
+    option.decorationSize = view.item(row).icon().actualSize(view.iconSize() if view.iconSize().isValid()
+                                                             else QSize(16, 16))
+    option.rect = view.visualRect(index)
+    option.widget = view
+    element = (QStyle.SubElement.SE_ItemViewItemCheckIndicator if on_box
+               else QStyle.SubElement.SE_ItemViewItemText)
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=view.style().subElementRect(element, option, view).center())
+
+
+def test_arrows_skip_unchecked_candidates(viewer, qapp, tmp_path):
+    canvas, panel = viewer.canvas, viewer.panel
+    boxes = lambda: [panel.candidate_list.item(i).checkState() == Qt.CheckState.Checked  # noqa: E731
+                     for i in range(3)]
+    assert boxes() == [True, True, True]
+    _click_candidate(viewer, 1, on_box=True)
+    assert boxes() == [True, False, True]
+    assert viewer.position == 0 and panel.candidate_list.currentRow() == 0  # still on the same picture
+    QTest.keyClick(canvas, Qt.Key.Key_Right)
+    assert viewer.position == 2
+    QTest.keyClick(canvas, Qt.Key.Key_Left)
+    assert viewer.position == 0
+    _click_candidate(viewer, 1, on_box=False)       # the name still shows it
+    assert viewer.position == 1 and boxes() == [True, False, True]
+    QTest.keyClick(canvas, Qt.Key.Key_X)
+    assert boxes() == [True, True, True]
+    for row in range(3):
+        _click_candidate(viewer, row, on_box=True)
+    assert boxes() == [False] * 3
+    QTest.keyClick(canvas, Qt.Key.Key_Right)        # none left: step through all
+    assert viewer.position == 2
+    viewer.close()
+    saved = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    assert [c["done"] for c in saved["candidates"]] == [True] * 3
+
+
+@pytest.mark.parametrize("name", ["comment_edit", "set_comment_edit", "pin_edit"])
+@pytest.mark.parametrize("composing", [False, True])
+def test_closing_saves_a_comment_that_still_has_the_cursor(viewer, tmp_path, name, composing):
+    from PyQt6.QtGui import QInputMethodEvent
+    if name == "pin_edit":
+        viewer.add_pin(5, 5)
+    field = getattr(viewer.panel, name)
+    field.setFocus()
+    QTest.keyClicks(field, "typed ")
+    if composing:   # on screen, but the input method has not committed it yet
+        QApplication.sendEvent(field, QInputMethodEvent("composed", []))
+    viewer.close()
+    data = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    saved = {"comment_edit": data["candidates"][0]["comment"],
+             "set_comment_edit": data["set_comment"],
+             "pin_edit": data["pins"][0]["text"] if data["pins"] else None}[name]
+    assert saved == ("typed composed" if composing else "typed ")
+
+
+def test_composed_text_stays_with_its_note_when_another_is_shown(viewer, tmp_path):
+    from PyQt6.QtGui import QInputMethodEvent
+    panel = viewer.panel
+    compose = lambda field, words: QApplication.sendEvent(field, QInputMethodEvent(words, []))  # noqa: E731
+    first = viewer.current_cid
+    one, two = viewer.add_pin(5, 5), viewer.add_pin(50, 50)
+    compose(panel.pin_edit, "second pin")
+    viewer.select_pin(one)
+    assert panel.pin_edit.text() == ""
+    compose(panel.comment_edit, "first picture")
+    viewer.show_position(1)
+    assert panel.comment_edit.toPlainText() == ""
+    viewer.close()
+    data = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    assert {pin["id"]: pin["text"] for pin in data["pins"]} == {one: "", two: "second pin"}
+    assert {c["id"]: c["comment"] for c in data["candidates"] if c["comment"]} == {first: "first picture"}
+
+
 def test_zoom_fullscreen_and_label_keys(viewer):
     canvas = viewer.canvas
     view = canvas.view
@@ -285,6 +383,90 @@ def test_pins_are_placed_listed_and_jumped_to(viewer, qapp):
     assert view.image_to_view(70.5, 50.5) == pytest.approx((view.view_w / 2, view.view_h / 2), abs=1)
     viewer.remove_selected_pin()
     assert len(viewer.record.pins) == 1
+
+
+def _drop_pin(viewer, x, y):
+    canvas, view = viewer.canvas, viewer.canvas.view
+    ox, oy = view.origin()
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier,
+                     QPoint(int(ox + (x + .5) * view.scale), int(oy + (y + .5) * view.scale)))
+    return viewer.selected_pin
+
+
+def test_arrow_keys_flip_right_after_a_pin(viewer, qapp):
+    viewer.activateWindow()
+    edit = viewer.panel.pin_edit
+    pid = _drop_pin(viewer, 70, 50)
+    assert edit.hasFocus()              # its note can be typed at once
+    QTest.keyClick(edit, Qt.Key.Key_Right)
+    assert viewer.current_index() == 1 and viewer.canvas.hasFocus()
+    QTest.keyClick(viewer.canvas, Qt.Key.Key_Left)
+    assert viewer.current_index() == 0
+    # Typing a note first makes no difference, and the note stays.
+    pid = _drop_pin(viewer, 30, 40)
+    QTest.keyClicks(edit, "halo")
+    QTest.keyClick(edit, Qt.Key.Key_Left)
+    assert viewer.current_index() == 2 and viewer.canvas.hasFocus()
+    QTest.keyClick(viewer.canvas, Qt.Key.Key_B)
+    assert viewer.record.pin(pid)["text"] == "halo" and viewer.record.best == viewer.current_cid
+
+
+def test_arrow_keys_edit_a_note_that_was_clicked(viewer, qapp):
+    viewer.activateWindow()
+    edit = viewer.panel.pin_edit
+    pid = _drop_pin(viewer, 70, 50)
+    QTest.keyClicks(edit, "hao")
+    QTest.mouseClick(edit, Qt.MouseButton.LeftButton)
+    edit.end(False)
+    QTest.keyClick(edit, Qt.Key.Key_Left)
+    QTest.keyClicks(edit, "l")
+    assert viewer.current_index() == 0 and edit.hasFocus()
+    assert viewer.record.pin(pid)["text"] == "halo"
+
+
+def _dictate(widget, text):
+    QApplication.clipboard().setText(text)
+    QTest.keyClick(widget, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+
+
+def test_space_and_p_belong_to_the_image_until_a_note_is_typed(viewer, qapp):
+    viewer.activateWindow()
+    edit = viewer.panel.pin_edit
+    viewer.next()
+    pid = _drop_pin(viewer, 70, 50)
+    QTest.keyClick(edit, Qt.Key.Key_Space)          # nothing typed yet: flip back
+    assert viewer.current_index() == 0 and viewer.canvas.hasFocus()
+    pid = _drop_pin(viewer, 30, 40)
+    _dictate(edit, "Halo here.")
+    QTest.keyClick(edit, Qt.Key.Key_P)              # the next pin
+    assert viewer.canvas.pin_mode and viewer.record.pin(pid)["text"] == "Halo here."
+    viewer.set_pin_mode(False)
+    pid = _drop_pin(viewer, 20, 30)
+    QTest.keyClicks(edit, "a pale patch")
+    assert viewer.record.pin(pid)["text"] == "a pale patch" and not viewer.canvas.pin_mode
+
+
+def test_dictation_after_flipping_still_reaches_the_note(viewer, qapp):
+    viewer.activateWindow()
+    pid = _drop_pin(viewer, 70, 50)
+    QTest.keyClick(viewer.panel.pin_edit, Qt.Key.Key_Right)
+    _dictate(viewer.canvas, "Halo here. ")
+    _dictate(viewer.canvas, "Less than in the other one.")
+    assert viewer.record.pin(pid)["text"] == "Halo here. Less than in the other one."
+    assert viewer.canvas.hasFocus() and viewer.current_index() == 1
+
+
+def test_choosing_another_pin_never_mixes_the_notes(viewer, qapp):
+    viewer.activateWindow()
+    edit = viewer.panel.pin_edit
+    first = _drop_pin(viewer, 70, 50)
+    QTest.keyClicks(edit, "one")
+    second = _drop_pin(viewer, 30, 40)
+    QTest.keyClicks(edit, "two")
+    viewer.select_pin(first, jump=True)     # as a click in the list, which leaves the keyboard here
+    assert edit.hasFocus() and edit.text() == "one"
+    QTest.keyClicks(edit, "!")
+    assert viewer.record.pin(first)["text"] == "one!" and viewer.record.pin(second)["text"] == "two"
 
 
 def test_pin_markers_can_be_hidden_and_shown(viewer, qapp):
@@ -383,6 +565,23 @@ def test_blind_mode_hides_labels_and_rates_true_candidates(qapp, tmp_path):
         assert viewer.current_cid == rated  # still on the same picture
         assert viewer.record.rating(rated) == 4
         assert viewer.canvas.hud_lines[0] == viewer.record.label(rated)
+    finally:
+        viewer.shutdown()
+
+
+def test_label_and_list_tell_whether_the_pick_was_blind(qapp, tmp_path):
+    viewer = _viewer(qapp, tmp_path, _images(tmp_path, 2), blind=True)
+    try:
+        picked = viewer.current_cid
+        line = lambda cid: viewer.panel.candidate_list.item(viewer.order.index(cid)).text()  # noqa: E731
+        QTest.keyClick(viewer.canvas, Qt.Key.Key_B)
+        assert "best (picked blind)" in viewer.canvas.hud_lines[1]
+        viewer.reveal()
+        assert "best (picked blind)" in viewer.canvas.hud_lines[1] and "best (picked blind)" in line(picked)
+        QTest.keyClick(viewer.canvas, Qt.Key.Key_Right)
+        QTest.keyClick(viewer.canvas, Qt.Key.Key_B)
+        assert "best (picked with names shown)" in viewer.canvas.hud_lines[1]
+        assert "earlier blind pick" in line(picked)
     finally:
         viewer.shutdown()
 
