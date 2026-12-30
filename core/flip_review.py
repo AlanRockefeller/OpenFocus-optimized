@@ -1016,6 +1016,8 @@ def export_markdown(data: dict) -> str:
             how = ("picked blind." if data[f"{mark}_blind"] else "picked with names shown"
                    + (f"; the blind pick was {_md(earlier)}." if earlier else "."))
             lines += [f"{mark.capitalize()} mark: {how}", ""]
+        elif earlier and not data.get(mark):    # cleared after the reveal
+            lines += [f"{mark.capitalize()} mark: none now; the blind pick was {_md(earlier)}.", ""]
     lines.append("<details><summary>Candidate files</summary>")
     lines.append("")
     for item in data["candidates"]:

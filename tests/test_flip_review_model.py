@@ -282,6 +282,19 @@ def test_worst_mark_and_done_are_kept(tmp_path):
     assert "Best mark: picked blind." in markdown
 
 
+def test_markdown_keeps_a_blind_pick_that_was_cleared_after_the_reveal(tmp_path):
+    record, _ = _blind_record(tmp_path)
+    first, second, _ = record.set_ids
+    record.set_best(first)
+    record.set_worst(second)
+    record.reveal()
+    record.set_best(None)
+    record.set_worst(None)
+    markdown = model.export_markdown(record.export_dict())
+    assert f"Best mark: none now; the blind pick was {record.label(first)}." in markdown
+    assert f"Worst mark: none now; the blind pick was {record.label(second)}." in markdown
+
+
 def test_record_without_worst_and_done_still_opens(tmp_path):
     record, _ = _blind_record(tmp_path)
     path = tmp_path / "review.json"
