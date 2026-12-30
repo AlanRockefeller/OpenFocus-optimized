@@ -82,6 +82,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   OpenCV instead of sending aligned renders to the slower fallback. The OpenCL
   warp for photos that are aligned one at a time does the same, which other
   methods and **Recover hidden detail** use.
+- **Installed Chinese, Japanese and Korean fonts are found on more Linux
+  distributions**: watermarks and labels with such text failed with a missing
+  font message when the distribution keeps its fonts in another folder. Fonts
+  beyond the first 600 installed files can be chosen by name, and variable fonts
+  are drawn in regular or bold weight instead of their thinnest one.
 
 ## [2.2.4] - 2026-12-29
 
