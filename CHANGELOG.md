@@ -36,6 +36,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frames. A camera's JPEG processing spreads a hot pixel into a small soft mark,
   and alignment turned these marks into rows of dots. The option remains off by
   default.
+- **Automatic defect repair also finds faint hot pixels in camera-linear RAW
+  stacks.** Before development a hot pixel can sit only a few hundred levels
+  above its neighbours, too little for the repair to notice, yet it develops
+  into a bright dot that alignment drags across the result. In stacks of five or
+  more RAW frames, the repair now also looks for pixels that stand out from all
+  their neighbours by a margin that grows with the brightness around them, in
+  most of the sampled frames. The option remains off by default; JPEG, TIFF and
+  PNG stacks are unchanged.
 
 ### Fixed
 - **OpenFocus B judges large JPEG stacks from the full-size photos.** It used

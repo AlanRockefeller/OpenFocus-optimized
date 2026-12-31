@@ -1182,7 +1182,10 @@ methods use the last.
 for isolated bright or dark pixels that recur at fixed coordinates and replaces
 them with each input frame's neighborhood median before alignment. In stacks of
 five or more frames it also finds the small soft marks that a camera's JPEG
-processing makes of such pixels, which otherwise show as rows of dots. Faint
+processing makes of such pixels, which otherwise show as rows of dots. In
+camera-linear RAW stacks of five or more frames it also finds hot pixels that
+stand out only a little before development, judging each pixel against the
+brightness around it. Faint
 marks, marks within 8 pixels of the frame edge, and most marks beside other
 detail that keeps its place stay as they are. It uses the loaded frames and
 needs no calibration image. A small real spot that keeps its place on a smooth area, such
