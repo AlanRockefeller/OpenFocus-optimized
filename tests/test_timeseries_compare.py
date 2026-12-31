@@ -644,6 +644,69 @@ def test_common_panel_size_resists_extreme_crop_outliers():
     w, h = tc.common_panel_size(large)
     assert (w, h) == (1595, 1085)
 
+    # Asymmetric alignment-crop outliers (narrow portrait + short strip) must never
+    # collapse aspect ratio in either scale_fill or center_crop, and filter_size_outliers
+    # isolates them cleanly.
+    mixed = [_pair(i, 1608, 1104, 1580, 1084) for i in range(18)]
+    mixed.append(_pair(18, 1608, 1104, 800, 1016))   # narrow outlier
+    mixed.append(_pair(19, 1608, 1104, 1527, 757))   # short outlier
+    assert tc.common_panel_size(mixed, "scale_fill") == (1580, 1084)
+    cw, ch = tc.common_panel_size(mixed, "center_crop")
+    assert (cw, ch) == (1580, 1084)
+    kept, outliers = tc.filter_size_outliers(mixed)
+    assert len(kept) == 18
+    assert [p.fused.width for p in outliers] == [800, 1527]
+    report = tc.MatchReport(tuple(mixed))
+    filtered = report.with_size_outliers_excluded(True)
+    assert len(filtered.pairs) == 18 and len(filtered.size_outliers) == 2 and filtered.has_mismatches
+    restored = filtered.with_size_outliers_excluded(False)
+    assert len(restored.pairs) == 20 and len(restored.size_outliers) == 0
+
+
+def test_dialog_notifies_user_when_size_outliers_are_excluded(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from dialogs.timeseries_compare import TimeseriesCompareDialog
+
+    def _pair(i: int, fw: int, fh: int) -> tc.MatchedPair:
+        return tc.MatchedPair(
+            tc.RawStack(f"tp_{i:02d}", f"/raw/{i}", tc.KIND_VIDEO, (), 10, 1608, 1104),
+            tc.FusedImage(f"tp_{i:02d}.png", f"/fused/{i}.png", fw, fh),
+            "exact",
+        )
+
+    infos: list[tuple[str, str]] = []
+    questions: list[tuple[str, str]] = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(
+        lambda _p, title, body, *a, **kw: (infos.append((title, body)), QMessageBox.StandardButton.Ok)[1]
+    ))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda _p, title, body, *a, **kw: (questions.append((title, body)), QMessageBox.StandardButton.Yes)[1]
+    ))
+
+    st = QSettings(str(tmp_path / "outlier_prompt.ini"), QSettings.Format.IniFormat)
+    dlg = TimeseriesCompareDialog(settings=st)
+    try:
+        pairs = tuple([_pair(i, 1580, 1084) for i in range(6)] + [_pair(6, 800, 1016)])
+        # Outlier-only report notifies via QMessageBox.information once per signature.
+        dlg._raw_report = tc.MatchReport(pairs)
+        dlg._apply_report_filter(preserve_selection=False)
+        assert len(dlg._report.size_outliers) == 1
+        assert dlg._confirm_mismatches() is True
+        assert len(infos) == 1 and "800\u00d71016" in infos[0][1]
+        assert dlg._confirm_mismatches() is True and len(infos) == 1
+
+        # Combined skipped_raw + size_outliers surfaces both in one QMessageBox.question.
+        unmatched = (tc.RawStack("tp_missing", "/raw/missing", tc.KIND_FOLDER, (), 0, 0, 0),)
+        dlg._raw_report = tc.MatchReport(pairs, unmatched_raw=unmatched)
+        dlg._confirmed_signature = None
+        dlg._apply_report_filter(preserve_selection=False)
+        assert dlg._confirm_mismatches() is True
+        assert len(questions) == 1 and "tp_missing" in questions[0][1] and "800\u00d71016" in questions[0][1]
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
 
 def test_dialog_fullscreen_chrome_and_canvas_zoom_pan(qapp, tmp_path):
     from PyQt6.QtCore import QPoint, QSettings
@@ -726,3 +789,471 @@ def test_clean_panel_sample_avoids_duplicate_scalebar_and_double_width(qapp, tmp
         dlg.close()
         dlg.deleteLater()
         qapp.processEvents()
+
+
+def test_timepoint_slider_keeps_generous_width_and_scrubs_preview(qapp, tmp_path):
+    from PyQt6.QtCore import QSettings
+    from dialogs.timeseries_compare import TimeseriesCompareDialog
+
+    st = QSettings(str(tmp_path / "tp_slider.ini"), QSettings.Format.IniFormat)
+    dlg = TimeseriesCompareDialog(settings=st)
+    dlg.resize(980, 680)
+    dlg.show()
+    qapp.processEvents()
+    try:
+        pairs = tuple(
+            tc.MatchedPair(
+                raw=tc.RawStack(f"20261228_0000{i:02d}_000011_exp3p7ms_gain5dB_long_microscopy_name", f"/raw/{i}", tc.KIND_FOLDER, (), 26, 1608, 1104),
+                fused=tc.FusedImage(f"20261228_0000{i:02d}_000011_exp3p7ms_gain5dB_long_microscopy_name", f"/fused/{i}.tif", 1580, 1084),
+            )
+            for i in range(1, 201)
+        )
+        dlg._raw_report = tc.MatchReport(pairs)
+        dlg._apply_report_filter(preserve_selection=False)
+        qapp.processEvents()
+
+        # Timepoint slider must keep generous draggable track width even at minimum dialog size
+        # with long microscopy filenames (previously crushed to ~14px on one shared row).
+        assert dlg.tp_slider.isVisible()
+        assert dlg.tp_slider.width() >= 250
+        assert dlg.tp_slider.maximum() == 200
+
+        # Scrubbing slider pauses active playback, syncs spinbox & readout, and schedules preview.
+        scheduled = []
+        dlg._schedule_preview = lambda: scheduled.append(dlg.tp_spin.value())
+        dlg._playing = True
+        dlg.tp_slider.sliderPressed.emit()
+        assert not dlg._playing
+
+        dlg.tp_slider.setValue(123)
+        assert dlg.tp_spin.value() == 123
+        assert "(123/200)" in dlg.tp_info_label.text()
+        assert dlg.tp_info_label.toolTip() == dlg.tp_info_label.text()
+        assert scheduled == [123]
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_parse_format_frame_ranges_and_slice_pairs_exclusions():
+    assert tc.parse_frame_ranges("3, 5-7，10~11", 12) == {3, 5, 6, 7, 10, 11}
+    assert tc.parse_frame_ranges("7-5", 12) == {5, 6, 7}
+    assert tc.format_frame_ranges({3, 5, 6, 7, 10, 11}) == "3, 5–7, 10–11"
+    with pytest.raises(ValueError):
+        tc.parse_frame_ranges("0-3", 10)
+    with pytest.raises(ValueError):
+        tc.parse_frame_ranges("12", 10)
+    with pytest.raises(ValueError):
+        tc.parse_frame_ranges("abc", 10)
+
+    pairs = tuple(
+        tc.MatchedPair(
+            raw=tc.RawStack(f"tp_{i:02d}", f"/raw/{i}", tc.KIND_FOLDER, (), 5, 64, 48),
+            fused=tc.FusedImage(f"tp_{i:02d}", f"/fused/{i}.png", 64, 48),
+        )
+        for i in range(1, 11)
+    )
+    kept = tc.slice_pairs(pairs, start=2, end=8, stride=1, excluded={3, 6, 7})
+    assert [p.name for p in kept] == ["tp_02", "tp_04", "tp_05", "tp_08"]
+    strided = tc.slice_pairs(pairs, start=1, end=9, stride=2, excluded={3, 7})
+    assert [p.name for p in strided] == ["tp_01", "tp_05", "tp_09"]
+
+
+def test_dialog_frame_range_exclusion_playback_and_manage(qapp, tmp_path):
+    from PyQt6.QtCore import QSettings
+    from dialogs._timeseries_widgets import _ManageExcludedDialog
+    from dialogs.timeseries_compare import TimeseriesCompareDialog
+
+    st = QSettings(str(tmp_path / "tp_curate.ini"), QSettings.Format.IniFormat)
+    dlg = TimeseriesCompareDialog(settings=st)
+    dlg.resize(980, 680)
+    dlg.show()
+    qapp.processEvents()
+    try:
+        pairs = tuple(
+            tc.MatchedPair(
+                raw=tc.RawStack(f"tp_{i:02d}", f"/raw/{i}", tc.KIND_FOLDER, (), 5, 160, 120),
+                fused=tc.FusedImage(f"tp_{i:02d}", f"/fused/{i}.png", 160, 120),
+            )
+            for i in range(1, 11)
+        )
+        dlg._raw_report = tc.MatchReport(pairs)
+        dlg._apply_report_filter(preserve_selection=False)
+        dlg._schedule_preview = lambda: None
+        qapp.processEvents()
+
+        # Slider must still keep generous track width with curation bar present.
+        assert dlg.tp_slider.width() >= 250
+
+        # Set Start = 3, Set End = 8, Exclude frame 5.
+        dlg.tp_spin.setValue(3)
+        dlg._set_current_as_start()
+        dlg.tp_spin.setValue(8)
+        dlg._set_current_as_end()
+        dlg.tp_spin.setValue(5)
+        dlg._toggle_exclude_current()
+
+        assert dlg.start_tp_spin.value() == 3
+        assert dlg.end_tp_spin.value() == 8
+        assert dlg._excluded_tps == {5}
+        assert [p.name for p in dlg._selected_export_pairs()] == ["tp_03", "tp_04", "tp_06", "tp_07", "tp_08"]
+        assert dlg.exclude_tp_btn.isChecked()
+        assert dlg.canvas._overlay_notice != ""
+        assert dlg.reset_selection_btn.isEnabled()
+
+        # Playback skips excluded frame 5 and wraps from 8 back to 3.
+        dlg._playing = True
+        dlg._preview_busy = False
+        dlg.tp_spin.setValue(4)
+        dlg._advance_playback()
+        assert dlg.tp_spin.value() == 6
+        dlg.tp_spin.setValue(8)
+        dlg._advance_playback()
+        assert dlg.tp_spin.value() == 3
+        dlg._stop_playback()
+
+        # Out-of-range frame shows out-of-range overlay notice.
+        dlg.tp_spin.setValue(1)
+        assert dlg.canvas._overlay_notice != ""
+
+        # Manage dialog batch range exclude & restore works and updates main dialog.
+        mgr = _ManageExcludedDialog(pairs, dlg._excluded_tps, on_jump=lambda i: dlg.tp_spin.setValue(i), on_change=dlg._sync_controls, parent=dlg)
+        try:
+            mgr._range_edit.setText("3-4, 6-8")
+            mgr._apply_range(True)
+            assert len(dlg._selected_export_pairs()) == 0
+            assert not dlg.export_btn.isEnabled()
+            mgr._range_edit.setText("6-7")
+            mgr._apply_range(False)
+            assert [p.name for p in dlg._selected_export_pairs()] == ["tp_06", "tp_07"]
+            assert dlg.export_btn.isEnabled()
+        finally:
+            mgr.close()
+            mgr.deleteLater()
+
+        # Reset restores full 1..10 range and clears all exclusions.
+        dlg._reset_selection()
+        assert dlg.start_tp_spin.value() == 1
+        assert dlg.end_tp_spin.value() == 10
+        assert not dlg._excluded_tps
+        assert len(dlg._selected_export_pairs()) == 10
+        assert not dlg.reset_selection_btn.isEnabled()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_inter_stack_temporal_anomaly_detects_drifting_leaf_occlusion():
+    from core import _timeseries_anomaly as anom
+
+    rng = np.random.default_rng(7)
+    base = rng.integers(50, 140, size=(72, 96, 3), dtype=np.uint8)
+    base = cv2.GaussianBlur(base, (5, 5), 0)
+    thumbs: list[np.ndarray] = []
+    for t in range(20):
+        # Smooth gradual illumination drift across the sequence
+        frame = np.clip(base.astype(np.int16) + int(round((t - 10) * 1.5)), 0, 255).astype(np.uint8)
+        # Multi-frame drifting leaf occlusion on frames 9, 10, 11 (3 consecutive frames)
+        if t in (9, 10, 11):
+            cv2.ellipse(frame, (48, 36), (34, 24), 15, 0, 360, (25, 225, 40), -1)
+        thumbs.append(frame)
+
+    scores = anom.score_temporal_thumbnails(thumbs)
+    assert len(scores) == 20
+    assert all(s is not None for s in scores)
+    for t in range(20):
+        if t in (9, 10, 11):
+            assert scores[t] > 35.0, f"expected leaf occlusion frame {t} > 35, got {scores[t]}"
+        else:
+            assert scores[t] < 18.0, f"expected clean frame {t} < 18, got {scores[t]}"
+
+
+def test_inter_stack_temporal_anomaly_native_matches_python_fallback(monkeypatch):
+    import core._native as native_mod
+    from core import _timeseries_anomaly as anom
+
+    if anom._native_temporal_anomaly() is None:
+        pytest.skip("native extension unavailable")
+
+    rng = np.random.default_rng(31)
+    base = cv2.GaussianBlur(rng.integers(40, 150, (72, 96, 3), dtype=np.uint8), (5, 5), 0)
+
+    def drifted(t: int, n: int) -> np.ndarray:
+        return np.clip(base.astype(np.int16) + int(round((t - n / 2.0) * 1.5)), 0, 255).astype(np.uint8)
+
+    cases: dict[str, list] = {
+        "normal_serial": [drifted(t, 8) for t in range(8)],
+        "normal_parallel": [drifted(t, 18) for t in range(18)],
+    }
+    for total in (2, 3, 4, 5):
+        cases[f"boundary_{total}"] = [drifted(t, total) for t in range(total)]
+
+    invalid: list = []
+    for t in range(14):
+        if t == 0:
+            invalid.append(None)
+        elif t == 5:
+            invalid.append(np.zeros((0, 0, 3), dtype=np.uint8))
+        elif t == 13:
+            invalid.append(None)
+        else:
+            invalid.append(drifted(t, 14))
+    cases["invalid_frames"] = invalid
+
+    occlusion: list = []
+    for t in range(20):
+        frame = drifted(t, 20)
+        if t in (9, 10, 11):
+            cv2.ellipse(frame, (48, 36), (34, 24), 15, 0, 360, (25, 225, 40), -1)
+        occlusion.append(frame)
+    cases["multi_frame_occlusion"] = occlusion
+
+    native_results = {name: anom.score_temporal_thumbnails(thumbs) for name, thumbs in cases.items()}
+
+    monkeypatch.setattr(native_mod, "load_native", lambda: None)
+    for name, thumbs in cases.items():
+        native = native_results[name]
+        fallback = anom.score_temporal_thumbnails(thumbs)
+        assert len(native) == len(fallback) == len(thumbs), name
+        max_diff = 0.0
+        for a, b in zip(native, fallback):
+            if b is None:
+                assert a is None, (name, a)
+                continue
+            assert a is not None, (name, b)
+            max_diff = max(max_diff, abs(float(a) - float(b)))
+        assert max_diff < 0.05, f"{name}: max_diff={max_diff}"
+
+
+def test_temporal_anomaly_kernel_writes_nan_for_invalid_frames():
+    import core._native as native_mod
+
+    mod = native_mod.load_native()
+    if mod is None or not hasattr(mod, "of_timeseries_temporal_anomaly"):
+        pytest.skip("native extension unavailable")
+    rng = np.random.default_rng(47)
+    cube = rng.integers(0, 256, (4, 12, 16, 3), dtype=np.uint8)
+    valid = np.array([1, 0, 1, 1], dtype=np.uint8)
+    out = np.empty(4, dtype=np.float32)
+    assert mod.of_timeseries_temporal_anomaly(cube, valid, out, 2, 8, 0) == 0
+    assert np.isnan(out[1])
+    assert np.all(np.isfinite(out[[0, 2, 3]]))
+
+
+def test_export_comparison_video_save_frames_sibling_dir_chinese_path_and_dual_streams(tmp_path):
+    raw_dir, fused_dir = _make_dataset(tmp_path, w=128, h=96)
+    report = tc.scan_and_match(str(raw_dir), str(fused_dir))
+
+    video_path = tmp_path / "2026年12月26日早上三倍物镜拍摄的时间序列对比.mp4"
+    expected_dir = tmp_path / "2026年12月26日早上三倍物镜拍摄的时间序列对比"
+    assert tc.default_frames_dir(str(video_path)) == os.path.abspath(str(expected_dir))
+
+    res = tc.export_comparison_video(
+        report.pairs, str(video_path), tc.RenderSettings(layout="side_by_side"),
+        VideoExportOptions(fps=10.0, container="mp4"), hold_frames=3,
+        save_frames=True, frame_format="png",
+    )
+    assert res.frames == 9
+    assert res.frames_dir == os.path.abspath(str(expected_dir))
+    assert res.saved_frames == 3  # 1 unique still per exported timepoint (not duplicated by hold_frames=3)
+    pngs = sorted(expected_dir.glob("*.png"))
+    assert len(pngs) == 3
+    sample = cv2.imdecode(np.fromfile(str(pngs[0]), dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert sample is not None and sample.shape[:2] == (res.height, res.width)
+
+    # Dual-stream export saves both _single_layer and _fused stills per timepoint
+    dual_video = tmp_path / "dual_cmp.mp4"
+    dual_res = tc.export_comparison_video(
+        report.pairs, str(dual_video), tc.RenderSettings(layout="dual_streams"),
+        VideoExportOptions(fps=10.0, container="mp4"), hold_frames=2,
+        save_frames=True, frame_format="jpg",
+    )
+    dual_dir = Path(dual_res.frames_dir)
+    assert dual_res.saved_frames == 6
+    assert len(list(dual_dir.glob("*_single_layer.jpg"))) == 3
+    assert len(list(dual_dir.glob("*_fused.jpg"))) == 3
+
+
+def test_dialog_label_bg_default_prefs_and_export_complete_open_folder(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+    from dialogs.timeseries_compare import TimeseriesCompareDialog
+
+    st = QSettings(str(tmp_path / "ts_prefs.ini"), QSettings.Format.IniFormat)
+    dlg = TimeseriesCompareDialog(settings=st)
+    try:
+        # Default label background must be unchecked (transparent) and save_frames unchecked
+        assert not dlg.label_bg_chk.isChecked()
+        assert dlg._build_render_settings().annotations.label.transparent_bg is True
+        assert not dlg.save_frames_chk.isChecked()
+        assert not dlg.frame_format_combo.isEnabled()
+
+        dlg.label_bg_chk.setChecked(True)
+        dlg.save_frames_chk.setChecked(True)
+        assert dlg.frame_format_combo.isEnabled()
+        dlg.frame_format_combo.setCurrentIndex(dlg.frame_format_combo.findData("tif"))
+        dlg.save_preferences()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+    # Reload from QSettings and verify persistence
+    dlg2 = TimeseriesCompareDialog(settings=st)
+    try:
+        assert dlg2.label_bg_chk.isChecked()
+        assert dlg2.save_frames_chk.isChecked()
+        assert dlg2.frame_format_combo.currentData() == "tif"
+
+        # Verify _on_export_completed offers both Open Folder and Open Frames Folder buttons
+        video_file = tmp_path / "demo.mp4"
+        video_file.write_bytes(b"fake")
+        frames_dir = tmp_path / "demo"
+        frames_dir.mkdir()
+        revealed: list[str] = []
+        captured_buttons: list[str] = []
+        monkeypatch.setattr(dlg2, "_reveal_path", lambda p: revealed.append(p))
+
+        def _fake_exec(self_box):
+            captured_buttons.extend(b.text() for b in self_box.buttons())
+            for b in self_box.buttons():
+                if b.text() == dlg2.open_output_btn.text():
+                    self_box.setClickedButton(b) if hasattr(self_box, "setClickedButton") else None
+                    # Trigger button click behavior via private mock on clickedButton
+                    self_box._test_clicked = b
+                    break
+            return int(QMessageBox.StandardButton.Ok)
+
+        monkeypatch.setattr(QMessageBox, "exec", _fake_exec)
+        monkeypatch.setattr(QMessageBox, "clickedButton", lambda self_box: getattr(self_box, "_test_clicked", None))
+
+        res = tc.ExportResult(
+            paths=(str(video_file),), width=320, height=240, fps=24.0, frames=10,
+            timepoints=10, backend="ffmpeg", codec="libx264",
+            frames_dir=str(frames_dir), saved_frames=10,
+        )
+        dlg2._on_export_completed(True, res, "")
+        assert dlg2.open_output_btn.text() in captured_buttons
+        assert len(captured_buttons) >= 3  # Ok + Open Folder + Open Frames Folder
+        assert revealed == [str(video_file)]
+    finally:
+        dlg2.close()
+        dlg2.deleteLater()
+        qapp.processEvents()
+
+
+def test_dialog_dual_quality_filter_timeline_strip_and_manual_override(qapp, tmp_path):
+    from PyQt6.QtCore import QSettings
+    from dialogs._timeseries_quality import _STATE_INTER, _STATE_INTRA, _STATE_KEPT
+    from dialogs.timeseries_compare import TimeseriesCompareDialog
+
+    raw_dir = tmp_path / "raw"
+    fused_dir = tmp_path / "fused"
+    raw_dir.mkdir()
+    fused_dir.mkdir()
+    rng = np.random.default_rng(19)
+    scene = cv2.GaussianBlur(rng.integers(40, 150, size=(96, 128, 3), dtype=np.uint8), (5, 5), 0)
+    cv2.circle(scene, (64, 48), 22, (190, 120, 80), -1)
+
+    for i in range(1, 13):
+        sdir = raw_dir / f"tp_{i:02d}"
+        sdir.mkdir()
+        for z in range(5):
+            if i == 4:
+                # Strong intra-stack motion (object leaps horizontally across Z frames)
+                frame = np.roll(scene, shift=z * 16, axis=1)
+            else:
+                frame = cv2.GaussianBlur(scene, (2 * (abs(z - 2)) + 1, 2 * (abs(z - 2)) + 1), 0)
+            imwrite_auto(str(sdir / f"z{z + 1:02d}.png"), frame)
+        fused_img = scene.copy()
+        if i == 8:
+            # Inter-stack drifting leaf occlusion on fused image
+            cv2.ellipse(fused_img, (64, 48), (44, 30), 20, 0, 360, (20, 230, 35), -1)
+        imwrite_auto(str(fused_dir / f"tp_{i:02d}.png"), fused_img)
+
+    st = QSettings(str(tmp_path / "qf.ini"), QSettings.Format.IniFormat)
+    dlg = TimeseriesCompareDialog(settings=st)
+    dlg.resize(1040, 720)
+    dlg.show()
+    qapp.processEvents()
+    try:
+        dlg._set_folders("raw", [str(raw_dir)], scan=False)
+        dlg._set_folders("fused", [str(fused_dir)], scan=True)
+        assert _wait_until(qapp, lambda: len(dlg._report.pairs) == 12)
+        dlg._schedule_preview = lambda: None
+        assert dlg.tp_slider.width() >= 250
+        assert dlg.timeline_strip.isVisible()
+
+        # Enable both intra-stack staticity and inter-stack occlusion filters
+        dlg.quality_panel.intra_chk.setChecked(True)
+        dlg.quality_panel.inter_chk.setChecked(True)
+        assert _wait_until(
+            qapp,
+            lambda: (
+                len(dlg._intra_scores_by_path) == 12
+                and len(dlg._inter_scores_by_path) == 12
+                and (dlg._intra_worker is None or not dlg._intra_worker.isRunning())
+                and (dlg._inter_worker is None or not dlg._inter_worker.isRunning())
+            ),
+            timeout=10.0,
+        )
+        assert 4 in dlg._auto_intra_tps
+        assert 8 in dlg._auto_inter_tps
+        assert dlg.timeline_strip._state_for(4) == _STATE_INTRA
+        assert dlg.timeline_strip._state_for(8) == _STATE_INTER
+        assert dlg.timeline_strip._state_for(1) == _STATE_KEPT
+        assert len(dlg._selected_export_pairs()) == 10
+
+        # Quick jump visits flagged frames
+        dlg.tp_spin.setValue(1)
+        dlg._jump_flagged(1)
+        assert dlg.tp_spin.value() == 4
+        dlg._jump_flagged(1)
+        assert dlg.tp_spin.value() == 8
+
+        # Clicking Restore on an auto-filtered frame rescues it via _force_keep_tps
+        dlg._toggle_exclude_current()
+        assert 8 in dlg._force_keep_tps
+        assert 8 not in dlg._auto_inter_tps
+        assert len(dlg._selected_export_pairs()) == 11
+
+        # Clicking timeline strip jumps to timepoint
+        dlg.timeline_strip.timepointSelected.emit(4)
+        assert dlg.tp_spin.value() == 4
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize("is_premul_u8", [True, False])
+def test_native_blend_patch_u8_bit_exact_on_strided_roi(is_premul_u8):
+    import core._native as native_mod
+
+    mod = native_mod.load_native()
+    fn = None if mod is None else getattr(mod, "of_timeseries_blend_patch_u8", None)
+    if fn is None:
+        pytest.skip("native extension unavailable")
+
+    rng = np.random.default_rng(17 if is_premul_u8 else 23)
+    full = rng.integers(0, 256, size=(17, 23, 3), dtype=np.uint8)
+    before = full.copy()
+    roi = full[3:14, 5:20]
+    h, w = roi.shape[:2]
+    expected = roi.copy()
+    if is_premul_u8:
+        fg = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        inv = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint16)
+        expected[:] = fg + ((expected.astype(np.uint16) * inv + 127) // 255).astype(np.uint8)
+        assert fn(roi, fg, inv, True) == 0
+    else:
+        alpha = rng.integers(0, 256, size=(h, w, 1), dtype=np.uint16)
+        fg = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint16) * alpha
+        inv = 255 - alpha
+        expected[:] = ((fg + expected.astype(np.uint16) * inv + 127) // 255).astype(np.uint8)
+        assert fn(roi, fg, inv, False) == 0
+    assert np.array_equal(roi, expected)
+    outside = np.ones(full.shape[:2], dtype=bool)
+    outside[3:14, 5:20] = False
+    assert np.array_equal(full[outside], before[outside])

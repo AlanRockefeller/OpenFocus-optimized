@@ -14,11 +14,12 @@ from PyQt6.QtWidgets import (
 
 from core import stack_video_export as sve
 from core import timeseries_compare as tc
+from dialogs._timeseries_quality import _TimeseriesQualityMixin
 from dialogs._timeseries_tabs import _TimeseriesTabsMixin
 from dialogs._timeseries_widgets import (
-    _PREVIEW_CANCELLED, _ExportWorker, _MismatchDetailsDialog, _PreviewSignals,
-    _PreviewTask, _ScaleBarHost, _ScanWorker, _WatermarkHost, _dedupe_folders,
-    _format_folder_text, _parse_folder_text, _theme_of,
+    _PREVIEW_CANCELLED, _ExportWorker, _MismatchDetailsDialog,
+    _PreviewSignals, _PreviewTask, _ScaleBarHost, _ScanWorker, _WatermarkHost,
+    _dedupe_folders, _format_folder_text, _parse_folder_text, _theme_of,
 )
 from locales import trans
 from ui.context_help import register_help_target
@@ -35,7 +36,7 @@ logger = get_logger(__name__)
 # Main Dialog
 # ---------------------------------------------------------------------------
 
-class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
+class TimeseriesCompareDialog(_TimeseriesTabsMixin, _TimeseriesQualityMixin, QDialog):
     """Interactive time-series raw-layer vs. fused-result comparison and video exporter."""
 
     def __init__(self, parent: Optional[QWidget] = None, *, settings=None) -> None:
@@ -45,7 +46,10 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         self.setMinimumSize(980, 680)
         self._window = parent
         self._settings = settings
+        self._raw_report = tc.MatchReport()
         self._report = tc.MatchReport()
+        self._excluded_tps: set[int] = set()
+        self._init_quality_filter_state()
         self._confirmed_signature: Optional[tuple] = None
         self._panel_size: Optional[tuple[int, int]] = None
         self._last_sample_bgr: Optional[np.ndarray] = None
@@ -213,35 +217,68 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         if not self._closing and generation == self._scan_gen and total > 0:
             self.match_status_label.setText(f"{trans.t('ts_status_scanning')} ({done}/{total})")
 
-    def _on_scan_completed(self, generation: int, report: object, error: str) -> None:
-        if self._closing or generation != self._scan_gen:
-            return
-        if error or not isinstance(report, tc.MatchReport):
-            self._report = tc.MatchReport()
-            self._panel_size = None
-            self.match_status_label.setText(trans.t("ts_status_scan_failed").format(error=error))
-            self.canvas.set_pixmap(None, status=error)
-            self._sync_controls()
-            return
-        self._report = report
-        self._cache.clear()
-        self._confirmed_signature = None
-        self._panel_size = tc.common_panel_size(report.pairs, str(self.align_combo.currentData() or "center_crop"))
-        n = len(report.pairs)
+    def _apply_report_filter(self, *, preserve_selection: bool = False) -> None:
+        current_name = self._current_pair().name if preserve_selection and self._current_pair() is not None else ""
+        prev_excluded_names = (
+            {self._report.pairs[i - 1].name for i in self._excluded_tps if 1 <= i <= len(self._report.pairs)}
+            if preserve_selection else set()
+        )
+        self._report = self._raw_report.with_size_outliers_excluded(self.exclude_outliers_chk.isChecked())
+        self._panel_size = tc.common_panel_size(
+            self._report.pairs, str(self.align_combo.currentData() or "center_crop"),
+        )
+        n = len(self._report.pairs)
+        self._excluded_tps = (
+            {idx for idx, pair in enumerate(self._report.pairs, 1) if pair.name in prev_excluded_names}
+            if prev_excluded_names else set()
+        )
+        target_idx = 1
+        if current_name and n > 0:
+            for idx, pair in enumerate(self._report.pairs, 1):
+                if pair.name == current_name:
+                    target_idx = idx
+                    break
+            else:
+                target_idx = min(n, max(1, self.tp_spin.value()))
         with QSignalBlocker(self.tp_slider), QSignalBlocker(self.tp_spin), QSignalBlocker(self.start_tp_spin), QSignalBlocker(self.end_tp_spin):
             self.tp_slider.setRange(1, max(1, n))
             self.tp_spin.setRange(1, max(1, n))
-            self.tp_slider.setValue(1)
-            self.tp_spin.setValue(1)
+            self.tp_slider.setValue(target_idx)
+            self.tp_spin.setValue(target_idx)
             self.start_tp_spin.setRange(1, max(1, n))
             self.end_tp_spin.setRange(1, max(1, n))
             self.start_tp_spin.setValue(1)
             self.end_tp_spin.setValue(max(1, n))
         self._update_match_status()
         self._sync_controls()
-        if n > 0:
+
+    def _on_exclude_outliers_toggled(self) -> None:
+        if not self._raw_report.pairs and not self._raw_report.size_outliers:
+            return
+        self._apply_report_filter(preserve_selection=True)
+        if self._report.pairs:
+            self._schedule_preview()
+
+    def _on_scan_completed(self, generation: int, report: object, error: str) -> None:
+        if self._closing or generation != self._scan_gen:
+            return
+        if error or not isinstance(report, tc.MatchReport):
+            self._raw_report = tc.MatchReport()
+            self._report = tc.MatchReport()
+            self._panel_size = None
+            self.match_status_label.setText(trans.t("ts_status_scan_failed").format(error=error))
+            self.canvas.set_pixmap(None, status=error)
+            self._sync_controls()
+            return
+        self._raw_report = report
+        self._cache.clear()
+        self._confirmed_signature = None
+        self._reset_quality_state_for_new_dataset()
+        self._apply_report_filter(preserve_selection=False)
+        self._sync_quality_after_scan()
+        if self._report.pairs:
             self._request_preview()
-            if report.skipped_raw and self.isVisible():
+            if (self._report.skipped_raw or self._report.size_outliers) and self.isVisible():
                 self._confirm_mismatches()
         else:
             self.canvas.set_pixmap(None, status=trans.t("ts_status_no_matches"))
@@ -251,16 +288,19 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         matched = len(rep.pairs)
         skipped_raw = len(rep.skipped_raw)
         ignored_fused = len(rep.ignored_fused)
+        outliers = len(rep.size_outliers)
         if not matched:
             self.match_status_label.setText(trans.t("ts_status_no_matches"))
-        elif rep.has_mismatches:
-            self.match_status_label.setText(
-                trans.t("ts_status_matched_with_skips").format(
+        else:
+            if skipped_raw or ignored_fused:
+                text = trans.t("ts_status_matched_with_skips").format(
                     matched=matched, skipped_raw=skipped_raw, ignored_fused=ignored_fused,
                 )
-            )
-        else:
-            self.match_status_label.setText(trans.t("ts_status_matched_clean").format(matched=matched))
+            else:
+                text = trans.t("ts_status_matched_clean").format(matched=matched)
+            if outliers:
+                text = f"{text} · {trans.t('ts_status_outliers_excluded').format(count=outliers)}"
+            self.match_status_label.setText(text)
         self.mismatch_btn.setEnabled(rep.has_mismatches)
 
     def _show_mismatches(self) -> None:
@@ -268,10 +308,23 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
 
     def _confirm_mismatches(self) -> bool:
         rep = self._report
-        if not rep.skipped_raw:
+        if not rep.skipped_raw and not rep.size_outliers:
             return True
         sig = rep.signature()
         if self._confirmed_signature == sig:
+            return True
+        outlier_sample = ", ".join(
+            f"{p.fused.name} ({p.fused.width}\u00d7{p.fused.height})"
+            for p in rep.size_outliers[:5]
+        )
+        if len(rep.size_outliers) > 5:
+            outlier_sample += ", …"
+        if not rep.skipped_raw:
+            msg = trans.t("ts_outliers_notice_body").format(
+                count=len(rep.size_outliers), matched=len(rep.pairs), sample=outlier_sample,
+            )
+            QMessageBox.information(self, trans.t("ts_outliers_notice_title"), msg)
+            self._confirmed_signature = sig
             return True
         sample = ", ".join(r.name for r in rep.skipped_raw[:5])
         if len(rep.skipped_raw) > 5:
@@ -279,6 +332,10 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         msg = trans.t("ts_mismatch_confirm_body").format(
             skipped=len(rep.skipped_raw), matched=len(rep.pairs), sample=sample,
         )
+        if rep.size_outliers:
+            msg += "\n\n" + trans.t("ts_outliers_combined_note").format(
+                count=len(rep.size_outliers), sample=outlier_sample,
+            )
         ans = QMessageBox.question(
             self, trans.t("ts_mismatch_confirm_title"), msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -336,9 +393,12 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         has_pairs = bool(self._report.pairs)
         busy = self._export_worker is not None and self._export_worker.isRunning()
         for w in (self.prev_tp_btn, self.play_btn, self.next_tp_btn, self.tp_slider, self.tp_spin,
+                  self.set_in_btn, self.set_out_btn, self.exclude_tp_btn, self.manage_excluded_btn,
                   self.layer_slider, self.save_frame_btn):
             w.setEnabled(has_pairs and not busy)
-        self.export_btn.setEnabled(has_pairs and not busy)
+        selected_pairs = self._selected_export_pairs()
+        self.export_btn.setEnabled(bool(selected_pairs) and not busy)
+        self._sync_curation_controls(has_pairs, busy, len(selected_pairs))
 
         is_pct = self.layer_mode_combo.currentData() == "percent"
         self.layer_index_spin.setVisible(not is_pct)
@@ -367,10 +427,81 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         self._update_layer_readout()
         self._update_export_summary()
 
+    def _sync_curation_controls(self, has_pairs: bool, busy: bool, kept_count: int) -> None:
+        total = len(self._report.pairs)
+        cur = self.tp_spin.value()
+        lo, hi = self.start_tp_spin.value(), self.end_tp_spin.value()
+        effective = self._effective_excluded_tps()
+        is_excluded = has_pairs and cur in effective
+        with QSignalBlocker(self.exclude_tp_btn):
+            self.exclude_tp_btn.setChecked(is_excluded)
+        self.exclude_tp_btn.setText(trans.t("ts_restore_frame_btn" if is_excluded else "ts_exclude_frame_btn"))
+        excl_count = len(effective)
+        self.manage_excluded_btn.setText(
+            trans.t("ts_manage_excluded_count_btn").format(count=excl_count) if excl_count else trans.t("ts_manage_excluded_btn")
+        )
+        trimmed = has_pairs and (lo > 1 or hi < total)
+        self.reset_selection_btn.setEnabled(has_pairs and not busy and (trimmed or len(self._excluded_tps) > 0 or len(self._force_keep_tps) > 0))
+        if not has_pairs:
+            self.selection_status_label.setText("")
+            self.canvas.set_overlay_notice("")
+        else:
+            if trimmed or excl_count:
+                self.selection_status_label.setText(
+                    trans.t("ts_selection_status_filtered").format(kept=kept_count, total=total, start=lo, end=hi, excluded=excl_count)
+                )
+            else:
+                self.selection_status_label.setText(trans.t("ts_selection_status_all").format(total=total))
+            self.selection_status_label.setToolTip(self.selection_status_label.text())
+            self.canvas.set_overlay_notice(self._overlay_notice_for_tp(cur))
+        self._update_timeline_strip()
+
+    def _on_range_changed(self) -> None:
+        lo, hi = self.start_tp_spin.value(), self.end_tp_spin.value()
+        if lo > hi:
+            if self.sender() is self.start_tp_spin:
+                with QSignalBlocker(self.end_tp_spin):
+                    self.end_tp_spin.setValue(lo)
+            else:
+                with QSignalBlocker(self.start_tp_spin):
+                    self.start_tp_spin.setValue(hi)
+        self._sync_controls()
+
+    def _set_current_as_start(self) -> None:
+        if not self._report.pairs:
+            return
+        cur = self.tp_spin.value()
+        with QSignalBlocker(self.start_tp_spin), QSignalBlocker(self.end_tp_spin):
+            self.start_tp_spin.setValue(cur)
+            if self.end_tp_spin.value() < cur:
+                self.end_tp_spin.setValue(cur)
+        self._sync_controls()
+
+    def _set_current_as_end(self) -> None:
+        if not self._report.pairs:
+            return
+        cur = self.tp_spin.value()
+        with QSignalBlocker(self.start_tp_spin), QSignalBlocker(self.end_tp_spin):
+            self.end_tp_spin.setValue(cur)
+            if self.start_tp_spin.value() > cur:
+                self.start_tp_spin.setValue(cur)
+        self._sync_controls()
+
+    def _active_timepoints(self) -> list[int]:
+        n = len(self._report.pairs)
+        if not n:
+            return []
+        lo = min(n, max(1, self.start_tp_spin.value()))
+        hi = min(n, max(lo, self.end_tp_spin.value()))
+        step = max(1, self.stride_spin.value())
+        excluded = self._effective_excluded_tps()
+        return [i for i in range(lo, hi + 1, step) if i not in excluded]
+
     def _update_layer_readout(self) -> None:
         pair = self._current_pair()
         if pair is None:
             self.tp_info_label.setText("")
+            self.tp_info_label.setToolTip("")
             self.layer_readout.setText("")
             return
         idx = self.tp_spin.value()
@@ -378,7 +509,13 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         mode = str(self.layer_mode_combo.currentData() or "index")
         val = float(self.layer_percent_spin.value()) if mode == "percent" else float(self.layer_index_spin.value())
         layer = tc.resolve_layer(pair.raw.frame_count, mode, val) + 1
-        self.tp_info_label.setText(f"{pair.name} ({idx}/{total})")
+        info = f"{pair.name} ({idx}/{total})"
+        if idx in self._effective_excluded_tps():
+            info = f"[{trans.t('ts_tag_excluded')}] {info}"
+        elif idx < self.start_tp_spin.value() or idx > self.end_tp_spin.value():
+            info = f"[{trans.t('ts_tag_out_of_range')}] {info}"
+        self.tp_info_label.setText(info)
+        self.tp_info_label.setToolTip(info)
         self.layer_readout.setText(trans.t("ts_layer_readout").format(layer=layer, layers=pair.raw.frame_count))
 
     def _selected_export_pairs(self) -> tuple[tc.MatchedPair, ...]:
@@ -387,6 +524,7 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
             start=self.start_tp_spin.value(),
             end=self.end_tp_spin.value(),
             stride=self.stride_spin.value(),
+            excluded=self._effective_excluded_tps(),
         )
 
     def _video_options(self) -> sve.VideoExportOptions:
@@ -400,7 +538,7 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
     def _update_export_summary(self) -> None:
         pairs = self._selected_export_pairs()
         if not pairs:
-            self.export_summary_label.setText("")
+            self.export_summary_label.setText(trans.t("ts_export_empty_selection") if self._report.pairs else "")
             return
         try:
             plan = tc.plan_export(pairs, self._build_render_settings(), self._video_options(), hold_frames=self.hold_spin.value())
@@ -545,7 +683,16 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
     def _advance_playback(self) -> None:
         if not self._playing or not self._report.pairs or self._preview_busy:
             return
-        self._step_timepoint(1)
+        active = self._active_timepoints()
+        if not active:
+            self._stop_playback()
+            return
+        cur = self.tp_spin.value()
+        nxt = next((i for i in active if i > cur), active[0])
+        if nxt == cur:
+            self._stop_playback()
+            return
+        self.tp_spin.setValue(nxt)
 
     def _fit_zoom(self) -> None:
         self.canvas.set_fit_view()
@@ -599,6 +746,18 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
                 return
             if key == Qt.Key.Key_1:
                 self.canvas.set_actual_size(True)
+                event.accept()
+                return
+            if key == Qt.Key.Key_BracketLeft:
+                self._set_current_as_start()
+                event.accept()
+                return
+            if key == Qt.Key.Key_BracketRight:
+                self._set_current_as_end()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_X, Qt.Key.Key_Delete):
+                self._toggle_exclude_current()
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -718,7 +877,11 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         self.progress_bar.setVisible(True)
         self.open_output_btn.setVisible(False)
         self.cancel_btn.setText(trans.t("btn_cancel"))
-        worker = _ExportWorker(pairs, path, settings, vopts, self.hold_spin.value(), self)
+        worker = _ExportWorker(
+            pairs, path, settings, vopts, self.hold_spin.value(), self,
+            save_frames=self.save_frames_chk.isChecked(),
+            frame_format=str(self.frame_format_combo.currentData() or "png"),
+        )
         worker.progress.connect(self._on_export_progress)
         worker.completed.connect(self._on_export_completed)
         self._export_worker = worker
@@ -741,12 +904,24 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
             self.export_summary_label.setText(
                 trans.t("ts_export_done").format(names=names, frames=result.frames, width=result.width, height=result.height)
             )
-            QMessageBox.information(
-                self, trans.t("ts_dialog_title"),
-                trans.t("ts_export_done_detail").format(
-                    paths="\n".join(result.paths), frames=result.frames, fps=f"{result.fps:g}",
-                ),
+            detail = trans.t("ts_export_done_detail").format(
+                paths="\n".join(result.paths), frames=result.frames, fps=f"{result.fps:g}",
             )
+            if result.frames_dir:
+                detail += "\n\n" + trans.t("ts_export_done_frames_note").format(
+                    count=result.saved_frames, folder=result.frames_dir,
+                )
+            box = QMessageBox(QMessageBox.Icon.Information, trans.t("ts_dialog_title"), detail, QMessageBox.StandardButton.Ok, self)
+            open_btn = box.addButton(trans.t("ts_open_output_btn"), QMessageBox.ButtonRole.ActionRole)
+            open_frames_btn = (
+                box.addButton(trans.t("ts_open_frames_dir_btn"), QMessageBox.ButtonRole.ActionRole)
+                if result.frames_dir else None
+            )
+            box.exec()
+            if box.clickedButton() is open_btn:
+                self._reveal_path(result.paths[0])
+            elif open_frames_btn is not None and box.clickedButton() is open_frames_btn:
+                self._reveal_path(result.frames_dir)
         elif error == "cancelled":
             self.export_summary_label.setText(trans.t("ts_export_cancelled"))
         else:
@@ -771,6 +946,7 @@ class TimeseriesCompareDialog(_TimeseriesTabsMixin, QDialog):
         self._preview_debounce.stop()
         self._preview_gen += 1
         self._stop_scan()
+        self._stop_quality_scans()
         if self._export_worker is not None and self._export_worker.isRunning():
             self._export_worker.requestInterruption()
             self._export_worker.wait(5000)

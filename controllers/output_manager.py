@@ -42,6 +42,7 @@ from utils.settings_store import (
     remember_image_save, set_drag_export_format, set_last_dialog_dir,
 )
 from ui.ui_utils import style_message_box
+from ui.unsaved_work import confirm_quit_without_export, note_exported, stack_edit_state
 
 # Heavy stacks (numpy, cv2, PIL, rawpy) resolve on first attribute use so `import main` stays light.
 cv2, np = _Deferred("cv2"), _Deferred("numpy")
@@ -434,6 +435,7 @@ class OutputRecord:
     source_output_names: tuple = ()
     source_output_ids: tuple = ()
     display_name: str = ""
+    stack_edits: Optional[tuple] = None  # see ui.unsaved_work.stack_edit_state
     elapsed_seconds: Optional[float] = None
 
     @property
@@ -494,6 +496,7 @@ class OutputManager:
 
     def __init__(self, window: Any):
         self.window = window
+        self.exported_stacks: set = set()
         self._output_insertions = self._registration_preview_generation = self._registration_preview_bytes = 0
         self.linear_dng_worker = self.linear_dng_progress = None
         self._stack_thumbnail_worker = self._registration_preview_worker = self._registration_preview_pending = None
@@ -756,6 +759,8 @@ class OutputManager:
         window = self.window
         window.fusion_results.insert(0, image)
         if record is not None:
+            if record.kind in ("fusion", "aligned") and record.stack_lineage:
+                record.stack_edits = stack_edit_state(window)
             record.label, target = label, "registered" if record.kind == "aligned" else "output"
             if not record.scale_bar_initialized:
                 cfg = scalebar.export_cfg(window, target=target, record=record)
@@ -869,33 +874,13 @@ class OutputManager:
                     valid_paths.append(path)
             except OSError: continue
         if not valid_paths: return 0
-        from ui.frame_pixels import PixelProgress, invoke_pixel_worker
+        from ui.frame_pixels import scan_sources_cancellable
 
-        progress = PixelProgress() if len(valid_paths) > 1 else None
-
-        def scan_all():
-            from core.source_frames import ensure_display_preview, scan_source
-            from utils.linear_dng import is_dng_file
-
-            loaded, total = [], len(valid_paths)
-            for idx, path in enumerate(valid_paths):
-                try:
-                    frame = None
-                    if os.path.splitext(path)[1].lower() == ".dng" or is_dng_file(path):
-                        try:
-                            frame = scan_source(path, page_index=0, linear=True)[0]
-                            if not getattr(frame, "preview_is_available", True):
-                                ensure_display_preview(frame)
-                        except Exception: frame = None
-                    loaded.append((path, frame if frame is not None else scan_source(path, page_index=0)[0]))
-                except Exception as exc:
-                    logger.warning("Failed to scan batch output %s: %s", path, exc)
-                if progress is not None:
-                    progress.update(idx + 1, total)
-            return loaded
-
-        scanned = invoke_pixel_worker(run_pixel_worker, window, trans.t("msg_loading_stack"), scan_all, progress=progress)
-        if _window_unavailable(window):
+        scanned, cancelled = scan_sources_cancellable(
+            window, trans.t("msg_loading_stack"), valid_paths, worker_fn=run_pixel_worker,
+            linear_dng=True, on_error=lambda p, e: logger.warning("Failed to scan batch output %s: %s", p, e),
+        )
+        if cancelled or _window_unavailable(window):
             return 0
         added = 0
         with QSignalBlocker(window.output_list):
@@ -1035,7 +1020,7 @@ class OutputManager:
             image, self.next_retouch_label(base_record.label), context=base_record.context,
             kind="retouch", parent_id=base_record.output_id, exported=False,
         )
-        record.stack_lineage = getattr(base_record, "stack_lineage", 0)
+        record.stack_lineage, record.stack_edits = getattr(base_record, "stack_lineage", 0), getattr(base_record, "stack_edits", None)
         record.scale_bar_config = dict(base_record.scale_bar_config) if base_record.scale_bar_config else None
         record.watermark_config = dict(base_record.watermark_config) if base_record.watermark_config else None
         record.scale_bar_initialized = record.watermark_initialized = True
@@ -1219,6 +1204,7 @@ class OutputManager:
         record.exported, record.exported_image, record.export_path = True, image, path
         record.exported_annotations = deepcopy(annotations if annotations is not None else self._annotation_state(record))
         record.annotations_changed = record.exported_annotations != self._annotation_state(record)
+        note_exported(self, record)
         for row, _item, row_record in self._iter_rows():
             if row_record is record:
                 self._refresh_output_tooltip(row)
@@ -1260,8 +1246,7 @@ class OutputManager:
         return self.export_records(protected) if clicked == "export" else clicked == "discard"
 
     def confirm_unexported_on_exit(self) -> bool:
-        protected = self.protected_records()
-        return True if not protected else self._confirm_protected_removal(protected)
+        return confirm_quit_without_export(self.window)
 
     def sync_output_slider_from_list(self, row: int) -> None:
         if row >= 0:
@@ -1903,10 +1888,15 @@ class OutputManager:
                 if record.aligned_frames:
                     images = record.aligned_frames
                 else:
-                    from core.source_frames import scan_source
+                    from ui.frame_pixels import scan_sources_cancellable
 
-                    folder, names = record.export_path, record.aligned_names
-                    images = run_pixel_worker(window, trans.t("msg_loading_stack"), lambda: [scan_source(os.path.join(folder, name), page_index=0)[0] for name in names])
+                    paths = [os.path.join(record.export_path, name) for name in record.aligned_names]
+                    scanned, cancelled = scan_sources_cancellable(
+                        window, trans.t("msg_loading_stack"), paths, worker_fn=run_pixel_worker,
+                    )
+                    if cancelled:
+                        return
+                    images = [img for _, img in scanned]
                 if not is_current():
                     return
                 window.registration_results, window.registration_filenames = list(images), list(record.aligned_names)

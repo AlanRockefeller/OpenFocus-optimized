@@ -48,6 +48,7 @@ add_library(
   cpp/native_session_tones.cpp
   cpp/native_tiff_io.cpp
   cpp/openfocus_ab.cpp
+  cpp/openfocus_b_background.cpp
   cpp/openfocus_b_depth.cpp
   cpp/openfocus_c.cpp
   cpp/openfocus_c_api.cpp
@@ -301,6 +302,41 @@ if(OPENFOCUS_BUILD_NATIVE_GUI)
   )
   target_link_libraries(openfocus-gui-filename-template-test PRIVATE Qt6::Core)
   add_executable(
+    openfocus-gui-batch-test
+    cpp/native_gui_batch_test.cpp
+    cpp/native_gui_batch.cpp
+    cpp/native_gui_batch.hpp
+    cpp/native_gui_filename_template.cpp
+    cpp/native_gui_filename_template.hpp
+    cpp/native_gui_rasters.cpp
+    cpp/native_gui_rasters.hpp
+    cpp/native_gui_scalebar.cpp
+    cpp/native_gui_scalebar.hpp
+    cpp/native_gui_annotation.cpp
+    cpp/native_gui_annotation.hpp
+    cpp/native_gui_annotation_metadata.cpp
+    cpp/native_gui_exclude.cpp
+    cpp/native_gui_exclude.hpp
+    cpp/native_gui_psd.cpp
+    cpp/native_gui_psd.hpp
+    cpp/native_gui_canvas.cpp
+    cpp/native_gui_canvas.hpp
+    cpp/native_gui_brush.cpp
+    cpp/native_gui_brush.hpp
+    cpp/native_gui_theme.cpp
+    cpp/native_gui_theme.hpp
+    cpp/native_gui_labels.cpp
+    cpp/native_gui_labels.hpp
+    cpp/native_gui_i18n.cpp
+    cpp/native_gui_i18n.hpp
+  )
+  target_link_libraries(openfocus-gui-batch-test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets openfocus_core)
+  target_compile_definitions(
+    openfocus-gui-batch-test
+    PRIVATE
+    "OPENFOCUS_NATIVE_VERSION=\"${OPENFOCUS_NATIVE_VERSION}\""
+  )
+  add_executable(
     openfocus-gui-shell-server-test
     cpp/native_gui_shell_server_test.cpp
     cpp/native_gui_shell_server.cpp
@@ -313,15 +349,27 @@ if(OPENFOCUS_BUILD_NATIVE_GUI)
 endif()
 
 if(MSVC)
-  target_compile_options(openfocus_core PRIVATE /O2 /fp:precise /EHsc)
+  target_compile_options(openfocus_core PRIVATE /O2 /fp:precise /EHsc /utf-8)
+  target_compile_definitions(openfocus_core PRIVATE NOMINMAX)
   if(OPENFOCUS_BUILD_PYTHON)
-    target_compile_options(_openfocus_native PRIVATE /O2 /fp:precise /EHsc)
+    target_compile_options(_openfocus_native PRIVATE /O2 /fp:precise /EHsc /utf-8)
   endif()
   if(OPENFOCUS_BUILD_NATIVE_CLI)
-    target_compile_options(openfocus-native PRIVATE /O2 /fp:precise /EHsc)
+    target_compile_options(openfocus-native PRIVATE /O2 /fp:precise /EHsc /utf-8)
+    target_compile_definitions(openfocus-native PRIVATE NOMINMAX)
   endif()
   if(OPENFOCUS_BUILD_C_API_SHARED)
-    target_compile_options(openfocus_c PRIVATE /O2 /fp:precise /EHsc)
+    target_compile_options(openfocus_c PRIVATE /O2 /fp:precise /EHsc /utf-8)
+  endif()
+  if(OPENFOCUS_BUILD_NATIVE_GUI)
+    target_compile_options(openfocus-gui PRIVATE /O2 /fp:precise /EHsc /utf-8)
+    target_compile_definitions(openfocus-gui PRIVATE NOMINMAX)
+    target_compile_options(openfocus-gui-project-guard-test PRIVATE /O2 /fp:precise /EHsc /utf-8)
+    target_compile_options(openfocus-gui-filename-template-test PRIVATE /O2 /fp:precise /EHsc /utf-8)
+    target_compile_options(openfocus-gui-batch-test PRIVATE /O2 /fp:precise /EHsc /utf-8)
+    target_compile_definitions(openfocus-gui-batch-test PRIVATE NOMINMAX)
+    target_compile_options(openfocus-gui-shell-server-test PRIVATE /O2 /fp:precise /EHsc /utf-8)
+    target_compile_definitions(openfocus-gui-shell-server-test PRIVATE NOMINMAX)
   endif()
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set_property(SOURCE cpp/background_area.cpp cpp/bayer_ahd.cpp cpp/canvas_engine.cpp cpp/compositing_kernels.cpp cpp/misc_kernels.cpp cpp/dtcwt_kernels.cpp cpp/gfg_kernels.cpp cpp/gff_kernels.cpp cpp/image_post_kernels.cpp cpp/io_kernels.cpp cpp/live_preview_kernels.cpp cpp/mosaic_finalize_kernels.cpp cpp/mosaic_kernels.cpp cpp/openfocus_a_weber.cpp cpp/fused_saliency_simd.cpp cpp/retouch_kernels.cpp cpp/stack_ops_kernels.cpp cpp/stereo_3d_kernels.cpp cpp/surface_smooth.cpp cpp/timeseries_kernels.cpp cpp/pipeline_ring.cpp cpp/openfocus_ab.cpp cpp/openfocus_b_depth.cpp cpp/openfocus_c.cpp cpp/openfocus_c_api.cpp cpp/openfocus_c_api_canvas.cpp cpp/openfocus_c_api_session.cpp cpp/openfocus_c_fuse.cpp cpp/openfocus_pipeline.cpp cpp/alignment_kernels.cpp cpp/lanczos_warp.cpp cpp/native_ecc_align.cpp cpp/native_exposure.cpp cpp/native_openfocus_align.cpp cpp/native_session.cpp cpp/native_cli_main.cpp APPEND PROPERTY COMPILE_OPTIONS /clang:-ffp-contract=off)
@@ -388,6 +436,9 @@ if(MSVC)
   endif()
   if(OPENFOCUS_BUILD_C_API_SHARED)
     target_link_options(openfocus_c PRIVATE /OPT:REF /OPT:ICF)
+  endif()
+  if(OPENFOCUS_BUILD_NATIVE_GUI)
+    target_link_options(openfocus-gui PRIVATE /OPT:REF /OPT:ICF)
   endif()
 elseif(APPLE)
   target_compile_options(openfocus_core PRIVATE -fvisibility=hidden)

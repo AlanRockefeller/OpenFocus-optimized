@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace openfocus {
@@ -511,6 +512,421 @@ int32_t of_mosaic_masked_sample(
             mx, my, valid, colors, opacity, h, w, num_threads);
     }
     return 0;
+}
+
+int32_t of_mosaic_sample_separable_bilinear(
+        const float* src,
+        int32_t src_h,
+        int32_t src_w,
+        const float* mx,
+        const float* my,
+        float* dst,
+        int32_t out_h,
+        int32_t out_w,
+        int32_t num_threads) {
+    if (src_h <= 0 || src_w <= 0 || out_h < 0 || out_w < 0) {
+        return -2;
+    }
+    if (out_h == 0 || out_w == 0) {
+        return 0;
+    }
+    if (src == nullptr || mx == nullptr || my == nullptr || dst == nullptr) {
+        return -1;
+    }
+    std::vector<int32_t> ix0(static_cast<size_t>(out_w));
+    std::vector<int32_t> ix1(static_cast<size_t>(out_w));
+    std::vector<float> wx(static_cast<size_t>(out_w));
+    for (int32_t x = 0; x < out_w; ++x) {
+        const float u = mx[x];
+        const float fl = std::floor(u);
+        const int32_t i0 = (fl >= -1.0f && fl < static_cast<float>(src_w))
+            ? static_cast<int32_t>(fl) : -2;
+        ix0[static_cast<size_t>(x)] = i0;
+        ix1[static_cast<size_t>(x)] = i0 + 1;
+        wx[static_cast<size_t>(x)] = u - fl;
+    }
+    const int64_t sw = src_w;
+    const int64_t ow = out_w;
+    auto run_rows = [&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; ++y) {
+            const float v = my[y];
+            const float fl = std::floor(v);
+            const int32_t j0 = (fl >= -1.0f && fl < static_cast<float>(src_h))
+                ? static_cast<int32_t>(fl) : -2;
+            const int32_t j1 = j0 + 1;
+            const float wy1 = v - fl;
+            const float wy0 = 1.0f - wy1;
+            const float* row0 = (j0 >= 0 && j0 < src_h)
+                ? src + static_cast<int64_t>(j0) * sw : nullptr;
+            const float* row1 = (j1 >= 0 && j1 < src_h)
+                ? src + static_cast<int64_t>(j1) * sw : nullptr;
+            float* out_row = dst + y * ow;
+            for (int32_t x = 0; x < out_w; ++x) {
+                const int32_t x0 = ix0[static_cast<size_t>(x)];
+                const int32_t x1 = ix1[static_cast<size_t>(x)];
+                const float f = wx[static_cast<size_t>(x)];
+                const float wx0 = 1.0f - f;
+                const bool vx0 = x0 >= 0 && x0 < src_w;
+                const bool vx1 = x1 >= 0 && x1 < src_w;
+                float sum = 0.0f;
+                if (row0 != nullptr) {
+                    if (vx0) {
+                        sum += row0[x0] * (wy0 * wx0);
+                    }
+                    if (vx1) {
+                        sum += row0[x1] * (wy0 * f);
+                    }
+                }
+                if (row1 != nullptr) {
+                    if (vx0) {
+                        sum += row1[x0] * (wy1 * wx0);
+                    }
+                    if (vx1) {
+                        sum += row1[x1] * (wy1 * f);
+                    }
+                }
+                out_row[x] = sum;
+            }
+        }
+    };
+    parallel_bands(out_h, 32, num_threads, run_rows);
+    return 0;
+}
+
+int32_t of_mosaic_seam_cost(
+        const float* a,
+        const float* b,
+        const float* grad_a_x,
+        const float* grad_a_y,
+        const float* grad_b_x,
+        const float* grad_b_y,
+        const float* dist,
+        const uint8_t* common,
+        float* out_cost,
+        int32_t height,
+        int32_t width,
+        int32_t num_threads) {
+    if (height <= 0 || width <= 0) {
+        return -2;
+    }
+    if (a == nullptr || b == nullptr || dist == nullptr || common == nullptr ||
+        out_cost == nullptr) {
+        return -1;
+    }
+    const bool has_grad = grad_a_x != nullptr && grad_a_y != nullptr &&
+                          grad_b_x != nullptr && grad_b_y != nullptr;
+    if (!has_grad && (grad_a_x != nullptr || grad_a_y != nullptr ||
+                      grad_b_x != nullptr || grad_b_y != nullptr)) {
+        return -1;
+    }
+    const int64_t w = width;
+    auto run_rows = [&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; ++y) {
+            for (int32_t x = 0; x < width; ++x) {
+                const int64_t p = y * w + x;
+                if (common[p] == 0) {
+                    out_cost[p] = INFINITY;
+                    continue;
+                }
+                const int64_t c = p * 3;
+                float value = (std::fabs(a[c] - b[c]) +
+                               std::fabs(a[c + 1] - b[c + 1]) +
+                               std::fabs(a[c + 2] - b[c + 2])) / 3.0f;
+                if (has_grad) {
+                    value += (std::fabs(grad_a_x[p] - grad_b_x[p]) +
+                              std::fabs(grad_a_y[p] - grad_b_y[p])) * 0.125f;
+                }
+                value += 0.5f / (dist[p] + 1.0f);
+                out_cost[p] = value;
+            }
+        }
+    };
+    parallel_bands(height, 32, num_threads, run_rows);
+    return 0;
+}
+
+void of_mosaic_undistort_radial_f64_cpp(
+        const double* x,
+        const double* y,
+        int64_t count,
+        double cx,
+        double cy,
+        double shift_x,
+        double shift_y,
+        double radius_scale,
+        double a,
+        double b,
+        double c,
+        double source_limit,
+        double upper,
+        double* out_x,
+        double* out_y,
+        uint8_t* out_valid,
+        int32_t num_threads) {
+    if (count <= 0) {
+        return;
+    }
+    if (x == nullptr || y == nullptr || out_x == nullptr || out_y == nullptr ||
+        out_valid == nullptr) {
+        return;
+    }
+    const double linear = 1.0 - a - b - c;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto run = [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; ++i) {
+            const double dx = x[i] - cx - shift_x;
+            const double dy = y[i] - cy - shift_y;
+            const double sr = std::hypot(dx, dy) / radius_scale;
+            if (!(std::isfinite(sr) && (sr < source_limit))) {
+                out_x[i] = nan;
+                out_y[i] = nan;
+                out_valid[i] = 0;
+                continue;
+            }
+            const double target = sr;
+            double lo = 0.0;
+            double hi = upper;
+            for (int iteration = 0; iteration < 64; ++iteration) {
+                const double mid = lo + (hi - lo) * 0.5;
+                const double r_val =
+                    ((a * mid + b) * mid + c) * mid * mid + linear * mid;
+                if (r_val >= target) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            const double radius = (lo + hi) * 0.5;
+            const double scale = (target > 0.0) ? (radius / target) : 1.0;
+            const double r_chk =
+                ((a * radius + b) * radius + c) * radius * radius + linear * radius;
+            const double ux = cx + dx * scale;
+            const double uy = cy + dy * scale;
+            const bool valid =
+                (std::abs(r_chk - target) <= 1e-10 * std::max(1.0, target)) &&
+                std::isfinite(ux) && std::isfinite(uy);
+            if (valid) {
+                out_x[i] = ux;
+                out_y[i] = uy;
+                out_valid[i] = 1;
+            } else {
+                out_x[i] = nan;
+                out_y[i] = nan;
+                out_valid[i] = 0;
+            }
+        }
+    };
+    if (count >= kParallelMinPixels) {
+        parallel_bands(count, 4096, num_threads, run);
+    } else {
+        run(0, count);
+    }
+}
+
+namespace {
+
+inline float srgb_to_linear_f(float v) {
+    constexpr float kThreshold = 0.04045f;
+    constexpr float kLinearScale = 12.92f;
+    constexpr float kOffset = 0.055f;
+    constexpr float kScale = 1.055f;
+    constexpr float kGamma = 2.4f;
+    return v <= kThreshold
+        ? v / kLinearScale
+        : std::pow((v + kOffset) / kScale, kGamma);
+}
+
+inline float linear_to_srgb_f(float v) {
+    constexpr float kThreshold = 0.0031308f;
+    constexpr float kLinearScale = 12.92f;
+    constexpr float kScale = 1.055f;
+    constexpr float kOffset = 0.055f;
+    constexpr float kInvGamma = static_cast<float>(1.0 / 2.4);
+    return v <= kThreshold
+        ? v * kLinearScale
+        : kScale * std::pow(v, kInvGamma) - kOffset;
+}
+
+inline double srgb_to_linear_d(double v) {
+    constexpr double kThreshold = 0.04045;
+    constexpr double kLinearScale = 12.92;
+    constexpr double kOffset = 0.055;
+    constexpr double kScale = 1.055;
+    constexpr double kGamma = 2.4;
+    return v <= kThreshold
+        ? v / kLinearScale
+        : std::pow((v + kOffset) / kScale, kGamma);
+}
+
+inline double linear_to_srgb_d(double v) {
+    constexpr double kThreshold = 0.0031308;
+    constexpr double kLinearScale = 12.92;
+    constexpr double kScale = 1.055;
+    constexpr double kOffset = 0.055;
+    constexpr double kInvGamma = 1.0 / 2.4;
+    return v <= kThreshold
+        ? v * kLinearScale
+        : kScale * std::pow(v, kInvGamma) - kOffset;
+}
+
+template <typename T>
+inline T srgb_to_linear_value(T v) {
+    if constexpr (std::is_same_v<T, float>) {
+        return srgb_to_linear_f(v);
+    } else {
+        return srgb_to_linear_d(v);
+    }
+}
+
+template <typename T>
+void srgb_transfer_impl(
+        const T* src,
+        T* dst,
+        int64_t n_pixels,
+        int32_t channels,
+        bool preserve_alpha,
+        bool inverse,
+        int32_t num_threads) {
+    const int32_t color_ch = (preserve_alpha && channels == 4) ? 3 : channels;
+    auto run = [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; ++i) {
+            const int64_t base = i * static_cast<int64_t>(channels);
+            for (int32_t c = 0; c < color_ch; ++c) {
+                const T v = src[base + c];
+                if constexpr (std::is_same_v<T, float>) {
+                    dst[base + c] = inverse ? linear_to_srgb_f(v) : srgb_to_linear_f(v);
+                } else {
+                    dst[base + c] = inverse ? linear_to_srgb_d(v) : srgb_to_linear_d(v);
+                }
+            }
+            if (preserve_alpha && channels == 4) {
+                dst[base + 3] = src[base + 3];
+            }
+        }
+    };
+    if (n_pixels >= kParallelMinPixels) {
+        parallel_bands(n_pixels, 4096, num_threads, run);
+    } else {
+        run(0, n_pixels);
+    }
+}
+
+template <typename T>
+void apply_photometric_tile_impl(
+        const T* src,
+        T* dst,
+        int64_t n_pixels,
+        int32_t channels,
+        const double* uv_x,
+        const double* uv_y,
+        const double* coeffs_3x6,
+        double k1,
+        double k2,
+        double k3,
+        bool has_vignette,
+        bool linear,
+        int32_t num_threads) {
+    const double log_min = std::log(0.5);
+    const double log_max = std::log(2.0);
+    auto run = [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; ++i) {
+            const double x = uv_x[i];
+            const double y = uv_y[i];
+            double vig = 0.0;
+            if (has_vignette) {
+                const double r2 = x * x + y * y;
+                vig = std::log(1.0 / (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))));
+            }
+            double gains[3];
+            for (int32_t ch = 0; ch < 3; ++ch) {
+                const double* cptr = coeffs_3x6 + ch * 6;
+                double lg = cptr[0] + x * cptr[1] + y * cptr[2] +
+                            (x * x) * cptr[3] + (x * y) * cptr[4] +
+                            (y * y) * cptr[5] + vig;
+                lg = std::min(log_max, std::max(log_min, lg));
+                gains[ch] = std::exp(lg);
+            }
+            const int64_t base = i * static_cast<int64_t>(channels);
+            for (int32_t ch = 0; ch < 3; ++ch) {
+                T v = src[base + ch];
+                if (linear) {
+                    v = srgb_to_linear_value<T>(v);
+                }
+                if constexpr (std::is_same_v<T, float>) {
+                    dst[base + ch] =
+                        static_cast<float>(static_cast<double>(v) * gains[ch]);
+                } else {
+                    dst[base + ch] = v * gains[ch];
+                }
+            }
+            if (channels == 4) {
+                dst[base + 3] = src[base + 3];
+            }
+        }
+    };
+    if (n_pixels >= kParallelMinPixels) {
+        parallel_bands(n_pixels, 4096, num_threads, run);
+    } else {
+        run(0, n_pixels);
+    }
+}
+
+}  // namespace
+
+void of_mosaic_srgb_transfer_cpp(
+        const void* src,
+        void* dst,
+        int64_t n_pixels,
+        int32_t channels,
+        bool preserve_alpha,
+        bool inverse,
+        bool is_f64,
+        int32_t num_threads) {
+    if (n_pixels <= 0 || channels <= 0 || src == nullptr || dst == nullptr) {
+        return;
+    }
+    if (is_f64) {
+        srgb_transfer_impl<double>(
+            static_cast<const double*>(src), static_cast<double*>(dst),
+            n_pixels, channels, preserve_alpha, inverse, num_threads);
+    } else {
+        srgb_transfer_impl<float>(
+            static_cast<const float*>(src), static_cast<float*>(dst),
+            n_pixels, channels, preserve_alpha, inverse, num_threads);
+    }
+}
+
+void of_mosaic_apply_photometric_tile_cpp(
+        const void* src,
+        void* dst,
+        int64_t n_pixels,
+        int32_t channels,
+        bool is_f64,
+        const double* uv_x,
+        const double* uv_y,
+        const double* coeffs_3x6,
+        double k1,
+        double k2,
+        double k3,
+        bool has_vignette,
+        bool linear,
+        int32_t num_threads) {
+    if (n_pixels <= 0 || (channels != 3 && channels != 4) ||
+        src == nullptr || dst == nullptr || uv_x == nullptr || uv_y == nullptr ||
+        coeffs_3x6 == nullptr) {
+        return;
+    }
+    if (is_f64) {
+        apply_photometric_tile_impl<double>(
+            static_cast<const double*>(src), static_cast<double*>(dst),
+            n_pixels, channels, uv_x, uv_y, coeffs_3x6,
+            k1, k2, k3, has_vignette, linear, num_threads);
+    } else {
+        apply_photometric_tile_impl<float>(
+            static_cast<const float*>(src), static_cast<float*>(dst),
+            n_pixels, channels, uv_x, uv_y, coeffs_3x6,
+            k1, k2, k3, has_vignette, linear, num_threads);
+    }
 }
 
 }  // namespace openfocus

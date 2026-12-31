@@ -6,12 +6,15 @@ from typing import Optional
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QLabel, QLineEdit,
-    QProgressBar, QScrollArea, QSlider, QSpinBox, QSplitter, QTabWidget, QToolButton,
+    QProgressBar, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTabWidget, QToolButton,
     QWidget,
 )
 
+from core import _timeseries_anomaly as anomaly_mod
+from core import stack_motion as motion_mod
 from core import stack_video_export as sve
 from core import timeseries_compare as tc
+from dialogs._timeseries_quality import TimeseriesQualityPanel, _TimelineDistributionStrip
 from dialogs._timeseries_widgets import (
     _ALIGN_KEYS, _CORNER_KEYS, _ComparisonCanvas, _FolderChipsBar, _FolderDropLine, _LAYER_MODE_KEYS,
     _LAYOUT_KEYS, _QUALITY_KEYS, _RES_KEYS, _SETTINGS_PREFIX, _TS_SOURCE_KEYS,
@@ -71,18 +74,49 @@ class _TimeseriesTabsMixin:
         self.canvas = _ComparisonCanvas(preview_pane)
         preview_lay.addWidget(self.canvas, 1)
 
-        # Playback + Timepoint bar
+        # Playback + Timepoint scrubber bar (with pixel-aligned distribution timeline strip)
         tp_card, tp_lay = make_card("tsControlCard", margins=(10, 8, 10, 8), spacing=6)
         tp_row = make_hbox(margins=0, spacing=6)
         self.prev_tp_btn = make_button("‹", lambda: self._step_timepoint(-1), object_name="secondaryButton", tooltip=trans.t("ts_prev_tp_hint"), auto_default=False, parent=tp_card)
         self.play_btn = make_button("▶", self._toggle_playback, object_name="secondaryButton", tooltip=trans.t("ts_play_hint"), auto_default=False, parent=tp_card)
         self.next_tp_btn = make_button("›", lambda: self._step_timepoint(1), object_name="secondaryButton", tooltip=trans.t("ts_next_tp_hint"), auto_default=False, parent=tp_card)
+        slider_col = make_vbox(margins=0, spacing=2)
         self.tp_slider = QSlider(Qt.Orientation.Horizontal, tp_card)
         self.tp_slider.setRange(1, 1)
+        self.tp_slider.setMinimumWidth(180)
+        self.timeline_strip = _TimelineDistributionStrip(tp_card)
+        slider_col.addWidget(self.tp_slider)
+        slider_col.addWidget(self.timeline_strip)
         self.tp_spin = QSpinBox(tp_card)
         self.tp_spin.setRange(1, 1)
+        for w in (self.prev_tp_btn, self.play_btn, self.next_tp_btn):
+            w.setFixedWidth(32)
+            tp_row.addWidget(w)
+        tp_row.addLayout(slider_col, 1)
+        tp_row.addWidget(self.tp_spin)
+
+        # Frame range & exclusion curation bar (keeps tp_slider full width)
+        curation_row = make_hbox(margins=0, spacing=6)
+        self.set_in_btn = make_button(trans.t("ts_set_in_btn"), self._set_current_as_start, object_name="secondaryButton", tooltip=trans.t("ts_set_in_hint"), auto_default=False, parent=tp_card)
+        self.set_out_btn = make_button(trans.t("ts_set_out_btn"), self._set_current_as_end, object_name="secondaryButton", tooltip=trans.t("ts_set_out_hint"), auto_default=False, parent=tp_card)
+        self.exclude_tp_btn = make_button(trans.t("ts_exclude_frame_btn"), self._toggle_exclude_current, object_name="secondaryButton", checkable=True, tooltip=trans.t("ts_exclude_frame_hint"), auto_default=False, parent=tp_card)
+        self.manage_excluded_btn = make_button(trans.t("ts_manage_excluded_btn"), self._open_manage_excluded, object_name="secondaryButton", tooltip=trans.t("ts_manage_excluded_hint"), auto_default=False, parent=tp_card)
+        self.selection_status_label = QLabel("", tp_card)
+        self.selection_status_label.setObjectName("mutedLabel")
+        self.selection_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.reset_selection_btn = make_button(trans.t("ts_reset_selection_btn"), self._reset_selection, object_name="secondaryButton", tooltip=trans.t("ts_reset_selection_hint"), auto_default=False, parent=tp_card)
+        curation_row.addWidget(self.set_in_btn)
+        curation_row.addWidget(self.set_out_btn)
+        curation_row.addWidget(self.exclude_tp_btn)
+        curation_row.addWidget(self.manage_excluded_btn)
+        curation_row.addWidget(self.selection_status_label, 1)
+        curation_row.addWidget(self.reset_selection_btn)
+
+        # Current timepoint readout + zoom + snapshot bar
+        meta_row = make_hbox(margins=0, spacing=6)
         self.tp_info_label = QLabel("", tp_card)
         self.tp_info_label.setObjectName("mutedLabel")
+        self.tp_info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         fit_label = trans.t("retouch_fit_short").replace(" (F)", "").replace("（F）", "")
         self.zoom_out_btn = make_button("−", lambda: self.canvas.zoom_by(1.0 / 1.25), object_name="secondaryButton", auto_default=False, parent=tp_card)
         self.zoom_out_btn.setFixedWidth(28)
@@ -93,18 +127,13 @@ class _TimeseriesTabsMixin:
         self.zoom_readout_label = QLabel("", tp_card)
         self.zoom_readout_label.setObjectName("mutedLabel")
         self.save_frame_btn = make_button(trans.t("ts_save_frame_btn"), self._save_current_frame, object_name="secondaryButton", tooltip=trans.t("ts_save_frame_hint"), enabled=False, auto_default=False, parent=tp_card)
-        for w in (self.prev_tp_btn, self.play_btn, self.next_tp_btn):
-            w.setFixedWidth(32)
-            tp_row.addWidget(w)
-        tp_row.addWidget(self.tp_slider, 1)
-        tp_row.addWidget(self.tp_spin)
-        tp_row.addWidget(self.tp_info_label)
-        tp_row.addWidget(self.zoom_out_btn)
-        tp_row.addWidget(self.fit_btn)
-        tp_row.addWidget(self.zoom_btn)
-        tp_row.addWidget(self.zoom_in_btn)
-        tp_row.addWidget(self.zoom_readout_label)
-        tp_row.addWidget(self.save_frame_btn)
+        meta_row.addWidget(self.tp_info_label, 1)
+        meta_row.addWidget(self.zoom_out_btn)
+        meta_row.addWidget(self.fit_btn)
+        meta_row.addWidget(self.zoom_btn)
+        meta_row.addWidget(self.zoom_in_btn)
+        meta_row.addWidget(self.zoom_readout_label)
+        meta_row.addWidget(self.save_frame_btn)
 
         # Layer selection bar
         layer_row = make_hbox(margins=0, spacing=6)
@@ -112,6 +141,7 @@ class _TimeseriesTabsMixin:
         self.layer_mode_combo = self._make_combo(_LAYER_MODE_KEYS, tip="ts_layer_mode_hint")
         self.layer_slider = QSlider(Qt.Orientation.Horizontal, tp_card)
         self.layer_slider.setRange(1, 1)
+        self.layer_slider.setMinimumWidth(140)
         self.layer_index_spin = QSpinBox(tp_card)
         self.layer_index_spin.setRange(1, 9999)
         self.layer_index_spin.setToolTip(trans.t("ts_layer_index_hint"))
@@ -130,6 +160,8 @@ class _TimeseriesTabsMixin:
         layer_row.addWidget(self.layer_readout)
 
         tp_lay.addLayout(tp_row)
+        tp_lay.addLayout(curation_row)
+        tp_lay.addLayout(meta_row)
         tp_lay.addLayout(layer_row)
         preview_lay.addWidget(tp_card)
         splitter.addWidget(preview_pane)
@@ -140,6 +172,7 @@ class _TimeseriesTabsMixin:
         self.tabs.setMaximumWidth(540)
         self._build_layout_tab()
         self._build_annotations_tab()
+        self._build_quality_tab()
         self._build_export_tab()
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 1)
@@ -233,6 +266,11 @@ class _TimeseriesTabsMixin:
         self.align_combo = self._make_combo(_ALIGN_KEYS, tip="ts_align_hint")
         form.addRow(trans.t("ts_align_label"), self.align_combo)
 
+        self.exclude_outliers_chk = QCheckBox(trans.t("ts_exclude_outliers_label"), self)
+        self.exclude_outliers_chk.setChecked(True)
+        self.exclude_outliers_chk.setToolTip(trans.t("ts_exclude_outliers_hint"))
+        form.addRow(self.exclude_outliers_chk)
+
         self.wipe_motion_combo = self._make_combo(_WIPE_MOTION_KEYS, tip="ts_wipe_motion_hint")
         form.addRow(trans.t("ts_wipe_motion_label"), self.wipe_motion_combo)
 
@@ -301,7 +339,7 @@ class _TimeseriesTabsMixin:
         form.addRow(trans.t("ts_label_size_label"), self.label_size_spin)
 
         self.label_bg_chk = QCheckBox(trans.t("ts_label_bg_label"), self)
-        self.label_bg_chk.setChecked(True)
+        self.label_bg_chk.setChecked(False)
         form.addRow(self.label_bg_chk)
 
         # Panel Corner Badges
@@ -320,6 +358,14 @@ class _TimeseriesTabsMixin:
 
         self.badge_pos_combo = self._make_combo((("auto", "ts_badge_pos_auto"), *_CORNER_KEYS), tip="ts_badge_pos_hint")
         form.addRow(trans.t("ts_badge_pos_label"), self.badge_pos_combo)
+
+    def _build_quality_tab(self) -> None:
+        scroll = QScrollArea(self.tabs)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.quality_panel = TimeseriesQualityPanel(scroll)
+        scroll.setWidget(self.quality_panel)
+        self.tabs.addTab(scroll, trans.t("ts_tab_quality"))
 
     def _build_export_tab(self) -> None:
         form = self._scroll_tab("ts_tab_export")
@@ -376,6 +422,19 @@ class _TimeseriesTabsMixin:
         self.resolution_combo = self._make_combo(_RES_KEYS, tip="video_export_resolution_hint")
         form.addRow(trans.t("video_export_resolution_label"), self.resolution_combo)
 
+        self.save_frames_chk = QCheckBox(trans.t("ts_save_frames_label"), self)
+        self.save_frames_chk.setChecked(False)
+        self.save_frames_chk.setToolTip(trans.t("ts_save_frames_hint"))
+        form.addRow(self.save_frames_chk)
+
+        self.frame_format_combo = QComboBox(self)
+        self.frame_format_combo.addItem(trans.t("ts_frame_fmt_png"), "png")
+        self.frame_format_combo.addItem(trans.t("ts_frame_fmt_tif"), "tif")
+        self.frame_format_combo.addItem(trans.t("ts_frame_fmt_jpg"), "jpg")
+        self.frame_format_combo.setToolTip(trans.t("ts_frame_fmt_hint"))
+        self.frame_format_combo.setEnabled(False)
+        form.addRow(trans.t("ts_frame_fmt_label"), self.frame_format_combo)
+
 
     def _load_preferences(self) -> None:
         st = self._get_settings()
@@ -403,10 +462,22 @@ class _TimeseriesTabsMixin:
         except (TypeError, ValueError):
             logger.debug("Using default numeric preferences for time-series dialog")
         self.swap_sides_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "swap_sides", False)).lower() in ("true", "1"))
+        self.exclude_outliers_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "exclude_size_outliers", True)).lower() not in ("false", "0"))
         self.label_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "label_enabled", True)).lower() not in ("false", "0"))
+        self.label_bg_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "label_bg", False)).lower() in ("true", "1"))
         self.badges_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "badges_enabled", True)).lower() not in ("false", "0"))
+        self.save_frames_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "save_frames", False)).lower() in ("true", "1"))
+        _sel(self.frame_format_combo, "frame_format", "png")
+        self.frame_format_combo.setEnabled(self.save_frames_chk.isChecked())
         if txt := str(st.value(_SETTINGS_PREFIX + "label_text", "") or ""):
             self.label_text_edit.setText(txt)
+        try:
+            self.quality_panel.set_intra_threshold(int(st.value(_SETTINGS_PREFIX + "intra_max_motion", motion_mod.DEFAULT_MAX_MOTION)))
+            self.quality_panel.set_inter_threshold(int(st.value(_SETTINGS_PREFIX + "inter_max_anomaly", anomaly_mod.DEFAULT_MAX_ANOMALY)))
+        except (TypeError, ValueError):
+            logger.debug("Using default quality filter thresholds for time-series dialog")
+        self.quality_panel.intra_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "intra_filter_enabled", False)).lower() in ("true", "1"))
+        self.quality_panel.inter_chk.setChecked(str(st.value(_SETTINGS_PREFIX + "inter_filter_enabled", False)).lower() in ("true", "1"))
 
     def save_preferences(self) -> None:
         st = self._get_settings()
@@ -420,13 +491,21 @@ class _TimeseriesTabsMixin:
             ("label_position", self.label_pos_combo.currentData()),
             ("label_size", self.label_size_spin.value()),
             ("label_enabled", self.label_chk.isChecked()),
+            ("label_bg", self.label_bg_chk.isChecked()),
             ("label_text", self.label_text_edit.text()),
             ("badges_enabled", self.badges_chk.isChecked()),
             ("badge_position", self.badge_pos_combo.currentData()),
             ("swap_sides", self.swap_sides_chk.isChecked()),
+            ("exclude_size_outliers", self.exclude_outliers_chk.isChecked()),
             ("container", self.format_combo.currentData()),
             ("quality", self.quality_combo.currentData()),
             ("resolution", self.resolution_combo.currentData()),
+            ("save_frames", self.save_frames_chk.isChecked()),
+            ("frame_format", self.frame_format_combo.currentData()),
+            ("intra_filter_enabled", self.quality_panel.intra_chk.isChecked()),
+            ("intra_max_motion", self.quality_panel.intra_spin.value()),
+            ("inter_filter_enabled", self.quality_panel.inter_chk.isChecked()),
+            ("inter_max_anomaly", self.quality_panel.inter_spin.value()),
             ("fps", self.fps_spin.value()),
             ("hold_frames", self.hold_spin.value()),
             ("stride", self.stride_spin.value()),
@@ -450,12 +529,27 @@ class _TimeseriesTabsMixin:
         self.canvas.wipeSplitChanged.connect(self._on_canvas_wipe_drag)
         self.canvas.zoomChanged.connect(self._on_canvas_zoom_changed)
 
+        self.tp_slider.sliderPressed.connect(self._stop_playback)
         self.tp_slider.valueChanged.connect(self._on_tp_slider_changed)
         self.tp_spin.valueChanged.connect(self._on_tp_spin_changed)
+        self.timeline_strip.timepointSelected.connect(self._on_timeline_selected)
+        self.quality_panel.intraToggled.connect(self._on_intra_toggled)
+        self.quality_panel.intraThresholdChanged.connect(self._on_quality_threshold_changed)
+        self.quality_panel.intraRescanRequested.connect(lambda: self._start_intra_scan(force=True))
+        self.quality_panel.intraStopRequested.connect(self._on_intra_stop_clicked)
+        self.quality_panel.interToggled.connect(self._on_inter_toggled)
+        self.quality_panel.interThresholdChanged.connect(self._on_quality_threshold_changed)
+        self.quality_panel.interRescanRequested.connect(lambda: self._start_inter_scan(force=True))
+        self.quality_panel.interStopRequested.connect(self._on_inter_stop_clicked)
+        self.quality_panel.prevFlaggedRequested.connect(lambda: self._jump_flagged(-1))
+        self.quality_panel.nextFlaggedRequested.connect(lambda: self._jump_flagged(1))
+        self.save_frames_chk.toggled.connect(self.frame_format_combo.setEnabled)
         self.layer_mode_combo.currentIndexChanged.connect(self._on_layer_mode_changed)
         self.layer_slider.valueChanged.connect(self._on_layer_slider_changed)
         self.layer_index_spin.valueChanged.connect(self._on_layer_index_changed)
         self.layer_percent_spin.valueChanged.connect(self._on_layer_percent_changed)
+
+        self.exclude_outliers_chk.toggled.connect(self._on_exclude_outliers_toggled)
 
         for sig in (
             self.layout_combo.currentIndexChanged, self.swap_sides_chk.toggled, self.align_combo.currentIndexChanged,
@@ -468,10 +562,12 @@ class _TimeseriesTabsMixin:
         ):
             sig.connect(self._on_visual_option_changed)
 
+        for sig in (self.start_tp_spin.valueChanged, self.end_tp_spin.valueChanged):
+            sig.connect(self._on_range_changed)
         for sig in (
-            self.start_tp_spin.valueChanged, self.end_tp_spin.valueChanged, self.stride_spin.valueChanged,
-            self.hold_spin.valueChanged, self.fps_spin.valueChanged, self.format_combo.currentIndexChanged,
-            self.quality_combo.currentIndexChanged, self.resolution_combo.currentIndexChanged,
+            self.stride_spin.valueChanged, self.hold_spin.valueChanged, self.fps_spin.valueChanged,
+            self.format_combo.currentIndexChanged, self.quality_combo.currentIndexChanged,
+            self.resolution_combo.currentIndexChanged,
         ):
             sig.connect(self._update_export_summary)
 

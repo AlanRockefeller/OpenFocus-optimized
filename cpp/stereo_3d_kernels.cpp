@@ -217,6 +217,62 @@ void normals_from_height(float* smooth_buf, const float* z, float* nx, float* ny
     });
 }
 
+inline void store_f32_le(uint8_t* dst, float value) noexcept {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    dst[0] = static_cast<uint8_t>(bits & 0xFFu);
+    dst[1] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+}
+
+inline void write_stl_facet(uint8_t* dst, float p0x, float p0y, float p0z,
+                            float p1x, float p1y, float p1z,
+                            float p2x, float p2y, float p2z) noexcept {
+    const double e1x = static_cast<double>(p1x) - static_cast<double>(p0x);
+    const double e1y = static_cast<double>(p1y) - static_cast<double>(p0y);
+    const double e1z = static_cast<double>(p1z) - static_cast<double>(p0z);
+    const double e2x = static_cast<double>(p2x) - static_cast<double>(p0x);
+    const double e2y = static_cast<double>(p2y) - static_cast<double>(p0y);
+    const double e2z = static_cast<double>(p2z) - static_cast<double>(p0z);
+    double nx = e1y * e2z - e1z * e2y;
+    double ny = e1z * e2x - e1x * e2z;
+    double nz = e1x * e2y - e1y * e2x;
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len > 0.0) {
+        nx /= len;
+        ny /= len;
+        nz /= len;
+    }
+    uint8_t* p = dst;
+    store_f32_le(p, static_cast<float>(nx));
+    p += 4;
+    store_f32_le(p, static_cast<float>(ny));
+    p += 4;
+    store_f32_le(p, static_cast<float>(nz));
+    p += 4;
+    store_f32_le(p, p0x);
+    p += 4;
+    store_f32_le(p, p0y);
+    p += 4;
+    store_f32_le(p, p0z);
+    p += 4;
+    store_f32_le(p, p1x);
+    p += 4;
+    store_f32_le(p, p1y);
+    p += 4;
+    store_f32_le(p, p1z);
+    p += 4;
+    store_f32_le(p, p2x);
+    p += 4;
+    store_f32_le(p, p2y);
+    p += 4;
+    store_f32_le(p, p2z);
+    p += 4;
+    p[0] = 0;
+    p[1] = 0;
+}
+
 }  // namespace
 
 int32_t of_stereo_warp_eye(const uint8_t* bgr, const float* depth01, uint8_t* out,
@@ -256,6 +312,388 @@ int32_t of_heightfield_normals(const float* z, float* nx, float* ny, float* nz,
         normals_from_height(nullptr, z, nx, ny, nz, height, width, relief, threads);
     }
     return 0;
+}
+
+int32_t of_heightfield_scatter_zbuf(const int32_t* px, const int32_t* py,
+                                    const float* depth, const uint8_t* valid,
+                                    int64_t n, int32_t x0, int32_t y0, int32_t rw,
+                                    int32_t rh, float dmin, float dmax,
+                                    uint64_t* zbuf_roi) {
+    if (n < 0 || rw < 0 || rh < 0) {
+        return -1;
+    }
+    if (rw == 0 || rh == 0) {
+        return 0;
+    }
+    if (zbuf_roi == nullptr) {
+        return -1;
+    }
+    if (n > 0 && (px == nullptr || py == nullptr || depth == nullptr || valid == nullptr)) {
+        return -1;
+    }
+    const size_t total = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+    std::fill_n(zbuf_roi, total, uint64_t{0});
+    const bool has_depth_range = dmax > dmin;
+    const float scale = has_depth_range
+        ? static_cast<float>(65534.0 / (static_cast<double>(dmax) - static_cast<double>(dmin)))
+        : 0.0f;
+    for (int64_t idx = 0; idx < n; ++idx) {
+        if (valid[idx] == 0) {
+            continue;
+        }
+        const int64_t cx = static_cast<int64_t>(px[idx]) - static_cast<int64_t>(x0);
+        const int64_t cy = static_cast<int64_t>(py[idx]) - static_cast<int64_t>(y0);
+        if (cx < 0 || cx >= rw || cy < 0 || cy >= rh) {
+            continue;
+        }
+        uint64_t q = 1ULL;
+        if (has_depth_range) {
+            const float scaled = (depth[idx] - dmin) * scale;
+            const float r = std::nearbyint(scaled);
+            q = static_cast<uint64_t>(r < 0.0f ? 0.0f : r) + 1ULL;
+        }
+        const uint64_t key = (q << 32) | static_cast<uint64_t>(idx);
+        const size_t pos = static_cast<size_t>(cy) * static_cast<size_t>(rw) +
+                           static_cast<size_t>(cx);
+        if (key > zbuf_roi[pos]) {
+            zbuf_roi[pos] = key;
+        }
+    }
+    return 0;
+}
+
+int32_t of_heightfield_shade_colors(const uint8_t* albedo_rgb, const float* nx,
+                                    const float* ny, const float* nz, int64_t n,
+                                    float lkx, float lky, float lkz,
+                                    float lfx, float lfy, float lfz,
+                                    float ambient, float key_intensity,
+                                    float fill_intensity, float spec_gain,
+                                    float hx, float hy, float hz, float shininess,
+                                    uint8_t* out_rgb, int32_t num_threads) {
+    if (n < 0) {
+        return -1;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if (albedo_rgb == nullptr || nx == nullptr || ny == nullptr || nz == nullptr ||
+        out_rgb == nullptr) {
+        return -1;
+    }
+    auto clampf = [](float v, float lo, float hi) noexcept {
+        return v < lo ? lo : (v > hi ? hi : v);
+    };
+    const bool has_spec = spec_gain > 1e-4f;
+    parallel_bands(n, 1024, num_threads, [&](int64_t v0, int64_t v1) {
+        for (int64_t i = v0; i < v1; ++i) {
+            const float x = nx[i];
+            const float y = ny[i];
+            const float z = nz[i];
+            const float ndotl_k = clampf(x * lkx + y * lky + z * lkz, 0.0f, 1.0f);
+            const float ndotl_f = clampf(x * lfx + y * lfy + z * lfz, 0.0f, 1.0f);
+            const float diff = ambient + key_intensity * ndotl_k +
+                               fill_intensity * ndotl_f;
+            float spec = 0.0f;
+            if (has_spec) {
+                const float ndoth = clampf(x * hx + y * hy + z * hz, 0.0f, 1.0f);
+                spec = std::pow(ndoth, shininess) * spec_gain;
+            }
+            const uint8_t* src = albedo_rgb + i * 3;
+            uint8_t* dst = out_rgb + i * 3;
+            for (int c = 0; c < 3; ++c) {
+                const float val = clampf(static_cast<float>(src[c]) * diff + spec,
+                                         0.0f, 255.0f);
+                dst[c] = static_cast<uint8_t>(val);
+            }
+        }
+    });
+    return 0;
+}
+
+int32_t of_heightfield_resolve_canvas(const uint64_t* zbuf_roi,
+                                      const uint8_t* shaded_rgb, int64_t n_verts,
+                                      uint8_t* canvas_rgb, int32_t canvas_w,
+                                      int32_t x0, int32_t y0, int32_t rw,
+                                      int32_t rh, int32_t num_threads) {
+    if (n_verts < 0 || rw < 0 || rh < 0 || canvas_w <= 0) {
+        return -1;
+    }
+    if (rw == 0 || rh == 0) {
+        return 0;
+    }
+    if (zbuf_roi == nullptr || shaded_rgb == nullptr || canvas_rgb == nullptr) {
+        return -1;
+    }
+    parallel_bands(rh, 32, num_threads, [&](int64_t r0, int64_t r1) {
+        for (int64_t ry = r0; ry < r1; ++ry) {
+            const uint64_t* zrow = zbuf_roi + ry * rw;
+            uint8_t* crow = canvas_rgb +
+                ((static_cast<int64_t>(y0) + ry) * canvas_w + x0) * 3;
+            for (int32_t rx = 0; rx < rw; ++rx) {
+                const uint64_t entry = zrow[rx];
+                if (entry != 0) {
+                    const int64_t idx = static_cast<int64_t>(entry & 0xFFFFFFFFULL);
+                    const uint8_t* sp = shaded_rgb + idx * 3;
+                    uint8_t* dp = crow + static_cast<int64_t>(rx) * 3;
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                }
+            }
+        }
+    });
+    return 0;
+}
+
+int32_t of_zbuf_fill_holes(uint64_t* zbuf_roi, const uint8_t* inside_surface,
+                           int32_t rh, int32_t rw, int32_t max_passes) {
+    if (rh < 0 || rw < 0) {
+        return -1;
+    }
+    if (rh == 0 || rw == 0) {
+        return 0;
+    }
+    if (zbuf_roi == nullptr || inside_surface == nullptr) {
+        return -1;
+    }
+    if (rh < 2 || rw < 2 || max_passes <= 0) {
+        return 0;
+    }
+    const size_t total = static_cast<size_t>(rh) * static_cast<size_t>(rw);
+    size_t holes_remaining = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (zbuf_roi[i] == 0 && inside_surface[i] != 0) {
+            ++holes_remaining;
+        }
+    }
+    if (holes_remaining == 0) {
+        return 0;
+    }
+    std::vector<uint64_t> nb_h(total);
+    std::vector<uint64_t> nb_v(total);
+    for (int32_t pass = 0; pass < max_passes; ++pass) {
+        // Horizontal 1x3 max into nb_h (separated exactly like the NumPy ops).
+        for (int32_t y = 0; y < rh; ++y) {
+            const uint64_t* zrow = zbuf_roi + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            uint64_t* hrow = nb_h.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            for (int32_t x = 0; x < rw; ++x) {
+                hrow[x] = zrow[x];
+            }
+            for (int32_t x = 1; x < rw; ++x) {
+                if (zrow[x - 1] > hrow[x]) {
+                    hrow[x] = zrow[x - 1];
+                }
+            }
+            for (int32_t x = 0; x < rw - 1; ++x) {
+                if (zrow[x + 1] > hrow[x]) {
+                    hrow[x] = zrow[x + 1];
+                }
+            }
+        }
+        // Vertical 3x1 max into nb_v.
+        std::copy(nb_h.begin(), nb_h.end(), nb_v.begin());
+        for (int32_t y = 1; y < rh; ++y) {
+            const uint64_t* hprev = nb_h.data() + static_cast<size_t>(y - 1) * static_cast<size_t>(rw);
+            uint64_t* vrow = nb_v.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            for (int32_t x = 0; x < rw; ++x) {
+                if (hprev[x] > vrow[x]) {
+                    vrow[x] = hprev[x];
+                }
+            }
+        }
+        for (int32_t y = 0; y < rh - 1; ++y) {
+            const uint64_t* hnext = nb_h.data() + static_cast<size_t>(y + 1) * static_cast<size_t>(rw);
+            uint64_t* vrow = nb_v.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            for (int32_t x = 0; x < rw; ++x) {
+                if (hnext[x] > vrow[x]) {
+                    vrow[x] = hnext[x];
+                }
+            }
+        }
+        size_t filled = 0;
+        for (int32_t y = 0; y < rh; ++y) {
+            uint64_t* zrow = zbuf_roi + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            const uint8_t* irow = inside_surface + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            const uint64_t* vrow = nb_v.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
+            for (int32_t x = 0; x < rw; ++x) {
+                if (zrow[x] == 0 && irow[x] != 0 && vrow[x] != 0) {
+                    zrow[x] = vrow[x];
+                    ++filled;
+                    --holes_remaining;
+                }
+            }
+        }
+        if (filled == 0 || holes_remaining == 0) {
+            break;
+        }
+    }
+    return 0;
+}
+
+int32_t of_html3d_pack_heightfield_bgra(const float* z01, const uint8_t* valid,
+                                        uint8_t* out_bgra, int32_t height,
+                                        int32_t width, bool invert_depth,
+                                        int32_t num_threads) {
+    if (height <= 0 || width <= 0 || z01 == nullptr || valid == nullptr ||
+        out_bgra == nullptr) {
+        return -1;
+    }
+    parallel_bands(height, 32, num_threads, [&](int64_t r0, int64_t r1) {
+        for (int64_t y = r0; y < r1; ++y) {
+            const float* zrow = z01 + y * width;
+            const uint8_t* vrow = valid + y * width;
+            uint8_t* orow = out_bgra + y * static_cast<int64_t>(width) * 4;
+            for (int32_t x = 0; x < width; ++x) {
+                uint8_t* dst = orow + static_cast<size_t>(x) * 4;
+                if (vrow[x] != 0) {
+                    float zc = zrow[x];
+                    if (zc < 0.0f) {
+                        zc = 0.0f;
+                    } else if (zc > 1.0f) {
+                        zc = 1.0f;
+                    }
+                    const float v = invert_depth ? (1.0f - zc) : zc;
+                    const uint16_t q = static_cast<uint16_t>(std::nearbyintf(v * 65534.0f) + 1.0f);
+                    dst[0] = 255;
+                    dst[1] = static_cast<uint8_t>(q & 0xFFu);
+                    dst[2] = static_cast<uint8_t>(q >> 8);
+                    dst[3] = 255;
+                } else {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                    dst[2] = 0;
+                    dst[3] = 255;
+                }
+            }
+        }
+    });
+    return 0;
+}
+
+int32_t of_html3d_despike_mad_f32(const float* filled, const float* med5,
+                                  const uint8_t* valid, float* out,
+                                  int32_t height, int32_t width,
+                                  int32_t num_threads) {
+    if (height <= 0 || width <= 0 || filled == nullptr || med5 == nullptr ||
+        valid == nullptr || out == nullptr) {
+        return -1;
+    }
+    const size_t n = static_cast<size_t>(height) * static_cast<size_t>(width);
+    std::vector<float> buf;
+    buf.reserve(n);
+    for (size_t p = 0; p < n; ++p) {
+        if (valid[p] != 0) {
+            buf.push_back(std::fabs(filled[p] - med5[p]));
+        }
+    }
+    if (buf.empty()) {
+        std::copy(filled, filled + n, out);
+        return 0;
+    }
+    const size_t m = buf.size();
+    const size_t mid = m / 2;
+    std::nth_element(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(mid), buf.end());
+    float mad = buf[mid];
+    if ((m & 1u) == 0u) {
+        const float lower = *std::max_element(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(mid));
+        mad = (lower + mad) * 0.5f;
+    }
+    const float thresh = std::max(0.06f, static_cast<float>(3.5 * 1.4826 * static_cast<double>(mad)));
+
+    buf.clear();
+    for (size_t p = 0; p < n; ++p) {
+        const float f = filled[p];
+        const float md = med5[p];
+        const float v = (std::fabs(f - md) > thresh) ? md : f;
+        out[p] = v;
+        if (valid[p] != 0) {
+            buf.push_back(v);
+        }
+    }
+
+    auto nth_percentile = [&](double q) -> double {
+        if (m == 1) {
+            return static_cast<double>(buf[0]);
+        }
+        const double pos = (q / 100.0) * static_cast<double>(m - 1);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = (lo + 1 < m) ? (lo + 1) : (m - 1);
+        const double frac = pos - static_cast<double>(lo);
+        std::nth_element(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(lo), buf.end());
+        const double a = static_cast<double>(buf[lo]);
+        if (hi == lo) {
+            return a;
+        }
+        const double b = static_cast<double>(*std::min_element(
+            buf.begin() + static_cast<ptrdiff_t>(lo + 1), buf.end()));
+        return a + (b - a) * frac;
+    };
+    const double p1 = nth_percentile(1.0);
+    const double p99 = nth_percentile(99.0);
+    if (p99 > p1 + 1e-5) {
+        const float lo_bound = static_cast<float>(p1);
+        const float hi_bound = static_cast<float>(p99);
+        parallel_bands(height, 64, num_threads, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i) {
+                float* row = out + static_cast<size_t>(i) * static_cast<size_t>(width);
+                for (int32_t x = 0; x < width; ++x) {
+                    float v = row[x];
+                    if (v < lo_bound) {
+                        row[x] = lo_bound;
+                    } else if (v > hi_bound) {
+                        row[x] = hi_bound;
+                    }
+                }
+            }
+        });
+    }
+    return 0;
+}
+
+void of_mesh_build_stl_facets_cpp(const double* xs, int32_t gw, const double* ys,
+                                  int32_t gh, const float* height,
+                                  const uint8_t* cells, int32_t row_start,
+                                  int32_t row_end, const int32_t* row_offsets,
+                                  double z_scale, uint8_t* out_bytes,
+                                  int32_t num_threads) {
+    if (xs == nullptr || ys == nullptr || height == nullptr || cells == nullptr ||
+        row_offsets == nullptr || out_bytes == nullptr || gw < 2 || gh < 2 ||
+        row_start < 0 || row_end <= row_start || row_end > gh - 1) {
+        return;
+    }
+    const int32_t cw = gw - 1;
+    const float z_mult = static_cast<float>(z_scale);
+    const bool unit_z = z_scale == 1.0;
+    parallel_bands(row_end - row_start, 32, num_threads, [&](int64_t rr0, int64_t rr1) {
+        for (int64_t rr = rr0; rr < rr1; ++rr) {
+            const int32_t r = row_start + static_cast<int32_t>(rr);
+            const uint8_t* crow = cells + static_cast<size_t>(r) * static_cast<size_t>(cw);
+            int32_t cell_index = row_offsets[rr];
+            const float y0 = static_cast<float>(ys[r]);
+            const float y1 = static_cast<float>(ys[r + 1]);
+            const int64_t hrow0 = static_cast<int64_t>(r) * gw;
+            const int64_t hrow1 = hrow0 + gw;
+            for (int32_t c = 0; c < cw; ++c) {
+                if (crow[c] == 0) {
+                    continue;
+                }
+                const float x0 = static_cast<float>(xs[c]);
+                const float x1 = static_cast<float>(xs[c + 1]);
+                const float z00 = unit_z ? height[hrow0 + c]
+                    : static_cast<float>(height[hrow0 + c] * z_mult);
+                const float z01 = unit_z ? height[hrow0 + c + 1]
+                    : static_cast<float>(height[hrow0 + c + 1] * z_mult);
+                const float z10 = unit_z ? height[hrow1 + c]
+                    : static_cast<float>(height[hrow1 + c] * z_mult);
+                const float z11 = unit_z ? height[hrow1 + c + 1]
+                    : static_cast<float>(height[hrow1 + c + 1] * z_mult);
+                uint8_t* dst = out_bytes + static_cast<size_t>(cell_index) * 100u;
+                ++cell_index;
+                write_stl_facet(dst, x0, y0, z00, x0, y1, z10, x1, y0, z01);
+                write_stl_facet(dst + 50, x1, y0, z01, x0, y1, z10, x1, y1, z11);
+            }
+        }
+    });
 }
 
 }  // namespace openfocus

@@ -160,6 +160,13 @@ class PanelAnnotator:
             variant = "black" if color == "black" else "white"
         premul, inv_alpha = self._bar_overlays[variant]
         roi = panel[y0:y1, x0:x1]
+        fn = _native_timeseries_blend_patch()
+        if fn is not None:
+            try:
+                if fn(roi, premul, inv_alpha, True) == 0:
+                    return
+            except (RuntimeError, ValueError, TypeError) as exc:
+                logger.debug("Native timeseries scale-bar blend fallback: %s", exc)
         roi[:] = premul + ((roi.astype(np.uint16) * inv_alpha + 127) // 255).astype(np.uint8)
 
     def _get_font(self, font_px: int, family: str, text: str):
@@ -248,6 +255,13 @@ class PanelAnnotator:
         roi = panel[iy0:iy1, ix0:ix1]
         if transparent:
             fg_mul, inv_a = cached
+            fn = _native_timeseries_blend_patch()
+            if fn is not None:
+                try:
+                    if fn(roi, fg_mul, inv_a, False) == 0:
+                        return
+                except (RuntimeError, ValueError, TypeError) as exc:
+                    logger.debug("Native timeseries text blend fallback: %s", exc)
             roi[:] = ((fg_mul + roi.astype(np.uint16) * inv_a + 127) // 255).astype(np.uint8)
         else:
             roi[:] = cached[0]
@@ -369,6 +383,15 @@ def _native_timeseries_compose():
         return None
 
 
+def _native_timeseries_blend_patch():
+    try:
+        from core._native import load_native
+        mod = load_native()
+        return None if mod is None else getattr(mod, "of_timeseries_blend_patch_u8", None)
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        return None
+
+
 def _is_bgr_u8_contig(arr: Optional[np.ndarray], ph: int, pw: int) -> bool:
     return (
         isinstance(arr, np.ndarray)
@@ -433,16 +456,73 @@ def compose(layout: str, raw: Optional[np.ndarray], fused: Optional[np.ndarray],
     return out
 
 
+def parse_frame_ranges(spec: str, total: int) -> set[int]:
+    """Parse 1-based inclusive frame numbers/ranges such as ``'5, 10-20, 30~35'``."""
+    text = (spec or "").strip()
+    if not text:
+        return set()
+    if total <= 0:
+        raise ValueError("No timepoints available")
+    normalized = text
+    for sep in ("，", ";", "；", "\n", "\t"):
+        normalized = normalized.replace(sep, ",")
+    for dash in ("–", "—", "~", "～"):
+        normalized = normalized.replace(dash, "-")
+    result: set[int] = set()
+    for raw_part in normalized.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            pieces = [p.strip() for p in part.split("-")]
+            if len(pieces) != 2 or not pieces[0].isdigit() or not pieces[1].isdigit():
+                raise ValueError(f"Invalid frame range: {part!r}")
+            lo, hi = int(pieces[0]), int(pieces[1])
+            if lo > hi:
+                lo, hi = hi, lo
+            if lo < 1 or hi > total:
+                raise ValueError(f"Range {lo}-{hi} is outside 1-{total}")
+            result.update(range(lo, hi + 1))
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Invalid frame number: {part!r}")
+            idx = int(part)
+            if idx < 1 or idx > total:
+                raise ValueError(f"Frame {idx} is outside 1-{total}")
+            result.add(idx)
+    return result
+
+
+def format_frame_ranges(indices: Sequence[int] | set[int] | frozenset[int]) -> str:
+    """Compact 1-based frame numbers into human ranges such as ``'5, 10–12, 30'``."""
+    ordered = sorted({int(i) for i in indices if int(i) >= 1})
+    if not ordered:
+        return ""
+    spans: list[str] = []
+    start = prev = ordered[0]
+    for cur in ordered[1:]:
+        if cur == prev + 1:
+            prev = cur
+        else:
+            spans.append(f"{start}" if start == prev else f"{start}–{prev}")
+            start = prev = cur
+    spans.append(f"{start}" if start == prev else f"{start}–{prev}")
+    return ", ".join(spans)
+
+
 def slice_pairs(pairs: Sequence[MatchedPair], start: int = 1, end: Optional[int] = None,
-                stride: int = 1) -> tuple[MatchedPair, ...]:
-    """Return 1-based inclusive ``[start, end]`` timepoints stepped by ``stride``."""
+                stride: int = 1, excluded: Optional[Sequence[int] | set[int] | frozenset[int]] = None) -> tuple[MatchedPair, ...]:
+    """Return 1-based inclusive ``[start, end]`` timepoints stepped by ``stride``, skipping ``excluded``."""
     total = len(pairs)
     if not total:
         return ()
-    lo = min(total, max(1, int(start))) - 1
-    hi = total if end is None else min(total, max(lo + 1, int(end)))
+    lo = min(total, max(1, int(start)))
+    hi = total if end is None else min(total, max(lo, int(end)))
     step = max(1, int(stride))
-    return tuple(pairs[lo:hi:step])
+    skip = frozenset(excluded) if excluded else frozenset()
+    if not skip:
+        return tuple(pairs[lo - 1:hi:step])
+    return tuple(pairs[idx - 1] for idx in range(lo, hi + 1, step) if idx not in skip)
 
 
 # ---------------------------------------------------------------------------

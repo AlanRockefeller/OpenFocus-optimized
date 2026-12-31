@@ -83,4 +83,32 @@ void median_filter_2d_nearest(const ArrayView& src, const ArrayView& dst, int64_
                               int num_threads);
 void maximum_filter_3x3_reflect(const ArrayView& src, const ArrayView& dst, int num_threads);
 
+// Generic 2-D convolution matching utils/ndimage.py::convolve_2d (flipped
+// kernel, double accumulation, nearest/reflect/mirror/constant borders).
+int32_t of_convolve_2d_cpp(const void* src, void* dst, int32_t height, int32_t width,
+                           int32_t elem_kind, const double* kernel, int32_t kh, int32_t kw,
+                           int32_t border_mode, int32_t num_threads = 0);
+
+// Compute a defocus- and exposure-invariant stack motion score in [0, 100] from
+// K contiguous grayscale uint8 thumbnails of shape (count, height, width).
+float stack_motion_score(const uint8_t* frames, int32_t count, int32_t height, int32_t width);
+
+// Paige-Saunders LSQR for a float64 COO sparse matrix, matching
+// utils/sparse_solvers.py::lsqr with zero allocations inside the iteration loop.
+struct LsqrResult {
+    int32_t istop;
+    int32_t itn;
+    double r1norm;
+    double rnorm;
+    double anorm;
+    double acond;
+    double arnorm;
+    double xnorm;
+};
+
+LsqrResult of_sparse_lsqr_f64_cpp(const int64_t* rows, const int64_t* cols, const double* data,
+                                  int64_t nnz, int64_t m, int64_t n, const double* b,
+                                  double damp, double atol, double btol, double conlim,
+                                  int32_t iter_lim, double* x_out);
+
 }  // namespace openfocus::misc

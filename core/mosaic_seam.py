@@ -108,14 +108,31 @@ def _path(cost, cancel):
 
 def _child_side(first, second, sa, sb, common, spec, cancel):
     a, b = first.colors[sa], second.colors[sb]
-    cost = np.mean(np.abs(a - b), axis=2)
+    common_u8 = np.ascontiguousarray(common, dtype=np.uint8)
+    dist = cv2.distanceTransform(common_u8, cv2.DIST_L2, 5)
+    gradient = None
     if spec.cost == 'color_gradient':
         ga, gb = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY), cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
-        gradient = (np.abs(cv2.Sobel(ga, cv2.CV_32F, 1, 0) - cv2.Sobel(gb, cv2.CV_32F, 1, 0))
-                    + np.abs(cv2.Sobel(ga, cv2.CV_32F, 0, 1) - cv2.Sobel(gb, cv2.CV_32F, 0, 1)))
-        cost += gradient * 0.125
-    cost += 0.5 / (cv2.distanceTransform(common.astype(np.uint8), cv2.DIST_L2, 5) + 1.0)
-    cost[~common] = np.inf
+        gradient = (cv2.Sobel(ga, cv2.CV_32F, 1, 0), cv2.Sobel(ga, cv2.CV_32F, 0, 1),
+                    cv2.Sobel(gb, cv2.CV_32F, 1, 0), cv2.Sobel(gb, cv2.CV_32F, 0, 1))
+    cost = None
+    fn = _native_seam_kernel('of_mosaic_seam_cost')
+    if fn is not None:
+        h, w = common.shape
+        candidate = np.empty((h, w), np.float32)
+        grad_kw = {} if gradient is None else dict(zip(
+            ('grad_a_x', 'grad_a_y', 'grad_b_x', 'grad_b_y'), gradient))
+        if fn(np.ascontiguousarray(a, dtype=np.float32),
+              np.ascontiguousarray(b, dtype=np.float32),
+              dist=dist, common=common_u8, out_cost=candidate, **grad_kw) == 0:
+            cost = candidate
+    if cost is None:
+        cost = np.mean(np.abs(a - b), axis=2)
+        if gradient is not None:
+            gax, gay, gbx, gby = gradient
+            cost += (np.abs(gax - gbx) + np.abs(gay - gby)) * 0.125
+        cost += 0.5 / (dist + 1.0)
+        cost[~common] = np.inf
     h, w = common.shape
     ca = ((first.box[0] + first.box[2]) / 2, (first.box[1] + first.box[3]) / 2)
     cb = ((second.box[0] + second.box[2]) / 2, (second.box[1] + second.box[3]) / 2)
@@ -259,6 +276,12 @@ def label_weight(labels, index, *, origin, scale, x, y, width, height, band, pix
     weight = np.clip(0.5 + (inside - outside) * (scale / (2.0 * band)), 0, 1)
     mx = (px - origin[0] + 0.5) / scale - 0.5 - lx0
     my = (py - origin[1] + 0.5) / scale - 0.5 - ly0
+    fn = _native_seam_kernel('of_mosaic_sample_separable_bilinear')
+    if fn is not None:
+        out = np.empty((height, width), np.float32)
+        if fn(np.ascontiguousarray(weight, dtype=np.float32),
+              mx.astype(np.float32), my.astype(np.float32), out) == 0:
+            return out
     return cv2.remap(weight, np.broadcast_to(mx[None, :], (height, width)).astype(np.float32),
                      np.broadcast_to(my[:, None], (height, width)).astype(np.float32),
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)

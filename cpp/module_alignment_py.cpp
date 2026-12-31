@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -209,6 +210,33 @@ void of_align_blur5_py(ConstU16_2D src, U16_2D dst) {
     const auto dv = make_array_view(dst);
     nb::gil_scoped_release release;
     openfocus::of_align_blur5_cpp(sv, dv);
+}
+
+int32_t of_ecc_blur5_norm_f32_py(ConstAnyCpuArray src, AnyCpuArray dst, int32_t num_threads) {
+    const auto sv = make_array_view(src);
+    const auto dv = make_array_view(dst);
+    const bool is_u16 = src.dtype() == nb::dtype<uint16_t>();
+    if (src.ndim() != 2 || dst.ndim() != 2
+            || (!is_u16 && src.dtype() != nb::dtype<uint8_t>())
+            || dst.dtype() != nb::dtype<float>()
+            || sv.shape[0] != dv.shape[0] || sv.shape[1] != dv.shape[1]
+            || sv.shape[0] <= 0 || sv.shape[1] <= 0
+            || sv.shape[0] > std::numeric_limits<int32_t>::max()
+            || sv.shape[1] > std::numeric_limits<int32_t>::max()
+            || sv.stride[0] < sv.shape[1] || sv.stride[1] != 1
+            || dv.stride[0] != dv.shape[1] || dv.stride[1] != 1) {
+        throw std::invalid_argument(
+            "of_ecc_blur5_norm_f32 expects matching 2D uint8/uint16 input and contiguous float32 output");
+    }
+    int32_t rc = 0;
+    {
+        nb::gil_scoped_release release;
+        rc = openfocus::of_ecc_blur5_norm_f32_cpp(
+            sv.data, sv.stride[0], static_cast<float*>(dv.data),
+            static_cast<int32_t>(sv.shape[0]), static_cast<int32_t>(sv.shape[1]),
+            is_u16, num_threads);
+    }
+    return rc;
 }
 
 void of_align_sample_gradient_py(ConstU16_2D image, ConstF32_1D u, ConstF32_1D v, F64_2D out) {
@@ -525,6 +553,13 @@ void register_alignment_bindings(nb::module_& m) {
     m.def("of_align_gray16_rows", &of_align_gray16_rows_py);
     m.def("of_align_down_half_rows", &of_align_down_half_rows_py);
     m.def("of_align_blur5", &of_align_blur5_py);
+    m.def(
+        "of_ecc_blur5_norm_f32",
+        &of_ecc_blur5_norm_f32_py,
+        nb::arg("src"),
+        nb::arg("dst"),
+        nb::arg("num_threads") = 0
+    );
     m.def("of_align_sample_gradient", &of_align_sample_gradient_py);
     m.def("of_align_fast_downsize_u16_rows", &of_align_fast_downsize_u16_rows_py);
     m.def("of_align_warp_int_rows", &of_align_warp_int_rows_py);
@@ -543,6 +578,31 @@ void register_alignment_bindings(nb::module_& m) {
     m.def("of_align_warp_alignment_region_int_rows", &of_align_warp_alignment_region_int_rows_py);
     m.def("of_align_warp_alignment_region_float_rows", &of_align_warp_alignment_region_float_rows_py);
     m.def("of_align_warp_translation_region_int_rows", &of_align_warp_translation_region_int_rows_py);
+    m.def(
+        "of_source_coverage_mask_u8",
+        [](int32_t y_start, int32_t y_stop, int32_t width,
+           double sx, double ox, double sy, double oy,
+           nb::ndarray<const int32_t, nb::ndim<1>> step_kinds,
+           nb::ndarray<const int32_t, nb::ndim<1>> step_dims,
+           nb::ndarray<const double, nb::ndim<1>> step_params,
+           nb::ndarray<uint8_t, nb::ndim<1>> out_mask,
+           int32_t num_threads) {
+            int32_t rc = 0;
+            {
+                nb::gil_scoped_release release;
+                rc = of_source_coverage_mask_u8_cpp(
+                    y_start, y_stop, width, sx, ox, sy, oy,
+                    step_kinds.data(), step_dims.data(), step_params.data(),
+                    static_cast<int32_t>(step_kinds.shape(0)),
+                    out_mask.data(), num_threads);
+            }
+            return rc;
+        },
+        nb::arg("y_start"), nb::arg("y_stop"), nb::arg("width"),
+        nb::arg("sx"), nb::arg("ox"), nb::arg("sy"), nb::arg("oy"),
+        nb::arg("step_kinds"), nb::arg("step_dims"), nb::arg("step_params"),
+        nb::arg("out_mask"), nb::arg("num_threads") = 0
+    );
 }
 
 }  // namespace openfocus

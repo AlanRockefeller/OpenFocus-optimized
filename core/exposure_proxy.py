@@ -61,10 +61,12 @@ def unwrap_jpeg_exposure_chain(frame: Any) -> Optional[tuple]:
 
     Uses the same processor safety rules as :func:`core.raw_proxy.unwrap_geometry_chain`
     (retained/resolved rasters, warps, crops, alignment, translation, and
-    pass-through exposure gains); only the root type differs.
+    pass-through exposure gains); only the root type differs.  Repaired sensor
+    defects are too few and too small to show in the mean of a 1/8 thumbnail.
     """
     from core import raw_proxy
-    return raw_proxy.unwrap_geometry_chain(frame, _jpeg_proxy_source)
+    from utils.fixed_marks import is_sensor_repair
+    return raw_proxy.unwrap_geometry_chain(frame, _jpeg_proxy_source, is_sensor_repair)
 
 
 def is_jpeg_exposure_proxy(frame: Any) -> bool:
@@ -158,10 +160,11 @@ def _measured_mean(thumbnail: np.ndarray, ops, full_shape, should_cancel,
 def raw_proxy_exposure_mean(frame: Any, should_cancel, *, normalize_uint16: bool, match_rgb: bool):
     """Exposure mean of an unaltered RAW ``SourceFrame`` via its 1024-pixel RGB proxy."""
     from core import raw_proxy, source_frames
+    from utils.fixed_marks import is_sensor_repair
     from utils.image_utils import _exposure_mean
     if isinstance(frame, (np.ndarray, source_frames.RetainedFrame, source_frames.PreparedFrame)):
         return None
-    if (chain := raw_proxy.unwrap_raw_geometry_chain(frame)) is None:
+    if (chain := raw_proxy.unwrap_raw_geometry_chain(frame, is_sensor_repair)) is None:
         return None
     root_source, ops = chain
     if (proxy := raw_proxy.decode_raw_rgb_proxy(root_source, 1024, dtype=root_source.dtype, should_cancel=should_cancel)) is None:
@@ -169,6 +172,20 @@ def raw_proxy_exposure_mean(frame: Any, should_cancel, *, normalize_uint16: bool
     warped = raw_proxy.apply_proxy_geometry_ops(proxy, root_source.shape, ops, should_cancel=should_cancel)
     del proxy
     return None if warped is None else _exposure_mean(warped, should_cancel, normalize_uint16=normalize_uint16, match_rgb=match_rgb)
+
+
+def raw_reference_mean(frames, index, should_cancel, *, match_rgb: bool):
+    """Brightness of a RAW reference photo from its thumbnail, or ``None`` if it is decoded already or not RAW.
+
+    This saves developing it twice. It is also what the depth proxies of OpenFocus B are compared with.
+    """
+    from core import frame_resolution_cache
+    if index is None or not isinstance(frames, list):
+        return None
+    scope = frame_resolution_cache.current()
+    if scope is not None and scope.get(frames[index], should_cancel=should_cancel) is not None:
+        return None
+    return raw_proxy_exposure_mean(frames[index], should_cancel, normalize_uint16=True, match_rgb=match_rgb)
 
 
 def _direct_tiff_proxy_source(frame: Any):
@@ -186,7 +203,11 @@ def _direct_tiff_proxy_source(frame: Any):
 
 
 def unwrap_direct_tiff_exposure_chain(frame: Any) -> Optional[tuple]:
-    """Geometry-only wrapper chain down to a direct RGB TIFF ``SourceFrame``, else ``None``."""
+    """Geometry-only wrapper chain down to a direct RGB TIFF ``SourceFrame``, else ``None``.
+
+    Not for repaired photos: this proxy picks single pixels instead of averaging them,
+    so a defect that it hits would count many times over.
+    """
     from core import raw_proxy
     return raw_proxy.unwrap_geometry_chain(frame, _direct_tiff_proxy_source)
 
@@ -289,6 +310,25 @@ def fast_proxy_exposure_mean(frame: Any, should_cancel, *, normalize_uint16: boo
 def is_fast_exposure_proxy(frame: Any) -> bool:
     """Whether ``frame`` has a lightweight 1/8 JPEG or direct-TIFF exposure proxy."""
     return is_jpeg_exposure_proxy(frame) or is_direct_tiff_exposure_proxy(frame)
+
+
+def _proxy_kind(frame: Any) -> Optional[str]:
+    from core import raw_proxy
+    from utils.fixed_marks import is_sensor_repair
+    if is_jpeg_exposure_proxy(frame):
+        return 'jpeg'
+    if is_direct_tiff_exposure_proxy(frame):
+        return 'tiff'
+    return 'raw' if raw_proxy.unwrap_raw_geometry_chain(frame, is_sensor_repair) is not None else None
+
+
+def share_a_proxy(frames) -> bool:
+    """Whether thumbnails of one kind can measure all frames.
+
+    Kinds weigh the colors differently: a gray JPEG thumbnail has the luma, the others the mean of the channels.
+    """
+    kind = _proxy_kind(frames[0]) if frames else None
+    return kind is not None and all(_proxy_kind(frame) == kind for frame in frames[1:])
 
 
 def estimate_fast_proxy_bytes(frame: Any, *, match_rgb: bool = False) -> int:

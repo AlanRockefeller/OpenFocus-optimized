@@ -160,15 +160,18 @@ def _build_bundle(tmp_path: Path, platform: str):
             _write(image / f"{name}.dylib")
     if platform == "windows":
         _write(image / "qicns.dll")  # removed on Windows only
-        for unused in ("qpdf.dll", "qtga.dll", "qwbmp.dll", "qgif.dll"):
+        for unused in ("qpdf.dll", "qtga.dll", "qwbmp.dll", "qgif.dll",
+                       "qxbm.dll", "qxpm.dll", "qppm.dll"):
             _write(image / unused)
     elif platform == "linux":
         _write(image / "libqicns.so")  # removed on non-macOS
-        for unused in ("libqpdf.so", "libqtga.so", "libqwbmp.so", "libqgif.so"):
+        for unused in ("libqpdf.so", "libqtga.so", "libqwbmp.so", "libqgif.so",
+                       "libqxbm.so", "libqxpm.so", "libqppm.so"):
             _write(image / unused)
     else:
         _write(image / "qicns.dylib")  # kept on macOS
-        for unused in ("qpdf.dylib", "qtga.dylib", "qwbmp.dylib", "qgif.dylib"):
+        for unused in ("qpdf.dylib", "qtga.dylib", "qwbmp.dylib", "qgif.dylib",
+                       "qxbm.dylib", "qxpm.dylib", "qppm.dylib"):
             _write(image / unused)
 
     icon = "qsvgicon.dll" if platform == "windows" else (
@@ -240,6 +243,13 @@ def _build_bundle(tmp_path: Path, platform: str):
     _write(payload / "numpy" / "linalg" / "__init__.py")
     _write(payload / "numpy" / "_core" / "_multiarray_tests.pyd")
     _write(payload / "numpy" / "_core" / "_multiarray_umath.pyd")
+    _write(payload / "numpy" / "_core" / "tests" / "test_umath.py")
+    _write(payload / "tifffile" / "tests" / "test_tiff.py")
+    _write(payload / "rawpy" / "tests" / "test_raw.py")
+    cv2_data = payload / "cv2" / "data"
+    _write(cv2_data / "haarcascade_frontalface_default.xml", "<opencv_storage/>")
+    _write(cv2_data / "lbpcascade_frontalface.xml", "<opencv_storage/>")
+    _write(cv2_data / "hogcascade_pedestrians.xml", "<opencv_storage/>")
     _write(payload / "imagecodecs" / "_avif.pyd")
     _write(payload / "imagecodecs" / "_jpeg8.pyd")
     extension = "_cl.pyd" if platform == "windows" else "_cl.so"
@@ -357,7 +367,7 @@ def test_qt_unused_modules_pruned_everywhere(tmp_path, platform):
     image = plugins / "imageformats"
     for name in ("qjpeg", "qtiff", "qwebp", "qico"):
         assert list(image.glob(f"*{name}.*")), name
-    for name in ("qpdf", "qtga", "qwbmp", "qgif"):
+    for name in ("qpdf", "qtga", "qwbmp", "qgif", "qxbm", "qxpm", "qppm"):
         assert not list(image.glob(f"*{name}.*")), name
     if platform == "macos":
         assert (image / "qicns.dylib").exists()
@@ -466,6 +476,73 @@ def test_numpy_test_only_extension_pruned_while_math_extensions_survive(
     assert not (core / "_multiarray_tests.pyd").exists()
     assert (core / "_multiarray_umath.pyd").exists()
     assert summary["unused-python-modules"][0] == 1
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_opencv_cascade_xmls_pruned_but_cv2_package_files_survive(tmp_path, platform):
+    root, payload = _build_bundle(tmp_path, platform)
+    cv2_data = payload / "cv2" / "data"
+    keep = (
+        _write(payload / "cv2" / "__init__.py"),
+        _write(cv2_data / "__init__.py"),
+    )
+    summary = prune(root, platform)
+    for name in ("haarcascade_frontalface_default.xml",
+                 "lbpcascade_frontalface.xml", "hogcascade_pedestrians.xml"):
+        assert not (cv2_data / name).exists(), name
+    for path in keep:
+        assert path.exists(), path.name
+    assert summary["unused-package-data"][0] == 3
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_pil_test_dirs_and_unused_codec_extras_pruned(tmp_path, platform):
+    root, payload = _build_bundle(tmp_path, platform)
+    pil = payload / "PIL"
+    pruned = (
+        _write(pil / "_imagingtk.cp313-win_amd64.pyd"),
+        _write(pil / "_imagingmath.cp313-win_amd64.pyd"),
+        _write(pil / "_imagingmorph.cp313-win_amd64.pyd"),
+        _write(pil / "_avif.cp313-win_amd64.pyd"),
+        _write(pil / "tests" / "test_image.py"),
+        _write(pil / "test" / "test_tk.py"),
+    )
+    kept = (
+        _write(pil / "_imaging.cp313-win_amd64.pyd"),
+        _write(pil / "_imagingcms.cp313-win_amd64.pyd"),
+        _write(pil / "_imagingft.cp313-win_amd64.pyd"),
+        _write(pil / "_webp.cp313-win_amd64.pyd"),
+        _write(pil / "Image.py"),
+    )
+    prune(root, platform)
+    for path in pruned:
+        assert not path.exists(), path.name
+    for path in kept:
+        assert path.exists(), path.name
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_stray_package_test_directories_pruned(tmp_path, platform):
+    root, payload = _build_bundle(tmp_path, platform)
+    extra_tests = (
+        _write(payload / "numpy" / "linalg" / "tests" / "test_linalg.py"),
+        _write(payload / "tifffile" / "test" / "test_tiff_extra.py"),
+        _write(payload / "rawpy" / "test" / "test_raw_extra.py"),
+    )
+    kept = (
+        _write(payload / "numpy" / "linalg" / "_linalg.py"),
+        _write(payload / "tifffile" / "tifffile.py"),
+        _write(payload / "rawpy" / "__init__.py"),
+    )
+    summary = prune(root, platform)
+    for path in extra_tests:
+        assert not path.exists(), path.name
+    for rel in ("numpy/_core/tests", "tifffile/tests", "rawpy/tests",
+                "numpy/linalg/tests", "tifffile/test", "rawpy/test"):
+        assert not (payload / rel).exists(), rel
+    for path in kept:
+        assert path.exists(), path.name
+    assert summary["package-tests"][0] >= 6
 
 
 def test_qt_non_desktop_platforms_and_generic_input_plugins_pruned(tmp_path):
@@ -624,6 +701,37 @@ def test_symlink_aliases_to_pruned_libraries_removed(tmp_path):
     prune(root, "macos")
     assert not target.exists()
     assert not link.is_symlink()
+
+
+def test_macos_symlink_to_emptied_translations_dir_removed(tmp_path):
+    """PyInstaller mirrors Contents/Frameworks dirs into Contents/Resources via symlinks."""
+    root = tmp_path / "OpenFocus.app"
+    fw_trans = root / "Contents" / "Frameworks" / "PyQt6" / "Qt6" / "translations"
+    res_qt = root / "Contents" / "Resources" / "PyQt6" / "Qt6"
+    _write(fw_trans / "qtbase_en.qm")
+    _write(fw_trans / "qtbase_zh_CN.qm")
+    _write(root / "Contents" / "MacOS" / "OpenFocus", "bin")
+    res_qt.mkdir(parents=True, exist_ok=True)
+    res_trans = res_qt / "translations"
+    try:
+        os.symlink("../../../Frameworks/PyQt6/Qt6/translations", res_trans, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+
+    dry = prune(root, "macos", dry_run=True)
+    assert dry["qt-translations"][0] == 3  # 2 .qm files + 1 directory symlink
+    assert res_trans.is_symlink()
+
+    prune(root, "macos")
+    assert not fw_trans.exists()
+    assert not res_trans.is_symlink()
+    assert not res_trans.exists()
+    # Zero dangling symlinks anywhere in the pruned app bundle.
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if entry.is_symlink():
+                assert entry.resolve(strict=True).is_relative_to(root.resolve())
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

@@ -190,4 +190,17 @@ void of_align_warp_translation_region_int_rows_cpp(
     bool bgr_rev
 );
 
+int32_t of_ecc_blur5_norm_f32_cpp(
+    const void* src, int64_t src_row_stride_elems, float* dst,
+    int32_t height, int32_t width, bool is_u16, int32_t num_threads = 0
+);
+
+int32_t of_source_coverage_mask_u8_cpp(
+    int32_t y_start, int32_t y_stop, int32_t width,
+    double sx, double ox, double sy, double oy,
+    const int32_t* step_kinds, const int32_t* step_dims,
+    const double* step_params, int32_t n_steps,
+    uint8_t* out_mask, int32_t num_threads = 0
+);
+
 }
