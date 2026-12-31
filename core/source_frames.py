@@ -41,6 +41,7 @@ SOURCE_CACHE = FrameCache()
 PREVIEW_CACHE = FrameCache(64 * 1024 * 1024)
 _retain_decoded_sources = ContextVar('retain_decoded_sources', default=True)
 _store_resolved_frame = ContextVar('_store_resolved_frame', default=True)
+_decoded_here: ContextVar[dict | None] = ContextVar('source_decoded_here', default=None)
 _area_resizer = ContextVar('source_area_resizer', default=None)
 _tiff_workers = ContextVar('source_tiff_workers', default=None)
 _raw_develop_settings: ContextVar[object] = ContextVar('source_raw_develop_settings', default=None)
@@ -133,6 +134,11 @@ def without_source_cache_growth():
 def without_storing_resolved_frames(): return _contextvar_scope(_store_resolved_frame, False)
 
 
+def decoding_each_source_once():
+    """While this is active, a photo that is resolved twice, such as with and without a repair, is decoded once."""
+    return _contextvar_scope(_decoded_here, {})
+
+
 # Decodes in progress that will fill SOURCE_CACHE, by cache key.
 _source_decodes_lock, _source_decodes = threading.Lock(), {}
 _stored_sources = ContextVar('stored_sources', default=None)
@@ -154,6 +160,7 @@ _decode_draining = False
 @contextmanager
 def _admit_source_decode(required, should_cancel=None):
     """Reclaim cached pixels or drain other native decodes under pressure."""
+    from core.raw_sessions import admit_releasing_kept
     from core.resource_policy import ResourceLimitError, probe_memory, require_memory
     global _active_decodes, _decode_draining
     with _decode_condition:
@@ -167,7 +174,7 @@ def _admit_source_decode(required, should_cancel=None):
             except ResourceLimitError:
                 SOURCE_CACHE.clear()
                 try:
-                    require_memory(required, snapshot=probe_memory())
+                    admit_releasing_kept(lambda: require_memory(required, snapshot=probe_memory()))
                 except ResourceLimitError:
                     if not _active_decodes:
                         raise
@@ -624,13 +631,31 @@ class SourceFrame(_FrameViewMixin):
                 self.linear_metadata, tuple(self.shape),
                 tuple(vars(self._raw_develop_override).items()) if self._raw_develop_override else None)
 
+    def _develops_on_gpu(self):
+        """Whether these pixels may differ from LibRaw's by rounding, which exact alignments must not meet."""
+        from core.image_loader import is_raw_source
+        from core.raw_gpu_develop import enabled
+        return enabled() and is_raw_source(self.path)
+
+    def _developed_photos(self):
+        """Pictures that the running fusion keeps for its next pass, if it develops this photo on the GPU."""
+        from core.image_loader import is_raw_source
+        from core.raw_gpu_develop import developed_photos
+        return developed_photos() if is_raw_source(self.path) else None
+
+    def _source_cache_get(self):
+        key = self._source_cache_key()
+        if (hit := SOURCE_CACHE.get(key)) is None and self._develops_on_gpu():
+            hit = SOURCE_CACHE.get(('gpu', key))
+        return hit
+
     def cached_pixels(self):
         self.validate_source()
-        return SOURCE_CACHE.get(self._source_cache_key())
+        return self._source_cache_get()
 
     def _lookup_cached(self, cache, should_cancel):
         hit = cache.get(self, should_cancel=should_cancel) if cache is not None else None
-        return hit if hit is not None else SOURCE_CACHE.get(self._source_cache_key())
+        return hit if hit is not None else self._source_cache_get()
 
     def _lookup_checked(self, cache, should_cancel):
         """A cache hit, once the file is checked again: it may have changed since this reader last checked it."""
@@ -653,10 +678,25 @@ class SourceFrame(_FrameViewMixin):
             _check_resolution_cancel(should_cancel)
             return cached
         store_result = _store_resolved_frame.get()
-        if not (_retain_decoded_sources.get() and store_result):
+        plain_key, kept, decoded = self._source_cache_key(), self._developed_photos(), _decoded_here.get()
+        if kept is not None and (image := kept.get(plain_key)) is not None:
+            _check_resolution_cancel(should_cancel)
+            return image
+        if decoded is not None and (image := decoded.get(plain_key)) is not None:
+            return image
+
+        def decode(key, cache):
             with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
-                return self._decode(None, cache if store_result else None, should_cancel)
-        key = self._source_cache_key()
+                image = self._decode(key, cache, should_cancel)
+            if kept is not None:
+                kept.offer(plain_key, image)
+            if decoded is not None:
+                decoded[plain_key] = image
+            return image
+
+        if not (_retain_decoded_sources.get() and store_result):
+            return decode(None, cache if store_result else None)
+        key = ('gpu', plain_key) if self._develops_on_gpu() else plain_key
         # A read-only render scope adds nothing to the cache, so a decode here
         # is not kept, and no other reader waits for it.
         keeps = not getattr(cache, 'read_only', False)
@@ -678,8 +718,7 @@ class SourceFrame(_FrameViewMixin):
                 return cached
             if keeps:
                 SOURCE_CACHE.make_room(self.nbytes)
-            with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
-                return self._decode(key if keeps else None, cache, should_cancel)
+            return decode(key if keeps else None, cache)
         finally:
             if owner:
                 with _source_decodes_lock:
@@ -989,9 +1028,15 @@ def _resolve_static_view(frame, arr, source_to_validate, label, should_cancel):
 @dataclass(frozen=True, eq=False)
 class PreparedFrame(ProcessedFrame):
     original: SourceFrame | None = None
+    made_from: object = None        # the lazy photo with its alignment and other steps
 
     def full_resolution(self, *, should_cancel=None, cache_result=True):
         return _resolve_static_view(self, self.source, self, 'Prepared frame', should_cancel)
+
+
+@dataclass(frozen=True, eq=False)
+class RepairedFrame(ProcessedFrame):
+    """A photo without its hot pixels, to be aligned like the photo from the file (``utils/_repaired_photos.py``)."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -1312,7 +1357,8 @@ def materialize_for_repeated_access(frames, should_cancel=None, *, thread_count=
     result = list(frames)
     for index, original, image in zip(indices, originals, stored):
         result[index] = PreparedFrame(source=image, processor=None, shape=image.shape, dtype=image.dtype,
-                                      should_cancel=should_cancel, original=original)
+                                      should_cancel=should_cancel, original=original,
+                                      made_from=without_retained_pixels(frames[index]))
     return result
 
 
