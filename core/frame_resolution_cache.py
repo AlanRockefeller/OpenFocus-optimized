@@ -7,6 +7,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
+from contextvars import ContextVar
 
 import numpy as np
 
@@ -40,13 +41,27 @@ def _default_resident_bytes(budget, max_bytes):
 
 _active = []
 _active_lock = threading.RLock()
+# Set in a thread whose work must not use another thread's render scope.
+_scopes_hidden = ContextVar('render_scopes_hidden', default=False)
 _published_retained = weakref.WeakKeyDictionary()
 _published_lock = threading.Lock()
 
 def current():
     """Return the innermost active scope object, or None outside a render."""
+    if _scopes_hidden.get():
+        return None
     with _active_lock:
         return _active[-1] if _active else None
+
+@contextlib.contextmanager
+def outside_render_scopes():
+    """Show this thread no render scope: scopes are process-wide, and a render
+    open in another thread must not take, or keep, this thread's decodes."""
+    token = _scopes_hidden.set(True)
+    try:
+        yield
+    finally:
+        _scopes_hidden.reset(token)
 
 def within_retention_limit(frames, limit_bytes=None):
     """Whether a stack is small enough for retain_aligned_frames to keep."""
@@ -114,6 +129,20 @@ def borrow_retained_frame(frame):
     if retained is None or retained.shape != getattr(frame, 'shape', None) or retained.dtype != getattr(frame, 'dtype', None):
         return frame
     return retained
+
+
+def borrowed_region(frame, key):
+    """A copy of ``frame[key]`` from the aligned pixels the window retains for it, else None.
+
+    Looked up on every read: the window drops retained frames when the stack
+    changes. full_resolution() raises if the source file changed since the render.
+    """
+    from core.frame_storage import frame_region
+    from core.source_frames import RetainedFrame
+    if not isinstance(retained := borrow_retained_frame(frame), RetainedFrame):
+        return None
+    with frame_region(retained.full_resolution(), key) as region:
+        return np.array(region, copy=True)
 
 @contextlib.contextmanager
 def capture_background_frames(frames, should_cancel=None):

@@ -99,6 +99,7 @@ class SourcePreviewMixin:
 
     def _start_source_previews(self, selected_index=None):
         from core.source_frames import preview_ready
+        from core.source_previews import needs_preview_recovery
         from ui.source_preview_workers import SourcePreviewWorker
         revision = getattr(self, "source_revision", 0)
         workers = self.__dict__.setdefault("_source_preview_workers", {})
@@ -129,7 +130,7 @@ class SourcePreviewMixin:
             has_score = getattr(self, "_has_bounded_source_score", None)
             indices = [
                 i for i in self.included_indices()
-                if not preview_ready(raw_images[i])
+                if not preview_ready(raw_images[i]) or needs_preview_recovery(raw_images[i])
                 or ((item := file_list.item(i)) is not None and item.icon().isNull())
                 or (is_heavy(raw_images[i]) and not (has_score is not None and has_score(raw_images[i])))
             ]
@@ -152,12 +153,17 @@ class SourcePreviewMixin:
                     self._remember_bounded_source_preview(self.raw_images[index], preview_img, score)
                     br[index] = (res_id, None, score)
             item = self.file_list.item(index)
+            recovered = getattr(self.raw_images[index], "_preview_recovered", False)
+            if recovered:  # a larger icon cached for this row may still be the crossed box
+                self.__dict__.get("_source_icon_resolutions", {}).pop(index, None)
             if item is not None and (getattr(self, "linear_dng_metadata", None) is None or item.icon().isNull()):
                 target_px_fn = getattr(self, "_source_list_target_thumb_px", None)
                 if callable(target_px_fn) and target_px_fn() > 40 and self._upgrade_source_item_icon(index):
                     pass
                 else:
                     item.setIcon(QIcon(cv2_to_pixmap(thumb)))
+            if recovered and index < len(self.stack_images):
+                self.stack_images[index] = None  # it may have been drawn from the crossed box
             if (index == getattr(self, "current_display_index", -1) and index not in self.excluded_frames
                     and (selected_index is None or key[3] == getattr(self, "_source_display_key", None))
                     and self.stack_images[index] is None):

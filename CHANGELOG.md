@@ -14,6 +14,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   method's parameters or with `--param edge_detail=false`. Projects, templates and
   queued jobs from earlier versions keep it off. The live preview and the
   standalone C++ renderer do not have it.
+- Add developer tooling for sample focus stacks published outside OpenFocus:
+  a versioned manifest, a verified download cache, a packer with a metadata
+  check, and `tools/sample_stacks.py`; see [Sample stacks](docs/SAMPLE_STACKS.md).
+- Add a flip review viewer that compares same-size renders in one shared view and records ratings and notes.
+  Pin markers can be hidden (Hide pins, Shift+P) so they do not cover the image.
+  A new pin's note can be dictated or typed at once. One candidate can be marked best and one worst, and each
+  mark tells whether it was picked blind. Left / Right skip candidates unchecked in the list, and closing the
+  window keeps text that an input method is still composing.
 - **Focus-ordered stacks everywhere**: the desktop app, batch processing and the
   watch folder now sort newly opened stacks from near to far when every file
   records its focus position and the near end is known, as folder input on the
@@ -181,6 +189,32 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unavailable and restores `QT_QPA_PLATFORMTHEME` after startup.
 
 ### Changed
+- Retouch decodes a selected source frame's file in the background once the
+  frame has been on screen for 0.3 s, and its neighbours too while the decoded-source cache,
+  sized to free RAM, holds all three. Closing Retouch releases them and returns
+  the cache to its earlier size. On a 52-frame 20-megapixel ORF stack aligned
+  with ECC, a first stroke made 3 s after selecting a frame took 0.07 s instead
+  of 1.1 s, and stepping to the next frame and painting at once 0.07 s instead
+  of 1.1 s, with identical pixels. A stroke made at once takes as long as
+  before (about 1 s), and waits for a decode already in progress instead of
+  decoding the file a second time. Stepping quickly through frames starts no
+  decoding and previews still appear in about 0.04 s.
+- Retouch brushes read source pixels from the aligned frames the window still
+  holds after a render, instead of decoding and warping the frame again. On an
+  8-frame 20-megapixel ORF stack aligned with ECC, the first stroke on each
+  source frame took 0.002 s instead of 1.0 s, and later strokes 0.001 s instead
+  of 0.066 s, with identical pixels. Outputs from a stack that is no longer
+  loaded, and stacks too large for the window to keep aligned, read the source
+  as before.
+- Auto background finds each aligned frame's black warp border from strips
+  along the edges once a clean inner rectangle is found, and matches frame
+  brightness from one count of the background band minus each frame's border.
+  On a 52-frame 20-megapixel ORF stack at 2 threads it took 45.6 s instead of
+  47.4 s (median of three), with identical output.
+- Auto background (Auto preset) leaves a scene as stacked when the blurriest
+  frame already finds it ground-level, instead of switching to the far frame.
+  On a 6-frame grass stack the far frame had put the subject just under the
+  90 % limit and darkened the gaps between the blades.
 - **Fusion memory and throughput**: per-row-band OpenFocus B/C fusion and
   row-level Gaussian/OpenFocus C scratch with exact output parity; OpenFocus C
   4K uint8 peak RSS −28.5% and uint16 −25.9% (and 4K −84–90 MiB / 8K −647 MiB
@@ -202,6 +236,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   environments with native-vs-fallback parity tests.
 
 ### Fixed
+- OpenFocus no longer fails to start when its saved alignment settings hold
+  the single shift limit used before it was split into horizontal and
+  vertical limits. The saved limit now restores both.
+- Auto background no longer stops with "partition array is read-only" under
+  NumPy 1.x when only a small background area is left for brightness matching
+  and the aligned frames are read-only memory maps.
+- Source list and Retouch strip thumbnails now show 16-bit PNG frames larger
+  than about one megapixel and 8-bit PNGs of camera size, whose small preview
+  needs more than the 32 MiB preview decode budget. Such a frame used to show
+  a crossed box. It now gets one full decode in the background when the
+  comfortable share of free RAM allows it, and keeps the crossed box
+  otherwise. Processing still makes its own reduced image of such frames, so
+  renders do not change. On a 15-frame 20-megapixel 16-bit PNG stack each
+  thumbnail took 0.56 s, one at a time, with 244 MiB more peak memory.
 - **Color fringes in camera-linear RAW stacks**: photos opened as
   "Camera-linear RAW (Linear DNG)" no longer get green and magenta fringes
   along edges. They were demosaiced without white balance, which made red and

@@ -36,7 +36,7 @@ def _preview_geometry(frame):
     from core.workers import PREVIEW_MIN_SIDE, PREVIEW_SCALE
     sample, (height, width) = frame, frame.shape[:2]
     resolves = isinstance(frame, ProcessedFrame) or (
-        isinstance(frame, SourceFrame) and (frame.linear_metadata is not None or not frame.preview_is_available))
+        isinstance(frame, SourceFrame) and (frame.linear_metadata is not None or not frame.preview_feeds_processing))
     if resolves:
         scale = min(1.0, PREVIEW_EDGE / max(height, width))
         height, width = max(1, round(height * scale)), max(1, round(width * scale))

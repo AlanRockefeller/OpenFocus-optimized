@@ -58,6 +58,12 @@ _GRAY: Dict[str, str] = {
 
 PALETTES: Dict[str, Dict[str, str]] = {"light": _LIGHT, "dark": _DARK, "gray": _GRAY}
 
+# Distinct identification colours for items that must be told apart at a
+# glance (the flip review viewer's candidates). Same in both themes; each is
+# readable as a marker on dark and light surfaces.
+CATEGORICAL = ("#4C8DFF", "#F59E0B", "#10B981", "#EF4444",
+               "#A855F7", "#06B6D4", "#EC4899", "#84CC16")
+
 # Fixed painter colours that are the same in every theme by design: the
 # high-contrast glyph pair for colour stops, wipe-compare chrome drawn over
 # image scrims, help-diagram swatches, and the label calibration guide.

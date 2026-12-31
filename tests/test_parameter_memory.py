@@ -439,3 +439,15 @@ def test_partial_project_keeps_unspecified_method_preferences(extra_methods):
         "radius": 4, "smoothing": 5.5}
     assert restored.registration_parameters_for("memory_pair") == {
         "offset": 7, "policy": "reflect"}
+
+
+def test_registration_memory_restores_a_renamed_shift_limit():
+    # Settings saved before the shift limit was split into x and y limits.
+    raw = {"openfocus": {"failure_policy": "fail", "max_shift_ratio": 0.08, "reference_frame": 1}}
+    assert parameter_memory_from_json(raw, registration=True) == {
+        "openfocus": {"failure_policy": "fail", "max_shift_x_ratio": 0.08,
+                      "max_shift_y_ratio": 0.08, "reference_frame": 1}}
+    # Newer stored limits win over the old one.
+    raw["openfocus"]["max_shift_y_ratio"] = 0.02
+    assert parameter_memory_from_json(raw, registration=True)["openfocus"]["max_shift_y_ratio"] == 0.02
+    assert parameter_memory_from_json(raw, registration=True)["openfocus"]["max_shift_x_ratio"] == 0.08
