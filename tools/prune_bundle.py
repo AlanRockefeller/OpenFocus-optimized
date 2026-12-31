@@ -50,6 +50,13 @@ before being added, so pruning never breaks
 * Once ``PIL._avif`` is pruned, Pillow's bundled ``libavif`` shared library has
   no consumer and is pruned from ``pillow.libs`` and ``PIL/__dot__dylibs``.
   OpenCV's separately required ``libavif`` stays untouched.
+* OpenCV's ``cv2/data`` Haar/LBP/HOG cascade XMLs serve only
+  ``cv2.CascadeClassifier``/``cv2.data``; OpenFocus never imports or loads
+  them, so they are pruned. Pillow's test directories and native extensions
+  used only by excluded/unused helper modules (``_imagingtk``,
+  ``_imagingmath``, ``_imagingmorph``) are pruned too, as are stray
+  ``test``/``tests`` directories under ``numpy``, ``tifffile``, ``rawpy``
+  and ``PIL``.
 * ``imagecodecs`` wheels can ship a full codec-dylib set even after the
   extension modules that used them are pruned. Bundled codec dylibs under
   ``imagecodecs/__dot__dylibs`` are removed unless a surviving extension
@@ -97,6 +104,8 @@ CATEGORIES = (
     "imagecodecs-unused",
     "unused-python-modules",
     "unused-package-libs",
+    "unused-package-data",
+    "package-tests",
     "duplicate-libs",
     "stray-dev-files",
 )
@@ -161,8 +170,10 @@ QT_UNUSED_PLUGIN_CATEGORIES = frozenset({
 
 # Unused Qt imageformat plugin stems removed everywhere (plus qicns off macOS).
 # GIF/PDF export does not go through Qt imageformats, and OpenFocus never loads
-# TGA/WBMP or foreign icon formats through QImage.
-QT_UNUSED_IMAGEFORMAT_PREFIXES = ("qpdf", "qtga", "qwbmp", "qgif")
+# TGA/WBMP, XBM/XPM/PPM or foreign icon formats through QImage.
+QT_UNUSED_IMAGEFORMAT_PREFIXES = (
+    "qpdf", "qtga", "qwbmp", "qgif", "qxbm", "qxpm", "qppm",
+)
 
 # Lowercased basename prefixes that are never pruned: the platform plugins
 # CI smoke tests need (offscreen/xcb/wayland/cocoa/windows), the image
@@ -209,11 +220,21 @@ IMAGECODECS_PRUNE_STEMS = frozenset({
 })
 
 # Optional Pillow codec extensions guarded by try/except ImportError upstream
-# (PIL.AvifImagePlugin sets SUPPORTED = False when _avif is absent).
-PIL_PRUNE_STEMS = frozenset({"_avif"})
+# (PIL.AvifImagePlugin sets SUPPORTED = False when _avif is absent). The
+# Tk/ImageMath/ImageMorph-only extensions back excluded or unused modules.
+PIL_PRUNE_STEMS = frozenset({
+    "_avif", "_imagingtk", "_imagingmath", "_imagingmorph",
+})
 
 # NumPy test-only extension modules; OpenFocus never imports these.
 NUMPY_UNUSED_MODULE_STEMS = frozenset({"_multiarray_tests"})
+
+# OpenCV's bundled cascade classifiers; no runtime path uses CascadeClassifier.
+OPENCV_CASCADE_XML_PREFIXES = ("haarcascade_", "lbpcascade_", "hogcascade_")
+
+# Stray package test directories that analysis hooks can collect by accident.
+PACKAGE_TEST_DIR_NAMES = frozenset({"test", "tests"})
+PACKAGE_TEST_ROOTS = frozenset({"numpy", "tifffile", "rawpy", "pil"})
 
 # Bundled library directories used by wheel delocate/packaging layouts.
 DYLIB_BUNDLE_DIRECTORIES = frozenset({"__dot__dylibs", ".dylibs"})
@@ -328,6 +349,22 @@ def _is_numba_runtime_dir(name: str) -> bool:
     return (lower.endswith(".dist-info")
             and lower.startswith(NUMBA_RUNTIME_DIST_INFO_PREFIXES))
 
+
+def _is_opencv_cascade_xml(name: str, directory: Path) -> bool:
+    """True for an OpenCV CascadeClassifier cascade under ``cv2/data``."""
+    if directory.name.lower() != "data" or directory.parent.name.lower() != "cv2":
+        return False
+    lower = name.lower()
+    return (lower.endswith(".xml")
+            and lower.startswith(OPENCV_CASCADE_XML_PREFIXES))
+
+
+def _is_package_test_dir(name: str, directory: Path, root: Path) -> bool:
+    """True for a stray test directory inside numpy/tifffile/rawpy/Pillow."""
+    if name.lower() not in PACKAGE_TEST_DIR_NAMES:
+        return False
+    return any(part.lower() in PACKAGE_TEST_ROOTS
+               for part in directory.relative_to(root).parts)
 
 
 def _is_pil_unused_libavif(name: str, directory: Path) -> bool:
@@ -499,13 +536,20 @@ def _is_ucrtbase_alias(name: str, directory: Path, platform: str) -> bool:
 
 
 def _add_symlink_alias_removals(root: Path, removals, subtree_dirs) -> None:
-    """Also remove symlinks whose target is being pruned with the payload."""
-    targets = {}
+    """Also remove symlinks whose target or emptied target directory is pruned."""
+    targets: dict[str, str] = {}
+    removed_paths: set[Path] = set()
+    subtree_real: list[tuple[str, str]] = []
     for path, category, _ignored_size in removals:
         targets[os.path.realpath(path)] = category
+        removed_paths.add(path)
     for child, category in subtree_dirs:
-        targets[os.path.realpath(child)] = category
-    existing = {path for path, _, _ in removals}
+        real_child = os.path.realpath(child)
+        targets[real_child] = category
+        subtree_real.append((real_child, category))
+        removed_paths.add(child)
+
+    all_links: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
         current = Path(dirpath)
@@ -514,13 +558,63 @@ def _add_symlink_alias_removals(root: Path, removals, subtree_dirs) -> None:
             name for name in dirnames if (current / name).is_symlink()))
         for name in names:
             link = current / name
-            if link in existing or not link.is_symlink():
+            if link.is_symlink():
+                all_links.append(link)
+
+    def _category_for_real(real_target: str) -> str | None:
+        category = targets.get(real_target)
+        if category is not None:
+            return category
+        for prefix, sub_cat in subtree_real:
+            if real_target.startswith(prefix + os.sep):
+                return sub_cat
+        return None
+
+    emptied_dirs: dict[Path, str] = {}
+    existing = {path for path, _, _ in removals}
+    while True:
+        changed = False
+        # Identify real directories that _remove_empty_parents will delete.
+        candidate_parents = {path.parent for path in removed_paths}
+        candidate_parents.update(parent.parent for parent in emptied_dirs)
+        for parent in sorted(candidate_parents, key=lambda item: len(item.parts), reverse=True):
+            while (parent != root and parent not in emptied_dirs
+                   and parent.is_dir() and not parent.is_symlink()):
+                try:
+                    children = list(parent.iterdir())
+                except OSError:
+                    break
+                if not children or not all(
+                        child in removed_paths or child in emptied_dirs
+                        for child in children):
+                    break
+                # Attribute the emptied directory to the category of its first removed child.
+                cat = None
+                for child in children:
+                    cat = emptied_dirs.get(child) or targets.get(os.path.realpath(child))
+                    if cat is not None:
+                        break
+                cat = cat or "qt-unused-modules"
+                emptied_dirs[parent] = cat
+                targets[os.path.realpath(parent)] = cat
+                removed_paths.add(parent)
+                changed = True
+                parent = parent.parent
+
+        for link in all_links:
+            if link in existing:
                 continue
-            category = targets.get(os.path.realpath(link))
+            category = _category_for_real(os.path.realpath(link))
             if category is None:
                 continue
             removals.append((link, category, _size(link)))
             existing.add(link)
+            removed_paths.add(link)
+            targets[os.path.realpath(link)] = category
+            changed = True
+
+        if not changed:
+            break
 
 
 def _is_stray_dev_file(name: str, relative: Path, patterns) -> bool:
@@ -570,6 +664,8 @@ def collect_removals(root: Path, platform: str):
                 subtree_dirs.append((child, "qt-unused-modules"))
             elif _is_numba_runtime_dir(name):
                 subtree_dirs.append((child, "numba-runtime"))
+            elif _is_package_test_dir(name, current, root):
+                subtree_dirs.append((child, "package-tests"))
             else:
                 kept.append(name)
         dirnames[:] = kept
@@ -598,6 +694,8 @@ def collect_removals(root: Path, platform: str):
                 elif (current.name == "_core" and current.parent.name == "numpy"
                         and name.split(".", 1)[0].lower() in NUMPY_UNUSED_MODULE_STEMS):
                     category = "unused-python-modules"
+                elif _is_opencv_cascade_xml(name, current):
+                    category = "unused-package-data"
                 elif _is_pil_unused_libavif(name, current):
                     category = "unused-package-libs"
                 elif ("rawpy" in relative.parts[:-1]
@@ -642,6 +740,13 @@ def _megabytes(size: int) -> float:
     return size / (1024 * 1024)
 
 
+def _unlink_symlink(path: Path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
+
+
 def prune(root: Path, platform: str, dry_run: bool = False) -> dict[str, tuple[int, int]]:
     """Prune one bundle; returns ``{category: (file_count, bytes)}``."""
     removals, subtree_dirs = collect_removals(root, platform)
@@ -658,12 +763,12 @@ def prune(root: Path, platform: str, dry_run: bool = False) -> dict[str, tuple[i
     else:
         for path, _category, _size in removals:
             if path.is_symlink():
-                os.unlink(path)
+                _unlink_symlink(path)
             else:
                 path.unlink(missing_ok=True)
         for child, _category in subtree_dirs:
             if child.is_symlink():
-                os.unlink(child)
+                _unlink_symlink(child)
             elif child.exists():
                 shutil.rmtree(child)
         _remove_empty_parents(root, removals, subtree_dirs)

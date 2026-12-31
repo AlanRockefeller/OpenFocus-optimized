@@ -238,6 +238,7 @@ class _ComparisonCanvas(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._pixmap: Optional[QPixmap] = None
         self._status_text: str = ""
+        self._overlay_notice: str = ""
         self._drop_side: Optional[str] = None
         self._wipe_interactive: bool = False
         self._wipe_split: float = 0.5
@@ -330,6 +331,12 @@ class _ComparisonCanvas(QWidget):
         self._wipe_split = min(1.0, max(0.0, float(split)))
         self._update_cursor()
         self.update()
+
+    def set_overlay_notice(self, text: str) -> None:
+        clean = str(text or "")
+        if clean != self._overlay_notice:
+            self._overlay_notice = clean
+            self.update()
 
     def set_fit_view(self) -> None:
         self._fit_mode = True
@@ -509,6 +516,19 @@ class _ComparisonCanvas(QWidget):
             p.save()
             p.setClipRect(rect.adjusted(1, 1, -1, -1))
             p.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+            if self._overlay_notice:
+                fm = p.fontMetrics()
+                pad_x, pad_y = 14, 6
+                tw = fm.horizontalAdvance(self._overlay_notice)
+                th = fm.height()
+                pill_w = min(rect.width() - 24, tw + pad_x * 2)
+                pill_h = th + pad_y * 2
+                pill = QRect(rect.center().x() - pill_w // 2, rect.top() + 12, pill_w, pill_h)
+                p.setPen(QPen(QColor(colors["borderStrong"]), 1))
+                p.setBrush(QColor(22, 24, 28, 215))
+                p.drawRoundedRect(pill, 6, 6)
+                p.setPen(QColor(255, 255, 255))
+                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._overlay_notice)
             p.restore()
         else:
             self._draw_rect = QRect()
@@ -621,10 +641,12 @@ class _ExportWorker(QThread):
     completed = pyqtSignal(bool, object, str)
 
     def __init__(self, pairs, output_path: str, settings: tc.RenderSettings, video_opts: sve.VideoExportOptions,
-                 hold_frames: int, parent: Optional[QObject] = None) -> None:
+                 hold_frames: int, parent: Optional[QObject] = None, *,
+                 save_frames: bool = False, frame_format: str = "png") -> None:
         super().__init__(parent)
         self.pairs, self.output_path, self.settings = pairs, output_path, settings
         self.video_opts, self.hold_frames = video_opts, hold_frames
+        self.save_frames, self.frame_format = bool(save_frames), str(frame_format or "png")
 
     def run(self) -> None:
         try:
@@ -632,6 +654,8 @@ class _ExportWorker(QThread):
                 self.pairs, self.output_path, self.settings, self.video_opts, hold_frames=self.hold_frames,
                 progress_callback=lambda done, total: self.progress.emit(done, total),
                 should_cancel=self.isInterruptionRequested,
+                save_frames=self.save_frames,
+                frame_format=self.frame_format,
             )
             self.completed.emit(True, result, "")
         except sve.VideoExportCancelled:
@@ -742,6 +766,7 @@ class _MismatchDetailsDialog(QDialog):
             return f"{label} ({suffix})" if suffix else label
 
         sections = (
+            ("ts_mismatch_size_outliers", [_fmt_item(p.fused.name, p.fused.path, f"{p.fused.width}\u00d7{p.fused.height}") for p in report.size_outliers]),
             ("ts_mismatch_unmatched_raw", [_fmt_item(r.name, r.path) for r in report.unmatched_raw]),
             ("ts_mismatch_invalid_raw", [_fmt_item(r.name, r.path, r.error) for r in report.invalid_raw]),
             ("ts_mismatch_dup_raw", [_fmt_item(r.name, r.path) for r in report.duplicate_raw]),
@@ -761,3 +786,139 @@ class _MismatchDetailsDialog(QDialog):
         row.addStretch(1)
         row.addWidget(make_button(trans.t("btn_close"), self.accept, object_name="primaryButton", parent=self))
         layout.addLayout(row)
+
+
+class _ManageExcludedDialog(QDialog):
+    """Manage excluded timepoints: batch exclude/restore ranges, inspect auto/manual reasons, jump, or clear."""
+
+    def __init__(self, pairs: tuple[tc.MatchedPair, ...], excluded: set[int], *,
+                 auto_intra: Optional[set[int]] = None, auto_inter: Optional[set[int]] = None,
+                 force_keep: Optional[set[int]] = None,
+                 intra_scores: Optional[dict[int, Optional[float]]] = None,
+                 inter_scores: Optional[dict[int, Optional[float]]] = None,
+                 on_jump=None, on_change=None, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        from PyQt6.QtWidgets import QAbstractItemView, QListWidget, QListWidgetItem
+        self._pairs = pairs
+        self._excluded = excluded
+        self._auto_intra = auto_intra if auto_intra is not None else set()
+        self._auto_inter = auto_inter if auto_inter is not None else set()
+        self._force_keep = force_keep if force_keep is not None else set()
+        self._intra_scores = intra_scores or {}
+        self._inter_scores = inter_scores or {}
+        self._on_jump = on_jump
+        self._on_change = on_change
+        self.setWindowTitle(trans.t("ts_manage_excluded_title"))
+        self.setMinimumSize(520, 400)
+        layout = make_vbox(self, margins=14, spacing=10)
+
+        range_row = make_hbox(margins=0, spacing=6)
+        self._range_edit = QLineEdit(self)
+        self._range_edit.setPlaceholderText(trans.t("ts_exclude_range_placeholder"))
+        self._range_edit.setToolTip(trans.t("ts_exclude_range_hint"))
+        self._exclude_btn = make_button(trans.t("ts_exclude_range_btn"), lambda: self._apply_range(True), object_name="secondaryButton", parent=self)
+        self._restore_range_btn = make_button(trans.t("ts_restore_range_btn"), lambda: self._apply_range(False), object_name="secondaryButton", parent=self)
+        range_row.addWidget(self._range_edit, 1)
+        range_row.addWidget(self._exclude_btn)
+        range_row.addWidget(self._restore_range_btn)
+        layout.addLayout(range_row)
+
+        self._status = QLabel("", self)
+        self._status.setObjectName("mutedLabel")
+        layout.addWidget(self._status)
+
+        self._list = QListWidget(self)
+        self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._list.itemDoubleClicked.connect(self._jump_item)
+        self._list_item_cls = QListWidgetItem
+        layout.addWidget(self._list, 1)
+
+        btn_row = make_hbox(margins=0, spacing=6)
+        self._restore_sel_btn = make_button(trans.t("ts_restore_selected_btn"), self._restore_selected, object_name="secondaryButton", parent=self)
+        self._clear_all_btn = make_button(trans.t("ts_clear_excluded_btn"), self._clear_all, object_name="secondaryButton", parent=self)
+        btn_row.addWidget(self._restore_sel_btn)
+        btn_row.addWidget(self._clear_all_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(make_button(trans.t("btn_close"), self.accept, object_name="primaryButton", parent=self))
+        layout.addLayout(btn_row)
+        self._refresh()
+
+    def _effective_all(self) -> set[int]:
+        return self._excluded | self._auto_intra | self._auto_inter
+
+    def _reason_tag(self, idx: int) -> str:
+        tags: list[str] = []
+        if idx in self._excluded:
+            tags.append(trans.t("ts_qf_legend_manual"))
+        if idx in self._auto_intra:
+            sc = self._intra_scores.get(idx)
+            tags.append(f"{trans.t('ts_qf_legend_intra')} {sc:.1f}" if sc is not None else trans.t("ts_qf_legend_intra"))
+        if idx in self._auto_inter:
+            sc = self._inter_scores.get(idx)
+            tags.append(f"{trans.t('ts_qf_legend_inter')} {sc:.1f}" if sc is not None else trans.t("ts_qf_legend_inter"))
+        return " · ".join(tags)
+
+    def _refresh(self) -> None:
+        self._list.clear()
+        total = len(self._pairs)
+        effective = self._effective_all()
+        for idx in sorted(i for i in effective if 1 <= i <= total):
+            tag = self._reason_tag(idx)
+            label = f"#{idx} · {self._pairs[idx - 1].name}" + (f"  [{tag}]" if tag else "")
+            item = self._list_item_cls(label)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            self._list.addItem(item)
+        count = self._list.count()
+        spans = tc.format_frame_ranges(effective)
+        self._status.setText(
+            trans.t("ts_excluded_summary").format(count=count, spans=spans) if count else trans.t("ts_excluded_none")
+        )
+        self._restore_sel_btn.setEnabled(count > 0)
+        self._clear_all_btn.setEnabled(count > 0)
+
+    def _notify(self) -> None:
+        if callable(self._on_change):
+            self._on_change()
+        self._refresh()
+
+    def _apply_range(self, exclude: bool) -> None:
+        try:
+            indices = tc.parse_frame_ranges(self._range_edit.text(), len(self._pairs))
+        except ValueError as exc:
+            self._status.setText(str(exc))
+            return
+        if not indices:
+            return
+        if exclude:
+            self._excluded.update(indices)
+            self._force_keep.difference_update(indices)
+        else:
+            self._excluded.difference_update(indices)
+            auto_hits = indices & (self._auto_intra | self._auto_inter)
+            self._force_keep.update(auto_hits)
+            self._auto_intra.difference_update(indices)
+            self._auto_inter.difference_update(indices)
+        self._range_edit.clear()
+        self._notify()
+
+    def _restore_selected(self) -> None:
+        selected = {int(it.data(Qt.ItemDataRole.UserRole)) for it in self._list.selectedItems()}
+        if selected:
+            self._excluded.difference_update(selected)
+            self._force_keep.update(selected & (self._auto_intra | self._auto_inter))
+            self._auto_intra.difference_update(selected)
+            self._auto_inter.difference_update(selected)
+            self._notify()
+
+    def _clear_all(self) -> None:
+        effective = self._effective_all()
+        if effective:
+            self._excluded.clear()
+            self._force_keep.update(self._auto_intra | self._auto_inter)
+            self._auto_intra.clear()
+            self._auto_inter.clear()
+            self._notify()
+
+    def _jump_item(self, item) -> None:
+        if callable(self._on_jump):
+            self._on_jump(int(item.data(Qt.ItemDataRole.UserRole)))

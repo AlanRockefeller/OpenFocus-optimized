@@ -55,6 +55,10 @@ def _extra_samples(page):
         return ()
 
 
+def _is_u8_or_u16(dtype):
+    return dtype.kind == 'u' and dtype.itemsize in (1, 2)
+
+
 def tiff_alpha_channels(page):
     """Extra-sample indices that carry real alpha and need opacity validation."""
     samples = int(getattr(page, 'samplesperpixel', 1) or 1)
@@ -121,7 +125,7 @@ def validate_tiff_page_compat(path, page):
     samples = int(getattr(page, 'samplesperpixel', 1) or 1)
     planar = int(getattr(page, 'planarconfig', 1) or 1)
     if photometric in (6, 8):
-        if (dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)) or bits != dtype.itemsize * 8
+        if (not _is_u8_or_u16(dtype) or bits != dtype.itemsize * 8
                 or samples != 3 or planar not in (1, 2)):
             name = 'YCbCr' if photometric == 6 else 'CIELab'
             raise UnsupportedColorSpace(
@@ -147,6 +151,20 @@ def validate_tiff_page_compat(path, page):
     return True
 
 
+def tiff_untagged_extra_channel(page) -> bool:
+    """True for 4-channel RGB TIFFs omitting ExtraSamples (common in RGB32/RGB64 camera SDKs)."""
+    return (_page_photometric(page) == 2
+            and int(getattr(page, 'samplesperpixel', 1) or 1) == 4
+            and not _extra_samples(page))
+
+
+def tiff_untagged_mono_extra(page) -> bool:
+    """True for 2-channel monochrome TIFFs omitting ExtraSamples."""
+    return (_page_photometric(page) in (0, 1)
+            and int(getattr(page, 'samplesperpixel', 1) or 1) == 2
+            and not _extra_samples(page))
+
+
 def tiff_page_needs_compat(page, tif=None):
     """Whether a page needs the compatibility decoder instead of classic paths."""
     photometric = _page_photometric(page)
@@ -156,6 +174,8 @@ def tiff_page_needs_compat(page, tif=None):
     bits = int(getattr(page, 'bitspersample', dtype.itemsize * 8) or 0)
     compression = int(getattr(page, 'compression', 1) or 1)
     extras = _extra_samples(page)
+    if not dtype.isnative or tiff_untagged_mono_extra(page):
+        return True
     if bool(getattr(tif, 'is_bigtiff', False)
             or getattr(getattr(page, 'parent', None), 'is_bigtiff', False)):
         return True
@@ -164,7 +184,7 @@ def tiff_page_needs_compat(page, tif=None):
     if photometric == 2:
         if planar == 2 or samples > 4:
             return True
-        if samples == 4 and extras and extras[0] not in (1, 2):
+        if samples == 4 and (not extras or extras[0] not in (1, 2)):
             return True
     elif photometric in (0, 1):
         if planar == 2 or samples > 2:
@@ -203,6 +223,8 @@ def normalize_tiff_samples(page, samples, *, path='', preserve_grayscale=False,
     arr = np.asarray(samples)
     if not already_channels_last:
         arr = tiff_channels_last(page, arr)
+    if arr.dtype.kind == 'u' and not arr.dtype.isnative:
+        arr = np.ascontiguousarray(arr.astype(arr.dtype.newbyteorder('='), copy=False))
     photometric = _page_photometric(page)
     if photometric == 5:
         if arr.ndim == 2:
@@ -227,9 +249,18 @@ def normalize_tiff_samples(page, samples, *, path='', preserve_grayscale=False,
         maximum = np.iinfo(arr.dtype).max if arr.dtype.kind == 'u' else None
         if maximum is None:
             raise UnsupportedTransparency(f"Unsupported TIFF alpha sample type: {path}")
+        untagged_rgb4 = tiff_untagged_extra_channel(page)
+        untagged_mono2 = tiff_untagged_mono_extra(page)
         for alpha in alpha_channels:
             if alpha < arr.shape[2] and arr.shape[0] > 0 and arr.shape[1] > 0:
-                if int(np.min(arr[..., alpha])) != maximum:
+                plane = arr[..., alpha]
+                if int(np.min(plane)) != maximum:
+                    if (untagged_rgb4 and alpha == 3 and int(np.max(plane)) == 0
+                            and int(np.max(arr[..., :3])) > 0):
+                        continue
+                    if (untagged_mono2 and alpha == 1 and int(np.max(plane)) == 0
+                            and int(np.max(arr[..., 0])) > 0):
+                        continue
                     raise UnsupportedTransparency(
                         f"Transparent TIFF pages are unsupported: {path}" if path else
                         "Transparent TIFF pages are unsupported")

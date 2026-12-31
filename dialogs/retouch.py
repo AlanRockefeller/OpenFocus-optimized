@@ -147,6 +147,7 @@ from dialogs._retouch_workers import (  # noqa: E402
     _RetouchProjectWorker as _RetouchProjectWorker,
     _DecodeAhead as _DecodeAhead,
     _SharpnessWorker as _SharpnessWorker,
+    _PhotoGainWorker as _PhotoGainWorker,
     _SourceWorker as _SourceWorker,
     _ToneDialog as _ToneDialog,
     _release_dialog_buffers as _release_dialog_buffers,
@@ -176,8 +177,9 @@ class RetouchDialog(
         self._applied = self._applying = self._allow_close = self._closing = False
         self._confirm_box = self._confirm_apply_button = None
         self._syncing_frames = self._syncing_tools = False
-        self._source_ready, self._source_loading, self._source_request = False, False, 0
-        self._source_published = self._source_worker = None
+        self._source_ready = self._source_loading = False
+        self._source_request = 0
+        self._source_published = self._source_worker = self._gain_worker = None
         self._display_previews, self._display_preview_bytes = {}, 0
         self._display_proxy_cache, self._display_proxy_cache_bytes = OrderedDict(), 0
         self._source_qimage = self._pure_source_qimage = None
@@ -343,7 +345,7 @@ class RetouchDialog(
         self._source_ready = True
         self._source_published = (index, request, self.doc.active_frame.frame_id, valid)
         self._update_canvases()
-        self._set_source_header(index, loading=False)
+        self._set_source_header(index, loading=self._gain_worker is not None)
         self._update_controls()
         self._update_status()
         self._decode_ahead.schedule()
@@ -370,6 +372,7 @@ class RetouchDialog(
         self._update_canvases()
         if self._source_worker is not None:
             self._source_worker.requestInterruption()
+        self._stop_measuring()
         self._source_request += 1
         self._update_controls()
         self._update_status()
@@ -417,6 +420,7 @@ class RetouchDialog(
         cached = self._display_proxy_cache.get(index)
         if cached is not None:
             self._display_proxy_cache.move_to_end(index)
+            self._measure_photo_gain(index)
             self._publish_source(index, request, *cached)
             return
 
@@ -523,7 +527,38 @@ class RetouchDialog(
             self.doc.source_previews[worker.index] = thumbnail_bgr(worker.display, _STRIP_EDGE)
             self._filmstrip_delegate.invalidate(worker.index)
             self.frame_list.viewport().update()
+        self._measure_photo_gain(worker.index)
         self._publish_source(worker.index, worker.request, worker.display, display_valid, worker.masked_display)
+
+    def _stop_measuring(self) -> None:
+        if self._gain_worker is not None:
+            self._gain_worker.requestInterruption()
+            self._gain_worker = None
+
+    def _measure_photo_gain(self, index) -> None:
+        self._stop_measuring()
+        if self.doc.photo_gains.known(index):
+            return
+        worker = self._gain_worker = _PhotoGainWorker(self.doc.photo_gains, index)
+        _SOURCE_WORKERS.add(worker)
+        dialog_ref = weakref.ref(self)
+
+        def finished():
+            _SOURCE_WORKERS.discard(worker)
+            dialog = dialog_ref()
+            if dialog is not None and dialog._gain_worker is worker:
+                dialog._gain_worker = None
+                if dialog._has_current_source():
+                    dialog._set_source_header(index)
+                    dialog._update_canvases()
+                    dialog._update_status()
+                if worker.error is not None and not dialog._closing:
+                    dialog._set_notice(trans.t('retouch_source_failed').format(error=str(worker.error)))
+            worker.photo_gains = None
+            worker.deleteLater()
+
+        worker.finished.connect(finished)
+        worker.start()
 
     def _clear_source_display(self) -> None:
         self._source_qimage = self._pure_source_qimage = None
@@ -695,7 +730,7 @@ class RetouchDialog(
         self.lbl_frame_status.setText(trans.t("retouch_frame").format(
             i=self.doc.frame_index + 1, n=self.doc.frame_count, name=os.path.basename(frame.name)))
         tool = trans.t(f"retouch_tool_{self.doc.tool}")
-        if self.doc.tool == 'source' and self._source_loading:
+        if self.doc.tool == 'source' and (self._source_loading or self._gain_worker is not None):
             tool = self.lbl_source_header.text()
         elif self.doc.tool == "clone" and self.doc.clone_origin is None:
             tool = trans.t("retouch_clone_origin_unset")
@@ -819,8 +854,9 @@ class RetouchDialog(
             self.result_canvas._hud_timer.stop()
         self._held_keys.clear()
         self.space_down = False
-        if self._source_worker is not None:
-            self._source_worker.requestInterruption()
+        for worker in (self._source_worker, self._gain_worker):
+            if worker is not None:
+                worker.requestInterruption()
         self._decode_ahead.close()
         self._source_ready, self._source_published = False, None
         safe_disconnect(self._focus_signal, self._on_focus_changed)
@@ -893,7 +929,7 @@ class RetouchDialog(
         box.setMinimumWidth(620)
         apply_btn = box.addButton(trans.t("retouch_apply_close"), QMessageBox.ButtonRole.AcceptRole)
         discard_btn = box.addButton(trans.t("btn_discard_changes"), QMessageBox.ButtonRole.DestructiveRole)
-        continue_btn = box.addButton(trans.t("btn_continue"), QMessageBox.ButtonRole.RejectRole)
+        continue_btn = box.addButton(trans.t("btn_keep_editing"), QMessageBox.ButtonRole.RejectRole)
         for button in (apply_btn, discard_btn, continue_btn):
             button.setMinimumWidth(120)
         self._confirm_box, self._confirm_apply_button = box, apply_btn

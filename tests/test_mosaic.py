@@ -755,6 +755,57 @@ def test_render_mosaic_masked_sampling_matches_python_fallback(monkeypatch):
     np.testing.assert_array_equal(native, fallback)
 
 
+def test_native_separable_bilinear_sampler_matches_cv2_remap():
+    from core import _native
+    mod = _native.load_native()
+    if mod is None or not hasattr(mod, 'of_mosaic_sample_separable_bilinear'):
+        pytest.skip('Native separable bilinear sampler kernel not built')
+    rng = np.random.default_rng(423)
+    src = rng.random((19, 23), dtype=np.float32)
+    mx = np.array([-0.5, -0.25, 0.0, 0.5, 4.25, 22.0, 22.5, 22.75, 23.0, 23.25], np.float32)
+    my = np.array([-0.5, -0.25, 0.0, 0.5, 7.75, 18.0, 18.5, 19.0, 19.25], np.float32)
+    expected = cv2.remap(
+        src, np.broadcast_to(mx[None, :], (my.size, mx.size)).astype(np.float32),
+        np.broadcast_to(my[:, None], (my.size, mx.size)).astype(np.float32),
+        cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    actual = np.empty((my.size, mx.size), np.float32)
+    assert mod.of_mosaic_sample_separable_bilinear(src, mx, my, actual) == 0
+    np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
+def test_native_mosaic_seam_cost_matches_python_modes():
+    from core import _native
+    mod = _native.load_native()
+    if mod is None or not hasattr(mod, 'of_mosaic_seam_cost'):
+        pytest.skip('Native mosaic seam cost kernel not built')
+    rng = np.random.default_rng(424)
+    h, w = 17, 23
+    a = rng.random((h, w, 3), dtype=np.float32)
+    b = rng.random((h, w, 3), dtype=np.float32)
+    common = np.ones((h, w), dtype=bool)
+    common[2:5, 3:9] = False
+    common[10, 14] = False
+    common_u8 = common.astype(np.uint8)
+    dist = cv2.distanceTransform(common_u8, cv2.DIST_L2, 5).astype(np.float32)
+    expected_color = np.mean(np.abs(a - b), axis=2) + 0.5 / (dist + 1.0)
+    expected_color[~common] = np.inf
+    out = np.empty((h, w), dtype=np.float32)
+    assert mod.of_mosaic_seam_cost(a, b, dist=dist, common=common_u8, out_cost=out) == 0
+    np.testing.assert_allclose(out[common], expected_color[common], rtol=0, atol=1e-6)
+    assert np.array_equal(np.isposinf(out), ~common)
+    ga, gb = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY), cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+    gax, gay = cv2.Sobel(ga, cv2.CV_32F, 1, 0), cv2.Sobel(ga, cv2.CV_32F, 0, 1)
+    gbx, gby = cv2.Sobel(gb, cv2.CV_32F, 1, 0), cv2.Sobel(gb, cv2.CV_32F, 0, 1)
+    expected_grad = expected_color + (np.abs(gax - gbx) + np.abs(gay - gby)) * 0.125
+    expected_grad[~common] = np.inf
+    out_grad = np.empty((h, w), dtype=np.float32)
+    assert mod.of_mosaic_seam_cost(
+        a, b, dist=dist, common=common_u8, out_cost=out_grad,
+        grad_a_x=gax, grad_a_y=gay, grad_b_x=gbx, grad_b_y=gby) == 0
+    np.testing.assert_allclose(out_grad[common], expected_grad[common], rtol=0, atol=1e-6)
+    assert np.array_equal(np.isposinf(out_grad), ~common)
+
+
 def test_icc_exif_mixed_profiles_and_disk_region_lease(tmp_path):
     source = _texture(32, 48)
     profile = srgb_icc_profile()
@@ -1379,6 +1430,55 @@ def test_camera_rays_lens_inversion_limits_and_immutability():
     assert not bool(unproject(0, math.pi / 2, ProjectionSpec("equirectangular"))[1])
     mx3, my3, v3 = source_coordinates(math.pi, 0, CameraSpec(101, 101), ProjectionSpec("equirectangular"))
     assert not bool(v3) and np.isnan(mx3) and np.isnan(my3)
+
+
+@pytest.mark.parametrize("lens", [
+    LensSpec(-0.012, -0.004, 0.008, 1.5, -2.0),
+    LensSpec(0.03, -0.01, 0.02, -1.5, 2.0),
+])
+def test_native_radial_undistort_matches_python_fallback(monkeypatch, lens):
+    from core import _native, mosaic_projection
+    mod = _native.load_native()
+    if mod is None:
+        pytest.skip('Native mosaic kernels not built')
+    assert hasattr(mod, 'of_mosaic_undistort_radial_f64')
+    assert mosaic_projection._native_undistort_radial() is not None
+    camera = CameraSpec(160, 120, lens=lens)
+    cx, cy = camera.center
+    gx, gy = np.meshgrid(np.linspace(-160, 320, 25), np.linspace(-140, 300, 21))
+    x = np.concatenate((gx.ravel(), [np.nan, np.inf, -np.inf, 1000.0, cx + lens.shift_x]))
+    y = np.concatenate((gy.ravel(), [0.0, 1.0, -1.0, 2.0, cy + lens.shift_y]))
+    native_x, native_y, native_valid = undistort_points(x, y, camera)
+    native_grid_x, native_grid_y, native_grid_valid = undistort_points(gx, gy, camera)
+    assert native_grid_x.shape == native_grid_y.shape == native_grid_valid.shape == gx.shape
+    assert native_grid_valid.dtype == np.bool_
+    empty_x, empty_y, empty_valid = undistort_points([], [], camera)
+    assert empty_x.shape == empty_y.shape == empty_valid.shape == (0,)
+    monkeypatch.setattr(mosaic_projection, '_native_undistort_radial', lambda: None)
+    fallback_x, fallback_y, fallback_valid = undistort_points(x, y, camera)
+    assert native_valid.dtype == np.bool_
+    np.testing.assert_array_equal(native_valid, fallback_valid)
+    np.testing.assert_allclose(native_x, fallback_x, rtol=0, atol=1e-9, equal_nan=True)
+    np.testing.assert_allclose(native_y, fallback_y, rtol=0, atol=1e-9, equal_nan=True)
+    assert native_valid.any() and not native_valid.all()
+    assert np.isnan(native_x[~native_valid]).all() and np.isnan(native_y[~native_valid]).all()
+    assert native_x[-1] == pytest.approx(cx, abs=1e-9)
+    assert native_y[-1] == pytest.approx(cy, abs=1e-9)
+
+
+def test_native_radial_undistort_cancels_between_chunks():
+    from core import _native
+    mod = _native.load_native()
+    if mod is None:
+        pytest.skip('Native mosaic kernels not built')
+    assert hasattr(mod, 'of_mosaic_undistort_radial_f64')
+    camera = CameraSpec(160, 120, lens=LensSpec(-0.012, -0.004, 0.008, 1.5, -2.0))
+    x = np.linspace(-120, 280, 70000)
+    y = np.linspace(140, -100, 70000)
+    polls = []
+    with pytest.raises(InterruptedError):
+        undistort_points(x, y, camera, cancel=lambda: polls.append(None) or len(polls) >= 3)
+    assert len(polls) == 3
 
 
 def test_camera_seeding_preserves_anchor_and_homographies():
@@ -2093,3 +2193,65 @@ def test_label_clear_bounded_and_graphcut(monkeypatch):
     c3, a3 = np.zeros((3, 4, 3), np.float32), np.ones((3, 4), np.float32)
     result = build_labels([LowSample(0, c3, a3, (0, 0)), LowSample(1, c3, a3, (2, 0))], (3, 6), SeamSpec(mode='graphcut'))
     assert len(calls) == 2 and np.all(calls[1] != 0) and np.all(result[:, :2] == 1) and np.all(result[:, 2:] == 2)
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('channels', [3, 4])
+@pytest.mark.parametrize('inverse', [False, True])
+@pytest.mark.parametrize('preserve_alpha', [True, False])
+def test_native_srgb_transfer_matches_python_fallback(monkeypatch, dtype, channels, inverse, preserve_alpha):
+    from core import _native, mosaic_photo
+    mod = _native.load_native()
+    if mod is None:
+        pytest.skip('Native mosaic kernels not built')
+    assert hasattr(mod, 'of_mosaic_srgb_transfer')
+    assert mosaic_photo._native_mosaic_kernel('of_mosaic_srgb_transfer') is not None
+    rng = np.random.default_rng(431)
+    values = rng.random((17, 23, channels), dtype=np.float64).astype(dtype)
+    values[0, 0, :3] = np.array([0.0, 0.04045, 1.0], dtype=dtype)
+    if channels == 4:
+        values[0, 0, 3] = dtype(0.123456789)
+        values[1, 2, 3] = dtype(0.0)
+    transform = linear_to_srgb if inverse else srgb_to_linear
+    native = transform(values, preserve_alpha=preserve_alpha)
+    monkeypatch.setattr(mosaic_photo, '_native_mosaic_kernel', lambda *_: None)
+    fallback = transform(values, preserve_alpha=preserve_alpha)
+    if dtype == np.float64:
+        np.testing.assert_allclose(native, fallback, rtol=1e-12, atol=1e-12)
+    else:
+        np.testing.assert_allclose(native, fallback, rtol=1e-6, atol=1e-7)
+    if preserve_alpha and channels == 4:
+        np.testing.assert_array_equal(native[..., 3], values[..., 3])
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('linear', [False, True])
+@pytest.mark.parametrize('channels', [3, 4])
+def test_native_apply_photometric_tile_matches_python_fallback(monkeypatch, dtype, linear, channels):
+    from core import _native, mosaic_photo
+    mod = _native.load_native()
+    if mod is None:
+        pytest.skip('Native mosaic kernels not built')
+    assert hasattr(mod, 'of_mosaic_apply_photometric_tile')
+    assert mosaic_photo._native_mosaic_kernel('of_mosaic_apply_photometric_tile') is not None
+    rng = np.random.default_rng(433)
+    height, width = 13, 19
+    values = rng.uniform(0.02, 0.98, (height, width, channels)).astype(dtype)
+    if channels == 4:
+        values[..., 3] = rng.uniform(0.0, 1.0, (height, width)).astype(dtype)
+    ux = np.linspace(-0.9, 0.9, width)[None, :]
+    uy = np.linspace(-0.8, 0.8, height)[:, None]
+    coefficients = np.zeros((2, 3, 6))
+    coefficients[1] = rng.uniform(-0.15, 0.15, (3, 6))
+    spec = PhotometricSpec(mode='gain_field', linear=linear,
+                           vignette_coefficients=((-0.25, 0.0, 0.0), (-0.25, 0.0, 0.0)))
+    model = PhotometricModel(spec, coefficients, (0,))
+    native = apply_photometric_tile(values, 1, ux, uy, model)
+    monkeypatch.setattr(mosaic_photo, '_native_mosaic_kernel', lambda *_: None)
+    fallback = apply_photometric_tile(values, 1, ux, uy, model)
+    if dtype == np.float64:
+        np.testing.assert_allclose(native, fallback, rtol=1e-12, atol=1e-12)
+    else:
+        np.testing.assert_allclose(native, fallback, rtol=1e-6, atol=1e-7)
+    if channels == 4:
+        np.testing.assert_array_equal(native[..., 3], values[..., 3])

@@ -50,6 +50,9 @@ class BatchWorker(_BaseWorker):
         settings = processing_settings or {}
         self.processing_settings = deepcopy({k: v for k, v in settings.items() if k != 'frozen_stacks'})
         self._frame_range = BatchFrameRange.from_dict(self.processing_settings.get('frame_range'))
+        from core.stack_motion import BatchMotionFilter
+        self._motion_filter = BatchMotionFilter.from_dict(self.processing_settings.get('motion_filter'))
+        self._motion_scores = dict(self.processing_settings.get('motion_scores') or {})
         self._frozen_stacks = [list(s) for s in (settings['frozen_stacks'] or ())] if 'frozen_stacks' in settings else None
         self._excluded_frame_paths = PathIdentitySet((
             self.processing_settings.get('flat_field_path', ''),
@@ -237,9 +240,31 @@ class BatchWorker(_BaseWorker):
                                 raise listing_errors[source_path]
                             if group is not None and (source_path, name) in missing_groups:
                                 raise missing_groups[source_path, name]
+                            if self._motion_filter.enabled:
+                                from core.stack_motion import score_batch_source, score_ome_group, source_cache_key
+                                m_key = f"ome:{source_path}:{name}" if group is not None else source_cache_key(data)
+                                if m_key not in self._motion_filter.keep_keys:
+                                    m_score = self._motion_scores.get(m_key)
+                                    if m_score is None:
+                                        if group is not None:
+                                            if source_path != ome_reader_path:
+                                                ome_readers.close()
+                                                ome_reader_path = None
+                                                ome_reader = ome_readers.enter_context(TiffFile(source_path))
+                                                ome_reader_path = source_path
+                                            m_score = score_ome_group(ome_reader, group, frame_range=self._frame_range, should_cancel=lambda: self.is_cancelled)
+                                        else:
+                                            m_score = score_batch_source(data, exclude_paths=self._excluded_frame_paths, frame_range=self._frame_range, should_cancel=lambda: self.is_cancelled)
+                                        self._raise_if_cancelled()
+                                    if m_score is not None:
+                                        task['motion_score'] = round(float(m_score), 1)
+                                    if self._motion_filter.should_skip(m_key, m_score):
+                                        task['status'] = 'skipped_motion'
+                                        folder_op.cancel()
+                                        continue
                             with heavy_job(lambda: self.is_cancelled), scratch_directory(separate=True):
                                 if split:
-                                    sliced = self._apply_frame_range(data)
+                                    sliced = self._apply_frame_range(self._focus_ordered(data, lambda item: item[0]))
                                     if self.processing_settings.get('format', 'png').lstrip('.').lower() == 'dng':
                                         self._source_icc_profile = b''
                                     else:
@@ -470,10 +495,13 @@ class BatchWorker(_BaseWorker):
                     frame_profiles, result_profile = [b''] * len(images), b''
                 steps = () if single_ome_plane else alignment_steps(alignment)
                 mask_path, denoise = settings.get('defect_mask_path', ''), bool(settings.get('sensor_denoise', False))
+                auto_defect_repair = bool(settings.get('auto_defect_repair') or runtime.get('auto_defect_repair'))
                 reference, has_method = settings.get('flat_field_path', ''), bool(method and method != 'none')
+                if auto_defect_repair:
+                    images = sensor_cleanup.repair_persistent_defects(images, lambda: self.is_cancelled)
                 lazy_fusion = ((not has_method or get_fusion(method).streaming_sources) and all(s in ('openfocus', 'homography', 'ecc') for s in steps))
                 aligned_images = (list(images) if lazy_fusion else _materialize_pipeline_stack(
-                    images, images, lambda: self.is_cancelled, need_fusion=has_method, exposure_match=self.exposure_match, steps_count=len(steps), manual_cleanup=bool(mask_path or reference)))
+                    images, images, lambda: self.is_cancelled, need_fusion=has_method, exposure_match=self.exposure_match, steps_count=len(steps), manual_cleanup=bool(mask_path or reference or auto_defect_repair)))
                 _preflight_defect_mask(mask_path, scale, original_paths, lambda: self.is_cancelled)
                 if mask_path: aligned_images = _apply_manual_sensor_cleanup(aligned_images, mask_path, lambda: self.is_cancelled, lazy=lazy_fusion)
                 if reference and any(img.ndim == 3 and img.shape[2] == 4 for img in images):
@@ -572,8 +600,10 @@ class BatchWorker(_BaseWorker):
         return saved
 
     def _fuse_one_stack(self, fusion, fusion_method, fusion_input, fusion_params):
-        return fusion.fuse(fusion_input, parameters=resolve_fusion_parameters(fusion_method, fusion_params),
-                           thread_count=self.thread_count, should_cancel=lambda: self.is_cancelled)
+        from utils._linear_tones import linear_stack
+        with linear_stack(self._linear_dng_metadata):
+            return fusion.fuse(fusion_input, parameters=resolve_fusion_parameters(fusion_method, fusion_params),
+                               thread_count=self.thread_count, should_cancel=lambda: self.is_cancelled)
 
     def _collect_folder_image_paths(self, folder_path):
         if not os.path.isdir(folder_path):
@@ -581,7 +611,14 @@ class BatchWorker(_BaseWorker):
         if not (image_files := self.image_loader.folder_image_files(folder_path, self._excluded_frame_paths)):
             raise ValueError("No supported image files found in the folder")
         image_files.sort(key=lambda x: natural_sort_key(x[0]))
-        return [path for _, path in image_files]
+        return [path for _, path in self._focus_ordered(image_files, lambda item: item[1])]
+
+    def _focus_ordered(self, items, path_of):
+        from core.focus_order import order_items_by_focus
+        try:
+            return order_items_by_focus(items, path_of, cancelled=lambda: self.is_cancelled)
+        except InterruptedError as exc:
+            raise RegistrationCancelled() from exc
 
     def process_single_folder(self, folder_path):
         if self.processing_settings.get('group_size', 0):
@@ -597,6 +634,7 @@ class BatchWorker(_BaseWorker):
             self._linear_dng_metadata = None
             def _filter_folder_paths(paths):
                 nonlocal pre_sliced
+                paths = self._focus_ordered(paths, lambda path: path)
                 if not self._frame_range.is_active:
                     return paths
                 if len(paths) == 1 and os.path.splitext(paths[0])[1].lower() in ('.tif', '.tiff'):
@@ -607,7 +645,7 @@ class BatchWorker(_BaseWorker):
                 folder_path, scale_factor=scale, thread_count=self.thread_count,
                 resource_preference=getattr(self, 'resource_preference', PREFERENCE_DEFAULT),
                 exclude_paths=self._excluded_frame_paths,
-                filter_paths=_filter_folder_paths if self._frame_range.is_active else None)
+                filter_paths=_filter_folder_paths)
             self._raise_if_cancelled()
             self._folder_load_outcome = getattr(self.image_loader, 'last_load_outcome', None)
             if getattr(self.image_loader, 'failed_count', 0) or not success or not images:
@@ -673,10 +711,11 @@ class BatchWorker(_BaseWorker):
             if cond:
                 raise ValueError(msg)
         files = sorted(self.image_loader.folder_image_files(folder_path, self._excluded_frame_paths), key=lambda item: natural_sort_key(item[0]))
-        files = self._apply_frame_range(files, min_frames=2)
+        files = self._apply_frame_range(self._focus_ordered(files, lambda item: item[1]), min_frames=2)
         if len(paths := [p for _, p in files]) < 2:
             raise ValueError('Fusion requires at least two frames')
         scale, mask_path, denoise = float(settings.get('load_scale_factor', 1.0)), settings.get('defect_mask_path', ''), bool(settings.get('sensor_denoise', False))
+        auto_defect_repair = bool(settings.get('auto_defect_repair') or runtime.get('auto_defect_repair'))
         _preflight_defect_mask(mask_path, scale, paths, lambda: self.is_cancelled)
         source_exif = self._frame_exif(paths[0])
         self._sync_loader_metadata(paths)
@@ -703,6 +742,8 @@ class BatchWorker(_BaseWorker):
             group_number += 1
             defer, scope = self._batch_scope(images, steps, method, True)
             with scope:
+                if auto_defect_repair:
+                    images = sensor_cleanup.repair_persistent_defects(images, lambda: self.is_cancelled)
                 reg_width = None
                 if steps:
                     images, reg_width = self._align_batch_frames(images, alignment, defer_warps=defer, need_fusion=True)

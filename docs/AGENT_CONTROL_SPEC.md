@@ -314,7 +314,7 @@ is `null` until a background device probe or OS hardware query has completed.
 
 | Command | Args | Result |
 |---|---|---|
-| `stack.load` | `folder` \| `files` \| `video`, `scale`, `append`, `linear_raw?` | `{loading:true, source, load_id}` |
+| `stack.load` | `folder` (sorted near to far when every file records its focus position and the near end is known) \| `files` (kept in the given order) \| `video`, `scale`, `append`, `linear_raw?` | `{loading:true, source, load_id}` |
 | `stack.frames` | — | `{count, names, included, folder, scale, shape, dtype, load:{id,active,finished,error}}` |
 | `stack.clear` | — | `{cleared:true}` |
 | `stack.include` | `indices`, `include` | current stack info |
@@ -504,7 +504,7 @@ and preview cleanup may delay closure.
 
 Closing or rejecting a dirty Retouch dialog returns `closed: false` or
 `rejected: false` while its confirmation is open. Discover the confirmation
-with `dialog.list` and click Apply, Discard Changes, or Continue Editing.
+with `dialog.list` and click Apply, Discard changes, or Keep editing.
 
 Dialog controls carry `controlId` values such as `method_combo`,
 `compute_btn`, `btn_save_3d`, `btn_run`, `btn_adopt_output`, `btn_start`,
