@@ -1166,8 +1166,11 @@ def repair_persistent_defects(frames, should_cancel=None, *, return_report=False
     from core.resource_policy import require_memory
     from core.source_frames import process_frame
     from utils.fixed_marks import add_marks, find_fixed_marks
+    from utils.linear_defects import find_linear_defects
     found = _find_persistent_defects(frames, should_cancel)
     marks = find_fixed_marks(frames, should_cancel)
+    if (linear := find_linear_defects(frames, should_cancel)) is not None:
+        marks = linear if marks is None else np.union1d(marks, linear)
     height, width = frames[0].shape[:2] if len(frames) else (0, 0)
     if found is None and marks is None:
         return (frames, DefectRepairReport(width, height, 0)) if return_report else frames
