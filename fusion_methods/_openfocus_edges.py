@@ -191,7 +191,7 @@ def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None
     workers = max(1, min(_workers(output.shape, workers), room // _tile_bytes(height, width)))
     with ThreadPoolExecutor(workers, thread_name_prefix='of_b_edges') as pool:
         limits = _noise_limits(lambda where: seen(sharp, where), output.shape, cancel, pool.map)
-        if use_gpu and tones is None:
+        if use_gpu and tones is None and room >= output.nbytes:     # the GPU's picture is a second one
             from fusion_methods._openfocus_gpu_base import GpuError
             try:
                 return _on_device(output, sharp, limits, seen, colors, cancel)
