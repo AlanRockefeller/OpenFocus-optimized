@@ -298,13 +298,17 @@ def test_opencl_matches_cpu_for_lazy_sources(dtype, channels, resize):
         pytest.skip('No OpenCL GPU is available')
     frames = _stack(dtype, channels)
     lazy = [process_frame(frame, lambda image: image.copy()) for frame in frames]
-    cpu = MultiFocusFusion(algorithm='openfocus_b', use_gpu=False, exposure_match=False)
-    gpu = MultiFocusFusion(algorithm='openfocus_b', use_gpu=True, exposure_match=False)
-    expected = cpu.fuse(lazy, img_resize=resize, thread_count=1)
-    actual = gpu.fuse(lazy, img_resize=resize, thread_count=1)
-    assert cpu.get_info()['device'] == 'CPU'
-    assert gpu.get_info()['device'] != 'CPU', 'GPU job silently fell back to CPU'
-    np.testing.assert_array_equal(actual, expected)
+    for edge_detail in (False, True):
+        cpu, gpu = (MultiFocusFusion(algorithm='openfocus_b', use_gpu=use_gpu, exposure_match=False,
+                                     fusion_parameters={'edge_detail': edge_detail}) for use_gpu in (False, True))
+        expected = cpu.fuse(lazy, img_resize=resize, thread_count=1)
+        actual = gpu.fuse(lazy, img_resize=resize, thread_count=1)
+        assert cpu.get_info()['device'] == 'CPU'
+        assert gpu.get_info()['device'] != 'CPU', 'GPU job silently fell back to CPU'
+        if edge_detail:         # its blurs round differently: less than half a 16-bit step, or a tie in 8 bits
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1 if actual.dtype == np.uint8 else 1 / 514)
+        else:
+            np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize('dtype,channels,resize,smoothing,software_divide', [
