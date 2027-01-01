@@ -57,8 +57,10 @@ def known(system, camera):
     for entry in entries if isinstance(entries, list) else ():
         try:
             name, black = entry
-            if name == _name(camera):
-                levels.append(np.array(black, np.int64))
+            levels_read = np.array(black)
+            if (name == _name(camera) and levels_read.shape == (2, 2) and levels_read.dtype.kind == 'i'
+                    and 0 <= levels_read.min() and levels_read.max() <= 65535):
+                levels.append(levels_read.astype(np.int64))
         except (TypeError, ValueError, OverflowError):
             continue
     return levels

@@ -195,7 +195,7 @@ def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None
             from fusion_methods._openfocus_gpu_base import GpuError
             try:
                 return _on_device(output, sharp, limits, seen, colors, cancel)
-            except GpuError as exc:
+            except (GpuError, MemoryError) as exc:
                 logger.warning('The detail at edges is worked out on the processor: %s', exc)
 
         def work(place):

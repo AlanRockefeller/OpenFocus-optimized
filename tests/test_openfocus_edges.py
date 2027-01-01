@@ -363,7 +363,7 @@ def test_the_gpu_gives_the_same_picture(pictures, device, monkeypatch, rows, kin
         assert np.count_nonzero((result != before) != (wanted != before)) <= 1e-4 * apart.size
 
 
-@pytest.mark.parametrize('trouble', ['start', 'memory', 'work'])
+@pytest.mark.parametrize('trouble', ['start', 'room for the picture', 'memory', 'work'])
 def test_trouble_on_the_gpu_leaves_the_detail_to_the_processor(pictures, device, monkeypatch, trouble):
     from fusion_methods import _openfocus_scales_gpu
     _, blurry, other = pictures
@@ -374,6 +374,11 @@ def test_trouble_on_the_gpu_leaves_the_detail_to_the_processor(pictures, device,
         raise device.GpuError('lost')
     if trouble == 'start':
         monkeypatch.setattr(device.DeviceDetail, '__init__', refuse)
+    elif trouble == 'room for the picture':
+        def full(*_args):
+            done.append(1)
+            raise MemoryError
+        monkeypatch.setattr(edges, '_on_device', full)
     elif trouble == 'memory':
         monkeypatch.setattr(_openfocus_scales_gpu, 'device_room', lambda _device: done.append(1) or (1 << 20, 1 << 20))
     else:

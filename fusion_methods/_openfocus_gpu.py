@@ -605,8 +605,8 @@ class Merge:
 
     def settle_other_queue(self):       # photos merged by merge_warped_photo
         if (event := getattr(self, '_merge_other', None)) is not None:
+            _wait_event(event)      # a failure stays for the next step, as the preview passes over it
             self._merge_other = None
-            _wait_event(event)
 
     def _flush_merge_slots(self):
         self.settle_other_queue()

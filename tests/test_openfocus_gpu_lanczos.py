@@ -303,3 +303,16 @@ def test_lanczos_fused_merge_matches_three_step_pipeline(chain, dtype, u16_depth
     cl.enqueue_copy(chain.q, actual_acc, acc, is_blocking=True)
     np.testing.assert_array_equal(actual_acc, ref_acc)
     assert not gpu_lanczos.merge_warped_photo(merge_gpu, photo._replace(shape=(height, width + 1, channels)), index, 3, scale)
+
+
+def test_a_failed_merge_is_noticed_after_the_preview_passed_over_it():
+    from types import SimpleNamespace
+    from fusion_methods._openfocus_gpu import Merge
+
+    def lost():
+        raise RuntimeError('lost')
+    gpu = object.__new__(Merge)
+    gpu._merge_other, gpu._merge_shape, gpu._merge_acc = SimpleNamespace(wait=lost), (64, 64, 3), object()
+    assert gpu.preview_sample() is None
+    with pytest.raises(RuntimeError, match='lost'):
+        gpu.settle_other_queue()

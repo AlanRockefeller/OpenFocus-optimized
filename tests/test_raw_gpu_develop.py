@@ -1,4 +1,5 @@
 """RAW photos developed on the GPU look like LibRaw's, and only where that was checked."""
+import json
 from functools import partial
 from types import SimpleNamespace
 
@@ -468,6 +469,11 @@ def test_a_match_with_libraw_holds_for_later_renders(engine, tmp_path, monkeypat
     assert _developed(path)[1] == 0
     for damaged in (b'', b'[]', b'{"a": 1', _raw_gpu_checks._path().read_bytes()[:-9]):
         _raw_gpu_checks._path().write_bytes(damaged)
+        assert [_developed(path)[1] for _ in range(2)] == [1, 0]
+    stored = json.loads(_raw_gpu_checks._path().read_bytes())
+    (system, [[camera, black]]), = stored.items()
+    for other in (sum(black, []), [[level + .25 for level in row] for row in black], [[-1, 0], [0, 0]], [[1 << 20] * 2] * 2, None):
+        _raw_gpu_checks._path().write_text(json.dumps({system: [[camera, other]]}))
         assert [_developed(path)[1] for _ in range(2)] == [1, 0]
 
 
