@@ -544,6 +544,9 @@ def _cap_raw_workers(images, max_workers, downscale_width, roi, *, is_luma):
                  for img in images if is_raw_proxy_candidate(img)),
                 default=0,
             )
+            if not is_luma:
+                per_worker = max(per_worker, max(
+                    _sift_bytes(img.shape if roi is None else (roi[3], roi[2]), downscale_width) for img in images))
             if per_worker > 0:
                 workers = max(1, min(workers, int(ceiling // per_worker)))
     return workers
@@ -562,7 +565,7 @@ def _crop_proxy_roi(proxy, roi, w_orig, h_orig):
 def _resolve_with_identity(source, should_cancel, *, large_stack, area_gpu=None,
                            clamp_threads=False, need_pixels=True, want_identity=True,
                            compute_digest=True):
-    from core._alignment_fingerprint import _build_descriptor_source_fingerprint
+    from core._alignment_fingerprint import _build_descriptor_source_fingerprint, _unrepaired
     from core.openfocus_alignment import _can_use_file_digest
     from core.source_frames import (
         resolve_frame, source_area_resizer, without_source_cache_growth,
@@ -571,7 +574,9 @@ def _resolve_with_identity(source, should_cancel, *, large_stack, area_gpu=None,
 
     identity = None
     if want_identity:
-        if _can_use_file_digest(source):
+        # Without its pixels, a repaired photo is known by the file and the repair, which the context names.
+        photo = source if need_pixels else _unrepaired(source)
+        if _can_use_file_digest(photo) or (photo is not source and not compute_digest):
             identity = (
                 _perspective_source_file(source, should_cancel)
                 if compute_digest else _build_descriptor_source_fingerprint(source)
@@ -979,7 +984,7 @@ from core._registration_ecc import (  # noqa: E402, F401
 from core._registration_homography import (  # noqa: E402, F401
     _align_homography_impl, _align_openfocus_impl, _bounded_registration_map,
     _create_sift, _prepare_and_estimate_pairs, _report_openfocus_transform,
-    _save_registration,
+    _save_registration, _sift_bytes,
 )
 from core._registration_perspective import (  # noqa: E402, F401
     _ORIGINAL_PERSPECTIVE_CALL, PerspectiveAlignmentPlan, PerspectiveStage,

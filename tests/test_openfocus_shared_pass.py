@@ -74,6 +74,30 @@ def test_one_pass_gives_the_picture_of_two(photos, stepped, separate, later):
     assert done == sorted(done) and steps[-1] == (steps[0][1],) * 2 and len({total for _step, total in steps}) == 1
 
 
+@pytest.mark.parametrize('marks', [False, True])
+def test_the_merge_reads_photos_the_detail_pass_aligned_unless_it_repaired_them(
+        photos, stepped, later, monkeypatch, marks):
+    from fusion_methods import _openfocus_gpu_lanczos as lanczos
+    from core._device_ingest_handoff import build_device_ingest_plan
+    from fusion_methods._openfocus_gpu_post import GpuPostChain
+    taken, merge = [], lanczos.merge_warped_photo
+
+    def watched(gpu, photo, index, *args):
+        taken.append((index, merge(gpu, photo, index, *args)))
+        return taken[-1][1]
+    if not marks:
+        monkeypatch.setattr(sensor_cleanup, 'repair_persistent_defects', lambda frames, *_args: frames)
+    options = {'device_ingest': build_device_ingest_plan(GpuPostChain(), photos)}
+    if not options['device_ingest'].passthrough:
+        pytest.skip('needs a GPU that aligns photos')
+    with monkeypatch.context() as patch:
+        patch.setattr(stepped, 'warped', lambda *_args: None)
+        separate = _render(photos, **options)
+    monkeypatch.setattr(lanczos, 'merge_warped_photo', watched)
+    np.testing.assert_array_equal(_render(photos, **options), separate)
+    assert not later and (not taken if marks else len(taken) >= COUNT - 2 and all(done for _index, done in taken))
+
+
 @pytest.mark.parametrize('trouble', ['start', 'prepare', 'take', 'finish'])
 def test_trouble_beside_the_merge_leaves_the_pass_for_later(photos, stepped, separate, later, monkeypatch, trouble):
     if trouble == 'start':
@@ -88,8 +112,75 @@ def test_trouble_beside_the_merge_leaves_the_pass_for_later(photos, stepped, sep
         monkeypatch.setattr(stepped, 'take', lambda self, index, item: self._fail('lost') if index == 2 else take(self, index, item))
     else:
         monkeypatch.setattr(stepped, 'finish', lambda self: self._fail('lost'))
-    np.testing.assert_array_equal(_render(photos), separate)
+    steps = []
+    np.testing.assert_array_equal(_render(photos, progress_callback=lambda done, total: steps.append((done, total))), separate)
     assert len(later) == 1
+    done = [step for step, _total in steps]
+    assert done == sorted(done) and steps[-1] == (3 * COUNT + 1,) * 2
+    if trouble in ('prepare', 'take'):      # what is left shows while the second merge runs
+        assert set(range(2 * COUNT, 3 * COUNT + 1)) <= set(done)
+
+
+@pytest.mark.parametrize('lost', [1, COUNT - 1, None])
+def test_progress_never_goes_back_when_the_shared_pass_fails(photos, separate, monkeypatch, lost):
+    """Without a GPU: stand-ins for the merge on the device and for Method C beside it."""
+    from fusion_methods import _openfocus_gpu, _openfocus_gpu_c
+
+    class Merge:
+        failed = False
+
+        def __init__(self, *_args, **_options):
+            pass
+
+        def begin_merge(self, *_args):
+            return True
+
+        def resident_frame(self, *_args):
+            pass
+
+        def finish_merge(self, _result):
+            raise GpuError('lost')
+
+        def preview_sample(self):
+            return None
+
+        def end_merge(self):
+            pass
+
+    class Shared:
+        item_bytes, running = 0, True
+
+        def __init__(self, *_args):
+            pass
+
+        def prepare(self, _index, _cancel):
+            return None
+
+        def take(self, index, _item):
+            self.running = self.running and index != lost
+
+        def finish(self):
+            return None
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+    merge, steps = openfocus_bc.openfocus_c_impl, []
+    monkeypatch.setattr(_openfocus_gpu, 'Merge', Merge)
+    monkeypatch.setattr(_openfocus_gpu_c, 'SteppedC', Shared)
+    monkeypatch.setattr(openfocus_bc, '_depth', lambda frames, shape, *_args, **_options: np.zeros(shape[:2], np.uint16))
+    monkeypatch.setattr(openfocus_bc, '_depth_proxy_frames', lambda *_args, **_options: None)
+    monkeypatch.setattr(openfocus_bc, 'openfocus_c_impl', lambda *args, **options: merge(*args, **{**options, 'use_gpu': False}))
+    _render(photos, progress_callback=lambda done, total: steps.append((done, total)))
+    done, total = [step for step, _total in steps], 3 * COUNT + 1
+    assert done == sorted(done) and steps[-1] == (total, total)
+    if lost is not None:
+        assert max(done[:-1]) == total - 1 and len([step for step in done if step > COUNT + 2 * lost]) > COUNT - lost
 
 
 def test_canceling_leaves_nothing_behind(photos, stepped, monkeypatch):

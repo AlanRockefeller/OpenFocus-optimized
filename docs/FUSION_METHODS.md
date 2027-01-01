@@ -150,7 +150,10 @@ does not need focus positions and does not change the depth map. Pictures withou
 blurry areas, small pictures and stacks of two photos skip the step.
 
 CPU, GPU and tiled renders share both steps. They keep about 9.5 MB of
-measurements per 20-megapixel photo under the shared frame-memory limit. The live
+measurements per 20-megapixel photo under the shared frame-memory limit. Blending a
+20-megapixel color stack needs about 110 MB more for each photo it works on at once. When
+memory is short, B blends fewer photos at once, reads fewer ahead and keeps the sums of
+the blend in scratch storage, which takes longer and gives the same picture. The live
 preview and the standalone C++ renderer have neither step, so a preview can show a
 notch or a ring that the finished render does not.
 
@@ -170,7 +173,9 @@ does and takes from that picture only the detail finer than about 6 pixels, and 
 it is clearly stronger than B's (`fusion_methods/_openfocus_edges.py`). Two rules keep C's
 faults out: C has to show more at two neighboring scales, which a halo (coarse) and grain
 (fine) do not, and detail is weakened where C is much brighter than B. Color, brightness
-and smooth backgrounds stay as B merged them.
+and smooth backgrounds stay as B merged them. With a compatible GPU this step runs there too
+(`fusion_methods/_openfocus_edges_gpu.py`); single 16-bit values can then differ by one from
+the processor's. Camera-linear photos stay on the processor.
 
 C would also show a hot pixel of the camera once for every photo, as a row of dots, because
 alignment moves it. The photos for this second merge therefore get the automatic defect

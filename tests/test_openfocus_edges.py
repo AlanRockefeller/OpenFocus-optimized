@@ -193,6 +193,42 @@ def test_a_render_in_tiles_has_the_step_too(stack, monkeypatch):
     np.testing.assert_array_equal(np.rint(result), np.rint(whole))
 
 
+def _tiled(**parameters):
+    from core.multi_focus_fusion import MultiFocusFusion
+    return MultiFocusFusion('openfocus_b', use_gpu=False, tile_enabled=True, tile_block_size=512, tile_threshold=600,
+                            exposure_match=False, fusion_parameters=parameters)
+
+
+def test_progress_in_tiles_leaves_room_for_the_step(stack, monkeypatch):
+    steps, before, merge = [], [], openfocus_bc.openfocus_c_impl
+
+    def watched(*args, **options):
+        before.append(steps[-1])
+        return merge(*args, **options)
+    monkeypatch.setattr(openfocus_bc, 'openfocus_c_impl', watched)
+    _tiled().fuse(list(stack[0]), progress_callback=lambda done, total: steps.append((done, total)))
+    done, totals = zip(*steps)
+    (tiles, total), = before
+    assert set(totals) == {total} and tiles < total and list(done) == sorted(done)
+    assert done[-1] == total and done.count(total) == 1 and max(done[:-1]) > tiles      # the second merge reports too
+    steps.clear()
+    _tiled(edge_detail=False).fuse(list(stack[0]), progress_callback=lambda done, total: steps.append((done, total)))
+    assert steps == [(done, tiles) for done in range(1, tiles + 1)]
+
+
+@pytest.mark.parametrize('where', ['search', 'merge', 'detail'])
+def test_the_step_after_the_tiles_can_be_canceled(stack, monkeypatch, where):
+    from utils import _repaired_photos
+    module, name = {'search': (_repaired_photos, 'repaired_photos'), 'merge': (openfocus_bc, 'openfocus_c_impl'),
+                    'detail': (edges, 'add_edge_detail')}[where]
+    begun, real, steps = [], getattr(module, name), []
+    monkeypatch.setattr(module, name, lambda *args, **options: begun.append(1) or real(*args, **options))
+    with pytest.raises(RegistrationCancelled):
+        _tiled().fuse(list(stack[0]), should_cancel=lambda: bool(begun),
+                      progress_callback=lambda done, total: steps.append((done, total)))
+    assert begun and steps[-1][0] < steps[-1][1]
+
+
 def test_gray_photos_with_a_color_axis_get_the_step_in_tiles():
     """Merged in tiles, their picture has no color axis, but the second merge has one."""
     from core.multi_focus_fusion import MultiFocusFusion
@@ -264,3 +300,104 @@ def test_canceling_drops_the_tiles_already_begun(pictures, monkeypatch):
     with pytest.raises(RegistrationCancelled):
         edges.add_edge_detail(blurry.copy(), other, workers=2)
     assert len(begun) == 24 and len(worked) <= 2         # those that the two threads had already taken
+
+
+@pytest.mark.parametrize('room, most', [(2.5, 2), (.5, 1)])
+def test_short_memory_means_fewer_tiles_at_once(pictures, monkeypatch, room, most):
+    import threading
+    import time
+    from core import multi_focus_fusion
+    _, blurry, other = pictures
+    blurry, other = (np.tile(picture, (3, 1, 1)) for picture in (blurry, other))
+    monkeypatch.setattr(edges.os, 'cpu_count', lambda: 8)
+    monkeypatch.setattr(multi_focus_fusion, 'memory_budget_bytes', lambda: 1 << 40)
+    expected = edges.add_edge_detail(blurry.copy(), other)
+    size = blurry.shape[:2]
+    added, lock, running, seen = edges._added, threading.Lock(), [0], []
+
+    def counted(*args):
+        with lock:
+            running[0] += 1
+            seen.append(running[0])
+        try:
+            time.sleep(.01)
+            return added(*args)
+        finally:
+            with lock:
+                running[0] -= 1
+
+    monkeypatch.setattr(edges, '_added', counted)
+    monkeypatch.setattr(multi_focus_fusion, 'memory_budget_bytes', lambda: int(room * edges._tile_bytes(*size)) + edges._held_bytes(*size))
+    np.testing.assert_array_equal(edges.add_edge_detail(blurry.copy(), other), expected)
+    assert max(seen) == most
+
+
+@pytest.fixture
+def device():
+    from fusion_methods import _openfocus_edges_gpu as gpu
+    try:
+        with gpu.device_detail((64, 64, 3), np.zeros((4, 7), np.float32), lambda: None):
+            return gpu
+    except gpu.GpuError as exc:
+        pytest.skip(f'needs an OpenCL GPU: {exc}')
+
+
+@pytest.mark.parametrize('rows', [200, 2000])
+@pytest.mark.parametrize('kind', ['color', 'gray', 'one color', 'alpha'])
+@pytest.mark.parametrize('dtype', [np.uint8, np.float32])
+def test_the_gpu_gives_the_same_picture(pictures, device, monkeypatch, rows, kind, dtype):
+    _, blurry, other = pictures
+    change = {'color': lambda p: p, 'gray': lambda p: p[..., 1], 'one color': lambda p: p[..., 1:2],
+              'alpha': lambda p: np.dstack([p, np.full(p.shape[:2], 200, np.uint8)])}[kind]
+    before, detailed = (change(picture).astype(dtype) for picture in (blurry, other))
+    monkeypatch.setattr(device, 'ROWS', rows)
+    wanted = edges.add_edge_detail(before.copy(), detailed)
+    monkeypatch.setattr(edges, '_added', lambda *_args: pytest.fail('worked out on the processor'))
+    result = edges.add_edge_detail(before.copy(), detailed, use_gpu=True)
+    assert result.dtype == wanted.dtype and result.shape == wanted.shape and (wanted != before).any()
+    apart = np.abs(result.astype(np.float32) - wanted)
+    if dtype == np.uint8:
+        assert apart.max() <= 1 and np.count_nonzero(apart) <= 1e-4 * apart.size
+    else:
+        assert apart.max() <= 1 / 257
+        assert np.count_nonzero((result != before) != (wanted != before)) <= 1e-4 * apart.size
+
+
+@pytest.mark.parametrize('trouble', ['start', 'room for the picture', 'memory', 'work'])
+def test_trouble_on_the_gpu_leaves_the_detail_to_the_processor(pictures, device, monkeypatch, trouble):
+    from fusion_methods import _openfocus_scales_gpu
+    _, blurry, other = pictures
+    done = []
+
+    def refuse(*_args, **_options):
+        done.append(1)
+        raise device.GpuError('lost')
+    if trouble == 'start':
+        monkeypatch.setattr(device.DeviceDetail, '__init__', refuse)
+    elif trouble == 'room for the picture':
+        def full(*_args):
+            done.append(1)
+            raise MemoryError
+        monkeypatch.setattr(edges, '_on_device', full)
+    elif trouble == 'memory':
+        monkeypatch.setattr(_openfocus_scales_gpu, 'device_room', lambda _device: done.append(1) or (1 << 20, 1 << 20))
+    else:
+        rows = device.DeviceDetail.rows
+        monkeypatch.setattr(device, 'ROWS', 200)
+        monkeypatch.setattr(device.DeviceDetail, 'rows', lambda *args: refuse() if done.append(1) or len(done) > 2 else rows(*args))
+    np.testing.assert_array_equal(edges.add_edge_detail(blurry.copy(), other, use_gpu=True), edges.add_edge_detail(blurry.copy(), other))
+    assert done
+
+
+def test_canceling_gives_the_gpu_back(pictures, device):
+    from fusion_methods._openfocus_gpu_base import _device_lock
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        if len(calls) > 49:             # after the 48 patches that measure the noise
+            raise RegistrationCancelled()
+    with pytest.raises(RegistrationCancelled):
+        edges.add_edge_detail(pictures[1].copy(), pictures[2], cancel=cancel, use_gpu=True)
+    assert _device_lock.acquire(blocking=False)
+    _device_lock.release()

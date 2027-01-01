@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from core.frame_storage import async_upload_view
-from fusion_methods._openfocus_gpu_base import GpuError
+from fusion_methods._openfocus_gpu_base import GpuError, _release_buffers
 
 _SHARE = 4                  # at most this part of the free device memory, which the merge needs as well
 _AHEAD = 4                  # photos whose cells may wait for the device
@@ -150,6 +150,17 @@ class BlendGpuError(GpuError):
     """The GPU cannot blend, or lost what it had summed up."""
 
 
+def device_room(device):
+    """Free bytes of the device, and how many of them a step may take."""
+    from core import resource_policy as policy
+    from fusion_methods._openfocus_gpu import _free_vram
+    if device.host_unified_memory:
+        return (policy.ram_ceiling(policy.probe_memory()),) * 2
+    if (memory := _free_vram(device)) is None:
+        return 0, 0
+    return memory[0], policy.vram_budget(replace(policy.probe_resources(), free_vram=memory[0], total_vram=memory[1]))
+
+
 class DeviceSums:
     """The sums of one merge. Several threads may call :meth:`add`; errors come out as ``BlendGpuError``."""
 
@@ -175,6 +186,16 @@ class DeviceSums:
                                       hostbuf=cv2.getGaussianKernel(13, _MEET, cv2.CV_32F))
             for name, _shape, kind, first in self._grids():
                 cl.enqueue_fill_buffer(self._queue, self._buffer(name, self._bytes(name)), np.array(first, kind), 0, self._bytes(name))
+            # Room for a whole photo at once: to grow a buffer later, the device has to finish its work first.
+            for scale, shape in enumerate(shapes):
+                size = int(np.prod(shape, dtype=np.int64)) * 4
+                for name, samples in ((f'share{scale}', 1), (f'level{scale}', self.count), (f'reach{scale}', int(scale + 1 < len(shapes)))):
+                    if samples:
+                        self._buffer(name, size * samples)
+            size = int(np.prod(shapes[0], dtype=np.int64)) * 4
+            for name, samples in (('half', self.count), ('near', 1), ('outline', self.count)):
+                self._buffer(name, size * samples)
+            self._buffer('cells', size // 2 * self.count)
         except BaseException as exc:
             self.close()
             if isinstance(exc, BlendGpuError) or not isinstance(exc, Exception):
@@ -193,18 +214,10 @@ class DeviceSums:
         return next(int(np.prod(shape, dtype=np.int64)) * np.dtype(kind).itemsize for known, shape, kind, _ in self._grids() if known == name)
 
     def _check_room(self, device):
-        from core import resource_policy as policy
-        from fusion_methods._openfocus_gpu import _free_vram
         cells = self.shapes[0][0] * self.shapes[0][1]
         # The sums, and what one photo needs: its cells, shares, levels and blurred copies.
         need = sum(self._bytes(name) for name, *_ in self._grids()) + cells * (16 * self.count + 16)
-        if device.host_unified_memory:
-            free = budget = policy.ram_ceiling(policy.probe_memory())
-        elif (memory := _free_vram(device)) is None:
-            free = budget = 0
-        else:
-            free = memory[0]
-            budget = policy.vram_budget(replace(policy.probe_resources(), free_vram=free, total_vram=memory[1]))
+        free, budget = device_room(device)
         if need > budget or need * _SHARE > free or cells * 4 * self.count > int(device.max_mem_alloc_size):
             raise BlendGpuError(f'blending needs {need >> 20} MiB of device memory')
 
@@ -212,7 +225,7 @@ class DeviceSums:
         held = self._held.get(name)
         if held is None or held.size < size:
             if held is not None:
-                self._held.pop(name).release()
+                _release_buffers(self._held.pop(name))
             held = self._held[name] = self._cl.Buffer(self._context, self._cl.mem_flags.READ_WRITE, max(int(size), 4))
         return held
 
@@ -277,13 +290,13 @@ class DeviceSums:
             first, second, width, inner[0].start, inner[1].start, self.shapes[0][1], self.shapes[0][0] * self.shapes[0][1],
             f32(_TAKES_PART), f32(_UNIT), f32(_FINE), f32(_LEVEL), f32(_SLOPE / 32))
 
-    def collect(self):
-        """Everything summed up so far, by name, and give the device memory back."""
+    def collect(self, new=np.empty):
+        """Everything summed up so far, by name, in arrays from ``new``, and give the device memory back."""
         with self._lock:
             if self._held is None:
                 raise BlendGpuError('blending was stopped')
             try:
-                found = {name: np.empty(shape, kind) for name, shape, kind, _ in self._grids()}
+                found = {name: new(shape, kind) for name, shape, kind, _ in self._grids()}
                 for name, grid in found.items():
                     self._cl.enqueue_copy(self._queue, grid, self._held[name], is_blocking=False)
                 self._queue.finish()
@@ -303,5 +316,4 @@ class DeviceSums:
             except self._cl.Error:
                 pass                        # the device is gone, and what it held with it
             self._waiting.clear()
-            for buffer in held.values():
-                buffer.release()
+            _release_buffers(held)

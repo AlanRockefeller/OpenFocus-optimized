@@ -35,7 +35,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   RAW photos on the OpenCL device instead of the processor and keep the unpacked
   photos between the passes of a render. The first photo of each camera is
   developed by LibRaw as well, and LibRaw stays in charge unless both pictures
-  agree. Single pixels can differ by a trace from earlier versions.
+  agree; a match is remembered for later renders until OpenFocus, LibRaw or the
+  GPU driver changes. Single pixels can differ by a trace from earlier versions.
   With plenty of free memory, developed photos stay there for the next pass too.
   `OPENFOCUS_GPU_RAW=0` turns it off. Aligning photos on the GPU is faster too,
   and RAW stacks open faster on processors with many cores.
@@ -48,13 +49,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before. The GPU also does most of the work of blending blurry areas, where the
   last digits of 16-bit pixels can differ from earlier versions.
 - **Faster renders with automatic defect repair, and of RAW stacks on a GPU**: ECC
-  alignment measures repaired photos on the same reduced copies as unrepaired ones,
-  so the repair no longer changes the alignment or decodes every photo in full for
-  it. The two searches for bad pixels read their sample photos once, on more
-  processor cores. RAW photos whose exposure is matched are aligned on the GPU on
+  alignment measures repaired photos on the same reduced copies of JPEG and RAW files
+  as unrepaired ones. Where such a copy is used, the repair no longer changes the
+  alignment or decodes every photo in full for it. JPEG photos with an alignment
+  region are still decoded in full and measured after the repair. The two searches
+  for bad pixels use more processor cores and read their sample photos only once,
+  both as far as memory allows. RAW photos whose exposure is matched are aligned on the GPU on
   their way into the merge; the gain is measured on a reduced copy, and single
   pixels in blurry areas can differ from earlier versions. "Keep detail at edges"
-  works on several rows of tiles at once. The render details now name the GPU when
+  works on several rows of tiles at once, or on the GPU, where single 16-bit
+  values can differ by one. Without hot pixels to repair, the GPU aligns each photo
+  once for the merge and that step. The render details now name the GPU when
   it aligned the photos this way.
 - **Quitting after an export no longer warns about unsaved work.** Exporting a
   result now counts as saving that stack, unless you changed its frames, masks or
@@ -70,7 +75,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   changes photo over a longer distance than fine structure, so contour lines and
   rings become weaker or go away. Near surfaces that a farther photo shows through
   return to their near photo when the files record their focus positions. Rendering
-  takes longer and needs more memory. The live preview does not show these steps.
+  takes longer and needs more memory; when memory is short, it works on fewer photos
+  at once. The live preview does not show these steps.
 - **Automatic defect repair also finds soft marks** in stacks of five or more
   frames. A camera's JPEG processing spreads a hot pixel into a small soft mark,
   and alignment turned these marks into rows of dots. The option remains off by

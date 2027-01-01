@@ -1462,5 +1462,5 @@ def test_multithread_single_strip_tiff_gpu_vs_cpu_parity(tmp_path, alg, exposure
     assert f_gpu.get_info()["device"].startswith("OpenCL: ") and out_gpu.shape == out_cpu.shape
     # OpenFocus A's float32 [0, 255] exit may differ from the OpenCL kernels by
     # a few float32 ulps (the NumPy response mirror is not bit-identical).
-    bound = {"openfocus_a": 1e-3, "openfocus_c": 1e-2}.get(alg, 1e-4)
+    bound = {"openfocus_a": 1e-3, "openfocus_c": 1e-2}.get(alg, 1 / 514)
     assert float(np.max(np.abs(out_gpu.astype(np.float64) - out_cpu.astype(np.float64)))) <= bound

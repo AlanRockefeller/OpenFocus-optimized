@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from string import Template
 from threading import Lock
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -291,6 +292,29 @@ __kernel void k_opencl_merge_identity_${tag}_${dtag}(
     }
 }
 ''')
+_WARPED_MERGE_BODY = Template('''
+__kernel void k_opencl_merge_warped_${tag}_${dtag}(
+        __global ushort *acc, __global const float *src, __global const $depth_t *depth,
+        int channels, int dst_w, int step, int index, int scale, int reverse, int first_row) {
+    size_t pixel = (size_t)(get_global_id(1) + first_row) * dst_w + get_global_id(0);
+    int weight = 1024;
+    if (index != 0) {
+        long dcode = (long)depth[pixel];
+        if ($check_bounds && (dcode < 0 || dcode > 131070)) return;
+        long delta = dcode - (long)step * index;
+        if (delta > step || delta <= -step) return;
+        if (delta < 0) weight = 1024 - (int)(((-delta) << 10) / step);
+        if (weight <= 0) return;
+    }
+    size_t base = pixel * channels;
+    for (int ch = 0; ch < channels; ++ch) {
+        int from = reverse && channels == 3 ? 2 - ch : ch;
+        int value = (int)($pixel)clamp(rint(src[base + from] * $maxv), 0.0f, $maxv) * scale;
+        acc[base + ch] = weight == 1024 ? (ushort)value
+                                        : (ushort)(((int)acc[base + ch] * (1024 - weight) + value * weight) >> 10);
+    }
+}
+''')
 _MERGE_BODY = Template('''
 __kernel void k_opencl_merge_lanczos4_${tag}_${dtag}(
         __global ushort *acc, __global const $pixel *src, __global const $depth_t *depth,
@@ -436,6 +460,10 @@ _SOURCE = (
     + _IDENTITY_MERGE_BODY.substitute(**_U8_SUB, dtag='i64', depth_t='long', check_bounds='1')
     + _IDENTITY_MERGE_BODY.substitute(**_U16_SUB, dtag='u16', depth_t='ushort', check_bounds='0')
     + _IDENTITY_MERGE_BODY.substitute(**_U16_SUB, dtag='i64', depth_t='long', check_bounds='1')
+    + _WARPED_MERGE_BODY.substitute(**_U8_SUB, dtag='u16', depth_t='ushort', check_bounds='0')
+    + _WARPED_MERGE_BODY.substitute(**_U8_SUB, dtag='i64', depth_t='long', check_bounds='1')
+    + _WARPED_MERGE_BODY.substitute(**_U16_SUB, dtag='u16', depth_t='ushort', check_bounds='0')
+    + _WARPED_MERGE_BODY.substitute(**_U16_SUB, dtag='i64', depth_t='long', check_bounds='1')
     + _MERGE_BODY.substitute(**_U8_SUB, dtag='u16', depth_t='ushort', check_bounds='0')
     + _MERGE_BODY.substitute(**_U8_SUB, dtag='i64', depth_t='long', check_bounds='1')
     + _MERGE_BODY.substitute(**_U16_SUB, dtag='u16', depth_t='ushort', check_bounds='0')
@@ -468,6 +496,7 @@ class _Resources:
     identity_gray_kernels: tuple = ()
     merge_kernels: tuple = ()
     identity_merge_kernels: tuple = ()
+    warped_merge_kernels: tuple = ()
 
 
 _lock = Lock()
@@ -499,10 +528,11 @@ def _set_program(cl, entry, program):
 
     # Swap all kernels at once, so one entry never mixes two builds.
     (entry.kernels, entry.gray_kernels, entry.identity_gray_kernels, entry.merge_kernels,
-     entry.identity_merge_kernels, entry.program) = (
+     entry.identity_merge_kernels, entry.warped_merge_kernels, entry.program) = (
         pairs('ingest_lanczos4'), pairs('ingest_lanczos4_gray'), pairs('ingest_identity_gray'),
         tuple(zip(pairs('merge_lanczos4', '_u16'), pairs('merge_lanczos4', '_i64'))),
-        tuple(zip(pairs('merge_identity', '_u16'), pairs('merge_identity', '_i64'))), program)
+        tuple(zip(pairs('merge_identity', '_u16'), pairs('merge_identity', '_i64'))),
+        tuple(zip(pairs('merge_warped', '_u16'), pairs('merge_warped', '_i64'))), program)
 
 
 def _has_fast_fma(cl, device) -> bool:
@@ -688,6 +718,46 @@ def try_lanczos_merge(ingest, queue, acc_buf, src_buf, depth_buf, *, u16_depth,
     chain.note_frame_upload()
     chain.frames_seen += 1
     return event
+
+
+class WarpedPhoto(NamedTuple):
+    """A photo that :func:`run_lanczos_ingest` has aligned on ``queue``, for a second use there."""
+    queue: object
+    pixels: object
+    shape: tuple
+    dtype: object
+    reverse: bool
+
+
+def merge_warped_photo(merge_gpu, photo, index, count, scale, rows=None):
+    """Merge a photo that another pass has aligned; ``False`` if this merge has to read it itself.
+
+    The result is that of ``try_lanczos_merge``. The work goes to the queue of the other pass, whose
+    next photo replaces this one; ``merge_gpu.settle_other_queue`` waits for it.
+    """
+    ingest, epilogue = merge_gpu.device_ingest, merge_gpu.device_epilogue
+    shape = merge_gpu._merge_shape
+    height, width, channels = shape if len(shape) == 3 else (*shape, 1)
+    if (ingest is None or ingest.interpolation != 'lanczos' or photo.shape != (height, width, channels)
+            or (merge_gpu._device_base is not None and epilogue is not None and epilogue.base_frame_index == index)):
+        return False
+    first, stop = rows or (0, height)
+    chain = ingest.chain
+    try:
+        if merge_gpu._merge_other is None:      # photos before this one went to the merge's own queue
+            merge_gpu._flush_merge_slots()
+            merge_gpu.queue.finish()
+        with _lock:
+            kernels = _program(chain.cl, chain.device, chain.ctx, True).warped_merge_kernels
+            merge_gpu._merge_other = _enqueue_kernel(
+                kernels[np.dtype(photo.dtype).itemsize - 1][0 if merge_gpu._merge_u16_depth else 1], photo.queue,
+                (width, stop - first), None, merge_gpu._merge_acc, photo.pixels, merge_gpu._merge_depth,
+                np.int32(channels), np.int32(width), np.int32(65535 // max(1, count - 1)), np.int32(index),
+                np.int32(scale), np.int32(bool(photo.reverse)), np.int32(first))
+        photo.queue.flush()
+    except Exception as exc:
+        merge_gpu._handle_gpu_error(exc, 'OpenCL GPU merge failed')
+    return True
 
 
 def merge_device_ingest_frame(merge_gpu, src_buf, image, index, step, scale, bgr_rev, is_u8, wait_upload,

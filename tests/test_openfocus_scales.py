@@ -186,3 +186,61 @@ def test_without_room_on_the_gpu_the_processor_merges(monkeypatch):
         merge.add(index, blending.cell_means(photo, 256, CELL, box), [(slice(0, 120), slice(80 * index, 80 * index + 80))], box)
     assert merge._device is None
     assert np.isfinite(merge.result()).all()
+
+
+def test_a_buffer_that_cannot_be_released_hides_no_other_error(gpu):
+    from fusion_methods._openfocus_scales_gpu import DeviceSums
+    sums, released = DeviceSums([(120, 160), (60, 80), (30, 40), (15, 20)], (3,)), []
+
+    class Buffer:
+        def __init__(self, held, fails):
+            self.held, self.fails, self.size = held, fails, held.size
+
+        def release(self):
+            released.append(self)
+            self.held.release()
+            if self.fails:
+                raise RuntimeError('the driver gave up')
+
+    sums._held = {name: Buffer(held, index == 0) for index, (name, held) in enumerate(sums._held.items())}
+    count = len(sums._held)
+    sums.close()
+    assert len(released) == count
+
+
+def test_sums_from_the_gpu_go_to_scratch_storage_when_memory_is_short(gpu, monkeypatch):
+    made, create, results = [], scales.create_transient_frame, []
+
+    def transient(shape, kind):
+        made.append(shape)
+        return create(shape, kind)
+
+    monkeypatch.setattr(scales, 'create_transient_frame', transient)
+    box = slice(0, 120), slice(0, 160)
+    for spill in (False, True):
+        merge = scales.ScaleMerge((120, 160), CELL, _seam(), STEP)
+        merge.spill = spill
+        merge.reset(use_gpu=True)
+        for index, photo in enumerate(_photos()):
+            merge.add(index, blending.cell_means(photo, 256, CELL, box), [(slice(0, 120), slice(80 * index, 80 * index + 80))], box)
+        assert merge._device is not None and not made
+        results.append(merge.result())
+    assert len(made) == 8 + len(merge.shapes)
+    np.testing.assert_array_equal(*results)
+
+
+def test_the_gpu_makes_room_for_a_whole_photo_at_once(gpu, monkeypatch):
+    from fusion_methods._openfocus_scales_gpu import DeviceSums
+    sums = DeviceSums([(120, 160), (60, 80), (30, 40), (15, 20)], (3,))
+    before = {name: held for name, held in sums._held.items()}
+    for rows in (40, 80, 120):
+        box = slice(0, rows), slice(0, 160)
+        sums.add(np.ones((rows, 160, 3), np.uint16), np.ones((rows, 160), np.float32), box, box)
+    assert sums._held == before
+    sums.close()
+
+
+def test_a_gray_photo_gives_the_same_with_and_without_a_color_axis():
+    photos, codes = _photos(4, ()), _seam()
+    codes[200:260, 100:180], codes[40:70, 500:560] = 2 * STEP, 3 * STEP - 900
+    np.testing.assert_array_equal(_merge(photos, codes), _merge([photo[..., None] for photo in photos], codes)[..., 0])

@@ -25,6 +25,10 @@ import os
 import cv2
 import numpy as np
 
+from utils.logging_setup import get_logger
+
+logger = get_logger(__name__)
+
 # Lengths in pixels of the picture.
 _SCALES = (.8, 1.6, 3.2, 6.4)   # blurs that divide the picture into scales
 _WINDOW = 1.5                   # area over which the strength of detail is judged, in blurs of its scale
@@ -129,17 +133,45 @@ def _workers(shape, limit=None):
     return max(1, min(_AT_ONCE, tiles, limit or os.cpu_count() or 1))
 
 
-def estimate(height, width):
-    """Bytes that the tiles in work need, besides the two pictures."""
+def _tile_bytes(height, width):
     side = _TILE + 2 * _PAD
-    return _workers((height, width)) * min(side, height) * min(side, width) * _TILE_BYTES
+    return min(side, height) * min(side, width) * _TILE_BYTES
 
 
-def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None):
+def _held_bytes(height, width):
+    """Bytes of the rows of tiles that are worked out and not written yet."""
+    return (_ROWS_AHEAD + 1) * min(_TILE, height) * width * 3 * 4
+
+
+def estimate(height, width):
+    """Bytes that the tiles need, besides the two pictures. With less memory fewer tiles are in work."""
+    return _workers((height, width)) * _tile_bytes(height, width) + _held_bytes(height, width)
+
+
+def _on_device(output, sharp, limits, seen, colors, cancel):
+    """The picture of :func:`add_edge_detail`, worked out on the GPU; ``output`` may still be needed after an error."""
+    from fusion_methods._openfocus_edges_gpu import ROWS, device_detail
+    height, width = output.shape[:2]
+    shape = height, width, *seen(output, np.s_[:1, :1]).shape[2:]
+    found = np.empty(output[colors].shape, output.dtype)
+    with device_detail(shape, limits, cancel) as device:
+        for top in range(0, height, ROWS):
+            cancel()
+            outer, inner = _around(top, 0, ROWS, width, shape)
+            rows = device.rows(seen(output, outer), seen(sharp, outer), inner[0]).reshape(-1, *found.shape[1:])
+            found[top:top + ROWS] = np.rint(rows) if output.dtype == np.uint8 else rows
+    if found.shape == output.shape:
+        return found
+    output[colors] = found
+    return output
+
+
+def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None, use_gpu=False):
     """Add to B's picture ``output`` the detail that C's picture ``sharp`` shows more of.
 
     Both are in 8-bit levels, ``uint8`` or ``float32``. ``tones`` tells how the values of
-    camera-linear photos look; detail is judged and added in that brightness.
+    camera-linear photos look; detail is judged and added in that brightness. ``output`` may
+    be changed; the result is the picture returned.
     """
     if sharp.ndim > output.ndim and sharp.shape[2] == 1:       # merged in tiles, a gray picture has no color axis
         sharp = sharp[..., 0]
@@ -153,9 +185,18 @@ def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None
             part = part[..., 0]
         return part if tones is None else tones.shown(np.rint(np.clip(part, 0, 255) * np.float32(257)).astype(np.uint16))
 
+    from core.multi_focus_fusion import memory_budget_bytes
     height, width = output.shape[:2]
-    with ThreadPoolExecutor(_workers(output.shape, workers), thread_name_prefix='of_b_edges') as pool:
+    room = memory_budget_bytes() - _held_bytes(height, width)
+    workers = max(1, min(_workers(output.shape, workers), room // _tile_bytes(height, width)))
+    with ThreadPoolExecutor(workers, thread_name_prefix='of_b_edges') as pool:
         limits = _noise_limits(lambda where: seen(sharp, where), output.shape, cancel, pool.map)
+        if use_gpu and tones is None and room >= output.nbytes:     # the GPU's picture is a second one
+            from fusion_methods._openfocus_gpu_base import GpuError
+            try:
+                return _on_device(output, sharp, limits, seen, colors, cancel)
+            except (GpuError, MemoryError) as exc:
+                logger.warning('The detail at edges is worked out on the processor: %s', exc)
 
         def work(place):
             cancel()
@@ -164,10 +205,10 @@ def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None
             added = _added(before, seen(sharp, outer), limits)
             if added is None or not (added := added[inner]).any():
                 return None
-            if tones is not None:
-                before = before[inner]
-                added = tones.stored(before + added) - tones.stored(before)
-            return place, added
+            if tones is None:
+                return place, added.copy()      # without its surroundings
+            before = before[inner]
+            return place, tones.stored(before + added) - tones.stored(before)
 
         # Tiles read their surroundings, so a row is written once the row below it is worked out.
         rows = [[(top, left) for left in range(0, width, _TILE)] for top in range(0, height, _TILE)]

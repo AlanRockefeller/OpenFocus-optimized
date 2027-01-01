@@ -582,6 +582,7 @@ class SourceFrame(_FrameViewMixin):
     _raw_kind: str = ""
     _raw_develop_dirty: bool = False
     _raw_develop_override: object = None
+    _without_defects: tuple | None = None      # see core/_known_defects.py
     _preview_recovery_tried: bool = False
     _preview_recovered: bool = False
 

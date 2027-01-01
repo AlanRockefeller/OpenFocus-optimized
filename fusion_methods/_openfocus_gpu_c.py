@@ -507,6 +507,10 @@ class SteppedC:
         except (self._gpu.cl.Error, MemoryError) as exc:
             raise GpuError('OpenCL GPU C execution failed') from exc
 
+    @property
+    def running(self):
+        return self._steps is not None
+
     def prepare(self, index, should_cancel):
         """The photo ready for :meth:`take`; runs on any thread."""
         from core.resource_policy import ResourceLimitError
@@ -516,6 +520,11 @@ class SteppedC:
             return self._prepare(index, self._frames[index], should_cancel)
         except (ResourceLimitError, MemoryError) as exc:
             return exc
+
+    def warped(self, index):
+        """The aligned photo that :meth:`take` left on the GPU until its next call, or ``None``."""
+        found = self._gpu.warped if self._steps is not None else None
+        return found[1] if found is not None and found[0] == index else None
 
     def take(self, index, item):
         if self._steps is None:
@@ -567,6 +576,7 @@ class GpuC(GpuBase):
 
     def __init__(self):
         self._init_device(_CACHE, 'OpenCL GPU C')
+        self.warped = None
 
     def _f32(self, pixels, channels):
         return self.cl.Buffer(self.ctx, self.mf.READ_WRITE, pixels * channels * 4)
@@ -863,7 +873,7 @@ class GpuC(GpuBase):
                     entry = yield
                     if entry is None:
                         break
-                (index, item), entry = entry, None
+                (index, item), entry, self.warped = entry, None, None
                 _check_cancel(should_cancel)
                 if item is None:
                     if progress_callback is not None:
@@ -901,6 +911,10 @@ class GpuC(GpuBase):
                             base_scale=device_epilogue.base_scale if device_epilogue is not None else 8,
                         )
                         src = device_work
+                        if device_ingest.interpolation == 'lanczos' and codes.dtype in (np.uint8, np.uint16):
+                            from fusion_methods._openfocus_gpu_lanczos import WarpedPhoto
+                            self.warped = index, WarpedPhoto(
+                                self.q, device_work, (height, width, channels), codes.dtype, bool(bgr_rev))
                         packing = (packing[0], np.int32(2 if pix_u8 else 3), np.int32(bgr_rev))
                         wait_upload = None
                 last_event = src_done_event = None

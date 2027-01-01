@@ -1220,9 +1220,9 @@ class MultiFocusFusion:
 
     def _compute_tiled_b_depth(self, imgs, img_dir, h, w, channels, normalize_16bit, exposure_gains,
                                deferred_exposure, prepare_tile_frame, thread_count, should_cancel, kwargs):
-        from fusion_methods._openfocus_blend import depth_and_plan
+        from fusion_methods._openfocus_blend import depth_and_plan, least_bytes
         from fusion_methods.openfocus_ab import _collect_images
-        policy.require_memory(h * w * channels * 8 + min(h, 128) * w * 256 + 4 * 1024 * 1024, user_limit=memory_budget_bytes())
+        policy.require_memory(h * w * channels * 8 + min(h, 128) * w * 256 + 4 * 1024 * 1024 + least_bytes((h, w), *([] if imgs is None else [len(imgs)])), user_limit=memory_budget_bytes())
         directory_depth = imgs is None
         if directory_depth:
             imgs = _collect_images(img_dir, normalize=False, should_cancel=should_cancel)
@@ -1315,7 +1315,7 @@ class MultiFocusFusion:
                 imgs, img_dir, h, w, channels, normalize_16bit, exposure_gains, deferred_exposure,
                 prepare_tile_frame, thread_count, should_cancel, kwargs)
         edge_detail = global_depth is not None and kwargs.pop('edge_detail', False)     # one step for the whole picture
-        optimal_threads = self._plan_tiled_workers(descriptor, algorithm, imgs, h, w, channels, num_images, block_size, src_dtype, tile_coords, thread_count, kwargs)
+        optimal_threads = self._plan_tiled_workers(descriptor, algorithm, imgs, h, w, channels, num_images, block_size, src_dtype, tile_coords, thread_count, kwargs if global_depth is None else {**kwargs, 'depth_override': global_depth})
         acc, weight, focus_sum = self._alloc_tile_accumulators(h, w, channels, global_depth is None and focus_callback is not None, False, should_cancel)
         focus_complete = focus_sum is not None
         logger.debug("Tiled fusion: %d parallel workers (memory-optimized)", optimal_threads)
@@ -1374,7 +1374,7 @@ class MultiFocusFusion:
         if native_tile is not None and not (hasattr(native_tile, 'of_tile_accumulate') and hasattr(native_tile, 'of_tile_finalize')):
             native_tile = None
         tile_preview_canvas = tile_preview_shape = None
-        completed_tiles, total_tiles = 0, len(tile_coords)
+        completed_tiles, total_tiles, edge_steps = 0, len(tile_coords), 1 + (len(tile_coords) + 1) // 2 if edge_detail else 0
         def _reduce(result):
             nonlocal focus_complete, tile_preview_canvas, tile_preview_shape
             x0, y0, fh, fw, fused_tile, weight2d, tile_focus, tile_gray = result
@@ -1413,7 +1413,7 @@ class MultiFocusFusion:
                     completed_tiles += 1
                     if progress_callback is not None:
                         try:
-                            progress_callback(completed_tiles, total_tiles)
+                            progress_callback(completed_tiles, total_tiles + edge_steps)
                         except Exception:
                             logger.debug('tile progress callback failed', exc_info=True)
                 _check_cancel(should_cancel)
@@ -1424,7 +1424,7 @@ class MultiFocusFusion:
         _check_cancel(should_cancel)
         if blend is not None or edge_detail:
             from fusion_methods.openfocus_bc import finish_tiled
-            fused = finish_tiled(fused, imgs, lambda i, f: prepare_tile_frame(f, exposure_gains[i] if deferred_exposure and exposure_gains is not None else None), should_cancel, self.use_gpu, blend, edge_detail)
+            fused = finish_tiled(fused, imgs, lambda i, f: prepare_tile_frame(f, exposure_gains[i] if deferred_exposure and exposure_gains is not None else None), should_cancel, self.use_gpu, blend, edge_detail, progress_callback, total_tiles, total_tiles + edge_steps)
         if focus_callback is not None:
             if global_depth is not None:
                 focus_callback(global_depth, (65535 // (num_images - 1)) * (num_images - 1))
