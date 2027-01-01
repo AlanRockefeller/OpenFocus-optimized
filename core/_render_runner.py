@@ -11,7 +11,7 @@ from constants import (
     RESOURCE_PREFERENCE_DEFAULT, TILE_THRESHOLD,
 )
 from core import frame_resolution_cache as _frc, frame_storage as _fs, render_context, source_frames, workers as _w
-from core.algorithms import alignment_steps, desktop_registration_parameters, get_fusion, resolve_fusion_parameters
+from core.algorithms import alignment_steps, depth_parameters, desktop_registration_parameters, get_fusion, resolve_fusion_parameters
 from core.frame_storage import estimate_fusion_space, is_mapped_frame, scratch_directory, store_frame
 from core.fusion_diagnostics import log_effective_fusion
 from core.registration import RegistrationCancelled, deferred_alignment_timer
@@ -44,7 +44,7 @@ class _RenderPipelineMixin:
                  auto_defect_repair=False, roi_preprocessed=False, roi_defect_repair=None, aligned_defect_repair=None,
                  load_scale_factor=1.0, source_paths=None, collect_alignment_report=False, prepared_cache=None,
                  retain_preparation=False, profile_performance=False, retain_aligned_pixels=False,
-                 alignment_roi=None, fusion_masks=None, fusion_color=None):
+                 alignment_roi=None, fusion_masks=None, fusion_color=None, linear_metadata=None):
         super().__init__()
         if algorithm is None:
             if need_fusion or fusion_parameters:
@@ -81,6 +81,7 @@ class _RenderPipelineMixin:
         self._cache_identity_prepared = self.alignment_reused = self.alignment_computed = self._ecc_recovery_applied = False
         self.fusion_masks = dict(fusion_masks or {}) if self.need_fusion else {}
         self.fusion_color = fusion_color if self.need_fusion else None
+        self.linear_metadata = linear_metadata
         self._defer_warps = defers_warps(self.alignment, self.preview, self.need_fusion, self.algorithm, preserve_geometry=bool(self.fusion_masks))
         self.alignment_report = [] if collect_alignment_report else None
         self.prepared_cache = prepared_cache
@@ -89,7 +90,7 @@ class _RenderPipelineMixin:
         self._deferred_alignment_time = self._fusion_preparation_time = 0.0
         self.defect_repair = self._alignment_plan = self.registration_details = self.performance_report = None
         self.cache_aligned_images = None
-        self.alignment_report_provenance = self.rendered_depth = self.fusion_details = self._pending_fusion_details = self._render_error_category = None
+        self.alignment_report_provenance = self.rendered_depth = self.source_exclusions = self.fusion_details = self._pending_fusion_details = self._render_error_category = None
 
     def _record_render_error(self, exc):
         self._render_error_category = _w._render_error_category(exc)
@@ -340,7 +341,7 @@ class _RenderPipelineMixin:
                 with observer:
                     fusion_result, device_name, fusion_time = self._run_fusion(
                         fusion_images, should_cancel=lambda: self.is_cancelled, progress_callback=self._fusion_progress(len(fusion_images)),
-                        **({'depth_crop': roi_rect_int} if full_frame_roi and render_depth else {}))
+                        **({'depth_crop': roi_rect_int} if full_frame_roi else {}))
                 preparation_time += self._fusion_preparation_time
                 alignment_time += self._deferred_alignment_time
                 self._raise_if_cancelled()
@@ -556,6 +557,7 @@ class _RenderPipelineMixin:
     def _run_fusion(self, images, should_cancel=None, progress_callback=None, depth_crop=None):
         self._deferred_alignment_time = 0.0
         started, spec, self.rendered_depth, domain_shape = time.monotonic(), get_fusion(self.algorithm), None, images[0].shape[:2]
+        self.source_exclusions = None
         with deferred_alignment_timer() as align_timer:
             images, transparent = _w._crop_transparent_for_gui(images, should_cancel)
             geometry = images
@@ -591,18 +593,22 @@ class _RenderPipelineMixin:
                         self.rendered_depth = {
                             'index': depth[0], 'valid_rect': depth[1], 'frame_count': len(images),
                             'reverse_order': fusion.descriptor.sort_frames and fusion.sort_mode == 'desc',
-                            'parameters': dict(self.fusion_parameters),
+                            'parameters': depth_parameters(self.algorithm, self.fusion_parameters),
                         }
                 callbacks['focus_callback'] = capture
             if self.fusion_masks:
-                from core.fusion_masks import mask_regions
+                from core.fusion_masks import mask_regions, source_exclusions
                 with profile.stage('fusion_mask_projection'):
                     callbacks['mask_regions'] = mask_regions(geometry, self.fusion_masks, should_cancel)
+                    x, y, w, h = depth_crop or (0, 0, domain_shape[1], domain_shape[0])
+                    top, left = (0, 0) if transparent is None else (transparent[2], transparent[4])
+                    self.source_exclusions = source_exclusions(callbacks['mask_regions'], (h, w), x - left, y - top)
             if self.live_preview_sink is not None and not self.preview and not self.fusion_masks and spec.supports_live_preview:
                 from core.fusion_live_preview import LiveFusionPreview
                 callbacks['live_preview'] = LiveFusionPreview(self.live_preview_sink)
             fusion_started, warp_before_fusion = time.monotonic(), align_timer.elapsed
-            with profile.stage('fusion', resources=True), profile.stage('fuse'):
+            from utils._linear_tones import linear_stack
+            with profile.stage('fusion', resources=True), profile.stage('fuse'), linear_stack(self.linear_metadata):
                 result = fusion.fuse(images, thread_count=self.thread_count, should_cancel=should_cancel,
                                      progress_callback=progress_callback, cpu_fallback_callback=self.cpu_fallback_signal.emit, **callbacks)
         preparation_wall = fusion_started - started

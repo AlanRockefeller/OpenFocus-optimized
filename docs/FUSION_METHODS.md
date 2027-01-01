@@ -8,7 +8,7 @@ in Advanced Settings or `--experimental` in the CLI. StackMFF V1/V2/V3 require
 | Method | Approach | Main controls |
 |---|---|---|
 | A | Uses the Burt-pyramid focus response and blends low-detail backgrounds. | Radius and smoothing |
-| B | Blends neighboring frames according to a smoothed depth map. | Radius and smoothing (`feather` defaults to 3 in CLI and recipes) |
+| B | Blends neighboring frames according to a smoothed depth map. | Radius, smoothing and recovery of hidden detail (`feather` defaults to 3 in CLI and recipes) |
 | C | Combines focus information across image pyramid levels. | Smoothing; no radius control |
 
 The defaults are R8/S4 for A, R8/S4/F3 for B and S4 for C. Set these on the
@@ -91,12 +91,75 @@ before bilinear expansion to the exact source canvas; C depth export uses F0. B 
 retains strong full-resolution detail that downsampling would erase. Expansion
 keeps the float32 scale and half-pixel offset operations separate, including
 when the requested width or height is odd.
+
+After expansion, B settles areas where no photo is in focus
+(`fusion_methods/_openfocus_background.py`). Fine detail there is mostly sensor
+noise, so the sharpest photo changes from spot to spot. B keeps a small grid of
+fine and medium-size contrast and brightness per photo. Where the photo with the
+most medium-size contrast has no less fine detail than any other, the depth moves
+gradually to that photo; focused detail and a margin around it keep their depth.
+Small enclosed areas that still differ from everything around them by more than a
+photo are then raised or lowered to their rim as a whole, because the depth would
+otherwise cross every photo between and leave a ring for each. An area stays as it
+is when any photo on its side holds detail that the surrounding photo would blur.
+
+When the camera moved during the stack, each photo shows a different part of the
+background, and every change of photo in a blurry area leaves an edge or a blob
+(`fusion_methods/_openfocus_settle.py`). B measures how much brightness changes
+only because the photo changes. Where such changes show in a large blurry area, it
+moves the area to the photo that most of it can share and gives up contrast that is
+hard to see. Parts that are clearly better in another photo keep it, and an area
+stays as it was unless at least a quarter of the visible changes go away. A
+brighter photo also has more noise, so spots with no more fine contrast than the
+noise at their brightness count as blurry here.
+
+Camera-linear photos are judged in the brightness in which they are seen
+(`utils/_linear_tones.py`), because dark detail has very little contrast in linear
+values; the merge itself stays linear. CPU, GPU and tiled renders, masked renders,
+compared regions and the exported depth map share the step and judge the whole
+picture; a render cropped to a region judges only that region. The live preview uses it at its own scale and
+finds fewer blurry areas, so it can still show blobs that the finished render does
+not. The step needs at least three photos of 192 pixels on the short side. The
+standalone C++ renderer does not have it.
+
 With GPU acceleration enabled, B can run depth resampling, filtering, activity
 and selection, guided smoothing and ordered merging on an OpenCL GPU. Full GPU
 depth processing requires sufficient host and verified device memory; otherwise
 bounded GPU activity and merging can still run. A compatible GPU driver and
 compiler are required. Unavailable devices and device failures fall back to CPU.
 See [GPU support](GPU_SUPPORT.md).
+
+**Recover hidden detail** (`--param recover_detail=true`) is off by
+default. In the photos that are focused on a detailed background, a near object is a
+wide blur that covers the background beside it. B shows the near photo there, so the
+object gets a band around it where the background is only blurry. The far photos still
+show the background's fine detail through that blur, only weaker. With the setting on, B
+adds that detail to the band after merging (`fusion_methods/_openfocus_recover.py`) and
+strengthens it by up to three times, depending on how much the blur hides. The color and
+brightness of the band hardly change, so a bright or dark band remains visible. Detail
+counts only when neighboring photos agree on it. A strong piece that stands alone is
+dropped, because it looks like a stray mark. What no photo shows cannot come back.
+
+In our test stacks the setting clearly helped where thin near objects stood in front of
+a detailed background. In others it changed little or added small pieces that looked out
+of place, such as a short part of a hair whose rest is hidden in every photo. The Detail
+Brush in the retouch window (`utils/_retouch_detail.py`) adds detail in the same spirit,
+but only where it is painted, and works on the result of any method.
+
+The step has to know which end of the stack is near. When the files do not record their
+focus position, the first photo is taken to be the nearest; if that is wrong, almost
+nothing is added. It reads and aligns the photos a second time, so it cannot use the
+single-pass GPU pipeline that aligns and merges together, and a render takes roughly
+two to five times as long. It needs at least about 40 bytes of memory per pixel, or 65 in
+pictures under 10 megapixels, and another 12 for camera-linear RAW photos, plus three
+photos. A render that cannot have this much stops before it merges. With more free memory
+the step uses more threads, at about 60 MB each, searches up to eight photos together, up
+to 1 GiB of them, and reads several ahead. It then also keeps up to 8 GiB of photos, because
+it needs most of them twice and decoding and aligning them again takes longer than the
+step's own work. Neither memory nor the thread setting, which it keeps to throughout,
+changes the result. The exported depth map does not change. The live
+preview and the standalone C++ renderer do not have this step.
+
 With GPU acceleration enabled, OpenFocus A, OpenFocus C, Guided Filter,
 GFG-FGF, DCT and DTCWT can run full-image fusion on a compatible OpenCL GPU.
 Insufficient memory, an unavailable device or a device failure can cause CPU

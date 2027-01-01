@@ -13,25 +13,97 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Saved projects and file selections keep their order; a restored folder is
   sorted like a new one. The command line warns when explicitly listed files do
   not follow the focus steps.
+- **Recover hidden detail in OpenFocus B**: an option that brings back background
+  detail beside a near object, where the blur of that object hides it in the
+  merged picture. It is off by default, reads the photos a second time and makes
+  renders take longer. The live preview and the standalone C++ renderer do not
+  have it.
+- **Detail Brush in Retouch**: adds only the detail that a photo shows and the
+  picture lacks, without copying the photo's blur or brightness. OpenFocus can
+  choose the photos, or recover hidden detail in the whole picture at once. Where
+  a fusion mask left photos out of the stack, neither takes detail from them.
+  **Show changes** tints what retouching changed, and saved retouch projects
+  keep the depth map that recovering hidden detail needs.
+- **Sharp source photos in Retouch**: a large photo first appears as a quick
+  preview and becomes sharp when it stays selected for a moment.
 
 ### Changed
+- **Quitting after an export no longer warns about unsaved work.** Exporting a
+  result now counts as saving that stack, unless you changed its frames, masks or
+  labels afterwards. Without a named project, OpenFocus now also asks about a stack
+  you never exported when no setting was changed; before, it was lost silently.
+  The questions say what would be lost, and the buttons say what they do, such as
+  **Quit without exporting** and **Don't quit** instead of **Continue**.
+- **"A job is still running" appears only for work that quitting would lose.** The
+  decoder of the photo on screen stays ready while idle and counted as a job, so
+  quitting and restarting for an update could warn although nothing was running.
 - **Automatic defect repair also finds soft marks** in stacks of five or more
   frames. A camera's JPEG processing spreads a hot pixel into a small soft mark,
   and alignment turned these marks into rows of dots. The option remains off by
   default.
 
 ### Fixed
+- **OpenFocus B judges large JPEG stacks from the full-size photos.** It used
+  half-size decodes, which are noisier in smooth areas, so blurry backgrounds
+  could show halos, dark lines and muddy patches. When alignment ran as its own
+  step, it also softened every half-size photo except the reference photo, which
+  then showed in soft areas where another photo was sharper. PNG, TIFF and
+  repaired stacks already used full-size photos. Depth maps exported with
+  OpenFocus C change in the same way. Rendering can take a few seconds more CPU
+  time and slightly more memory.
+- **OpenFocus B judges RAW stacks from the full-size photos once they are aligned.**
+  When alignment ran as its own step, as it does with **Recover hidden detail**, B
+  used half-size copies. Aligning them softens every photo except the reference
+  photo, which then showed in blurry backgrounds and left patches and hard edges.
+  Such renders take longer, because every photo is decoded in full twice.
+- **Folder choosers work again on Linux desktops with a strict portal.** Current
+  versions of xdg-desktop-portal refused the request ("Expected type 'b' for
+  option 'modal', got 'v'"). The reply was also misread, so choosing a folder
+  this way could not succeed.
 - **Source Brush paints at the brightness of the merged picture** when the render
   matched the brightness of its photos. Painting the photo that the picture
   already shows left a darker or brighter area.
+- **OpenFocus B keeps out-of-focus areas steadier.** Where nothing is in focus,
+  its picks jumped from photo to photo and left patches, rings and outlined edges,
+  most of all when the camera moved during the stack. Such an area now stays on
+  the photo that shows it best. Focused detail keeps its photo. Live previews and
+  depth maps show the change too; the standalone C++ renderer does not have it.
+  Comparing a region or rendering with masks takes longer with OpenFocus B,
+  because it now reads the whole picture.
+- **Brightness matching measures all photos of a stack in the same way.** Photos
+  that had been decoded before the render, or that were in another format than
+  the JPEG files among them, were measured in full color and the others from a
+  gray thumbnail, so in strongly colored scenes some were merged much too dark
+  or too bright.
 - **Auto background keeps smooth subjects and blurry near foreground** as they
   were stacked, instead of painting the background photo over them.
 - **Automatic in Auto background uses the far-focus frame when the subject
   continues into the background** past the last sharp frame. The softest frame
   ended such subjects in an abrupt step from sharp to blurry.
+- **Downsampled JPEG stacks render with OpenFocus alignment.** Loading JPEG
+  photos below 100% could stop the render with "Alignment source identity
+  changed", although the files had not changed. Below 50%, alignment could also
+  read a larger picture than the one that was loaded.
 - **Aligned GPU renders on ARM computers**: the OpenCL Lanczos4 warp inside GPU
   fusion can now round like OpenCV's ARM builds, so it passes its check against
-  OpenCV instead of sending aligned renders to the slower fallback.
+  OpenCV instead of sending aligned renders to the slower fallback. The OpenCL
+  warp for photos that are aligned one at a time does the same, which saves
+  CPU time with Homography → ECC alignment, defect repair and Auto background.
+- **Installed Chinese, Japanese and Korean fonts are found on more Linux
+  distributions**: watermarks and labels with such text failed with a missing
+  font message when the distribution keeps its fonts in another folder. Fonts
+  beyond the first 600 installed files can be chosen by name, and variable fonts
+  are drawn in regular or bold weight instead of their thinnest one.
+- **TIFF checks of the native engine**: files with reversed bit order are refused
+  instead of read with wrong values, a fourth RGB channel is dropped only when
+  the file marks it as unused, and running out of memory while inspecting a file
+  is reported instead of ending the program.
+- **Automatic defect repair no longer changes OpenFocus and homography alignment**:
+  large repaired photos were measured at full size and the originals on a reduced
+  copy, so switching the repair on could shift photos and leave repeated edges.
+- **RAW stacks are aligned the same way whether or not the photos are in memory.**
+  Photos that were already loaded were measured at full size instead of on the
+  reduced copy, which could move the corners by several pixels.
 
 ## [2.2.4] - 2026-12-29
 
@@ -2956,7 +3028,6 @@ At the time of the [v1.77.0-beta.3 prerelease](https://github.com/Xinzhe99/OpenF
 - **Packaged CLI output.** Windows and macOS desktop builds recover inherited
   output streams for CLI commands. Release builds exercise CLI-driven 16-bit
   loading, rendering and export before publication.
-
 - **Fast alignment geometry and input depth.** Residual translation is now
   applied after rotation/scale, and the common crop uses the same forward
   transforms as the warp. Grayscale and 16-bit folder inputs retain their
@@ -4400,7 +4471,6 @@ of the everyday render loop.
 Symptom: check for update → download finishes → the window disappears, and
 the app has to be reopened (and the update clicked again) to reach the new
 version. Four compounding causes, all fixed:
-
 - **The updater quit via `QApplication.quit()`, which skips the window's
   closeEvent teardown** — the swap script's robocopy then raced still-locked
   binaries, the elevated retry surfaced as a surprise UAC prompt, and the
@@ -4796,8 +4866,6 @@ Three additional fusion methods:
 - Declining the quit confirmation re-arms background update checks.
 - The failed-update message no longer promises that the old version is intact
   (a failed robocopy can leave a mixed install).
-
-
 - **Multi-page TIFF stacks no longer explode on restore**: projects and crash
   recovery recorded one entry per *page* pointing at the same container, and
   every entry was expanded into all pages again — a 40-page Z-stack came
@@ -5438,7 +5506,6 @@ Suite: 189 tests (9 new regressions from this round).
 
 ### Fixed
 Review round on the v1.12 features — 15 issues found and fixed:
-
 - **16-bit corruption in the wipe compare view**: raw uint16 frames were
   reinterpreted as RGB888; both sides now render through the display
   conversion (also fixes the registration-only preview render and the

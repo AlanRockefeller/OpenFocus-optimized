@@ -81,6 +81,7 @@ _ORPHAN_POOL_SPECS = (
     ("dialogs.retouch", "_SHARPNESS_WORKERS", "requestInterruption", True),
     ("dialogs.retouch", "_DEPTH_MAP_WORKERS", "requestInterruption", True),
     ("dialogs.retouch", "_SOURCE_WORKERS", "requestInterruption", True),
+    ("dialogs.retouch", "_DETAIL_WORKERS", "requestInterruption", True),
     ("dialogs.roi", "_ROI_PREVIEW_WORKERS", "request_cancel", False),
     ("dialogs._batch_range_worker", "_ORPHAN_RANGE_WORKERS", "stop", False),
 )
@@ -121,7 +122,20 @@ class WindowShutdownMixin:
             yield from getattr(sys.modules.get(f"dialogs.{module_name}"), field, ())
 
     def _has_work_in_flight(self) -> bool:
-        """Check for running user work before offering to stop it on exit."""
+        """Whether anything is running, including decoding that only feeds the screen."""
+        return self._has_unfinished_job() or self._has_display_work()
+
+    def _has_display_work(self) -> bool:
+        """Previews and thumbnails. The decoder of the shown photo stays alive
+        while idle, so this is usually true when a stack is open."""
+        workers = [w for name in _WORKER_DICT_ATTRS for w in getattr(self, name, {}).values()]
+        om = peek_lazy_attr(self, "output_manager", "_output_manager_instance")
+        workers += [getattr(owner, attr, None) for owner, attr in (
+            (self, "_aligned_preview_worker"), (om, "_stack_thumbnail_worker"), (om, "_registration_preview_worker"))]
+        return any(w is not None and w.isRunning() for w in workers)
+
+    def _has_unfinished_job(self) -> bool:
+        """Check for work whose result the user would lose by quitting."""
         running = [getattr(self, "_standalone_retouch_load_dialog", None) is not None]
         if (rm := peek_lazy_attr(self, "render_manager", "_render_manager_instance")) is not None:
             running.append(bool(
@@ -141,11 +155,8 @@ class WindowShutdownMixin:
         if (gallery := peek_lazy_attr(self, "gallery_controller", "_gallery_controller")) is not None:
             running.append(gallery.publication_in_progress)
         running.extend(w.isRunning() for w in getattr(sys.modules.get("ui.sensor_cleanup"), "_INSPECTIONS", ()))
-        for name in _WORKER_DICT_ATTRS:
-            running.extend(w.isRunning() for w in getattr(self, name, {}).values())
-        for owner, attr in ((self, "roi_alignment_worker"), (self, "_aligned_preview_worker"),
-                            (om, "linear_dng_worker"), (om, "_stack_thumbnail_worker"),
-                            (om, "_registration_preview_worker"), (sm, "_load_worker"), (sm, "_review_worker")):
+        for owner, attr in ((self, "roi_alignment_worker"), (om, "linear_dng_worker"),
+                            (sm, "_load_worker"), (sm, "_review_worker")):
             if (w := getattr(owner, attr, None)) is not None:
                 running.append(w.isRunning())
         for module, name, fields in _ACTIVE_DIALOG_SPECS:
@@ -175,11 +186,11 @@ class WindowShutdownMixin:
                     return None
                 if self._close_protection_state() != initial:
                     continue
-                if confirm_running and self._has_work_in_flight():
+                if confirm_running and self._has_unfinished_job():
                     clicked, (quit_btn, _keep_btn) = ask_choice_box(
-                        self, trans.t("msg_warning"), trans.t("msg_quit_during_render"),
+                        self, trans.t("quit_title"), trans.t("msg_quit_during_render"),
                         ((trans.t("btn_quit_anyway"), QMessageBox.ButtonRole.AcceptRole),
-                         (trans.t("btn_continue"), QMessageBox.ButtonRole.RejectRole)),
+                         (trans.t("btn_dont_quit"), QMessageBox.ButtonRole.RejectRole)),
                         default_idx=1,
                     )
                     if clicked is not quit_btn:
@@ -241,7 +252,8 @@ class WindowShutdownMixin:
                 if (op := getattr(dialog, name, None)) is not None:
                     op.reject()
                     dialog_busy = True
-            for name in ("_sharpness_worker", "_depth_map_worker", "_source_worker", "_gain_worker"):
+            for name in ("_sharpness_worker", "_depth_map_worker", "_source_worker", "_sharp_worker",
+                         "_detail_worker", "_gain_worker"):
                 if (w := getattr(dialog, name, None)) is not None and w.isRunning():
                     w.requestInterruption()
                     dialog_busy = True
@@ -389,7 +401,7 @@ class WindowShutdownMixin:
                 clicked, (quit_btn, _keep_btn) = ask_choice_box(
                     self, trans.t("render_queue_title"), trans.t("render_queue_save_error"),
                     ((trans.t("btn_quit_anyway"), QMessageBox.ButtonRole.DestructiveRole),
-                     (trans.t("btn_continue"), QMessageBox.ButtonRole.RejectRole)),
+                     (trans.t("btn_dont_quit"), QMessageBox.ButtonRole.RejectRole)),
                     icon=QMessageBox.Icon.Warning, default_idx=1,
                 )
             finally:

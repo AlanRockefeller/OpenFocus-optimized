@@ -25,11 +25,11 @@ from constants import RETOUCH_UNDO_DEFAULT_MIB, RETOUCH_UNDO_DEFAULT_STROKES, RE
 from core.render_context import RenderContext, SourceFrame
 from core.source_frames import ProcessedFrame, SourceFrame as LazySourceFrame, resolve_frame
 from utils.image_utils import _as_bgr
-from utils.logging_setup import get_logger
-from utils._retouch_exposure import PhotoGains, stroke_gain
-from utils._retouch_canvas import NATIVE_FALLBACK, try_native_adjust_tones, try_native_brush_mask, try_native_color_similarity_mask, try_native_direct_dab, try_native_masked_blend
-
-_logger = get_logger(__name__)
+from utils._retouch_detail import DEFAULT_STRENGTH, STRENGTH_RANGE, DetailSource, PhotoAreas
+from utils._retouch_exposure import PhotoGains, stroke_gains
+from utils._retouch_hidden import HiddenDetail, HiddenSource
+from utils._retouch_sources import _LazyRegionSource as _LazyRegionSource
+from utils._retouch_canvas import NATIVE_FALLBACK, _native_retouch_kernel, try_native_adjust_tones, try_native_brush_mask, try_native_color_similarity_mask, try_native_direct_dab, try_native_masked_blend
 
 _FROM_SOURCES = object()
 
@@ -132,42 +132,6 @@ def prepare_retouch_document(base_image, context, *, cancelled=None, restoring=F
             document.source_previews.append(strip)
             document.source_navigation_previews.append(navigation)
     return document
-
-
-class _LazyRegionSource:
-    """On-demand region reader for brush compositing without eager full-frame pinning."""
-
-    def __init__(self, lazy_frame, document: "RetouchDocument", index: int):
-        self._frame, self._doc, self._index, self._resolved = lazy_frame, document, index, None
-        self.shape, self.dtype = tuple(lazy_frame.shape), np.dtype(lazy_frame.dtype)
-        self.ndim = len(self.shape)
-
-    def __getitem__(self, key):
-        if self._resolved is not None:
-            return self._resolved[key]
-        from core.frame_storage import frame_region
-        from core.source_frames import PreparedFrame, ProcessedFrame, RetainedFrame, _try_resolve_region_direct
-
-        if (isinstance(self._frame, ProcessedFrame)
-                and not isinstance(self._frame, (PreparedFrame, RetainedFrame))
-                and isinstance(key, tuple) and len(key) == 2
-                and all(isinstance(s, slice) and s.step in (None, 1)
-                        and s.start is not None and s.stop is not None for s in key)):
-            sy, sx = key
-            try:
-                direct = _try_resolve_region_direct(
-                    self._frame, int(sx.start), int(sy.start),
-                    int(sx.stop) - int(sx.start), int(sy.stop) - int(sy.start), borrow=True)
-            except Exception:
-                _logger.debug("Retouch direct region read fell back to source_pixels", exc_info=True)
-                direct = None
-            if direct is not None:
-                with frame_region(direct) as region:
-                    return np.array(region, copy=True)
-
-        pixels = self._doc.source_pixels(self._index)
-        self._resolved = pixels
-        return pixels[key]
 
 
 def _dtype_max(dtype) -> float:
@@ -447,7 +411,7 @@ def apply_dab(
     offset: Tuple[int, int] = (0, 0), exposure: Optional[float] = None,
     color_tolerance: int = 0, tolerance_ref: Optional[Tuple[float, ...]] = None,
     brightness_gain: float | Tuple[float, ...] = 1.0, source_from_history: bool = False,
-    pattern_spec: Optional[dict] = None,
+    pattern_spec: Optional[dict] = None, photo_gain: float | Tuple[float, ...] = 1.0,
 ) -> Optional[Tuple[int, int, int, int]]:
     """Blend one brush dab from `source` into `target` in place; return dirty rect or None."""
     if exposure == 0:
@@ -463,7 +427,7 @@ def apply_dab(
         if (rect := _intersect_shifted_rect(tx0, ty0, tx1, ty1, ox, oy, sw, sh)) is None:
             return None
         tx0, ty0, tx1, ty1, nsx0, nsy0, nsx1, nsy1 = rect
-        if (coverage is None and color_tolerance <= 0 and exposure is None and brightness_gain == 1.0 and not source_from_history
+        if (coverage is None and color_tolerance <= 0 and exposure is None and photo_gain == brightness_gain == 1.0 and not source_from_history
                 and (native := try_native_direct_dab(target, source, rect, x0, y0, d, hardness, opacity, source_valid, history)) is not NATIVE_FALLBACK):
             return native
 
@@ -526,11 +490,11 @@ def apply_dab(
         src = _to_dtype(_as_bgr(tile[ry[:, None], rx[None, :]]), target.dtype)
     elif exposure is None:
         raw_src = _stroke_original_patch(source, history, nsx0, nsy0, nsx1, nsy1) if source_from_history else source[nsy0:nsy1, nsx0:nsx1]
-        if brightness_gain == 1.0 and try_native_masked_blend(target, raw_src, tx0, ty0, tx1, ty1, blend):
+        if photo_gain == brightness_gain == 1.0 and try_native_masked_blend(target, raw_src, tx0, ty0, tx1, ty1, blend):
             return tx0, ty0, tx1, ty1
         src = _to_dtype(_as_bgr(raw_src), target.dtype)
-        if brightness_gain != 1.0:
-            src *= np.asarray(brightness_gain, np.float32)
+        for gain in (gain for gain in (photo_gain, brightness_gain) if gain != 1.0):    # the merge clips its own step
+            src *= np.asarray(gain, np.float32)
             np.clip(src, _F32_ZERO, dmax, out=src)
     else:
         src = _stroke_original_patch(target, history, tx0, ty0, tx1, ty1).astype(np.float32)
@@ -549,6 +513,7 @@ def apply_dab(
                 return tx0, ty0, tx1, ty1
     cur = target[ty0:ty1, tx0:tx1].astype(np.float32)
     if cur.ndim == 2 and src.ndim == 3: src = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
+    if cur.ndim == 3 and cur.shape[2] == 4 and src.shape[2] == 3: src = np.dstack([src, cur[..., 3:]])
     src -= cur; src *= blend[..., None] if cur.ndim == 3 else blend; cur += src
     if np.issubdtype(target.dtype, np.integer): np.rint(cur, out=cur); np.clip(cur, _F32_ZERO, dmax, out=cur)
     target[ty0:ty1, tx0:tx1] = cur.astype(target.dtype); return tx0, ty0, tx1, ty1
@@ -772,7 +737,7 @@ def _evict_lru(cache: OrderedDict, total_bytes: int, index: int, value, *, max_b
 class RetouchDocument:
     """One retouch session: base image, source frames, brush and history."""
 
-    TOOLS = ("source", "restore", "exposure", "clone")
+    TOOLS = ("source", "detail", "restore", "exposure", "clone")
     CLONE_MODES = ("area", "pattern")
     MAX_SOURCE_OFFSET = 200
     _MAX_MASK_CACHE_ENTRIES = 256
@@ -824,6 +789,8 @@ class RetouchDocument:
         self.tool, self.diameter, self.hardness, self.opacity, self.exposure = "source", 64, 0.4, 1.0, 0.5
         self.color_tolerance = self.brush_brightness = self.source_offset_x = self.source_offset_y = 0
         self.brush_auto_brightness, self.photo_gains = False, PhotoGains(context, self.frames)
+        self.detail_strength, self.detail_step = DEFAULT_STRENGTH, 0
+        self.photo_areas, self.hidden_detail = PhotoAreas(), HiddenDetail()
         self.clone_mode, self.clone_origin = "area", None
         self._source_index_map: Optional[np.ndarray] = None
         self._source_index_map_origin, self._source_index_map_scale = (0, 0), (1.0, 1.0)
@@ -1170,6 +1137,22 @@ class RetouchDocument:
         self.brush_auto_brightness = bool(enabled)
         return True
 
+    def set_detail_strength(self, percent: int) -> bool:
+        if self._stroke is not None:
+            return False
+        self.detail_strength = max(STRENGTH_RANGE[0], min(STRENGTH_RANGE[1], int(percent)))
+        return True
+
+    def find_detail(self, x: float, y: float, cancelled=None, progress=None) -> Optional[Tuple[int, int]]:
+        """The photo and the step a detail stroke from here should use, or None when the result lacks nothing."""
+        from utils._retouch_hidden import find_detail
+        return None if self._stroke is not None else find_detail(self, x, y, cancelled, progress)
+
+    def recover_everywhere(self, cancelled=None, progress=None) -> str:
+        """Add the detail that the automatic Detail Brush finds first, in the whole picture, as one step."""
+        from utils._retouch_hidden import recover_everywhere
+        return "blocked" if self._stroke is not None else recover_everywhere(self, cancelled, progress)
+
     def set_source_offset(self, dx: int, dy: int) -> bool:
         if self._stroke is not None:
             return False
@@ -1319,18 +1302,14 @@ class RetouchDocument:
             if sx0 >= sx1 or sy0 >= sy1:
                 continue
             sub_w, sub_h = sx1 - sx0, sy1 - sy0
-            src_small = _prep_small(pixels, sub_w, sub_h)
-            diff = cv2.GaussianBlur(np.mean(np.abs(src_small - base_small[sy0:sy1, sx0:sx1]), axis=2), (5, 5), 0)
-            sharp = cv2.GaussianBlur(np.abs(cv2.Laplacian(cv2.cvtColor(src_small, cv2.COLOR_BGR2GRAY), cv2.CV_32F, ksize=3)), (5, 5), 0)
-            score = diff - np.float32(1e-4) * sharp
-            valid_local = np.ones((sub_h, sub_w), dtype=bool)
-            if frame.aligned and (mask := self.mask_for(i)) is not None:
-                valid_local = cv2.resize(mask.astype(np.uint8), (sub_w, sub_h), interpolation=cv2.INTER_NEAREST) > 0
-            region_best = best_score[sy0:sy1, sx0:sx1]
-            take = valid_local & (score < region_best)
-            region_best[take] = score[take]
-            best_idx[sy0:sy1, sx0:sx1][take] = i
-            any_valid[sy0:sy1, sx0:sx1] |= valid_local
+            mask_u8 = (cv2.resize(mask.astype(np.uint8), (sub_w, sub_h), interpolation=cv2.INTER_NEAREST)
+                       if frame.aligned and (mask := self.mask_for(i)) is not None else None)
+            from utils._retouch_canvas import update_source_index_frame
+            update_source_index_frame(
+                _prep_small(pixels, sub_w, sub_h), base_small[sy0:sy1, sx0:sx1], mask_u8,
+                best_score[sy0:sy1, sx0:sx1], best_idx[sy0:sy1, sx0:sx1], any_valid[sy0:sy1, sx0:sx1],
+                i, _native_retouch_kernel("of_retouch_source_index_update"),
+            )
 
         valid_mask = None if np.all(any_valid) else any_valid
         self._source_index_map, self._source_index_map_origin = best_idx, (0, 0)
@@ -1425,12 +1404,13 @@ class RetouchDocument:
     def source_valid_at(self, x: float, y: float) -> bool:
         if not (0 <= x < self.width and 0 <= y < self.height):
             return False
-        if self.tool in ("restore", "exposure"):
+        if self.tool in ("restore", "exposure") or (self.tool == "detail" and self.detail_step):
             return True
         if self.tool == "clone":
             return self.clone_origin is not None
         frame = self.active_frame
-        sx, sy = x - self.source_offset_x, y - self.source_offset_y
+        shifted = self.tool == "source"
+        sx, sy = x - self.source_offset_x * shifted, y - self.source_offset_y * shifted
         if not frame.contains(sx, sy):
             return False
         lx, ly = frame.local_point(sx, sy)
@@ -1461,7 +1441,7 @@ class RetouchDocument:
             return 1.0
         tx0, ty0, tx1, ty1, nsx0, nsy0, nsx1, nsy1 = rect
         tgt = self.working[ty0:ty1, tx0:tx1].astype(np.float32)
-        src = _to_dtype(_as_bgr(source[nsy0:nsy1, nsx0:nsx1]), self.working.dtype) * np.asarray(photo_gain, np.float32)
+        src = np.minimum(_to_dtype(_as_bgr(source[nsy0:nsy1, nsx0:nsx1]), self.working.dtype) * np.asarray(photo_gain, np.float32), np.float32(_dtype_max(self.working.dtype)))
         if tgt.ndim == 2 and src.ndim == 3:
             src = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
         if tgt.ndim == 3 and tgt.shape[2] >= 3:
@@ -1482,7 +1462,7 @@ class RetouchDocument:
         return 1.0 if (src_med <= floor or tgt_med <= floor) else round(float(np.clip(tgt_med / src_med, 0.5, 2.0)), 4)
 
     def _build_stroke_cache(self, locked: dict) -> dict:
-        color_tolerance, tolerance_ref, brightness_gain = 0, None, stroke_gain(locked)
+        color_tolerance, tolerance_ref, (photo_gain, brightness_gain) = 0, None, stroke_gains(locked)
         source_from_history, pattern_spec = False, None
         if locked["tool"] == "source":
             frame = self.frames[locked["frame"]]
@@ -1493,6 +1473,10 @@ class RetouchDocument:
             color_tolerance = int(locked.get("color_tolerance", 0))
             if color_tolerance > 0 and "tolerance_ref" in locked:
                 tolerance_ref = tuple(locked["tolerance_ref"])
+        elif locked["tool"] == "detail":
+            offset, valid = (0, 0), None
+            source = (HiddenSource(self, locked["detail_step"], locked["detail_strength"]) if locked["detail_step"] else
+                      DetailSource(self, locked["frame"], locked["detail_strength"], self.mask_for(locked["frame"])))
         elif locked["tool"] == "clone":
             source, valid = self.working, None
             origin, start = locked["clone_origin"], locked["points"][0]
@@ -1513,7 +1497,7 @@ class RetouchDocument:
             source, offset, valid = self.base, (0, 0), None
         return {
             "source": source, "valid": valid, "offset": offset, "color_tolerance": color_tolerance,
-            "tolerance_ref": tolerance_ref, "brightness_gain": brightness_gain,
+            "tolerance_ref": tolerance_ref, "brightness_gain": brightness_gain, "photo_gain": photo_gain,
             "source_from_history": source_from_history, "pattern_spec": pattern_spec,
             "exposure": locked["exposure"] if locked["tool"] == "exposure" else None,
         }
@@ -1556,9 +1540,11 @@ class RetouchDocument:
             if self.source_offset_x != 0 or self.source_offset_y != 0:
                 stroke["source_offset"] = [int(self.source_offset_x), int(self.source_offset_y)]
             stroke.update(self.photo_gains.stroke_entry(self.frame_index))
-            if self.brush_auto_brightness:
+            if self.brush_auto_brightness and "auto_brightness_gain" not in stroke:     # a replay has it already
                 stroke["auto_brightness_gain"] = self._estimate_auto_brightness_gain(
                     self.frame_index, x, y, (self.active_frame.offset_x + self.source_offset_x, self.active_frame.offset_y + self.source_offset_y), self.diameter, stroke.get("photo_gain", 1.0))
+        elif self.tool == "detail":
+            stroke.update(detail_strength=int(self.detail_strength), detail_step=int(self.detail_step))
         elif self.tool == "clone":
             assert self.clone_origin is not None
             stroke["clone_mode"] = self.clone_mode
@@ -1618,6 +1604,7 @@ class RetouchDocument:
                     for key, before in self.history._current.items()):
                 self.history.abort()
                 status = "empty"
+                self.hidden_detail.added_nothing(self._stroke)
             else:
                 operation = {k: v for k, v in self._stroke.items() if k != "last"}
                 operation["type"] = "stroke"
@@ -1686,7 +1673,7 @@ class RetouchDocument:
             hardness=locked["hardness"], opacity=locked["opacity"], coverage=self._coverage,
             history=self.history, source_valid=cache["valid"], offset=cache["offset"],
             exposure=cache["exposure"], color_tolerance=cache["color_tolerance"],
-            tolerance_ref=cache["tolerance_ref"], brightness_gain=cache["brightness_gain"],
+            tolerance_ref=cache["tolerance_ref"], brightness_gain=cache["brightness_gain"], photo_gain=cache["photo_gain"],
             source_from_history=cache["source_from_history"], pattern_spec=cache["pattern_spec"],
         )
 

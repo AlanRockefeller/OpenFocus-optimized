@@ -75,7 +75,7 @@ def check_streaming_eligibility(steps, algorithm, use_gpu, frames, *,
                                 manual_cleanup=False, reverse_registration=False,
                                 alignment_report=None, allow_uint16=True,
                                 allow_exposure_match_rgb=True, allow_alignment_roi=True,
-                                ) -> StreamingEligibility:
+                                fusion_parameters=None) -> StreamingEligibility:
     """Classify a stack for the single-pass streaming path.
 
     Guards run in a deterministic order and the first failure becomes the
@@ -108,6 +108,8 @@ def check_streaming_eligibility(steps, algorithm, use_gpu, frames, *,
         return StreamingEligibility(False, 'exposure_reference_non_zero')
     if mask_regions:
         return StreamingEligibility(False, 'mask_regions')
+    if (fusion_parameters or {}).get('recover_detail'):
+        return StreamingEligibility(False, 'recover_detail')    # it reads the photos a second time
     if img_resize is not None:
         return StreamingEligibility(False, 'img_resize')
     if save_aligned:
@@ -609,7 +611,7 @@ def stream_align_and_fuse(frames, *, fusion, reg_params, exposure_match=True, th
             return _run_two_pass(existing_plan=outcome.get('plan'))
         raise ingest.error
     plan = outcome['plan']
-    if (handles_exposure or gains) and (details := getattr(fusion, 'fusion_details', None)) is not None:
+    if (handles_exposure or ingest.exposure_gains) and (details := getattr(fusion, 'fusion_details', None)) is not None:
         # Measured on the photos before alignment, so a tool cannot measure them again from the aligned ones.
         used = (ingest.gain(index) for index in range(len(frames)))
         fusion.fusion_details = replace(details, exposure_gains=tuple(1.0 if gain is None else gain for gain in used))
