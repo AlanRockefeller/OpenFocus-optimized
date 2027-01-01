@@ -25,6 +25,10 @@ import os
 import cv2
 import numpy as np
 
+from utils.logging_setup import get_logger
+
+logger = get_logger(__name__)
+
 # Lengths in pixels of the picture.
 _SCALES = (.8, 1.6, 3.2, 6.4)   # blurs that divide the picture into scales
 _WINDOW = 1.5                   # area over which the strength of detail is judged, in blurs of its scale
@@ -144,11 +148,30 @@ def estimate(height, width):
     return _workers((height, width)) * _tile_bytes(height, width) + _held_bytes(height, width)
 
 
-def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None):
+def _on_device(output, sharp, limits, seen, colors, cancel):
+    """The picture of :func:`add_edge_detail`, worked out on the GPU; ``output`` may still be needed after an error."""
+    from fusion_methods._openfocus_edges_gpu import ROWS, device_detail
+    height, width = output.shape[:2]
+    shape = height, width, *seen(output, np.s_[:1, :1]).shape[2:]
+    found = np.empty(output[colors].shape, output.dtype)
+    with device_detail(shape, limits, cancel) as device:
+        for top in range(0, height, ROWS):
+            cancel()
+            outer, inner = _around(top, 0, ROWS, width, shape)
+            rows = device.rows(seen(output, outer), seen(sharp, outer), inner[0]).reshape(-1, *found.shape[1:])
+            found[top:top + ROWS] = np.rint(rows) if output.dtype == np.uint8 else rows
+    if found.shape == output.shape:
+        return found
+    output[colors] = found
+    return output
+
+
+def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None, use_gpu=False):
     """Add to B's picture ``output`` the detail that C's picture ``sharp`` shows more of.
 
     Both are in 8-bit levels, ``uint8`` or ``float32``. ``tones`` tells how the values of
-    camera-linear photos look; detail is judged and added in that brightness.
+    camera-linear photos look; detail is judged and added in that brightness. ``output`` may
+    be changed; the result is the picture returned.
     """
     if sharp.ndim > output.ndim and sharp.shape[2] == 1:       # merged in tiles, a gray picture has no color axis
         sharp = sharp[..., 0]
@@ -168,6 +191,12 @@ def add_edge_detail(output, sharp, tones=None, cancel=lambda: None, workers=None
     workers = max(1, min(_workers(output.shape, workers), room // _tile_bytes(height, width)))
     with ThreadPoolExecutor(workers, thread_name_prefix='of_b_edges') as pool:
         limits = _noise_limits(lambda where: seen(sharp, where), output.shape, cancel, pool.map)
+        if use_gpu and tones is None:
+            from fusion_methods._openfocus_gpu_base import GpuError
+            try:
+                return _on_device(output, sharp, limits, seen, colors, cancel)
+            except GpuError as exc:
+                logger.warning('The detail at edges is worked out on the processor: %s', exc)
 
         def work(place):
             cancel()

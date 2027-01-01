@@ -150,6 +150,17 @@ class BlendGpuError(GpuError):
     """The GPU cannot blend, or lost what it had summed up."""
 
 
+def device_room(device):
+    """Free bytes of the device, and how many of them a step may take."""
+    from core import resource_policy as policy
+    from fusion_methods._openfocus_gpu import _free_vram
+    if device.host_unified_memory:
+        return (policy.ram_ceiling(policy.probe_memory()),) * 2
+    if (memory := _free_vram(device)) is None:
+        return 0, 0
+    return memory[0], policy.vram_budget(replace(policy.probe_resources(), free_vram=memory[0], total_vram=memory[1]))
+
+
 class DeviceSums:
     """The sums of one merge. Several threads may call :meth:`add`; errors come out as ``BlendGpuError``."""
 
@@ -203,18 +214,10 @@ class DeviceSums:
         return next(int(np.prod(shape, dtype=np.int64)) * np.dtype(kind).itemsize for known, shape, kind, _ in self._grids() if known == name)
 
     def _check_room(self, device):
-        from core import resource_policy as policy
-        from fusion_methods._openfocus_gpu import _free_vram
         cells = self.shapes[0][0] * self.shapes[0][1]
         # The sums, and what one photo needs: its cells, shares, levels and blurred copies.
         need = sum(self._bytes(name) for name, *_ in self._grids()) + cells * (16 * self.count + 16)
-        if device.host_unified_memory:
-            free = budget = policy.ram_ceiling(policy.probe_memory())
-        elif (memory := _free_vram(device)) is None:
-            free = budget = 0
-        else:
-            free = memory[0]
-            budget = policy.vram_budget(replace(policy.probe_resources(), free_vram=free, total_vram=memory[1]))
+        free, budget = device_room(device)
         if need > budget or need * _SHARE > free or cells * 4 * self.count > int(device.max_mem_alloc_size):
             raise BlendGpuError(f'blending needs {need >> 20} MiB of device memory')
 

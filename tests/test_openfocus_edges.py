@@ -330,3 +330,69 @@ def test_short_memory_means_fewer_tiles_at_once(pictures, monkeypatch, room, mos
     monkeypatch.setattr(multi_focus_fusion, 'memory_budget_bytes', lambda: int(room * edges._tile_bytes(*size)) + edges._held_bytes(*size))
     np.testing.assert_array_equal(edges.add_edge_detail(blurry.copy(), other), expected)
     assert max(seen) == most
+
+
+@pytest.fixture
+def device():
+    from fusion_methods import _openfocus_edges_gpu as gpu
+    try:
+        with gpu.device_detail((64, 64, 3), np.zeros((4, 7), np.float32), lambda: None):
+            return gpu
+    except gpu.GpuError as exc:
+        pytest.skip(f'needs an OpenCL GPU: {exc}')
+
+
+@pytest.mark.parametrize('rows', [200, 2000])
+@pytest.mark.parametrize('kind', ['color', 'gray', 'one color', 'alpha'])
+@pytest.mark.parametrize('dtype', [np.uint8, np.float32])
+def test_the_gpu_gives_the_same_picture(pictures, device, monkeypatch, rows, kind, dtype):
+    _, blurry, other = pictures
+    change = {'color': lambda p: p, 'gray': lambda p: p[..., 1], 'one color': lambda p: p[..., 1:2],
+              'alpha': lambda p: np.dstack([p, np.full(p.shape[:2], 200, np.uint8)])}[kind]
+    before, detailed = (change(picture).astype(dtype) for picture in (blurry, other))
+    monkeypatch.setattr(device, 'ROWS', rows)
+    wanted = edges.add_edge_detail(before.copy(), detailed)
+    monkeypatch.setattr(edges, '_added', lambda *_args: pytest.fail('worked out on the processor'))
+    result = edges.add_edge_detail(before.copy(), detailed, use_gpu=True)
+    assert result.dtype == wanted.dtype and result.shape == wanted.shape and (wanted != before).any()
+    apart = np.abs(result.astype(np.float32) - wanted)
+    if dtype == np.uint8:
+        assert apart.max() <= 1 and np.count_nonzero(apart) <= 1e-4 * apart.size
+    else:
+        assert apart.max() <= 1 / 257
+        assert np.count_nonzero((result != before) != (wanted != before)) <= 1e-4 * apart.size
+
+
+@pytest.mark.parametrize('trouble', ['start', 'memory', 'work'])
+def test_trouble_on_the_gpu_leaves_the_detail_to_the_processor(pictures, device, monkeypatch, trouble):
+    from fusion_methods import _openfocus_scales_gpu
+    _, blurry, other = pictures
+    done = []
+
+    def refuse(*_args, **_options):
+        done.append(1)
+        raise device.GpuError('lost')
+    if trouble == 'start':
+        monkeypatch.setattr(device.DeviceDetail, '__init__', refuse)
+    elif trouble == 'memory':
+        monkeypatch.setattr(_openfocus_scales_gpu, 'device_room', lambda _device: done.append(1) or (1 << 20, 1 << 20))
+    else:
+        rows = device.DeviceDetail.rows
+        monkeypatch.setattr(device, 'ROWS', 200)
+        monkeypatch.setattr(device.DeviceDetail, 'rows', lambda *args: refuse() if done.append(1) or len(done) > 2 else rows(*args))
+    np.testing.assert_array_equal(edges.add_edge_detail(blurry.copy(), other, use_gpu=True), edges.add_edge_detail(blurry.copy(), other))
+    assert done
+
+
+def test_canceling_gives_the_gpu_back(pictures, device):
+    from fusion_methods._openfocus_gpu_base import _device_lock
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        if len(calls) > 49:             # after the 48 patches that measure the noise
+            raise RegistrationCancelled()
+    with pytest.raises(RegistrationCancelled):
+        edges.add_edge_detail(pictures[1].copy(), pictures[2], cancel=cancel, use_gpu=True)
+    assert _device_lock.acquire(blocking=False)
+    _device_lock.release()

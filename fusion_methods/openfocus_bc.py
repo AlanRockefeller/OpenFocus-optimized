@@ -559,7 +559,7 @@ def _add_edge_detail(output, frames, img_resize, should_cancel, progress_callbac
                                  progress_callback=progress, **options)
     metadata = linear_metadata(frames[0]) if output.ndim == 3 and output.dtype != np.uint8 else None
     return add_edge_detail(output, sharp, None if metadata is None else LinearTones(metadata),
-                           lambda: _check_cancel(should_cancel), _row_workers())
+                           lambda: _check_cancel(should_cancel), _row_workers(), use_gpu=options.get('use_gpu', True))
 
 def finish_tiled(output, frames, prepare, should_cancel, use_gpu, blend=None, edge_detail=True,
                  progress_callback=None, done=0, total=0):
