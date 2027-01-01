@@ -71,9 +71,10 @@ def test_program_takes_the_rounding_that_matches_opencv(monkeypatch, matching, s
         if matching == built[-1]:
             assert gpu_lanczos._program(cl, device, None, True).verified
             kernels = [*entry.kernels, *entry.gray_kernels, *entry.identity_gray_kernels,
-                       *sum(entry.merge_kernels, ()), *sum(entry.identity_merge_kernels, ())]
+                       *sum(entry.merge_kernels, ()), *sum(entry.identity_merge_kernels, ()),
+                       *sum(entry.warped_merge_kernels, ())]
             assert entry.program == matching and {program for program, _name in kernels} == {matching}
-            assert len({name for _program, name in kernels}) == 14
+            assert len({name for _program, name in kernels}) == 18
             assert [[name for _program, name in row] for row in entry.merge_kernels] == [
                 [f'k_opencl_merge_lanczos4_{tag}_{depth}' for depth in ('u16', 'i64')] for tag in ('u8', 'u16')]
         else:
@@ -287,3 +288,18 @@ def test_lanczos_fused_merge_matches_three_step_pipeline(chain, dtype, u16_depth
     cl.enqueue_copy(chain.q, ref_acc, acc_ref, is_blocking=True)
     cl.enqueue_copy(chain.q, actual_acc, acc_actual, is_blocking=True)
     np.testing.assert_array_equal(actual_acc, ref_acc)
+
+    # The same from a photo that another pass has aligned on its own queue.
+    shape = (height, width, channels)
+    acc = cl.Buffer(chain.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=acc0)
+    waited = []
+    merge_gpu = SimpleNamespace(
+        device_ingest=plan, device_epilogue=None, queue=cl.CommandQueue(chain.ctx), _merge_shape=shape, _merge_acc=acc,
+        _merge_depth=depth_buf, _merge_u16_depth=u16_depth, _merge_other=None, _device_base=None,
+        _flush_merge_slots=lambda: waited.append(1), _handle_gpu_error=lambda exc, _message: pytest.fail(str(exc)))
+    photo = gpu_lanczos.WarpedPhoto(chain.q, work, shape, dtype, reverse)
+    assert gpu_lanczos.merge_warped_photo(merge_gpu, photo, index, 65535 // step + 1, scale)
+    assert waited == [1] and merge_gpu._merge_other is not None
+    cl.enqueue_copy(chain.q, actual_acc, acc, is_blocking=True)
+    np.testing.assert_array_equal(actual_acc, ref_acc)
+    assert not gpu_lanczos.merge_warped_photo(merge_gpu, photo._replace(shape=(height, width + 1, channels)), index, 3, scale)

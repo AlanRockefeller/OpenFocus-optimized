@@ -74,6 +74,30 @@ def test_one_pass_gives_the_picture_of_two(photos, stepped, separate, later):
     assert done == sorted(done) and steps[-1] == (steps[0][1],) * 2 and len({total for _step, total in steps}) == 1
 
 
+@pytest.mark.parametrize('marks', [False, True])
+def test_the_merge_reads_photos_the_detail_pass_aligned_unless_it_repaired_them(
+        photos, stepped, later, monkeypatch, marks):
+    from fusion_methods import _openfocus_gpu_lanczos as lanczos
+    from core._device_ingest_handoff import build_device_ingest_plan
+    from fusion_methods._openfocus_gpu_post import GpuPostChain
+    taken, merge = [], lanczos.merge_warped_photo
+
+    def watched(gpu, photo, index, *args):
+        taken.append((index, merge(gpu, photo, index, *args)))
+        return taken[-1][1]
+    if not marks:
+        monkeypatch.setattr(sensor_cleanup, 'repair_persistent_defects', lambda frames, *_args: frames)
+    options = {'device_ingest': build_device_ingest_plan(GpuPostChain(), photos)}
+    if not options['device_ingest'].passthrough:
+        pytest.skip('needs a GPU that aligns photos')
+    with monkeypatch.context() as patch:
+        patch.setattr(stepped, 'warped', lambda *_args: None)
+        separate = _render(photos, **options)
+    monkeypatch.setattr(lanczos, 'merge_warped_photo', watched)
+    np.testing.assert_array_equal(_render(photos, **options), separate)
+    assert not later and (not taken if marks else len(taken) >= COUNT - 2 and all(done for _index, done in taken))
+
+
 @pytest.mark.parametrize('trouble', ['start', 'prepare', 'take', 'finish'])
 def test_trouble_beside_the_merge_leaves_the_pass_for_later(photos, stepped, separate, later, monkeypatch, trouble):
     if trouble == 'start':

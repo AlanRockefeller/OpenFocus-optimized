@@ -770,6 +770,7 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
             return None
 
     def merge_sources(resident_flag, result, depth, edge_pass=None):
+        from fusion_methods._openfocus_gpu_lanczos import merge_warped_photo
         from fusion_methods._openfocus_scales_gpu import BlendGpuError
         nonlocal gpu, merge_progress
         if plan is not None:
@@ -810,16 +811,22 @@ def openfocus_b_impl(input_source, img_resize=None, kernel_size: int = 17, threa
         try:
             for index, prepared in prepared_iter:
                 _check_cancel(should_cancel)
+                warped = None
                 if edge_pass is not None:
                     prepared, item = prepared
                     edge_pass.take(index, item)
+                    if repairs.result() is frames:      # else the detail comes from photos without their hot pixels
+                        warped = edge_pass.warped(index)
                     del item
                 if prepared is not None:
                     frame, source_scale, band = prepared
                     try:
                         if resident_flag:
                             try:
-                                if band is not None:
+                                if warped is not None and merge_warped_photo(
+                                        gpu, warped, index, count, source_scale, band and band[:2]):
+                                    pass
+                                elif band is not None:
                                     gpu.resident_frame_band(frame, index, count, source_scale, band)
                                 else:
                                     gpu.resident_frame(frame, index, count, source_scale)

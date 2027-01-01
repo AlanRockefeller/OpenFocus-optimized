@@ -351,7 +351,7 @@ class Merge:
             raise GpuError('OpenCL GPU initialization failed') from exc
 
     def _reset_merge_state(self):
-        self._merge_acc = self._merge_depth = self._merge_src = self._merge_src_alt = None
+        self._merge_acc = self._merge_depth = self._merge_src = self._merge_src_alt = self._merge_other = None
         self._merge_src_bytes = self._merge_src_alt_bytes = self._merge_slot = self._merge_unified_bytes = 0
         self._merge_uploader, self._merge_uploader_bytes = None, 0
         self._merge_slot_events, self._merge_slot_hosts = [None, None], [None, None]
@@ -603,7 +603,13 @@ class Merge:
                 raise
             raise GpuError('OpenCL GPU merge allocation failed') from exc
 
+    def settle_other_queue(self):       # photos merged by merge_warped_photo
+        if (event := getattr(self, '_merge_other', None)) is not None:
+            self._merge_other = None
+            _wait_event(event)
+
     def _flush_merge_slots(self):
+        self.settle_other_queue()
         uploader = getattr(self, '_merge_uploader', None)
         if uploader is not None:
             uploader.finish()
@@ -621,6 +627,7 @@ class Merge:
 
     def _resident_frame_impl(self, frame, index, count, scale, *, band):
         try:
+            self.settle_other_queue()
             cl = self.cl
             height, width = self._merge_shape[:2]
             is_u8 = getattr(frame, 'dtype', None) == np.uint8
@@ -734,6 +741,7 @@ class Merge:
         scale = min(1.0, edge / max(width, height))
         dst_w, dst_h = max(1, round(width * scale)), max(1, round(height * scale))
         try:
+            self.settle_other_queue()
             out = np.empty((dst_h, dst_w, channels) if channels > 1 else (dst_h, dst_w), np.uint8)
             buf = self.cl.Buffer(self.context, self.cl.mem_flags.WRITE_ONLY, out.nbytes)
             _enqueue_kernel(
