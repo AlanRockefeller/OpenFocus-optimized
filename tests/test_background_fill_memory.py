@@ -812,6 +812,48 @@ def test_integer_matching_reproduces_float32_reference(dtype, layout):
     np.testing.assert_array_equal(bf._apply_match_gains(frame, gains), reference * gains)
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("layout", ["gray", "bgr"])
+def test_medians_from_a_superset_minus_its_outside_pixels_match_direct_counts(dtype, layout):
+    rng = np.random.default_rng(73)
+    shape = (263, 311) if layout == "gray" else (263, 311, 3)
+    image = rng.integers(0, np.iinfo(dtype).max, size=shape, dtype=dtype)
+    band = rng.random(shape[:2]) < 0.6
+    valid = np.ones(shape[:2], bool)
+    valid[:17] = False
+    valid[:, -29:] = False
+    sample = band & valid
+    count = np.count_nonzero(sample)
+    direct = bf._match_medians(image, sample, count)
+    subtracted = bf._match_medians(image, sample, count, superset=(bf._sample_histograms(image, band), band & ~valid))
+    np.testing.assert_array_equal(subtracted, direct)
+    reference = bf._u16(image).astype(np.float32)
+    reference = reference if reference.ndim == 3 else reference[..., None]
+    expected = [np.median(reference[..., min(c, reference.shape[2] - 1)][sample]) for c in range(3)]
+    np.testing.assert_array_equal(direct, expected)
+
+class _ReadOnlySelections(np.ndarray):
+    """Selections stay read-only, as NumPy 1.x gives them from a read-only memory map."""
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if isinstance(result, np.ndarray):
+            result.flags.writeable = False
+        return result
+
+
+def test_small_sample_medians_accept_read_only_selections():
+    rng = np.random.default_rng(12)
+    frame = rng.integers(0, 65535, size=(120, 150, 3), dtype=np.uint16)
+    sample = np.zeros(frame.shape[:2], bool)
+    sample[10:60, 20:90] = True            # fewer pixels than histogram bins
+    count = np.count_nonzero(sample)
+    read_only = frame.view(_ReadOnlySelections)
+    read_only.flags.writeable = False
+    assert not read_only[..., 0][sample].flags.writeable
+    expected = [np.median(frame[..., c][sample]) for c in range(3)]
+    np.testing.assert_array_equal(bf._match_medians(read_only, sample, count), expected)
+
 def test_range_reports_each_completed_frame_and_preserves_warp_fill():
     rng = np.random.default_rng(519)
     frames = [rng.random((77, 105, 3), dtype=np.float32) for _ in range(3)]

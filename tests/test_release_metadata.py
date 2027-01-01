@@ -983,7 +983,18 @@ def test_release_workflow_gates_and_python_matrix(bash):
     assert "!v*-beta.*" in pypi["on"]["push"]["tags"]
 
     tjobs = called["jobs"]
-    assert set(tjobs["test"]["strategy"]["matrix"]["os"]) == {"ubuntu-latest", "windows-latest", "macos-latest", "macos-15-intel"}
+    matrix = tjobs["test"]["strategy"]["matrix"]
+    macs = {"macos-latest", "macos-15-intel"}
+    assert set(matrix["os"]) == {"ubuntu-latest", "windows-latest"} | macs
+    # macOS is left out unless a release calls the suite or a manual run asks.
+    assert len(matrix["exclude"]) == len(macs)
+    for inputs, runs_macos in (({"ref": "b" * 40, "run_suite": True}, True),
+                               ({"ref": "", "run_macos": True}, True),
+                               ({"ref": "", "run_macos": False}, False),
+                               ({}, False)):
+        left_out = {expression(excluded["os"], {"inputs": inputs}) for excluded in matrix["exclude"]}
+        assert not (left_out & set(matrix["os"])) is runs_macos, inputs
+        assert runs_macos or left_out == macs
     actual_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     for name in ("test", "headless-wheel"):
         core = tjobs[name]

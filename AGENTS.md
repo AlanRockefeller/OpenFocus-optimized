@@ -6,7 +6,7 @@ See [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md), [docs/EXECUTION_BACKENDS.md](doc
 
 - **Public neutrality**: Keep all public materials (code, comments, docs, tests, fixtures, commits, PRs, issues, releases) focused on OpenFocus and open-source dependencies. Never name or compare proprietary competing focus-stacking products or describe investigations of them.
 - **Performance**: Profile every new feature (incl. WIP) on representative and large workloads; optimize dominant latency/throughput/memory stages while bounding working set; re-verify correctness and report workload, time, peak RAM, scratch I/O (and GPU memory/backend), and tradeoffs in PR verification.
-- **PR & closeout**: Merge on green `PR static checks`, close linked issues, delete surplus branches/worktrees; on end-of-day closeout run `gh workflow run tests.yml --ref main -f run_suite=true` and clear PR/issue queues.
+- **PR & closeout**: Merge on green `PR static checks`, close linked issues, delete surplus branches/worktrees; on end-of-day closeout run `gh workflow run tests.yml --ref main -f run_suite=true` (Linux and Windows; add `-f run_macos=true` when a change needs macOS) and clear PR/issue queues.
 - **Temporary workspace**: Never write temporary files or caches to the system
   drive (`C:` on Windows). This includes build and test output, generated
   fixtures, logs, and application scratch files. Redirect `TEMP`, `TMP`,

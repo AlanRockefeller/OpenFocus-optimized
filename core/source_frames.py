@@ -3,7 +3,6 @@
 Only explicit pixel consumers call resolve_frame. Metadata and display_image
 never cause a full-resolution decode; transforms retain that separation.
 """
-from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -20,6 +19,7 @@ from PIL import Image
 
 from constants import RESOURCE_PREFERENCE_DEFAULT
 from core._jpeg_fast_preview import fast_single_scan_jpeg_preview as _fast_single_scan_jpeg_preview
+from core.frame_cache import FrameCache
 from core.frame_storage import is_mapped_frame, store_frame
 from core._tiff_compat import TIFF_EXTENSIONS
 from core.fusion_color import FusionColorTransform
@@ -36,66 +36,6 @@ _DEFAULT_PIL_THUMBNAIL = Image.Image.thumbnail
 
 class _UnavailablePreview(np.ndarray):
     """Diagnostic display pixels that must never enter an image algorithm."""
-
-class FrameCache:
-    """Strong references to decoded pixels, bounded by actual array bytes."""
-
-    def __init__(self, max_bytes=None):
-        self.max_bytes = 256 * 1024 ** 2 if max_bytes is None else max(0, int(max_bytes))
-        self._last_adapted_max = self.max_bytes if max_bytes is None else None
-        self.bytes, self._items, self._lock = 0, OrderedDict(), threading.RLock()
-
-    def adapt_to_memory(self, snapshot=None) -> int:
-        """Scale cache capacity to free RAM unless externally pinned."""
-        if self._last_adapted_max != self.max_bytes:
-            return self.max_bytes
-        try:
-            from core import resource_policy as policy
-            snap = snapshot or policy.probe_memory()
-            if not getattr(snap, 'ram_known', False):
-                return self.max_bytes
-            budget = policy.ram_budget(snap)
-        except Exception:
-            logger.debug('cache budget adaptation failed', exc_info=True)
-            return self.max_bytes
-        target = min(1024 * 1024 ** 2, max(min(64 * 1024 ** 2, budget // 2), budget // 5))
-        with self._lock:
-            if self._last_adapted_max == self.max_bytes:
-                self.max_bytes = self._last_adapted_max = target
-                self.make_room(0)
-            return self.max_bytes
-
-    def get(self, key):
-        with self._lock:
-            if (image := self._items.pop(key, None)) is not None:
-                self._items[key] = image
-                logger.debug('source cache hit bytes=%d entries=%d', self.bytes, len(self._items))
-            return image
-
-    def make_room(self, size):
-        """Drop old cache owners before allocation; live consumers keep their views."""
-        with self._lock:
-            while self._items and self.bytes + size > self.max_bytes:
-                _, removed = self._items.popitem(last=False)
-                self.bytes -= removed.nbytes
-                logger.debug('source cache eviction bytes=%d released=%d', self.bytes, removed.nbytes)
-
-    def put(self, key, image, *, should_cancel=None):
-        with self._lock:
-            _check_resolution_cancel(should_cancel)
-            if (previous := self._items.pop(key, None)) is not None:
-                self.bytes -= previous.nbytes
-            self.make_room(image.nbytes)
-            if image.nbytes <= self.max_bytes:
-                self._items[key] = image
-                self.bytes += image.nbytes
-            logger.debug('source cache fill bytes=%d budget=%d', self.bytes, self.max_bytes)
-
-    def clear(self):
-        with self._lock:
-            self._items.clear()
-            self.bytes = 0
-
 
 SOURCE_CACHE = FrameCache()
 PREVIEW_CACHE = FrameCache(64 * 1024 * 1024)
@@ -199,6 +139,19 @@ def decoding_each_source_once():
     return _contextvar_scope(_decoded_here, {})
 
 
+# Decodes in progress that will fill SOURCE_CACHE, by cache key.
+_source_decodes_lock, _source_decodes = threading.Lock(), {}
+_stored_sources = ContextVar('stored_sources', default=None)
+
+
+@contextmanager
+def recording_stored_sources(keys: list):
+    """Add to ``keys`` ``(cache key, weak reference to the pixels)`` for each source this thread decodes into SOURCE_CACHE."""
+    token = _stored_sources.set(keys)
+    try:
+        yield keys
+    finally:
+        _stored_sources.reset(token)
 _decode_condition = threading.Condition()
 _active_decodes = 0
 _decode_draining = False
@@ -630,9 +583,16 @@ class SourceFrame(_FrameViewMixin):
     _raw_develop_dirty: bool = False
     _raw_develop_override: object = None
     _without_defects: tuple | None = None      # see note_no_defects
+    _preview_recovery_tried: bool = False
+    _preview_recovered: bool = False
 
     def __post_init__(self):
         weakref.finalize(self, _release_source_lifetime, _register_source_lifetime(self.path))
+
+    @property
+    def preview_feeds_processing(self):
+        """Whether processing may read the stored preview; a recovered preview is display-only."""
+        return self.preview_is_available and not self._preview_recovered
 
     def __copy__(self):
         return replace(self)
@@ -698,6 +658,13 @@ class SourceFrame(_FrameViewMixin):
         hit = cache.get(self, should_cancel=should_cancel) if cache is not None else None
         return hit if hit is not None else self._source_cache_get()
 
+    def _lookup_checked(self, cache, should_cancel):
+        """A cache hit, once the file is checked again: it may have changed since this reader last checked it."""
+        if (cached := self._lookup_cached(cache, should_cancel)) is not None:
+            self.validate_source()
+            _check_resolution_cancel(should_cancel)
+        return cached
+
     def full_resolution(self, *, should_cancel=None):
         _check_resolution_cancel(should_cancel)
         if self._rgb_tiff_offset is not None:
@@ -712,23 +679,52 @@ class SourceFrame(_FrameViewMixin):
             _check_resolution_cancel(should_cancel)
             return cached
         store_result = _store_resolved_frame.get()
-        key = self._source_cache_key() if (_retain_decoded_sources.get() and store_result and not getattr(cache, 'read_only', False)) else None
-        if key is not None:
-            key = ('gpu', key) if self._develops_on_gpu() else key
-            SOURCE_CACHE.make_room(self.nbytes)
-        if (kept := self._developed_photos()) is not None and (image := kept.get(self._source_cache_key())) is not None:
+        plain_key, kept, decoded = self._source_cache_key(), self._developed_photos(), _decoded_here.get()
+        if kept is not None and (image := kept.get(plain_key)) is not None:
             _check_resolution_cancel(should_cancel)
             return image
-        decoded = _decoded_here.get()
-        if decoded is not None and (image := decoded.get(self._source_cache_key())) is not None:
+        if decoded is not None and (image := decoded.get(plain_key)) is not None:
             return image
-        with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
-            image = self._decode(key, cache if store_result else None, should_cancel)
-        if kept is not None:
-            kept.offer(self._source_cache_key(), image)
-        if decoded is not None:
-            decoded[self._source_cache_key()] = image
-        return image
+
+        def decode(key, cache):
+            with _admit_source_decode(frame_resolution_bytes(self), should_cancel):
+                image = self._decode(key, cache, should_cancel)
+            if kept is not None:
+                kept.offer(plain_key, image)
+            if decoded is not None:
+                decoded[plain_key] = image
+            return image
+
+        if not (_retain_decoded_sources.get() and store_result):
+            return decode(None, cache if store_result else None)
+        key = ('gpu', plain_key) if self._develops_on_gpu() else plain_key
+        # A read-only render scope adds nothing to the cache, so a decode here
+        # is not kept, and no other reader waits for it.
+        keeps = not getattr(cache, 'read_only', False)
+        # Another thread already decoding this file will cache it: wait for
+        # that instead of decoding it a second time alongside.
+        with _source_decodes_lock:
+            decoding = _source_decodes.get(key)
+            if owner := decoding is None and keeps:
+                decoding = _source_decodes[key] = threading.Event()
+        if decoding is not None and not owner:
+            while not decoding.wait(0.05):
+                _check_resolution_cancel(should_cancel)
+            if (cached := self._lookup_checked(cache, should_cancel)) is not None:
+                return cached
+        # Decode here: no other reader was, or its decode failed or did not fit in the cache.
+        try:
+            if owner and (cached := self._lookup_checked(cache, should_cancel)) is not None:
+                # The previous decode finished between the lookup above and registering.
+                return cached
+            if keeps:
+                SOURCE_CACHE.make_room(self.nbytes)
+            return decode(key if keeps else None, cache)
+        finally:
+            if owner:
+                with _source_decodes_lock:
+                    _source_decodes.pop(key, None)
+                decoding.set()
 
     def _mapped_jpeg_pixels(self, should_cancel):
         from core import frame_resolution_cache
@@ -760,6 +756,8 @@ class SourceFrame(_FrameViewMixin):
         with log_operation('source_decode', path=self.path, page=self.page, scale=self.scale, cancel_on=(RegistrationCancelled,)), \
                 current_profile().stage('source_decode'):
             scaled_at_decode, started = False, time.perf_counter()
+            # RAW Develop settings in effect, unless the frame has its own.
+            ambient_develop = None
             if self.linear_metadata is not None:
                 from utils.linear_dng import load_linear_raw
                 image, metadata = load_linear_raw(self.path, scale_factor=self.scale)
@@ -767,8 +765,10 @@ class SourceFrame(_FrameViewMixin):
                 if not linear_raw_metadata_matches(metadata, self.linear_metadata):
                     raise ValueError(f'Camera calibration changed: {self.path}')
             elif is_raw_source(self.path):
+                if not (develop := self._raw_develop_override):
+                    develop = ambient_develop = _active_raw_develop_settings()
                 image = decode_image(self.path, allow_transparent_png=True, scale_factor=self.scale,
-                                     raw_develop_settings=(self._raw_develop_override or _active_raw_develop_settings()))
+                                     raw_develop_settings=develop)
                 scaled_at_decode = 0 < self.scale <= 1
             elif os.path.splitext(self.path)[1].lower() in TIFF_EXTENSIONS:
                 image = decode_tiff_page(self.path, self.page, preserve_grayscale=self.ndim == 2, maxworkers=_tiff_workers.get())
@@ -803,7 +803,14 @@ class SourceFrame(_FrameViewMixin):
             if (stored := _store_in_resolution_cache(cache, self, image, should_cancel)) is not None:
                 return stored
             if key is not None and _store_resolved_frame.get():
-                SOURCE_CACHE.put(key, image, should_cancel=should_cancel)
+                # The key holds a frame's own RAW Develop settings, not those in
+                # effect: RAW Develop may apply new ones, and clear the cache,
+                # while this decode runs.
+                current = None if ambient_develop is None else (lambda: _active_raw_develop_settings() == ambient_develop)
+                if (SOURCE_CACHE.put(key, image, should_cancel=should_cancel, still_valid=current)
+                        and (stored := _stored_sources.get()) is not None):
+                    # A weak reference: holding the pixels would keep them past eviction.
+                    stored.append((key, weakref.ref(image)))
             _check_resolution_cancel(should_cancel)
             return image
 
@@ -1091,7 +1098,7 @@ def processing_preview(frame):
                 return decoded
         return _small(resolve_frame(frame))
     preview = display_image(frame)
-    return preview if frame.preview_is_available else _small(resolve_frame(frame))
+    return preview if frame.preview_feeds_processing else _small(resolve_frame(frame))
 
 
 def frame_source_cache_bytes(frame):
@@ -1390,9 +1397,14 @@ def transform_frame(frame, operation, **params):
     else:
         shape = frame.shape
     preview_op = _scale_resize_op({'operation': operation, 'width': shape[1], 'height': shape[0]}) if operation == 'resize' else op
+    # Read the flags before the preview: a recovery publishes its flag before its image, so the copy
+    # never pairs a recovered image with flags that let processing read it.
+    available = frame.preview_is_available
+    recovered = frame._preview_recovered
     preview = store_preview(_small(_operation(display_image(frame), preview_op))) if preview_ready(frame) else None
     return replace(frame, shape=shape, preview=preview, transforms=frame.transforms + (op,),
-                   _rgb_tiff_offset=None, _rgb_tiff_generation=None, _direct_tiff_hint=None)
+                   _rgb_tiff_offset=None, _rgb_tiff_generation=None, _direct_tiff_hint=None,
+                   preview_is_available=available, _preview_recovered=recovered, _preview_recovery_tried=False)
 
 
 
