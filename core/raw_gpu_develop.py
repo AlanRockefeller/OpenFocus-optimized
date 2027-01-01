@@ -6,7 +6,8 @@ data, which therefore stays at hand for the next time the photo is needed.
 
 The first photo of each camera and kind of picture is developed by LibRaw too. The GPU is used
 for the others only when the two pictures differ in no more than rounding: AHD picks one of two
-directions for each pixel, and a tie can fall to the other side.
+directions for each pixel, and a tie can fall to the other side. A match is kept for later
+renders (core/_raw_gpu_checks.py).
 """
 from __future__ import annotations
 
@@ -30,15 +31,15 @@ _KEPT_SHARE = 3                     # part of the spare RAM that developed pictu
 _LEFT_FREE = 8 << 30                # and the bytes of it that they leave for the steps of the fusion
 
 _lock = Lock()
-_engine = _failed = None
+_engine = _failed = _system = None
 _verdicts, _checks, _blacks = {}, {}, {}
 
 
 def reset():
     """Forget the device and all comparisons with LibRaw."""
-    global _engine, _failed
+    global _engine, _failed, _system
     with _lock:
-        _engine = _failed = None
+        _engine = _failed = _system = None
         _verdicts.clear()
         _checks.clear()
         _blacks.clear()
@@ -163,15 +164,18 @@ def release():
 
 
 def _device_engine():
-    global _engine, _failed
+    global _engine, _failed, _system
     with _lock:
         if _engine is None and _failed is None:
+            from core import _raw_gpu_checks
             from core.raw_native_demosaic import cube_root_table
             try:
-                from core._raw_develop_gpu import RawGpu
+                from core._raw_develop_gpu import _SOURCE, RawGpu
                 if (table := cube_root_table()) is None:
                     raise RuntimeError('no cube roots')
-                _engine = RawGpu(table)
+                engine = RawGpu(table)
+                _system = _raw_gpu_checks.system(engine.device, _SOURCE, table)
+                _engine = engine
             except Exception as exc:  # noqa: BLE001 - any device trouble means LibRaw
                 _failed = repr(exc)         # the exception itself would keep the render's photos
                 logger.info('RAW photos are developed by LibRaw: %s', _failed)
@@ -290,7 +294,11 @@ def _known_black(camera, black):
     """
     black = np.asarray(black, np.int64)
     with _lock:
-        for known in (levels := _blacks.setdefault(camera, [])):
+        if (levels := _blacks.get(camera)) is None:
+            from core._raw_gpu_checks import known as matched
+            levels = _blacks[camera] = matched(_system, camera) if _system else []
+            _verdicts.update({(*camera, level.tobytes()): True for level in levels})
+        for known in levels:
             if known.shape == black.shape and np.abs(known - black).max() <= _BLACK and np.array_equal(known == 0, black == 0):
                 return known
         levels.append(black)
@@ -311,9 +319,9 @@ def _develop(kind, path, recipe, reference, retain, should_cancel):
         return None
     cancel = lambda: _check_develop_cancel(should_cancel)  # noqa: E731
     # The camera matrix stands for the camera.
-    key = (kind, os.path.splitext(os.fspath(path))[1].lower(), mosaic.shape, recipe.flip, recipe.color.tobytes(),
-           recipe.camera.tobytes())
-    key += (_known_black(key, recipe.black).tobytes(),)
+    camera = (kind, os.path.splitext(os.fspath(path))[1].lower(), mosaic.shape, recipe.flip, recipe.color.tobytes(),
+              recipe.camera.tobytes())
+    key = (*camera, (black := _known_black(camera, recipe.black)).tobytes())
 
     def picture():
         try:
@@ -338,7 +346,10 @@ def _develop(kind, path, recipe, reference, retain, should_cancel):
                     return None
                 expected = reference()
                 _verdicts[key] = _same_picture(expected, found)
-                if not _verdicts[key]:
+                if _verdicts[key] and _system:
+                    from core._raw_gpu_checks import remember
+                    remember(_system, camera, black)
+                elif not _verdicts[key]:
                     logger.warning('RAW photos of this camera stay with LibRaw')
                 # The same photo must look the same every time, whichever came first.
                 return found if _verdicts[key] else expected

@@ -18,8 +18,9 @@ tifffile = pytest.importorskip('tifffile')
 
 
 @pytest.fixture(autouse=True)
-def fresh(monkeypatch):
+def fresh(monkeypatch, tmp_path):
     monkeypatch.delenv('OPENFOCUS_GPU_RAW', raising=False)
+    monkeypatch.setenv('OPENFOCUS_DATA_DIR', str(tmp_path / 'data'))
     gpu.reset()
     yield
     gpu.reset()
@@ -436,3 +437,55 @@ def test_a_device_error_loses_neither_the_photo_nor_the_render(tmp_path, monkeyp
     assert gpu._failed is not None
     gc.collect()
     assert held and held[0]() is None       # the kept reason does not hold what the render used
+
+
+def _developed(path, wanted=None):
+    """The picture of ``path`` in a render of its own, and how often LibRaw was asked."""
+    from core.source_frames import SOURCE_CACHE, resolve_frame, scan_source
+    asked, same = [], gpu._same_picture
+    gpu.reset()
+    SOURCE_CACHE.clear()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gpu, '_same_picture', lambda *pictures: asked.append(1) or (same(*pictures) if wanted is None else wanted))
+        frame = scan_source(str(path))[0]
+        with render_scope([]), gpu.developing_for([frame]):
+            picture = np.array(resolve_frame(frame))
+    SOURCE_CACHE.clear()
+    return picture, len(asked)
+
+
+def test_a_match_with_libraw_holds_for_later_renders(engine, tmp_path, monkeypatch):
+    from core import _raw_gpu_checks
+    path = _photo(tmp_path, 'photo.dng')
+    first, asked = _developed(path)
+    assert asked == 1
+    again, asked = _developed(path)
+    assert asked == 0
+    np.testing.assert_array_equal(again, first)
+    with monkeypatch.context() as patch:            # a new driver, LibRaw or program
+        patch.setattr(_raw_gpu_checks, '_RECIPES', 99)
+        assert [_developed(path)[1] for _ in range(2)] == [1, 0]
+    assert _developed(path)[1] == 0
+    for damaged in (b'', b'[]', b'{"a": 1', _raw_gpu_checks._path().read_bytes()[:-9]):
+        _raw_gpu_checks._path().write_bytes(damaged)
+        assert [_developed(path)[1] for _ in range(2)] == [1, 0]
+
+
+def test_a_picture_that_does_not_match_is_compared_again(engine, tmp_path):
+    from core import _raw_gpu_checks
+    path = _photo(tmp_path, 'photo.dng')
+    assert _developed(path, wanted=False)[1] == 1 and not _raw_gpu_checks._path().exists()
+    assert _developed(path)[1] == 1
+
+
+def test_matches_are_kept_by_camera_and_black_level_within_limits(tmp_path, monkeypatch):
+    from core import _raw_gpu_checks as checks
+    for system in 'abcde':
+        for code in range(3):
+            checks.remember(system, ('camera', b'x'), np.full((2, 2), code))
+    assert checks.known('a', ('camera', b'x')) == [] and checks.known('e', ('other', b'x')) == []
+    assert [level.tolist() for level in checks.known('e', ('camera', b'x'))] == [[[code] * 2] * 2 for code in range(3)]
+    monkeypatch.setattr(checks, '_path', lambda: tmp_path / 'photo' / 'x')
+    (tmp_path / 'photo').write_bytes(b'')
+    checks.remember('a', ('camera', b'x'), np.zeros((2, 2)))        # nowhere to write
+    assert checks.known('a', ('camera', b'x')) == []
